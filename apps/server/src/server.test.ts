@@ -1098,4 +1098,88 @@ describe("@horizon/server live control plane integration", () => {
       );
     expect(createdApprovals).toHaveLength(0);
   });
+
+  it("supports wiki.write/list/read LLM memory, parses first balanced JSON object, and never fabricates unmeasured % KPIs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-wiki-mem-"));
+    let turn = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/api/chat")) {
+        turn += 1;
+        const responses = [
+          `${JSON.stringify({
+            type: "tool_call",
+            tool: "wiki.write",
+            args: {
+              path: "playbooks/cold-build.md",
+              title: "Cold Build Order",
+              body: "Always build @horizon/core before downstream packages.",
+              reason: "Document build order lesson",
+            },
+            reason: "Persist build order playbook",
+          })}\n${JSON.stringify({
+            type: "tool_call",
+            tool: "wiki.list",
+            args: {},
+            reason: "Second object ignored cleanly",
+          })}`,
+          JSON.stringify({
+            type: "tool_call",
+            tool: "wiki.read",
+            args: { path: "playbooks/cold-build.md" },
+            reason: "Verify saved wiki playbook",
+          }),
+          JSON.stringify({
+            type: "final",
+            status: "progressed",
+            action: "Saved LLM wiki playbook",
+            summary: "Persisted cold-build playbook in org-wiki.",
+            overallProgress: "Documented build order in the Org LLM Wiki.",
+            nextMilestone: "Verify clean build on fresh checkout",
+            planUpdate: "# Plan\n- Verify clean build on fresh checkout\n",
+          }),
+        ];
+        return new Response(
+          JSON.stringify({ message: { content: responses[turn - 1] ?? responses.at(-1) } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    const session = await cp.daemon.tickCrew(crewId);
+    expect(session?.outcome?.passed).toBe(true);
+    const readEvt = session?.events.find((e) => e.kind === "tool_call" && e.tool === "wiki.read");
+    expect(readEvt?.kind).toBe("tool_call");
+    if (readEvt?.kind === "tool_call") {
+      expect((readEvt.result as { body?: string }).body).toContain("@horizon/core");
+    }
+
+    const updatedCrew = cp.getState().crews.find((c) => c.id === crewId);
+    const pctMetric = updatedCrew?.responsibilities
+      .flatMap((r) => r.metrics)
+      .find((m) => m.target.includes("%"));
+    if (pctMetric) {
+      expect(pctMetric.current).toBe("—");
+      expect(pctMetric.series).toBeUndefined();
+    }
+  });
 });

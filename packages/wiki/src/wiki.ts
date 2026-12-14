@@ -40,6 +40,7 @@ export interface WikiSearchHit {
 export interface OrgWiki {
   writePage(relPath: string, input: WikiPageInput): WikiPage;
   readPage(relPath: string, caller: WikiCaller): WikiPage | null;
+  listPages(caller: WikiCaller): readonly WikiSearchHit[];
   search(query: string, caller: WikiCaller): readonly WikiSearchHit[];
 }
 
@@ -138,6 +139,19 @@ export function createOrgWiki(
         return null;
       }
       return page;
+    },
+
+    listPages(caller): readonly WikiSearchHit[] {
+      const hits: WikiSearchHit[] = [];
+      for (const rel of listContentFiles(absRoot)) {
+        const page = parseMarkdownPage(rel, readFileSync(join(absRoot, rel), "utf8"));
+        if (!page || !canReadVisibility(page.visibility, caller)) {
+          continue;
+        }
+        const snippet = page.body.slice(0, 140).replace(/\s+/g, " ").trim();
+        hits.push({ path: rel, title: page.title, visibility: page.visibility, snippet });
+      }
+      return hits;
     },
 
     search(query, caller): readonly WikiSearchHit[] {

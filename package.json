@@ -2,7 +2,7 @@
   "name": "horizon",
   "version": "0.1.0",
   "private": true,
-  "description": "Open-source multiplayer harness for persistent, self-improving crews built on an Intelligence of Record.",
+  "description": "Open-source multiplayer harness for persistent, self-improving crews with replay-gated Meta-Loops and pluggable sandboxes.",
   "license": "Apache-2.0",
   "type": "module",
   "workspaces": ["packages/*", "apps/*"],
@@ -11,11 +11,12 @@
   },
   "scripts": {
     "dev": "npm --workspace @horizon/workbench run dev",
-    "build": "npm run build --workspaces --if-present",
+    "build:libs": "npm -w @horizon/core run build && npm -w @horizon/bus -w @horizon/proxy -w @horizon/wiki run build && npm -w @horizon/runtime -w @horizon/sandbox -w @horizon/meta run build && npm -w @horizon/server run build",
+    "build": "npm run build:libs && npm -w @horizon/cli -w @horizon/desktop -w @horizon/workbench run build",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "format": "biome format --write .",
-    "typecheck": "npm run typecheck --workspaces --if-present",
+    "typecheck": "npm run build:libs && npm run typecheck --workspaces --if-present",
     "test": "vitest run"
   },
   "devDependencies": {

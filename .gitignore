@@ -1,0 +1,31 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+.vite/
+
+# Local data & runtime state
+.horizon/
+*.sqlite
+*.db
+*.log
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Transient local handoff & design reference scratch files
+HANDOFF.md
+docs/design-references/

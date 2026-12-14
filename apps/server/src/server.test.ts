@@ -1,0 +1,1101 @@
+import { createHmac } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) {
+      await fn();
+    }
+  }
+});
+
+async function bootServer() {
+  const dir = mkdtempSync(join(tmpdir(), "horizon-srv-"));
+  const cp: HorizonControlPlane = createHorizonControlPlane({ dataDir: dir });
+  const baseUrl = await cp.listen(0);
+  cleanups.push(async () => {
+    await cp.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { cp, baseUrl };
+}
+
+describe("@horizon/server live control plane integration", () => {
+  it("streams live Global Event Bus events over SSE and writes steering nudges to org-wiki", async () => {
+    const { cp, baseUrl } = await bootServer();
+
+    const ac = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events`, { signal: ac.signal });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body?.getReader();
+    expect(reader).toBeDefined();
+
+    // Read initial ": connected" comment frame
+    await reader?.read();
+
+    const nudgeRes = await fetch(
+      `${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/nudge`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "Focus on EMEA accounts this week" }),
+      },
+    );
+    expect(nudgeRes.status).toBe(200);
+
+    const chunk = await reader?.read();
+    const text = new TextDecoder().decode(chunk?.value);
+    expect(text).toContain("event: bus");
+    expect(text).toContain("crew.steering.nudged");
+    expect(text).toContain("Focus on EMEA accounts this week");
+    ac.abort();
+
+    const hits = cp.wiki.search("EMEA", { teamIds: [] });
+    expect(hits).toHaveLength(1);
+  });
+
+  it("revokes active proxy capability runs immediately when a crew is paused", async () => {
+    const { cp, baseUrl } = await bootServer();
+    cp.proxy.issueRunTokens({
+      runId: "run_live_99",
+      crewId: "crew/revenue",
+      responsibilityId: "resp-inbound",
+      goalId: "goal-sql",
+      authMode: "service-only",
+      allowedTools: [],
+      budgetCapUsd: 1.0,
+    });
+    cp.registerActiveRun("crew/revenue", "run_live_99");
+
+    const res = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/status`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "paused" }),
+    });
+    const body = (await res.json()) as { ok: boolean; revokedRuns: number };
+
+    expect(body).toEqual({ ok: true, status: "paused", revokedRuns: 1 });
+    expect(cp.proxy.tokens.isRevoked("run_live_99")).toBe(true);
+  });
+
+  it("enforces single-use signed invite links and rejects replay or tampering", async () => {
+    const { baseUrl } = await bootServer();
+
+    const invRes = await fetch(`${baseUrl}/api/auth/invite`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ role: "builder", team: "sales" }),
+    });
+    expect(invRes.status).toBe(201);
+    const { token } = (await invRes.json()) as { token: string };
+
+    // First join succeeds
+    const join1 = await fetch(`${baseUrl}/api/auth/join`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token, name: "Samira" }),
+    });
+    expect(join1.status).toBe(200);
+    const joined = (await join1.json()) as { session: { role: string; team: string } };
+    expect(joined.session.role).toBe("builder");
+    expect(joined.session.team).toBe("sales");
+
+    // Replaying the same invite token fails with 410 invite_used
+    const join2 = await fetch(`${baseUrl}/api/auth/join`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token, name: "Replay" }),
+    });
+    expect(join2.status).toBe(410);
+
+    // Tampered token fails with 401
+    const bad = await fetch(`${baseUrl}/api/auth/join`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: `${token}x`, name: "Tamper" }),
+    });
+    expect(bad.status).toBe(401);
+  });
+
+  it("enforces Org Wiki frontmatter RBAC over HTTP search headers", async () => {
+    const { cp, baseUrl } = await bootServer();
+    cp.wiki.writePage("finance/q4-margins", {
+      title: "Q4 Margins",
+      visibility: "team:finance",
+      ownerCrew: "crew/procurement",
+      body: "Target gross margin floor is 78%.",
+    });
+
+    const salesRes = await fetch(`${baseUrl}/api/wiki/search?q=margin`, {
+      headers: { "x-horizon-teams": "sales" },
+    });
+    expect(((await salesRes.json()) as { hits: unknown[] }).hits).toHaveLength(0);
+
+    const financeRes = await fetch(`${baseUrl}/api/wiki/search?q=margin`, {
+      headers: { "x-horizon-teams": "finance" },
+    });
+    expect(((await financeRes.json()) as { hits: unknown[] }).hits).toHaveLength(1);
+  });
+
+  it("triggers Reality Watchdog rollback on live Sim-to-Real divergence and pins a watchdog_rollback ReplayCase", async () => {
+    const { cp, baseUrl } = await bootServer();
+    const res = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/watchdog`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        previousVersion: "v2.4.0",
+        observedPrimaryScore: 0.88,
+        observedCounterMetric: 0.09,
+        maxCounterMetric: 0.02,
+        failingSessionId: "sess_live_99",
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      status: string;
+      revertToVersion: string;
+      newGoldenCaseId: string;
+    };
+    expect(body.status).toBe("rollback");
+    expect(body.revertToVersion).toBe("v2.4.0");
+    expect(cp.getState().crews.find((c) => c.id === "crew/revenue")?.harnessVersion).toBe("v2.4.0");
+    expect(
+      cp
+        .getState()
+        .replayCases?.some(
+          (rc) => rc.origin === "watchdog_rollback" && rc.sourceSessionId === "sess_live_99",
+        ),
+    ).toBe(true);
+    expect(cp.bus.replay(1).some((e) => e.topic === "meta.watchdog.rollback")).toBe(true);
+  });
+
+  it("handles one-time org setup, atomic persistence across restarts, Bearer auth, 413 cap, connectors, providers & static SPA", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-persist-"));
+    const staticDir = mkdtempSync(join(tmpdir(), "horizon-ui-"));
+    writeFileSync(join(staticDir, "index.html"), "<!doctype html><h1>Horizon UI</h1>", "utf8");
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("11434/api/tags")) {
+        return new Response(JSON.stringify({ models: [{ name: "qwen2.5-coder:14b" }] }), {
+          status: 200,
+        });
+      }
+      if (url.includes("slack.com/api/auth.test")) {
+        return new Response(JSON.stringify({ ok: true, team: "Acme Workspace" }), { status: 200 });
+      }
+      if (url.includes("api.github.com/user")) {
+        return new Response(JSON.stringify({ login: "acme-bot" }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp1 = createHorizonControlPlane({
+      dataDir: dir,
+      staticDir,
+      requireAuth: true,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const url1 = await cp1.listen(0);
+    cleanups.push(async () => {
+      await cp1.close();
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(staticDir, { recursive: true, force: true });
+    });
+
+    // Static SPA served cleanly on "/"
+    const uiRes = await fetch(`${url1}/`);
+    expect(uiRes.status).toBe(200);
+    expect(await uiRes.text()).toContain("Horizon UI");
+
+    // Mutating route rejected without Bearer auth
+    const unauth = await fetch(`${url1}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ connector: "slack", token: "xoxb-123" }),
+    });
+    expect(unauth.status).toBe(401);
+
+    // One-time org setup succeeds, returns sessionToken, and rejects second attempt with 409
+    const setupRes = await fetch(`${url1}/api/org/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        orgName: "Acme Corp",
+        adminName: "Alex",
+        teams: ["Engineering", "Product"],
+        loadSamples: false,
+      }),
+    });
+    expect(setupRes.status).toBe(200);
+    const { sessionToken } = (await setupRes.json()) as { sessionToken: string };
+    expect(sessionToken.startsWith("hrz_ses_")).toBe(true);
+
+    const replaySetup = await fetch(`${url1}/api/org/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ orgName: "Hijack", adminName: "Evil" }),
+    });
+    expect(replaySetup.status).toBe(409);
+
+    // Authenticated connector & sandbox provider endpoints succeed
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${sessionToken}`,
+    };
+    const slackTest = await fetch(`${url1}/api/connectors/test`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ connector: "slack", token: "xoxb-live" }),
+    });
+    expect((await slackTest.json()) as { healthy: boolean; account: string }).toMatchObject({
+      healthy: true,
+      account: "Acme Workspace",
+    });
+
+    const ghTest = await fetch(`${url1}/api/connectors/test`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ connector: "github", token: "ghp_live" }),
+    });
+    expect((await ghTest.json()) as { healthy: boolean; account: string }).toMatchObject({
+      healthy: true,
+      account: "acme-bot",
+    });
+
+    const provRes = await fetch(`${url1}/api/sandboxes/providers`);
+    const { providers } = (await provRes.json()) as { providers: { id: string }[] };
+    expect(providers.map((p) => p.id)).toContain("e2b");
+
+    const docRes = await fetch(`${url1}/api/doctor`);
+    const doc = (await docRes.json()) as { ollamaModels: string[]; clis: unknown[] };
+    expect(doc.ollamaModels).toContain("qwen2.5-coder:14b");
+    expect(doc.clis).toHaveLength(3);
+
+    // Oversized body (> 1 MiB) rejected with 413
+    const huge = await fetch(`${url1}/api/connectors/test`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ connector: "slack", token: "x".repeat(1_100_000) }),
+    });
+    expect(huge.status).toBe(413);
+
+    // Restart control plane on same dataDir -> org & clean state persist!
+    await cp1.close();
+    const cp2 = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const url2 = await cp2.listen(0);
+    cleanups.push(async () => {
+      await cp2.close();
+    });
+    const orgAfterRestart = (await (await fetch(`${url2}/api/org`)).json()) as {
+      initialized: boolean;
+      orgName: string;
+    };
+    expect(orgAfterRestart.initialized).toBe(true);
+    expect(orgAfterRestart.orgName).toBe("Acme Corp");
+    expect(cp2.getState().crews).toHaveLength(0);
+  });
+
+  it("persists launched crews, custom Modal sandbox pools, default sandbox, and MCP servers with per-tool permissions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-mcp-"));
+    const fakeFetch: typeof fetch = async (input) => {
+      if (String(input).includes("mcp.linear.app")) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              tools: [
+                {
+                  name: "list_issues",
+                  description: "Read issues",
+                  annotations: { readOnlyHint: true },
+                },
+                {
+                  name: "update_issue",
+                  description: "Edit issue",
+                  annotations: { readOnlyHint: false },
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // 1. Persist a newly launched crew
+    const baseCrew = cp.getState().crews[0];
+    expect(baseCrew).toBeDefined();
+    const createRes = await fetch(`${baseUrl}/api/crews`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ crew: { ...baseCrew, id: "crew/p1-eng", name: "P1 Engineering" } }),
+    });
+    expect(createRes.status).toBe(201);
+    expect(cp.getState().crews.some((c) => c.id === "crew/p1-eng")).toBe(true);
+
+    // 2. Add a custom Modal pool and set it as org default
+    const poolRes = await fetch(`${baseUrl}/api/sandboxes/pools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        providerId: "modal",
+        name: "Modal GPU Burst",
+        config: { apiKey: "as-secret-123", baseUrl: "https://api.modal.com/v1" },
+        maxMachines: 12,
+      }),
+    });
+    expect(poolRes.status).toBe(201);
+    const { pool } = (await poolRes.json()) as { pool: { id: string } };
+
+    const defRes = await fetch(`${baseUrl}/api/settings/default-sandbox`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ poolId: pool.id }),
+    });
+    expect(defRes.status).toBe(200);
+    expect(cp.getState().defaultSandboxPoolId).toBe(pool.id);
+
+    // 3. Connect Linear MCP preset -> discover tools -> toggle write permission
+    const mcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ presetId: "linear", token: "lin_api_test" }),
+    });
+    expect(mcpRes.status).toBe(201);
+    const { server: linear } = (await mcpRes.json()) as {
+      server: { id: string; tools: { name: string; permission: string }[] };
+    };
+    expect(linear.tools.find((t) => t.name === "update_issue")?.permission).toBe("ask_inbox");
+
+    const permRes = await fetch(`${baseUrl}/api/mcp/servers/linear/permissions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ toolName: "update_issue", permission: "allow" }),
+    });
+    expect(permRes.status).toBe(200);
+
+    const listMcp = (await (await fetch(`${baseUrl}/api/mcp/servers`)).json()) as {
+      presets: unknown[];
+      servers: { id: string; tools: { name: string; permission: string }[] }[];
+    };
+    expect(listMcp.presets).toHaveLength(5);
+    expect(listMcp.servers[0]?.tools.find((t) => t.name === "update_issue")?.permission).toBe(
+      "allow",
+    );
+
+    // 4. Microsoft Teams webhook check succeeds
+    const teamsRes = await fetch(`${baseUrl}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        connector: "teams",
+        token: "https://acme.webhook.office.com/webhookb2/abc",
+      }),
+    });
+    expect(((await teamsRes.json()) as { healthy: boolean }).healthy).toBe(true);
+  });
+
+  it("runs always-on CrewDaemon ticks, updates KPIs, persists encrypted secrets, and auto-promotes control-arm Meta-Loops", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-daemon-"));
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      skipCliProbes: true,
+      allowLiveCli: false,
+      metaLoopEveryNSessions: 3,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    expect(cp.daemon.status().tickIntervalMs).toBe(120_000);
+
+    // Save a secret to encrypted vault and verify it survives restart
+    await fetch(`${baseUrl}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        connector: "teams",
+        token: "https://acme.webhook.office.com/webhookb2/persisted",
+      }),
+    });
+
+    const beforeVersion = cp.getState().crews.find((c) => c.id === "crew/revenue")?.harnessVersion;
+
+    // 3 live ticks record 3 JSONL SessionRecords, update KPI progress, and automatically fire the Meta-Loop!
+    for (let i = 0; i < 3; i += 1) {
+      const tickRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/tick`, { method: "POST" });
+      expect(tickRes.status).toBe(200);
+    }
+
+    const sessRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/sessions`);
+    const { sessions } = (await sessRes.json()) as { sessions: { sessionId: string }[] };
+    expect(sessions).toHaveLength(3);
+
+    const statusRes = await fetch(`${baseUrl}/api/daemon/status`);
+    const daemonStatus = (await statusRes.json()) as {
+      totalTicks: number;
+      totalSessionsRecorded: number;
+      totalMetaCycles: number;
+    };
+    expect(daemonStatus.totalTicks).toBe(3);
+    expect(daemonStatus.totalSessionsRecorded).toBe(3);
+    expect(daemonStatus.totalMetaCycles).toBe(1);
+
+    // Control-arm Meta-Loop auto-promoted the patch, bumped harnessVersion, and registered a real script artifact!
+    const afterCrew = cp.getState().crews.find((c) => c.id === "crew/revenue");
+    expect(afterCrew?.harnessVersion).not.toBe(beforeVersion);
+    expect(cp.getState().artifacts.some((a) => a.crewId === "crew/revenue")).toBe(true);
+    expect(cp.bus.replay(1).some((e) => e.topic === "crew.kpi.updated")).toBe(true);
+    expect(cp.bus.replay(1).some((e) => e.topic === "meta.patch.promoted")).toBe(true);
+  });
+
+  it("keeps fresh workspaces free of demo pools/spend, plans crews via POST /api/crews/plan, and gates daemon before org init", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-clean-"));
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      skipCliProbes: true,
+      allowLiveCli: false,
+      autoStartDaemon: true,
+      daemonTickIntervalMs: 40,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // Daemon must not tick sample crews while org is uninitialized
+    await new Promise((r) => setTimeout(r, 100));
+    expect(cp.daemon.status().totalTicks).toBe(0);
+
+    // Initialize clean workspace without samples
+    const setup = await fetch(`${baseUrl}/api/org/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        orgName: "Meridian Cloud",
+        adminName: "Hritik",
+        teams: ["Engineering", "Security"],
+        loadSamples: false,
+      }),
+    });
+    expect(setup.status).toBe(200);
+    const clean = cp.getState();
+    expect(clean.crews).toHaveLength(0);
+    expect(clean.sandboxPools).toHaveLength(1);
+    expect(clean.sandboxPools[0]?.id).toBe("pool-local-host");
+    expect(clean.modelRoutes).toHaveLength(0);
+    expect(clean.hostAppliance.tailscaleUrl).toBe(baseUrl);
+
+    // POST /api/crews/plan synthesizes a domain-accurate plan with budget extracted
+    const planRes = await fetch(`${baseUrl}/api/crews/plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        goal: "Triage P0 incidents and CVE advisories with < 20m MTTR and cap daily spend at $15",
+      }),
+    });
+    expect(planRes.status).toBe(200);
+    const planned = (await planRes.json()) as {
+      plan: { domain: string; dailyBudgetUsd?: number };
+    };
+    expect(planned.plan.domain).toBe("risk");
+    expect(planned.plan.dailyBudgetUsd).toBe(15);
+  });
+
+  it("exposes GET /api/doctor githubCli, GET /api/connectors/status, and host-side GitHub CLI auth without leaking tokens", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-conn-"));
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("api.github.com/user")) {
+        const auth = new Headers(init?.headers).get("authorization");
+        expect(auth).toBe("Bearer gho_secret_cli_token");
+        return new Response(JSON.stringify({ login: "octocat-ops" }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+      readGitHubCliToken: async () => "gho_secret_cli_token",
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const doc = (await (await fetch(`${baseUrl}/api/doctor`)).json()) as {
+      githubCli?: { installed: boolean; authenticated: boolean };
+    };
+    expect(doc.githubCli).toEqual({ installed: false, authenticated: false });
+
+    const beforeStatus = (await (await fetch(`${baseUrl}/api/connectors/status`)).json()) as {
+      connected: Record<string, { connected: boolean; account?: string }>;
+    };
+    expect(beforeStatus.connected.github).toEqual({ connected: false });
+
+    const testRes = await fetch(`${baseUrl}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ connector: "github", mode: "cli" }),
+    });
+    const rawBody = await testRes.text();
+    expect(rawBody).not.toContain("gho_secret_cli_token");
+    expect(JSON.parse(rawBody)).toMatchObject({ healthy: true, account: "octocat-ops" });
+    expect(cp.secretVault.getNamed("github")).toBe("gho_secret_cli_token");
+
+    const afterStatus = (await (await fetch(`${baseUrl}/api/connectors/status`)).json()) as {
+      connected: Record<string, { connected: boolean; account?: string }>;
+    };
+    expect(afterStatus.connected.github).toEqual({ connected: true, account: "octocat-ops" });
+  });
+
+  it("persists partial updates, rollback, and archive via PATCH /api/crews/:id", async () => {
+    const { cp, baseUrl } = await bootServer();
+    const pool = cp
+      .getState()
+      .sandboxPools.find((p) => p.id !== cp.getState().crews[0]?.sandboxPoolId);
+    const patchRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        status: "dry_run",
+        autonomy: "guarded",
+        dailyBudgetUsd: 42,
+        guardrails: ["Never send discounts above 10%"],
+        pausedGuardrails: ["Legacy rule"],
+        sharedTeams: ["Sales", "RevOps"],
+        personalToSharedPolicy: "redact-and-confirm",
+        ...(pool ? { sandboxPoolId: pool.id } : {}),
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as {
+      ok: boolean;
+      crew: {
+        status: string;
+        dailyBudgetUsd: number;
+        guardrails: string[];
+        pausedGuardrails: string[];
+        access: { sharedTeams: string[]; personalToSharedPolicy: string };
+      };
+    };
+    expect(patched.ok).toBe(true);
+    expect(patched.crew.status).toBe("dry_run");
+    expect(patched.crew.dailyBudgetUsd).toBe(42);
+    expect(patched.crew.guardrails).toEqual(["Never send discounts above 10%"]);
+    expect(patched.crew.pausedGuardrails).toEqual(["Legacy rule"]);
+    expect(patched.crew.access.sharedTeams).toEqual(["Sales", "RevOps"]);
+    expect(patched.crew.access.personalToSharedPolicy).toBe("redact-and-confirm");
+    expect(cp.bus.replay(1).some((e) => e.topic === "crew.settings.updated")).toBe(true);
+
+    const archiveRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ archived: true }),
+    });
+    expect(archiveRes.status).toBe(200);
+    expect(await archiveRes.json()).toEqual({ ok: true, archived: true });
+    expect(cp.getState().crews.some((c) => c.id === "crew/revenue")).toBe(false);
+  });
+
+  it("executes multi-step tool reads live, queues guarded writes in Inbox, and executes approved GitHub writes idempotently", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-tools-"));
+    let llmStep = 0;
+    let ghCommentCalls = 0;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("api.github.com/user")) {
+        return new Response(JSON.stringify({ login: "horizon-bot" }), { status: 200 });
+      }
+      if (url.includes("api.github.com/repos/acme/app/issues?state=open")) {
+        return new Response(
+          JSON.stringify([
+            {
+              number: 42,
+              title: "Checkout 500 on empty cart",
+              state: "open",
+              html_url: "https://github.com/acme/app/issues/42",
+              labels: [{ name: "bug" }],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (
+        url.includes("api.github.com/repos/acme/app/issues/42/comments") &&
+        init?.method === "POST"
+      ) {
+        ghCommentCalls += 1;
+        return new Response(
+          JSON.stringify({
+            id: 9001,
+            html_url: "https://github.com/acme/app/issues/42#issuecomment-9001",
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.includes("11434/api/chat")) {
+        const reqBody = typeof init?.body === "string" ? init.body : "";
+        if (reqBody.includes("Guardrail policy check:")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  decision: "require_approval",
+                  trippedGuardrail: "Ask before posting public comments on external GitHub issues",
+                  reason: "Rule requires human approval before posting external issue comments.",
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (reqBody.includes("Inbox category:")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  title: "Post triage update on acme/app #42",
+                  summary:
+                    "Revenue & Outbound reviewed open issues in acme/app and reproduced the empty-cart null crash on #42.\n\nIf you approve, it will post a short triage comment explaining the root cause.",
+                  proposedAction: "Post triage comment on acme/app issue #42",
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        llmStep += 1;
+        const content =
+          llmStep === 1
+            ? JSON.stringify({
+                type: "tool_call",
+                tool: "github.listIssues",
+                args: { repo: "acme/app", state: "open" },
+                reason: "Inspect open issues",
+              })
+            : llmStep === 2
+              ? JSON.stringify({
+                  type: "tool_call",
+                  tool: "github.commentIssue",
+                  args: {
+                    repo: "acme/app",
+                    issueNumber: 42,
+                    body: "Triaged: reproduced empty-cart null guard.",
+                  },
+                  reason: "Post triage update on issue #42",
+                })
+              : JSON.stringify({
+                  type: "final",
+                  status: "progressed",
+                  action: "Triage issue #42",
+                  summary: "Read open issues and queued triage comment for Inbox approval.",
+                  kpiReadings: [
+                    {
+                      label: "Weekly sourced accounts",
+                      value: 12,
+                      display: "12 accounts",
+                      evidence: "Inspected open issues in acme/app and drafted reply for #42.",
+                    },
+                  ],
+                });
+        return new Response(JSON.stringify({ message: { content } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+      allowLiveCli: false,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5-coder:14b" }),
+    });
+    await fetch(`${baseUrl}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ connector: "github", token: "ghp_mock_token" }),
+    });
+    await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        status: "active",
+        autonomy: "guarded",
+        guardrails: ["Ask before posting public comments on external GitHub issues"],
+      }),
+    });
+
+    const tickRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/tick`, {
+      method: "POST",
+    });
+    expect(tickRes.status).toBe(200);
+    const { session } = (await tickRes.json()) as {
+      session: { events: { kind: string; tool?: string; effect?: string; durationMs?: number }[] };
+    };
+    expect(session.events.some((e) => e.kind === "llm_turn")).toBe(true);
+    expect(session.events.some((e) => e.tool === "github.listIssues" && e.effect === "read")).toBe(
+      true,
+    );
+    expect(
+      session.events.some((e) => e.tool === "github.commentIssue" && e.effect === "write"),
+    ).toBe(true);
+    // Guarded mode MUST NOT execute write externally until human Inbox approval!
+    expect(ghCommentCalls).toBe(0);
+
+    const approvalItem = cp
+      .getState()
+      .inbox.find(
+        (i) => i.crewId === "crew/revenue" && i.category === "approval" && i.status === "open",
+      );
+    expect(approvalItem).toBeDefined();
+    expect(approvalItem?.title).toBe("Post triage update on acme/app #42");
+    expect(approvalItem?.summary).toContain("acme/app");
+    const updatedCrew = cp.getState().crews.find((c) => c.id === "crew/revenue");
+    expect(updatedCrew?.goal?.progressSummary).toContain("triage comment");
+    const firstMetric = updatedCrew?.responsibilities[0]?.metrics[0];
+    expect(firstMetric?.current).toBe("12 accounts");
+    expect(firstMetric?.series).toEqual([12]);
+    expect(firstMetric?.seriesNotes?.[0]).toContain("acme/app");
+    expect(firstMetric?.seriesSessionIds?.[0]).toBeTruthy();
+
+    const approveRes = await fetch(`${baseUrl}/api/inbox/${approvalItem?.id}/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        decision: "approve",
+        resolutionNote: "Always mention reproduction steps on bug comments",
+        crystallizeToMemory: true,
+      }),
+    });
+    expect(approveRes.status).toBe(200);
+    const approveBody = (await approveRes.json()) as {
+      ok: boolean;
+      executedWrite?: { tool: string; result: { url?: string } };
+    };
+    expect(approveBody.executedWrite?.tool).toBe("github.commentIssue");
+    expect(approveBody.executedWrite?.result.url).toBe(
+      "https://github.com/acme/app/issues/42#issuecomment-9001",
+    );
+    expect(ghCommentCalls).toBe(1);
+    expect(cp.getState().decisionLedger[0]?.outcome).toContain("issuecomment-9001");
+
+    // Re-resolving must NOT double-execute externally (idempotent outbox)
+    await fetch(`${baseUrl}/api/inbox/${approvalItem?.id}/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(ghCommentCalls).toBe(1);
+
+    // Real trace-replayed Meta-Loop distills human feedback with eval-synthesizer (no hardcoded -$45/mo)
+    const metaRes = await fetch(
+      `${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/meta-loop`,
+      {
+        method: "POST",
+      },
+    );
+    expect(metaRes.status).toBe(200);
+    const metaBody = (await metaRes.json()) as { ok: boolean; outcome: string; proposalId: string };
+    expect(metaBody.outcome).toBe("promote");
+    const proposal = cp.getState().metaProposals.find((p) => p.id === metaBody.proposalId);
+    expect(proposal?.metaAgentKind).toBe("eval-synthesizer");
+    expect(proposal?.costDeltaMonthlyUsd).not.toBe(-45);
+    const art = cp
+      .getState()
+      .artifacts.find((a) => a.crewId === "crew/revenue" && a.authoredBy === "meta-agent");
+    expect(art).toBeDefined();
+    expect(existsSync(join(dir, "crews", "crew-revenue", art?.path ?? ""))).toBe(true);
+  });
+
+  it("verifies GitHub/Slack webhooks (HMAC + Slack url_verification) and captures external human feedback into traces", async () => {
+    const { cp, baseUrl } = await bootServer();
+    cp.secretVault.setNamed("webhook:github", "gh_wh_secret");
+
+    // 1. Slack url_verification challenge
+    const slackChallenge = await fetch(`${baseUrl}/api/webhooks/slack`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "url_verification", challenge: "chal_xyz_123" }),
+    });
+    expect(slackChallenge.status).toBe(200);
+    expect(await slackChallenge.json()).toEqual({ challenge: "chal_xyz_123" });
+
+    // 2. GitHub webhook rejects bad signature with 401
+    const payload = JSON.stringify({
+      action: "created",
+      repository: { full_name: "acme/app" },
+      sender: { login: "alice" },
+      comment: { body: "Please include stack traces when escalating P0 bugs." },
+    });
+    const badSig = await fetch(`${baseUrl}/api/webhooks/github`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-hub-signature-256": "sha256=deadbeef",
+      },
+      body: payload,
+    });
+    expect(badSig.status).toBe(401);
+
+    // 3. Valid HMAC wakes matching active crews & records feedbackText into session trace
+    const validSig = `sha256=${createHmac("sha256", "gh_wh_secret").update(payload).digest("hex")}`;
+    const ghRes = await fetch(`${baseUrl}/api/webhooks/github`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-hub-signature-256": validSig,
+      },
+      body: payload,
+    });
+    expect(ghRes.status).toBe(200);
+    const ghBody = (await ghRes.json()) as { ok: boolean; wokenCrews: string[] };
+    expect(ghBody.ok).toBe(true);
+    expect(ghBody.wokenCrews.length).toBeGreaterThan(0);
+    expect(cp.bus.replay(1).some((e) => e.topic === "webhook.github")).toBe(true);
+
+    const wokenCrewId = ghBody.wokenCrews[0] ?? "";
+    const sessions = cp.daemon.listSessions(wokenCrewId);
+    expect(sessions.length).toBeGreaterThan(0);
+    const triggerEvt = sessions.at(-1)?.events[0];
+    expect(triggerEvt?.kind).toBe("inbound_trigger");
+    if (triggerEvt?.kind === "inbound_trigger") {
+      expect(triggerEvt.payload.feedbackText).toContain("stack traces");
+    }
+  });
+
+  it("runs sandbox.fs, sandbox.exec, sandbox.runCode, and GET /api/crews/:id/sandbox end-to-end", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-sb-e2e-"));
+    let turn = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/api/chat")) {
+        turn += 1;
+        const responses = [
+          JSON.stringify({
+            type: "tool_call",
+            tool: "sandbox.fs",
+            args: {
+              op: "write",
+              path: "software/check.mjs",
+              content:
+                'import fs from "node:fs"; const inp = JSON.parse(fs.readFileSync(0, "utf8") || "{}"); console.log(JSON.stringify({ ok: true, sum: (inp.a || 0) + (inp.b || 0) }));',
+            },
+            reason: "Write deterministic checker",
+          }),
+          JSON.stringify({
+            type: "tool_call",
+            tool: "sandbox.runCode",
+            args: { path: "software/check.mjs", input: { a: 19, b: 23 } },
+            reason: "Execute deterministic checker inside sandbox",
+          }),
+          JSON.stringify({
+            type: "tool_call",
+            tool: "sandbox.exec",
+            args: { command: "node -e 'console.log(42)'" },
+            reason: "Verify terminal execution",
+          }),
+          JSON.stringify({
+            type: "final",
+            status: "progressed",
+            action: "Verified sandbox workstation",
+            summary: "Wrote and ran software/check.mjs and verified node exec in sandbox.",
+            overallProgress: "Sandbox workstation is active and verified with passing checks.",
+            nextMilestone: "Run full repository test suite",
+            nextCheckSeconds: 60,
+          }),
+        ];
+        return new Response(
+          JSON.stringify({ message: { content: responses[turn - 1] ?? responses.at(-1) } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    const sbStatusRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}/sandbox`);
+    expect(sbStatusRes.status).toBe(200);
+    const sbStatus = (await sbStatusRes.json()) as {
+      isolation: string;
+      capabilities: { node: string | null };
+    };
+    expect(sbStatus.isolation).toBe("scoped-host");
+    expect(sbStatus.capabilities.node).toMatch(/^v\d+/);
+
+    const session = await cp.daemon.tickCrew(crewId);
+    expect(session).not.toBeNull();
+    const runCodeEvt = session?.events.find(
+      (e) => e.kind === "tool_call" && e.tool === "sandbox.runCode",
+    );
+    expect(runCodeEvt?.kind).toBe("tool_call");
+    if (runCodeEvt?.kind === "tool_call") {
+      expect((runCodeEvt.result as { json?: { sum?: number } }).json?.sum).toBe(42);
+    }
+    const execEvt = session?.events.find(
+      (e) => e.kind === "tool_call" && e.tool === "sandbox.exec",
+    );
+    expect(execEvt?.kind).toBe("tool_call");
+    if (execEvt?.kind === "tool_call") {
+      expect((execEvt.result as { exitCode?: number; stdout?: string }).exitCode).toBe(0);
+      expect((execEvt.result as { stdout?: string }).stdout?.trim()).toBe("42");
+    }
+  });
+
+  it("executes compliant writes autonomously in guarded mode without Inbox spam", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-guardrail-allow-"));
+    let ghCommentCalls = 0;
+    let turn = 0;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("api.github.com/user")) {
+        return new Response(JSON.stringify({ login: "octocat" }), { status: 200 });
+      }
+      if (url.includes("api.github.com/repos/acme/app/issues/7/comments")) {
+        ghCommentCalls += 1;
+        return new Response(
+          JSON.stringify({ id: 77, html_url: "https://github.com/acme/app/issues/7#c77" }),
+          {
+            status: 201,
+          },
+        );
+      }
+      if (url.includes("/api/chat")) {
+        const reqBody = typeof init?.body === "string" ? init.body : "";
+        if (reqBody.includes("Guardrail policy check:")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  decision: "allow",
+                  trippedGuardrail: null,
+                  reason: "Action obeys all guardrails (never pushes to main).",
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        turn += 1;
+        const content =
+          turn === 1
+            ? JSON.stringify({
+                type: "tool_call",
+                tool: "github.commentIssue",
+                args: { repo: "acme/app", issueNumber: 7, body: "Verified fix on feature branch." },
+                reason: "Share status update",
+              })
+            : JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "Posted status update",
+                summary: "Posted compliant status update autonomously.",
+              });
+        return new Response(JSON.stringify({ message: { content } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+    await fetch(`${baseUrl}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ connector: "github", token: "ghp_mock" }),
+    });
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        status: "active",
+        autonomy: "guarded",
+        guardrails: ["Never push directly to main; all changes go through a pull request."],
+      }),
+    });
+
+    await cp.daemon.tickCrew(crewId);
+    // Compliant write executed autonomously with zero Inbox approvals created!
+    expect(ghCommentCalls).toBe(1);
+    const createdApprovals = cp
+      .getState()
+      .inbox.filter(
+        (i) => i.crewId === crewId && i.category === "approval" && i.id.startsWith("inb_write_"),
+      );
+    expect(createdApprovals).toHaveLength(0);
+  });
+});

@@ -1,0 +1,396 @@
+import {
+  type Crew,
+  type HarnessArtifact,
+  type MetaProposal,
+  type ReplayVerdict,
+  type SessionRecord,
+  crewCodeShare,
+} from "@horizon/core";
+import { ChevronDown, ChevronRight, Code2, Shield, Sparkles, Zap } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Button } from "../../components/Button";
+import { DiffReview, parseDiff } from "../../components/DiffReview";
+import { LineChart } from "../../components/LineChart";
+import { FilesPanel } from "./FilesPanel";
+import { TraceViewer } from "./TraceViewer";
+
+interface HowItRunsTabProps {
+  readonly crew: Crew;
+  readonly artifacts: readonly HarnessArtifact[];
+  readonly proposals: readonly MetaProposal[];
+  readonly onRollbackPatch: (proposalId: string) => void;
+  readonly onRollbackCanary: (canaryId: string) => void;
+  readonly onRunMetaLoop: () => void | Promise<void>;
+  readonly onLoadSessions?: () => Promise<readonly SessionRecord[]>;
+  readonly initialSessionId?: string;
+}
+
+function formatHistoryLabels(
+  count: number,
+  timestamps: readonly number[] | undefined,
+): readonly string[] {
+  if (!timestamps || timestamps.length !== count || count === 0) {
+    return Array.from({ length: count }, (_, i) => (i === count - 1 ? "Latest" : `Run ${i + 1}`));
+  }
+  const first = Math.min(...timestamps);
+  const last = Math.max(...timestamps);
+  const multiDay = last - first >= 24 * 60 * 60 * 1000;
+  return timestamps.map((ms, i) => {
+    const date = new Date(ms);
+    if (multiDay) {
+      return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    }
+    const time = date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    return `Run ${i + 1} · ${time}`;
+  });
+}
+
+function replaySummary(verdict: ReplayVerdict | undefined): string | null {
+  if (!verdict) {
+    return null;
+  }
+  const targets = verdict.cases.filter((c) => c.role === "target");
+  const guards = verdict.cases.filter((c) => c.role === "guard");
+  const targetPassed = targets.filter((c) => c.runsPassed === c.runsTotal).length;
+  const guardHeld = guards.filter(
+    (c) =>
+      c.runsTotal > 0 &&
+      c.controlRunsTotal > 0 &&
+      c.runsPassed / c.runsTotal >= c.controlRunsPassed / c.controlRunsTotal,
+  ).length;
+  const parts: string[] = [];
+  if (targets.length > 0) {
+    parts.push(`${targetPassed}/${targets.length} fixed`);
+  }
+  if (guards.length > 0) {
+    parts.push(`${guardHeld}/${guards.length} past checks held`);
+  }
+  parts.push(`${verdict.runsPerCase} trials each`);
+  return parts.join(" · ");
+}
+
+export function HowItRunsTab({
+  crew,
+  artifacts,
+  proposals,
+  onRollbackPatch,
+  onRollbackCanary,
+  onRunMetaLoop,
+  onLoadSessions,
+  initialSessionId,
+}: HowItRunsTabProps) {
+  const [showFiles, setShowFiles] = useState(false);
+  const [sessions, setSessions] = useState<readonly SessionRecord[]>([]);
+  const [loadingTraces, setLoadingTraces] = useState(false);
+  const [expandedProposalId, setExpandedProposalId] = useState<string | null>(null);
+  const [optimizing, setOptimizing] = useState(false);
+  const loadSessionsRef = useRef(onLoadSessions);
+  loadSessionsRef.current = onLoadSessions;
+  const hasSessionLoader = Boolean(onLoadSessions);
+
+  const loadTraces = useCallback(async () => {
+    const loader = loadSessionsRef.current;
+    if (!loader) {
+      return;
+    }
+    setLoadingTraces(true);
+    try {
+      setSessions(await loader());
+    } finally {
+      setLoadingTraces(false);
+    }
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload traces only when switching crew or toggling live loader
+  useEffect(() => {
+    if (hasSessionLoader) {
+      void loadTraces();
+    }
+  }, [crew.id, hasSessionLoader, loadTraces]);
+  const fleet = crew.fleet;
+  const code = crewCodeShare(crew);
+  const history = crew.codeShareHistory ?? [];
+  const historyTimestamps =
+    crew.codeShareTimestamps && crew.codeShareTimestamps.length === history.length
+      ? crew.codeShareTimestamps
+      : sessions.length >= history.length && history.length > 0
+        ? [...sessions]
+            .sort((a, b) => a.startedAtMs - b.startedAtMs)
+            .slice(-history.length)
+            .map((s) => s.startedAtMs)
+        : undefined;
+  const historyLabels = formatHistoryLabels(history.length, historyTimestamps);
+  const improvements = [
+    ...proposals
+      .filter(
+        (p) =>
+          p.status === "promoted" ||
+          p.status === "rolled_back" ||
+          p.status === "needs_review" ||
+          p.status === "dismissed",
+      )
+      .map((p) => {
+        const replay = replaySummary(p.replayVerdict);
+        return {
+          id: p.id,
+          title: p.title,
+          detail: replay ? `${p.metaAgentName} · ${p.metricImpact} · ${replay}` : p.metricImpact,
+          rolledBack: p.status === "rolled_back",
+          needsReview: p.status === "needs_review",
+          revised: p.status === "dismissed",
+          targetPath: p.targetPath,
+          diffPreview: p.diffPreview,
+          verdict: p.replayVerdict,
+          rollback: () => onRollbackPatch(p.id),
+        };
+      }),
+    ...(crew.canaries ?? []).map((c) => ({
+      id: c.id,
+      title: `Testing: ${c.label}`,
+      detail: `${c.trafficPercent}% of traffic · ${c.metric}`,
+      rolledBack: c.status === "rolled_back",
+      needsReview: false,
+      revised: false,
+      targetPath: undefined as string | undefined,
+      diffPreview: undefined as string | undefined,
+      verdict: undefined as ReplayVerdict | undefined,
+      rollback: () => onRollbackCanary(c.id),
+    })),
+  ];
+
+  return (
+    <div className="space-y-10">
+      <section aria-labelledby="strip-heading">
+        <h2 id="strip-heading" className="text-[13px] font-semibold">
+          Every run, start to finish
+        </h2>
+        <ol className="mt-3 grid grid-cols-1 border-y border-[var(--border)] sm:grid-cols-4 sm:divide-x sm:divide-[var(--border)]">
+          <Step
+            icon={<Zap className="h-3.5 w-3.5" />}
+            title="Triggers"
+            items={fleet?.triggers.map((t) => t.label) ?? []}
+          />
+          <Step
+            icon={<Code2 className="h-3.5 w-3.5" />}
+            title={`Deterministic code · ${code}%`}
+            items={fleet?.scripts.map((s) => s.path) ?? []}
+            mono
+          />
+          <Step
+            icon={<Sparkles className="h-3.5 w-3.5" />}
+            title={`AI agents · ${100 - code}%`}
+            items={fleet?.agents.map((a) => a.name) ?? []}
+          />
+          <Step
+            icon={<Shield className="h-3.5 w-3.5" />}
+            title="Firewall"
+            items={[
+              "Checks every action against guardrails",
+              ...(fleet?.actions.map((a) => a.label) ?? []),
+            ]}
+            last
+          />
+        </ol>
+      </section>
+
+      <section aria-labelledby="improve-heading">
+        <div className="flex items-center justify-between gap-4">
+          <h2 id="improve-heading" className="text-[13px] font-semibold">
+            Self-improvement
+          </h2>
+          <Button
+            variant="ghost"
+            disabled={optimizing}
+            onClick={() => {
+              setOptimizing(true);
+              void Promise.resolve(onRunMetaLoop()).finally(() => setOptimizing(false));
+            }}
+            className="h-7 px-2.5 text-[12.5px]"
+          >
+            {optimizing ? "Optimizing…" : "Run optimization"}
+          </Button>
+        </div>
+        <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
+          Changes that passed simulation go live on their own. Roll any of them back in one click.
+        </p>
+        {history.length > 1 && history.some((v) => v > 0) ? (
+          <div className="mt-4">
+            <div className="mb-2 flex items-baseline justify-between gap-4">
+              <span className="text-[12.5px] font-medium text-[var(--ink)]">
+                Share of runs handled by $0 deterministic code
+              </span>
+              <span className="tabular-nums text-[12px] text-[var(--muted)]">
+                {code}% code · {100 - code}% AI
+              </span>
+            </div>
+            <LineChart
+              label="Share of runs handled by $0 deterministic code"
+              points={history.map((value, i) => ({
+                value,
+                label: historyLabels[i] ?? `Run ${i + 1}`,
+              }))}
+              format={(v) => `${Math.round(v)}%`}
+              minValue={0}
+              maxValue={100}
+              height={150}
+            />
+          </div>
+        ) : (
+          <p className="mt-3 text-[12.5px] text-[var(--muted)]">
+            Share of runs handled by $0 deterministic code: 0% (all runs so far used AI reasoning;
+            this tracks the shift to $0 code once repeated steps run deterministically).
+          </p>
+        )}
+        <ul className="mt-4 divide-y divide-[var(--border)] border-y border-[var(--border)]">
+          {improvements.map((item) => {
+            const open = expandedProposalId === item.id;
+            return (
+              <li key={item.id} className="py-2.5">
+                <div className="flex items-center gap-4">
+                  <button
+                    type="button"
+                    aria-expanded={open}
+                    onClick={() => setExpandedProposalId(open ? null : item.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div
+                      className={`text-[13px] ${item.rolledBack ? "text-[var(--muted)] line-through" : "text-[var(--ink)]"}`}
+                    >
+                      {item.title}
+                    </div>
+                    <div className="tabular-nums text-[12px] text-[var(--muted)]">
+                      {item.detail}
+                    </div>
+                  </button>
+                  {item.rolledBack ? (
+                    <span className="shrink-0 text-[12px] text-[var(--muted)]">Rolled back</span>
+                  ) : item.needsReview ? (
+                    <span className="shrink-0 text-[12px] text-[var(--muted)]">In Inbox</span>
+                  ) : item.revised ? (
+                    <span className="shrink-0 text-[12px] text-[var(--muted)]">Revised</span>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      onClick={item.rollback}
+                      className="h-7 shrink-0 px-2.5 text-[12.5px]"
+                    >
+                      Rollback
+                    </Button>
+                  )}
+                </div>
+                {open && item.diffPreview ? (
+                  <div className="mt-3 space-y-2">
+                    <DiffReview
+                      title={item.targetPath ?? "patch"}
+                      lines={parseDiff(item.diffPreview)}
+                    />
+                    {item.verdict ? (
+                      <div className="tabular-nums space-y-1 text-[12px] text-[var(--muted)]">
+                        {item.verdict.cases.map((c) => (
+                          <div key={c.caseId} className="flex items-center justify-between gap-4">
+                            <span className="truncate font-mono-code text-[11.5px]">
+                              {c.role} · {c.caseId}
+                            </span>
+                            <span className="shrink-0">
+                              candidate {c.runsPassed}/{c.runsTotal} vs control{" "}
+                              {c.controlRunsPassed}/{c.controlRunsTotal}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+          {improvements.length === 0 ? (
+            <li className="py-2.5 text-[12.5px] text-[var(--muted)]">No changes yet.</li>
+          ) : null}
+        </ul>
+      </section>
+
+      {onLoadSessions ? (
+        <section aria-labelledby="traces-heading">
+          <h2 id="traces-heading" className="text-[13px] font-semibold">
+            Execution traces
+          </h2>
+          <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
+            Every model turn, tool call, and decision recorded in this crew’s runs.
+          </p>
+          <div className="mt-3">
+            <TraceViewer
+              sessions={sessions}
+              loading={loadingTraces}
+              onRefresh={() => void loadTraces()}
+              {...(initialSessionId ? { initialSessionId } : {})}
+            />
+          </div>
+        </section>
+      ) : null}
+
+      <section>
+        <button
+          type="button"
+          aria-expanded={showFiles}
+          onClick={() => setShowFiles((v) => !v)}
+          className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)]"
+        >
+          Harness files
+          <span className="tabular-nums font-normal text-[var(--muted)]">{artifacts.length}</span>
+          <ChevronDown
+            aria-hidden="true"
+            className={`h-3.5 w-3.5 transition-transform duration-150 ${showFiles ? "rotate-180" : ""}`}
+          />
+        </button>
+        {showFiles ? (
+          <div className="mt-3">
+            <FilesPanel artifacts={artifacts} />
+          </div>
+        ) : null}
+      </section>
+    </div>
+  );
+}
+
+function Step({
+  icon,
+  title,
+  items,
+  mono = false,
+  last = false,
+}: {
+  readonly icon: ReactNode;
+  readonly title: string;
+  readonly items: readonly string[];
+  readonly mono?: boolean;
+  readonly last?: boolean;
+}) {
+  return (
+    <li className="relative min-w-0 px-4 py-3 first:pl-0">
+      <div className="tabular-nums flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+        <span aria-hidden="true" className="text-[var(--muted)]">
+          {icon}
+        </span>
+        {title}
+      </div>
+      <ul className="mt-1.5 space-y-0.5">
+        {items.slice(0, 4).map((item) => (
+          <li
+            key={item}
+            title={item}
+            className={`truncate text-[12px] text-[var(--muted)] ${mono ? "font-mono-code text-[11.5px]" : ""}`}
+          >
+            {item}
+          </li>
+        ))}
+      </ul>
+      {last ? null : (
+        <ChevronRight
+          aria-hidden="true"
+          className="absolute top-3.5 -right-2 hidden h-4 w-4 bg-[var(--bg)] text-[var(--faint)] sm:block"
+        />
+      )}
+    </li>
+  );
+}

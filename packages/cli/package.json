@@ -1,0 +1,23 @@
+{
+  "name": "@horizon/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "./dist/cli.js",
+  "bin": {
+    "horizon": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@horizon/bus": "*",
+    "@horizon/meta": "*",
+    "@horizon/proxy": "*",
+    "@horizon/runtime": "*",
+    "@horizon/sandbox": "*",
+    "@horizon/server": "*",
+    "@horizon/wiki": "*"
+  }
+}

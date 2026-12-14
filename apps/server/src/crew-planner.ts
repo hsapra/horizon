@@ -1,0 +1,393 @@
+import {
+  type CrewDomain,
+  type CrewPlan,
+  type FleetTriggerKind,
+  draftCrewPlan,
+  extractDailyBudgetUsd,
+} from "@horizon/core";
+import { type OrgModelConfig, invokeOrgModel } from "./llm-adapter.js";
+
+const VALID_DOMAINS: readonly CrewDomain[] = [
+  "revenue",
+  "account-management",
+  "recruiting",
+  "procurement",
+  "risk",
+];
+
+const VALID_TRIGGERS: readonly FleetTriggerKind[] = ["webhook", "schedule", "event", "slack"];
+
+export interface PlanCrewResult {
+  readonly plan: CrewPlan;
+  readonly source: "llm" | "fallback";
+}
+
+interface GitHubRef {
+  readonly owner: string;
+  readonly repo: string;
+  readonly prNumber?: number;
+}
+
+function extractGitHubRefs(text: string): readonly GitHubRef[] {
+  const refs: GitHubRef[] = [];
+  const seen = new Set<string>();
+  const re = /github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/pull\/(\d+))?/gi;
+  for (const match of text.matchAll(re)) {
+    const owner = match[1];
+    const repo = match[2]?.replace(/\.git$/, "");
+    const prNumber = match[3] ? Number(match[3]) : undefined;
+    if (!owner || !repo) {
+      continue;
+    }
+    const key = `${owner}/${repo}#${prNumber ?? ""}`.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    refs.push({ owner, repo, ...(prNumber ? { prNumber } : {}) });
+    if (refs.length >= 2) {
+      break;
+    }
+  }
+  return refs;
+}
+
+async function fetchGitHubContext(
+  refs: readonly GitHubRef[],
+  fetchImpl: typeof fetch,
+  githubToken?: string,
+): Promise<{ readonly summary: string; readonly sources: readonly string[] }> {
+  if (refs.length === 0) {
+    return { summary: "", sources: [] };
+  }
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    "user-agent": "horizon-control-plane",
+    ...(githubToken ? { authorization: `Bearer ${githubToken}` } : {}),
+  };
+  const blocks: string[] = [];
+  const sources: string[] = [];
+  for (const ref of refs) {
+    const slug = `${ref.owner}/${ref.repo}`;
+    try {
+      const repoRes = await fetchImpl(`https://api.github.com/repos/${slug}`, {
+        headers,
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!repoRes.ok) {
+        continue;
+      }
+      const repoData = (await repoRes.json()) as {
+        description?: string;
+        language?: string;
+        default_branch?: string;
+      };
+      sources.push(`github.com/${slug}`);
+      const parts = [
+        `Repository: ${slug}`,
+        repoData.description ? `Description: ${repoData.description}` : "",
+        repoData.language ? `Primary language: ${repoData.language}` : "",
+      ].filter(Boolean);
+
+      const [readmeRes, treeRes, prRes] = await Promise.all([
+        fetchImpl(`https://api.github.com/repos/${slug}/readme`, {
+          headers,
+          signal: AbortSignal.timeout(6_000),
+        }).catch(() => null),
+        fetchImpl(`https://api.github.com/repos/${slug}/contents`, {
+          headers,
+          signal: AbortSignal.timeout(6_000),
+        }).catch(() => null),
+        ref.prNumber
+          ? fetchImpl(`https://api.github.com/repos/${slug}/pulls/${ref.prNumber}`, {
+              headers,
+              signal: AbortSignal.timeout(6_000),
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (treeRes?.ok) {
+        const entries = (await treeRes.json()) as { name?: string; type?: string }[];
+        if (Array.isArray(entries)) {
+          const names = entries
+            .slice(0, 20)
+            .map((e) => `${e.name ?? ""}${e.type === "dir" ? "/" : ""}`)
+            .filter(Boolean);
+          if (names.length > 0) {
+            parts.push(`Top-level files: ${names.join(", ")}`);
+          }
+        }
+      }
+      if (readmeRes?.ok) {
+        const readme = (await readmeRes.json()) as { content?: string; encoding?: string };
+        if (readme.content && readme.encoding === "base64") {
+          const text = Buffer.from(readme.content, "base64")
+            .toString("utf8")
+            .trim()
+            .slice(0, 1_800);
+          if (text) {
+            parts.push(`README excerpt:\n${text}`);
+          }
+        }
+      }
+      if (prRes?.ok) {
+        const pr = (await prRes.json()) as { title?: string; body?: string; state?: string };
+        parts.push(
+          `PR #${ref.prNumber} (${pr.state ?? "open"}): ${pr.title ?? ""}\n${(pr.body ?? "").slice(0, 1_000)}`,
+        );
+      }
+      blocks.push(parts.join("\n"));
+    } catch {
+      // Ignore network/timeout errors and fall through cleanly.
+    }
+  }
+  return { summary: blocks.join("\n\n---\n\n"), sources };
+}
+
+function asNonEmptyString(val: unknown): string | null {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced?.[1] ?? raw;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(candidate.slice(start, end + 1));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizePlan(
+  raw: Record<string, unknown>,
+  goal: string,
+  realSources: readonly string[],
+): CrewPlan | null {
+  const fallback = draftCrewPlan(goal);
+  const name = asNonEmptyString(raw.name);
+  if (!name) {
+    return null;
+  }
+  const domain = VALID_DOMAINS.includes(raw.domain as CrewDomain)
+    ? (raw.domain as CrewDomain)
+    : fallback.domain;
+
+  const rawKpis = Array.isArray(raw.kpis) ? raw.kpis : [];
+  const kpis = rawKpis
+    .flatMap((k) => {
+      if (!k || typeof k !== "object") {
+        return [];
+      }
+      const rec = k as Record<string, unknown>;
+      const label = asNonEmptyString(rec.label);
+      const target = asNonEmptyString(rec.target);
+      return label && target ? [{ label, target }] : [];
+    })
+    .slice(0, 3);
+
+  const rawSources = Array.isArray(raw.sources)
+    ? raw.sources
+        .map(asNonEmptyString)
+        .filter((s): s is string => s !== null)
+        .slice(0, 3)
+    : [];
+
+  const rawTrigger =
+    raw.trigger && typeof raw.trigger === "object"
+      ? (raw.trigger as Record<string, unknown>)
+      : null;
+  const triggerKind = VALID_TRIGGERS.includes(rawTrigger?.kind as FleetTriggerKind)
+    ? (rawTrigger?.kind as FleetTriggerKind)
+    : fallback.trigger.kind;
+  const triggerLabel = asNonEmptyString(rawTrigger?.label) ?? fallback.trigger.label;
+
+  const rawScripts = Array.isArray(raw.scripts) ? raw.scripts : [];
+  const scripts = rawScripts
+    .flatMap((s) => {
+      if (!s || typeof s !== "object") {
+        return [];
+      }
+      const rec = s as Record<string, unknown>;
+      const path = asNonEmptyString(rec.path);
+      const does = asNonEmptyString(rec.does);
+      return path && does ? [{ path, does }] : [];
+    })
+    .slice(0, 5);
+
+  const rawAgents = Array.isArray(raw.agents) ? raw.agents : [];
+  const agents = rawAgents
+    .flatMap((a) => {
+      if (!a || typeof a !== "object") {
+        return [];
+      }
+      const rec = a as Record<string, unknown>;
+      const agentName = asNonEmptyString(rec.name);
+      const role = asNonEmptyString(rec.role);
+      return agentName && role ? [{ name: agentName, role }] : [];
+    })
+    .slice(0, 5);
+
+  const rawGuardrails = Array.isArray(raw.guardrails)
+    ? raw.guardrails
+        .map(asNonEmptyString)
+        .filter((g): g is string => g !== null)
+        .slice(0, 5)
+    : [];
+
+  const rawScenarios = Array.isArray(raw.scenarios) ? raw.scenarios : [];
+  const scenarios = rawScenarios
+    .flatMap((s, i) => {
+      if (!s || typeof s !== "object") {
+        return [];
+      }
+      const rec = s as Record<string, unknown>;
+      const account = asNonEmptyString(rec.account);
+      const situation = asNonEmptyString(rec.situation);
+      const action = asNonEmptyString(rec.action);
+      const copy = asNonEmptyString(rec.copy);
+      return account && situation && action && copy
+        ? [{ id: `sc-${i + 1}`, account, situation, action, copy, status: "pending" as const }]
+        : [];
+    })
+    .slice(0, 2);
+
+  const parsedBudget =
+    typeof raw.dailyBudgetUsd === "number" &&
+    Number.isFinite(raw.dailyBudgetUsd) &&
+    raw.dailyBudgetUsd > 0
+      ? raw.dailyBudgetUsd
+      : extractDailyBudgetUsd(goal);
+
+  const goalSummary = asNonEmptyString(raw.goalSummary) ?? goal;
+
+  const effectiveSources =
+    realSources.length > 0
+      ? realSources.slice(0, 3)
+      : rawSources.length > 0
+        ? rawSources
+        : fallback.sources;
+
+  return {
+    name: name.slice(0, 48),
+    domain,
+    goal: goalSummary,
+    kpis: kpis.length > 0 ? kpis : fallback.kpis,
+    sources: effectiveSources,
+    trigger: { kind: triggerKind, label: triggerLabel },
+    scripts: scripts.length > 0 ? scripts : fallback.scripts,
+    agents: agents.length > 0 ? agents : fallback.agents,
+    guardrails:
+      rawGuardrails.length > 0
+        ? rawGuardrails.map((text, i) => ({
+            id: `g-${i + 1}`,
+            text,
+            enabled: true,
+            origin: "suggested" as const,
+          }))
+        : fallback.guardrails,
+    scenarios: scenarios.length > 0 ? scenarios : fallback.scenarios,
+    ...(parsedBudget !== undefined ? { dailyBudgetUsd: parsedBudget } : {}),
+  };
+}
+
+/**
+ * Synthesizes a tailored `CrewPlan` from a plain-English goal using the org's
+ * configured live model (Anthropic CLI / Ollama), falling back cleanly to the
+ * deterministic core planner when running offline or in unit tests.
+ */
+export async function planCrewWithModel(
+  goalText: string,
+  orgModel: OrgModelConfig,
+  options?: {
+    readonly orgName?: string;
+    readonly connectedConnectors?: readonly string[];
+    readonly githubToken?: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly allowLiveCli?: boolean;
+    readonly onProgress?: (message: string) => void | Promise<void>;
+  },
+): Promise<PlanCrewResult> {
+  const goal = goalText.trim();
+  const fallback = draftCrewPlan(goal);
+  if (!options?.allowLiveCli && orgModel.mode === "cli") {
+    return { plan: fallback, source: "fallback" };
+  }
+
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const ghRefs = extractGitHubRefs(goal);
+  if (ghRefs.length > 0) {
+    await options?.onProgress?.(
+      `Inspecting ${ghRefs.map((r) => `${r.owner}/${r.repo}`).join(", ")}…`,
+    );
+  }
+  const ghContext = await fetchGitHubContext(ghRefs, fetchImpl, options?.githubToken);
+  if (ghContext.sources.length > 0) {
+    await options?.onProgress?.(`Loaded ${ghContext.sources.join(", ")}`);
+  }
+  const connected = options?.connectedConnectors ?? [];
+  const realSources = [
+    ...ghContext.sources,
+    ...connected.map((c) => `${c} connector`),
+    "org-wiki playbooks",
+  ].slice(0, 3);
+
+  const modelLabel = orgModel.model ?? orgModel.provider;
+  const effortSuffix = orgModel.reasoningEffort ? ` (${orgModel.reasoningEffort})` : "";
+  await options?.onProgress?.(`Thinking with ${modelLabel}${effortSuffix}…`);
+
+  const res = await invokeOrgModel(
+    orgModel,
+    {
+      model: orgModel.model ?? "sonnet",
+      estimatedMaxCostUsd: 0.06,
+      messages: [
+        {
+          role: "user",
+          content: [
+            `Organization: ${options?.orgName || "Horizon Org"}`,
+            `Connected integrations: ${connected.length > 0 ? connected.join(", ") : "None connected yet (workspace files + org-wiki only)"}`,
+            `User goal brief: ${goal}`,
+            ...(ghContext.summary
+              ? [
+                  "",
+                  "Live GitHub repository context fetched from the URL in the user's goal:",
+                  ghContext.summary,
+                  "",
+                ]
+              : []),
+            "IMPORTANT: Ground every field strictly in the user's goal, the fetched repository context above (if present), and the connected integrations listed above. NEVER invent disconnected systems (such as CRM, HubSpot, Salesforce, Team calendar, or made-up companies like Acme Logistics).",
+            "Synthesize a concrete, domain-accurate Horizon CrewPlan as ONE JSON object (no markdown prose outside JSON) with these exact keys:",
+            '- "name": short clean crew name (2-5 words, NOT the raw prompt)',
+            '- "goalSummary": 1 concise, plain-English sentence describing what this crew owns and achieves (strip raw guardrail/budget commands since those live in guardrails/dailyBudgetUsd)',
+            '- "domain": one of "revenue" | "account-management" | "recruiting" | "procurement" | "risk" (use "risk" for security/engineering/incident triage)',
+            '- "kpis": array of 2-3 objects { "label": string, "target": string } matching the exact targets requested (e.g. "< 20m", "≥ 95%", "≥ 80%")',
+            '- "sources": array of 1-3 real context sources actually connected or referenced above',
+            '- "trigger": { "kind": "webhook" | "schedule" | "event" | "slack", "label": string }',
+            '- "scripts": array of 1-4 reusable, structured deterministic software modules this crew will build & maintain under software/ (e.g. { "path": "software/test_runner.py", "does": "short 6-10 word description" }) — size dynamically to the goal complexity, never verbose paragraphs',
+            '- "agents": array of 1-5 dynamic specialist roles the crew can spin up in parallel as needed { "name": string, "role": "short 6-10 word description" } — size naturally to the scope (e.g. 3-5 specialists for an end-to-end engineering product, 1-2 for narrow monitoring)',
+            '- "guardrails": array of 2-3 short, plain-English guardrails honoring every constraint the user asked for',
+            '- "scenarios": array of 2 concise, plain-English dry-run checks { "account": "4-7 word situation title (never just the repo name)", "situation": "1 plain-English sentence: what happened", "action": "1 plain-English sentence: what the crew will do (NO internal filenames or sub-agent names)", "copy": "1-2 sentence example message/PR comment it would post" } grounded in THIS exact repo/goal',
+            '- "dailyBudgetUsd": number if the user mentioned a daily spend cap (e.g. 15)',
+          ].join("\n"),
+        },
+      ],
+    },
+    {
+      ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      allowLiveCli: options?.allowLiveCli ?? false,
+    },
+  );
+
+  await options?.onProgress?.("Finalizing plan & guardrails…");
+  const json = extractJsonObject(res.content);
+  const normalized = json ? normalizePlan(json, goal, realSources) : null;
+  return normalized ? { plan: normalized, source: "llm" } : { plan: fallback, source: "fallback" };
+}

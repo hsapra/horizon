@@ -33,7 +33,18 @@ import {
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 
-const DEFAULT_MAX_STEPS = 8;
+const DEFAULT_CHECKPOINT_STEPS = 50;
+const COMPACT_RECENT_MESSAGES = 14;
+const MAX_MEMORY_CHARS = 12_000;
+const IGNORED_WORKSPACE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  ".venv",
+  "__pycache__",
+  ".next",
+  "build",
+]);
 
 export interface InboundCrewTrigger {
   readonly triggerKind: FleetTriggerKind;
@@ -137,6 +148,7 @@ type RunnerStep =
       readonly overallProgress?: string;
       readonly nextMilestone?: string;
       readonly planUpdate?: string;
+      readonly memoryUpdate?: string;
       readonly nextCheckSeconds: number;
       readonly inboxQuestion?: string;
       readonly kpiReadings?: Readonly<Record<string, KpiReadingEntry>>;
@@ -242,28 +254,99 @@ async function invokeLiveTool(params: {
   }
 }
 
-function listWorkspaceFiles(baseDir: string, rootDir = baseDir): string[] {
+function listWorkspaceFiles(baseDir: string, rootDir = baseDir, depth = 0): string[] {
   if (!existsSync(baseDir)) {
     return [];
   }
   const out: string[] = [];
   for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
-    if (entry.name.startsWith(".")) {
+    if (entry.name.startsWith(".") || IGNORED_WORKSPACE_DIRS.has(entry.name)) {
       continue;
     }
     const full = join(baseDir, entry.name);
+    const rel = relative(rootDir, full).replace(/\\/g, "/");
     if (entry.isDirectory()) {
-      out.push(...listWorkspaceFiles(full, rootDir));
+      // Summarize cloned repos as top-level directories instead of walking thousands of repo files.
+      if (rel.startsWith("repos/") && depth >= 1) {
+        out.push(`${rel}/`);
+      } else if (depth < 3) {
+        out.push(...listWorkspaceFiles(full, rootDir, depth + 1));
+      } else {
+        out.push(`${rel}/`);
+      }
     } else {
-      out.push(relative(rootDir, full).replace(/\\/g, "/"));
+      out.push(rel);
+    }
+    if (out.length >= 60) {
+      break;
     }
   }
-  return out.slice(0, 50);
+  return out.slice(0, 60);
 }
 
 function readCrewPlan(crewDir: string): string {
   const file = join(crewDir, "PLAN.md");
-  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 2_000) : "";
+  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 4_000) : "";
+}
+
+function readCrewMemory(crewDir: string): string {
+  const file = join(crewDir, "MEMORY.md");
+  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 4_000) : "";
+}
+
+function writeCrewMemory(
+  crewDir: string,
+  content: string,
+  mode: "replace" | "append" = "replace",
+): number {
+  mkdirSync(crewDir, { recursive: true });
+  const file = join(crewDir, "MEMORY.md");
+  const trimmed = content.trim();
+  let nextText = trimmed;
+  if (mode === "append" && existsSync(file)) {
+    const existing = readFileSync(file, "utf8").trim();
+    nextText = existing ? `${existing}\n\n${trimmed}` : trimmed;
+  }
+  if (nextText.length > MAX_MEMORY_CHARS) {
+    const header =
+      "<!-- Earlier scratchpad notes trimmed; distill durable guides into Org LLM Wiki via wiki.write -->\n\n";
+    nextText = `${header}${nextText.slice(-(MAX_MEMORY_CHARS - header.length))}`;
+  }
+  writeFileSync(file, nextText, "utf8");
+  return nextText.length;
+}
+
+/**
+ * Keeps long continuous runs fast and within context bounds by compacting middle turns
+ * once history exceeds the active window while preserving system prompt, goal/memory
+ * context, and the latest full tool exchanges.
+ */
+function buildModelMessages(
+  messages: readonly { readonly role: string; readonly content: string }[],
+): { role: string; content: string }[] {
+  if (messages.length <= COMPACT_RECENT_MESSAGES + 2) {
+    return messages.map((m) => ({ role: m.role, content: m.content }));
+  }
+  const head = messages.slice(0, 2);
+  const middle = messages.slice(2, messages.length - COMPACT_RECENT_MESSAGES);
+  const tail = messages.slice(-COMPACT_RECENT_MESSAGES);
+  const digestLines: string[] = [];
+  for (const msg of middle) {
+    const line = msg.content.replace(/\s+/g, " ").trim().slice(0, 200);
+    digestLines.push(`- ${msg.role}: ${line}`);
+  }
+  const digestText = digestLines.join("\n").slice(0, 3_600);
+  return [
+    ...head.map((m) => ({ role: m.role, content: m.content })),
+    {
+      role: "user",
+      content: [
+        `[Compacted summary of ${middle.length} earlier messages in this run — full workspace files, PLAN.md, MEMORY.md, and Org LLM Wiki remain persistent on disk:]`,
+        digestText,
+      ].join("\n"),
+    },
+    ...tail.map((m) => ({ role: m.role, content: m.content })),
+  ];
 }
 
 function trimClean(text: string, maxChars: number): string {
@@ -402,6 +485,10 @@ function parseRunnerStep(raw: string): RunnerStep {
         typeof parsed.planUpdate === "string" && parsed.planUpdate.trim()
           ? parsed.planUpdate.trim()
           : undefined;
+      const memoryUpdate =
+        typeof parsed.memoryUpdate === "string" && parsed.memoryUpdate.trim()
+          ? parsed.memoryUpdate.trim()
+          : undefined;
       return {
         type: "final",
         status,
@@ -416,7 +503,8 @@ function parseRunnerStep(raw: string): RunnerStep {
         ...(overallProgress ? { overallProgress } : {}),
         ...(nextMilestone ? { nextMilestone } : {}),
         ...(planUpdate ? { planUpdate } : {}),
-        nextCheckSeconds: Math.max(15, Math.min(600, Math.round(rawNext))),
+        ...(memoryUpdate ? { memoryUpdate } : {}),
+        nextCheckSeconds: Math.max(5, Math.min(600, Math.round(rawNext))),
         ...(inboxQuestion ? { inboxQuestion } : {}),
         ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
       };
@@ -502,7 +590,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const isReplay = input.replayTransport !== undefined;
   const mode = crewMode(input.crew);
   const isDryRun = mode === "dry_run";
-  const maxSteps = input.maxSteps ?? (isReplay ? 4 : DEFAULT_MAX_STEPS);
+  const maxSteps = input.maxSteps ?? (isReplay ? 4 : DEFAULT_CHECKPOINT_STEPS);
   const slug = crewSlug(input.crew.id);
   const crewDir = join(input.dataDir, "crews", slug);
   const goalHeadline = input.crew.goal?.headline ?? input.crew.summary;
@@ -547,6 +635,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     "- wiki.read (read) — Read a Markdown page from Org LLM Wiki | args: { path: string }",
     '- wiki.write (write) — Create or update a persistent Markdown LLM Wiki page for procedures, repo maps, architecture notes, or lessons learned | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
     "- crew.updatePlan (write workspace) — Update persistent PLAN.md with current status and next milestones | args: { plan: string }",
+    '- crew.updateMemory (write workspace) — Save or append to persistent MEMORY.md in your workspace directory (findings, file maps, verified commands, test outputs, hypotheses) so you never repeat investigation across runs | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
     "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
     "- workspace.writeFile (write workspace) — Write reusable deterministic modules, software, or skills under software/, scripts/, or skills/ | args: { path: string, content: string, summary?: string }",
@@ -554,6 +643,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
   const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
   const currentPlan = isReplay ? "" : readCrewPlan(crewDir);
+  const currentMemory = isReplay ? "" : readCrewMemory(crewDir);
   const wikiCaller = { teamIds: [...input.crew.access.sharedTeams] };
   const wikiIndex = input.wiki
     .listPages(wikiCaller)
@@ -568,15 +658,15 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     "You are an autonomous Horizon crew lead orchestrating a dynamic fleet of specialists + structured deterministic software inside the Horizon Control Plane.",
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Invoke ONE listed tool per message by replying with strictly ONE JSON object in the tool_call format below (never emit two JSON objects in one message); Horizon executes it and returns the real JSON result in the next message.",
     `Model routing for this crew (${input.crew.modelTier ?? "balanced"} tier): lead=${fleetModels.lead}, specialist=${fleetModels.specialist}, fast=${fleetModels.fast}. Use fleet.delegate whenever a complex or end-to-end task benefits from parallel specialist sub-agents working concurrently.`,
-    "You are persistent and continuous: maintain a living PLAN.md AND build/maintain durable Markdown memory pages in the Org LLM Wiki (wiki.write / wiki.read / wiki.list) for reusable playbooks, repo architecture maps, gotchas, and how-to guides so every future cycle compounds on prior learnings. Use your persistent sandbox workstation (sandbox.repoSync, sandbox.fs, sandbox.exec, sandbox.browser, sandbox.runCode) to inspect full repos, run real tests, verify live UI flows, and build reusable deterministic software under software/ whenever work repeats.",
+    "You are persistent and continuous across runs — bounded by your daily spend budget, NOT short turn limits. Your workspace directory (/workspace) persists across every cycle with three memory layers: (1) PLAN.md (living roadmap & next milestone via crew.updatePlan), (2) MEMORY.md & notes/ (your working scratchpad for discoveries, repo maps, commands, test results, and open hypotheses via crew.updateMemory or sandbox.fs — update incrementally as you investigate so you NEVER repeat work), and (3) Org LLM Wiki (wiki.write / wiki.read / wiki.list for durable Markdown playbooks, architecture notes, and lessons learned). Use your persistent sandbox workstation (sandbox.repoSync, sandbox.fs, sandbox.exec, sandbox.browser, sandbox.runCode) to inspect full repos, run real tests, verify live UI flows, and build reusable deterministic software under software/ whenever work repeats.",
     "",
     "Available tools:",
     ...builtInToolLines,
     ...externalToolLines,
     "",
-    `Reply with strictly ONE valid JSON object (max ${maxSteps} steps):`,
+    `Reply with strictly ONE valid JSON object (up to ${maxSteps} tool steps before automatic checkpoint & seamless resume):`,
     '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
-    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this specific run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far (what has been achieved overall and where things stand — no internal milestone IDs like M1/M2 or raw tool debug details)","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional concise updated PLAN.md markdown so the next run picks up seamlessly","nextCheckSeconds":60,"inboxQuestion":"only when genuinely blocked on a human product/business/policy decision that cannot be solved in your sandbox","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this specific run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far (what has been achieved overall and where things stand — no internal milestone IDs like M1/M2 or raw tool debug details)","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional concise updated PLAN.md markdown so the next run picks up seamlessly","memoryUpdate":"optional concise updated MEMORY.md scratchpad notes (discoveries, file paths, commands, test findings) to persist in your workspace","nextCheckSeconds":60,"inboxQuestion":"only when genuinely blocked on a human product/business/policy decision that cannot be solved in your sandbox","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
     "Only include a kpiReadings entry when you directly observed or measured that KPI using your tools in this run; never guess or invent counts.",
     ...(harnessContext ? ["", "Active harness files:", harnessContext] : []),
   ].join("\n");
@@ -634,6 +724,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             ]
           : ["Org LLM Wiki pages: None yet — create playbooks & learnings with wiki.write"]),
         ...(currentPlan ? [`Current PLAN.md:\n${currentPlan}`] : []),
+        ...(currentMemory
+          ? [`Current MEMORY.md (persistent workspace scratchpad):\n${currentMemory}`]
+          : []),
         ...(input.trigger?.feedbackText
           ? [
               `External feedback (${input.trigger.topic} from ${input.trigger.actor}): ${input.trigger.feedbackText}`,
@@ -657,14 +750,24 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }[] = [];
   let totalCostUsd = 0;
   let finalStep: Extract<RunnerStep, { type: "final" }> | null = null;
+  let hitDailyBudgetMidRun = false;
+  let memorySavedThisRun = false;
+  const toolAuditLog: string[] = [];
+  const dailyCap = input.crew.dailyBudgetUsd ?? 25;
+  const spentBeforeRun = input.crew.spentTodayUsd ?? 0;
 
   for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+    if (!isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
+      hitDailyBudgetMidRun = true;
+      break;
+    }
     const llmStartedAt = input.nowMs();
     const modelName = fleetModels.lead;
-    const lastPrompt = messages.at(-1)?.content ?? "";
+    const modelMessages = buildModelMessages(messages);
+    const lastPrompt = modelMessages.at(-1)?.content ?? "";
     const llmRes = await invokeOrgModel(
       input.orgModel,
-      { model: modelName, estimatedMaxCostUsd: 0.08, messages },
+      { model: modelName, estimatedMaxCostUsd: 0.08, messages: modelMessages },
       {
         fetchImpl: input.fetchImpl,
         allowLiveCli: input.allowLiveCli,
@@ -769,6 +872,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         }
         if (observation === undefined) {
           observation = boundJsonValue(await input.sandboxManager.fs(input.crew, fsReq), 10_000);
+          if (
+            (op === "write" || op === "patch") &&
+            reqPath &&
+            /(?:^|\/)(?:MEMORY\.md|notes\/)/i.test(reqPath)
+          ) {
+            memorySavedThisRun = true;
+          }
         }
       } catch (err) {
         observation = { error: err instanceof Error ? err.message : String(err) };
@@ -1008,6 +1118,17 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         writeFileSync(join(crewDir, "PLAN.md"), planText, "utf8");
       }
       observation = { saved: Boolean(planText), path: "PLAN.md" };
+    } else if (step.tool === "crew.updateMemory") {
+      effect = "write";
+      const content = typeof step.args.content === "string" ? step.args.content.trim() : "";
+      const modeArg = step.args.mode === "append" ? "append" : "replace";
+      if (!content) {
+        observation = { saved: false, error: "crew.updateMemory requires non-empty content" };
+      } else {
+        const chars = isReplay ? content.length : writeCrewMemory(crewDir, content, modeArg);
+        memorySavedThisRun = true;
+        observation = { saved: true, path: "MEMORY.md", mode: modeArg, chars };
+      }
     } else if (step.tool === "workspace.listFiles") {
       observation = {
         files: isReplay
@@ -1207,8 +1328,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               pausedBy,
             };
           } else {
-            const dailyCap = input.crew.dailyBudgetUsd ?? 25;
-            if (dailyCap > 0 && (input.crew.spentTodayUsd ?? 0) + totalCostUsd >= dailyCap) {
+            if (dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
               observation = { error: "daily_budget_exceeded", tool: entry.def.name };
             } else {
               const invoked = await invokeLiveTool({
@@ -1242,6 +1362,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
 
     const toolFinishedAt = input.nowMs();
+    toolAuditLog.push(`${step.tool}: ${trimClean(step.reason, 90)}`);
     events.push({
       seq: nextSeq(),
       atMs: stepAtMs,
@@ -1255,30 +1376,40 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       provenance: [{ path: "/", kind: "recorded" }],
     });
     const remainingSteps = maxSteps - (stepIdx + 1);
+    const budgetTag =
+      !isReplay && dailyCap > 0
+        ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${dailyCap.toFixed(0)} daily budget`
+        : "";
     const stepHint =
-      remainingSteps === 1
-        ? " [Last tool step remaining — save key learnings via wiki.write/crew.updatePlan or return your final JSON now.]"
-        : remainingSteps === 0
-          ? " [Step limit reached — wrap up next.]"
-          : ` [Step ${stepIdx + 1}/${maxSteps}]`;
+      remainingSteps === 0
+        ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
+        : remainingSteps <= 2
+          ? ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write or return final JSON.]`
+          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]`;
     messages.push({
       role: "user",
       content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}\nRespond with strictly ONE tool_call JSON or final JSON.`,
     });
   }
 
-  // If the crew exhausted its tool steps without emitting a final JSON summary, run one wrap-up turn
-  // so overallProgress, nextMilestone, grounded kpiReadings, and PLAN.md are always persisted cleanly.
-  if (!finalStep && !isReplay) {
+  const hitCheckpointLimit = !finalStep && !hitDailyBudgetMidRun;
+
+  // If the crew reached the segment checkpoint without emitting final JSON (and still has daily budget),
+  // run one wrap-up turn so overallProgress, nextMilestone, kpiReadings, PLAN.md, and MEMORY.md persist cleanly.
+  if (!finalStep && !isReplay && !hitDailyBudgetMidRun) {
     messages.push({
       role: "user",
       content:
-        'You have used all tool steps for this cycle. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing what you found, overallProgress, nextMilestone, any kpiReadings you directly measured, and planUpdate (concise updated PLAN.md so the next cycle picks up seamlessly).',
+        'Checkpoint segment complete — you will automatically resume in 5 seconds if work remains. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing what you accomplished in this segment, overallProgress, nextMilestone, any kpiReadings you directly measured, planUpdate (updated PLAN.md), and memoryUpdate (updated MEMORY.md scratchpad so you pick up immediately without re-investigating).',
     });
     const wrapStart = input.nowMs();
     const wrapRes = await invokeOrgModel(
       input.orgModel,
-      { model: fleetModels.lead, messages, estimatedMaxCostUsd: 0.04 },
+      {
+        model: fleetModels.lead,
+        messages: buildModelMessages(messages),
+        estimatedMaxCostUsd: 0.04,
+      },
       {
         ...(apiKey ? { apiKey } : {}),
         fetchImpl: input.fetchImpl,
@@ -1297,7 +1428,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       inputTokens: wrapRes.inputTokens,
       outputTokens: wrapRes.outputTokens,
       costUsd: wrapRes.actualCostUsd,
-      promptPreview: "Wrap-up cycle summary & PLAN.md persistence",
+      promptPreview: "Checkpoint summary, PLAN.md & MEMORY.md persistence",
       responsePreview: wrapRes.content.slice(0, 1_800),
     });
     const parsedWrap = parseRunnerStep(wrapRes.content);
@@ -1310,17 +1441,37 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     mkdirSync(crewDir, { recursive: true });
     writeFileSync(join(crewDir, "PLAN.md"), finalStep.planUpdate, "utf8");
   }
+  if (!isReplay && finalStep?.memoryUpdate) {
+    writeCrewMemory(crewDir, finalStep.memoryUpdate, "replace");
+    memorySavedThisRun = true;
+  } else if (!isReplay && hitDailyBudgetMidRun && !memorySavedThisRun && toolAuditLog.length > 0) {
+    const stamp = new Date(input.nowMs()).toISOString();
+    writeCrewMemory(
+      crewDir,
+      [
+        `## Auto-checkpoint (${stamp} — paused at $${dailyCap.toFixed(0)}/day budget cap)`,
+        ...toolAuditLog.slice(-10).map((line) => `- ${line}`),
+      ].join("\n"),
+      "append",
+    );
+  }
 
   const finishedAt = input.nowMs();
-  const action = finalStep?.action ?? "complete_tool_steps";
+  const action =
+    finalStep?.action ?? (hitDailyBudgetMidRun ? "checkpoint_daily_budget" : "complete_tool_steps");
   const summary =
     finalStep?.summary ??
-    (createdInboxItems.length > 0
-      ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
-      : "Completed continuous crew cycle.");
+    (hitDailyBudgetMidRun
+      ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
+      : createdInboxItems.length > 0
+        ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
+        : "Completed continuous crew cycle.");
   const status = finalStep?.status ?? "progressed";
-  const nextCheckSeconds =
-    finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90);
+  const nextCheckSeconds = hitDailyBudgetMidRun
+    ? 300
+    : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
+      ? 5
+      : (finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90));
   const llmTurns = events.filter((e) => e.kind === "llm_turn").length;
   const plane: "script" | "agent" = llmTurns === 0 ? "script" : "agent";
 

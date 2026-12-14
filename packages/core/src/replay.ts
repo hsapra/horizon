@@ -329,8 +329,8 @@ export function evaluatePromotionGate(
   ) {
     return {
       proposalId: verdict.proposalId,
-      outcome: "route_to_inbox",
-      reason: `Mock holdout accuracy (${(verdict.holdout.fieldAccuracy * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; routing to human Inbox.`,
+      outcome: "revise",
+      reason: `Mock holdout accuracy (${(verdict.holdout.fieldAccuracy * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; holding patch until simulation is better grounded.`,
       verdict,
       evaluatedAtMs,
     };
@@ -342,8 +342,8 @@ export function evaluatePromotionGate(
   ) {
     return {
       proposalId: verdict.proposalId,
-      outcome: "route_to_inbox",
-      reason: `Replay relied heavily on inferred fields (${(verdict.inferredFieldRatio * 100).toFixed(0)}%); routing to human Inbox.`,
+      outcome: "revise",
+      reason: `Replay relied heavily on inferred fields (${(verdict.inferredFieldRatio * 100).toFixed(0)}%); holding patch for more recorded traces.`,
       verdict,
       evaluatedAtMs,
     };

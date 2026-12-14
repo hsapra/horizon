@@ -1182,4 +1182,123 @@ describe("@horizon/server live control plane integration", () => {
       expect(pctMetric.series).toBeUndefined();
     }
   });
+
+  it("runs beyond 8 steps continuously, persists MEMORY.md scratchpad across cycles, and enforces daily budget mid-run", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-longrun-mem-"));
+    let turn = 0;
+    const seenUserPrompts: string[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/chat")) {
+        turn += 1;
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        const firstUser = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        seenUserPrompts.push(firstUser);
+
+        // Cycle 1: run 10 tool steps (> old 8-step wall), saving to MEMORY.md along the way.
+        if (turn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "crew.updateMemory",
+                  args: {
+                    content: "# Findings\n- Repo build requires core first.",
+                    mode: "replace",
+                  },
+                  reason: "Record initial architecture finding",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (turn <= 10) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "workspace.listFiles",
+                  args: {},
+                  reason: `Inspect workspace step ${turn}`,
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (turn === 11) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "final",
+                  status: "progressed",
+                  action: "Completed 10-step investigation",
+                  summary: "Completed deep investigation beyond 8 steps and saved scratchpad.",
+                  overallProgress: "Mapped workspace and persisted findings to MEMORY.md.",
+                  nextMilestone: "Apply verified fixes",
+                  planUpdate: "# Plan\n- [ ] Apply verified fixes\n",
+                  memoryUpdate:
+                    "# Findings\n- Repo build requires core first.\n- Verified 10 steps in one segment.",
+                  nextCheckSeconds: 30,
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // Cycle 2: verify MEMORY.md was injected and finish cleanly.
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "Resumed from MEMORY.md",
+                summary: "Picked up directly from persisted scratchpad.",
+                nextCheckSeconds: 60,
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    const s1 = await cp.daemon.tickCrew(crewId);
+    expect(s1?.outcome?.passed).toBe(true);
+    const toolEvents = s1?.events.filter((e) => e.kind === "tool_call") ?? [];
+    expect(toolEvents.length).toBe(10);
+
+    // Cycle 2 must receive persisted MEMORY.md in its initial prompt
+    const s2 = await cp.daemon.tickCrew(crewId);
+    expect(s2?.outcome?.passed).toBe(true);
+    const cycle2Prompt = seenUserPrompts.at(-1) ?? "";
+    expect(cycle2Prompt).toContain("Current MEMORY.md (persistent workspace scratchpad):");
+    expect(cycle2Prompt).toContain("Verified 10 steps in one segment.");
+  });
 });

@@ -24,6 +24,13 @@ function resolveCliBin(binary: string): string {
   return binary;
 }
 
+export class LiveModelUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LiveModelUnavailableError";
+  }
+}
+
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface OrgModelConfig {
@@ -416,9 +423,11 @@ export async function invokeOrgModel(
           outputTokens: parsed.usage?.output_tokens ?? 0,
         };
       }
-    } catch {
-      // Fall through cleanly if local CLI is unavailable or times out.
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new LiveModelUnavailableError(`Antigravity CLI (agy) call failed: ${msg}`);
     }
+    throw new LiveModelUnavailableError("Antigravity CLI (agy) returned no valid JSON output");
   }
 
   if (config.provider === "anthropic" && config.mode === "cli" && options?.allowLiveCli) {
@@ -456,9 +465,16 @@ export async function invokeOrgModel(
         inputTokens: parsed.usage?.input_tokens ?? 0,
         outputTokens: parsed.usage?.output_tokens ?? 0,
       };
-    } catch {
-      // Fall through cleanly if local CLI is unavailable or times out.
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new LiveModelUnavailableError(`Claude CLI call failed: ${msg}`);
     }
+  }
+
+  if (options?.allowLiveCli) {
+    throw new LiveModelUnavailableError(
+      `Configured provider "${config.provider}" (${config.mode}) failed to respond`,
+    );
   }
 
   return {

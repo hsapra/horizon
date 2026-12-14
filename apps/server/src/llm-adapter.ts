@@ -8,9 +8,20 @@ import type { LlmChatRequest, LlmChatResponse } from "@horizon/proxy";
 
 const execFileAsync = promisify(execFile);
 
-function resolveAgyBin(): string {
-  const localBin = join(homedir(), ".local", "bin", "agy");
-  return existsSync(localBin) ? localBin : "agy";
+function resolveCliBin(binary: string): string {
+  const home = homedir();
+  for (const dir of [
+    join(home, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    join(home, ".npm-global", "bin"),
+  ]) {
+    const candidate = join(dir, binary);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return binary;
 }
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -387,7 +398,7 @@ export async function invokeOrgModel(
       ...(effort ? ["--effort", effort] : []),
     ];
     try {
-      const { stdout } = await execFileAsync(resolveAgyBin(), args, {
+      const { stdout } = await execFileAsync(resolveCliBin("agy"), args, {
         timeout: 90_000,
         maxBuffer: 2 * 1024 * 1024,
       });
@@ -434,7 +445,7 @@ export async function invokeOrgModel(
       ...(effort ? ["--effort", effort] : []),
     ];
     try {
-      const { stdout } = await execFileAsync("claude", args, {
+      const { stdout } = await execFileAsync(resolveCliBin("claude"), args, {
         timeout: 60_000,
         maxBuffer: 2 * 1024 * 1024,
       });

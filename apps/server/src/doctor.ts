@@ -81,18 +81,31 @@ function parseAgyModels(output: string): readonly DetectedCliModel[] {
   return models;
 }
 
-export function resolveAgyExecutable(): string {
-  const localBin = join(homedir(), ".local", "bin", "agy");
-  return existsSync(localBin) ? localBin : "agy";
+export function resolveCliExecutable(binary: string): string {
+  const home = homedir();
+  for (const dir of [
+    join(home, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    join(home, ".npm-global", "bin"),
+  ]) {
+    const candidate = join(dir, binary);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return binary;
 }
 
 async function probeCommand(
   binary: string,
   args: readonly string[],
-  timeoutMs = 1_500,
+  timeoutMs = 3_500,
 ): Promise<{ ok: boolean; out: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync(binary, [...args], { timeout: timeoutMs });
+    const { stdout, stderr } = await execFileAsync(resolveCliExecutable(binary), [...args], {
+      timeout: timeoutMs,
+    });
     return { ok: true, out: `${stdout}\n${stderr}`.trim() };
   } catch {
     return { ok: false, out: "" };
@@ -132,7 +145,9 @@ async function probeGitHubCli(): Promise<GitHubCliStatus> {
  */
 export async function readGitHubCliToken(): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("gh", ["auth", "token"], { timeout: 2_000 });
+    const { stdout } = await execFileAsync(resolveCliExecutable("gh"), ["auth", "token"], {
+      timeout: 3_000,
+    });
     const token = stdout.trim();
     return token.length > 0 ? token : null;
   } catch {
@@ -173,10 +188,9 @@ export async function runHostDoctor(
     : await Promise.all(
         CLI_SPECS.map(async (spec) => {
           if (spec.id === "gemini") {
-            const agyBin = resolveAgyExecutable();
-            const agyVer = await probeCommand(agyBin, ["--version"], 2_000);
+            const agyVer = await probeCommand("agy", ["--version"], 3_500);
             if (agyVer.ok) {
-              const auth = await probeCommand(agyBin, ["models"], 4_000);
+              const auth = await probeCommand("agy", ["models"], 5_000);
               const loggedOut = /not logged in|unauthenticated|login required|sign in/i.test(
                 auth.out,
               );

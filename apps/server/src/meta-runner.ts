@@ -278,6 +278,10 @@ function buildForensicDigest(
     .slice(0, 8);
   const planPath = join(crewDir, "PLAN.md");
   const planExcerpt = existsSync(planPath) ? readFileSync(planPath, "utf8").slice(0, 1_200) : "";
+  const memoryPath = join(crewDir, "MEMORY.md");
+  const memoryExcerpt = existsSync(memoryPath)
+    ? readFileSync(memoryPath, "utf8").slice(0, 1_200)
+    : "";
   const wikiPages = input.wiki
     .listPages({ teamIds: [...input.crew.access.sharedTeams] })
     .slice(0, 10);
@@ -361,6 +365,7 @@ function buildForensicDigest(
         )
       : ["- None yet"]),
     ...(planExcerpt ? ["", `Current PLAN.md:\n${planExcerpt}`] : []),
+    ...(memoryExcerpt ? ["", `Current MEMORY.md:\n${memoryExcerpt}`] : []),
     ...(wikiPages.length > 0
       ? ["", "Org LLM Wiki pages:", ...wikiPages.map((p) => `- ${p.path}: ${p.title}`)]
       : []),
@@ -453,104 +458,121 @@ async function synthesizePatch(
       resolveWriterModel(input.orgModel) ?? resolveFleetModels(input.orgModel, "frontier").lead;
     const forensicDigest = buildForensicDigest(input, feedback);
 
-    const res = await invokeOrgModel(
-      input.orgModel,
-      {
-        model: frontierModel,
-        estimatedMaxCostUsd: 0.08,
-        messages: [
-          {
-            role: "system",
-            content: [
-              "You are a senior staff engineer serving as a Horizon Meta-Agent. Analyze the full forensic session dossier and propose AT MOST ONE genuinely high-leverage harness upgrade (a clean reusable deterministic module under `scripts/<name>.py` or a targeted playbook skill under `skills/<name>.md`).",
-              "STRICT HORIZON INVARIANTS:",
-              "1. Sandboxes intentionally have ZERO raw credentials (no GITHUB_TOKEN, no API keys). All external authentication happens strictly on the Control Plane host via connectors and `sandbox.repoSync`. NEVER write a script that tries to bypass missing auth with raw `git clone` or `curl` against private URLs.",
-              '2. If a failure is caused strictly by a missing external connector/token or there is no genuinely valuable harness upgrade to make right now, return {"skip": true, "reason": "one clear sentence"} instead of inventing a low-value workaround.',
-              "3. Never duplicate an existing harness file or a previously rejected/open Meta-Proposal — refine an existing path if improving it.",
-              "4. Every Python script must be complete, syntactically valid, self-contained stdlib-only (or repo tools), and immediately runnable via `sandbox.runCode`.",
-              "Output strictly ONE valid JSON object with no markdown prose outside JSON.",
-            ].join("\n"),
-          },
-          {
-            role: "user",
-            content: [
-              `Meta-Agent role: ${AGENT_LABELS[kind]} (${nextVersion})`,
-              "",
-              forensicDigest,
-              "",
-              "Reply with strictly ONE JSON object:",
-              '- Either {"skip": true, "reason": "why no harness patch should be proposed right now"}',
-              '- Or {"skip": false, "targetKind": "script"|"skill", "targetPath": "scripts/<name>.py or skills/<name>.md", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content"}',
-            ].join("\n"),
-          },
-        ],
-      },
-      {
-        fetchImpl: input.fetchImpl,
-        allowLiveCli: input.allowLiveCli,
-        ...(apiKey ? { apiKey } : {}),
-        modelOverride: frontierModel,
-      },
-    );
-    const jsonText = extractFirstJsonObject(res.content);
-    if (jsonText) {
-      try {
-        const p = JSON.parse(jsonText) as Record<string, unknown>;
-        if (p.skip === true) {
-          return {
-            skipped: true,
-            reason:
-              typeof p.reason === "string" && p.reason.trim()
-                ? p.reason.trim()
-                : "Meta-Agent determined no harness patch is warranted from recent traces.",
-          };
-        }
-        if (typeof p.content === "string" && p.content.trim()) {
-          const targetKind: "script" | "skill" =
-            p.targetKind === "script" || p.targetKind === "skill"
-              ? p.targetKind
-              : isScript
-                ? "script"
-                : "skill";
-          const rawPath =
-            typeof p.targetPath === "string" && p.targetPath.trim() ? p.targetPath : defaultPath;
-          const targetPath = canonicalHarnessPath(targetKind, rawPath);
-          if (targetKind === "script") {
-            const syntax = await verifyScriptSyntax(targetPath, p.content);
-            if (!syntax.ok) {
-              return {
-                skipped: true,
-                reason: `Synthesized script failed syntax check (${targetPath}): ${syntax.error ?? "invalid syntax"}`,
-              };
-            }
-          }
-          const existingArtifact = input
-            .getState()
-            .artifacts.find((a) => a.crewId === input.crew.id && a.path === targetPath);
-          const diskExisting = join(input.dataDir, "crews", slug, targetPath);
-          const prev =
-            existingArtifact?.content ??
-            (existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : "");
-          return {
-            skipped: false,
-            targetKind,
-            targetPath,
-            title:
-              typeof p.title === "string" && p.title.trim()
-                ? p.title.trim()
-                : `${AGENT_LABELS[kind]} (${nextVersion})`,
-            rationale:
-              typeof p.rationale === "string" && p.rationale.trim()
-                ? p.rationale.trim()
-                : `Synthesized from ${input.sessions.length} recorded sessions.`,
-            content: p.content,
-            diffPreview: makeDiff(prev, p.content),
-          };
-        }
-      } catch {
-        // Fall through to deterministic offline fallback below.
-      }
+    let resContent = "";
+    try {
+      const res = await invokeOrgModel(
+        input.orgModel,
+        {
+          model: frontierModel,
+          estimatedMaxCostUsd: 0.08,
+          messages: [
+            {
+              role: "system",
+              content: [
+                "You are a senior staff engineer serving as a Horizon Meta-Agent. Analyze the full forensic session dossier and propose AT MOST ONE genuinely high-leverage harness upgrade (a clean reusable deterministic module under `scripts/<name>.py` or a targeted playbook skill under `skills/<name>.md`).",
+                "STRICT HORIZON INVARIANTS:",
+                "1. Sandboxes intentionally have ZERO raw credentials (no GITHUB_TOKEN, no API keys). All external authentication happens strictly on the Control Plane host via connectors and `sandbox.repoSync`. NEVER write a script that tries to bypass missing auth with raw `git clone` or `curl` against private URLs.",
+                '2. If a failure is caused strictly by a missing external connector/token or there is no genuinely valuable harness upgrade to make right now, return {"skip": true, "reason": "one clear sentence"} instead of inventing a low-value workaround.',
+                "3. Never duplicate an existing harness file or a previously rejected/open Meta-Proposal — refine an existing path if improving it.",
+                "4. Every Python script must be complete, syntactically valid, self-contained stdlib-only (or repo tools), and immediately runnable via `sandbox.runCode`.",
+                "Output strictly ONE valid JSON object with no markdown prose outside JSON.",
+              ].join("\n"),
+            },
+            {
+              role: "user",
+              content: [
+                `Meta-Agent role: ${AGENT_LABELS[kind]} (${nextVersion})`,
+                "",
+                forensicDigest,
+                "",
+                "Reply with strictly ONE JSON object:",
+                '- Either {"skip": true, "reason": "why no harness patch should be proposed right now"}',
+                '- Or {"skip": false, "targetKind": "script"|"skill", "targetPath": "scripts/<name>.py or skills/<name>.md", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content"}',
+              ].join("\n"),
+            },
+          ],
+        },
+        {
+          fetchImpl: input.fetchImpl,
+          allowLiveCli: input.allowLiveCli,
+          ...(apiKey ? { apiKey } : {}),
+          modelOverride: frontierModel,
+        },
+      );
+      resContent = res.content;
+    } catch (err) {
+      return {
+        skipped: true,
+        reason: `Skipped Meta-Loop: live model unavailable (${err instanceof Error ? err.message : String(err)})`,
+      };
     }
+    const jsonText = extractFirstJsonObject(resContent);
+    if (!jsonText) {
+      return {
+        skipped: true,
+        reason: "Skipped Meta-Loop: live model did not return a valid JSON patch.",
+      };
+    }
+    try {
+      const p = JSON.parse(jsonText) as Record<string, unknown>;
+      if (p.skip === true) {
+        return {
+          skipped: true,
+          reason:
+            typeof p.reason === "string" && p.reason.trim()
+              ? p.reason.trim()
+              : "Meta-Agent determined no harness patch is warranted from recent traces.",
+        };
+      }
+      if (typeof p.content === "string" && p.content.trim()) {
+        const targetKind: "script" | "skill" =
+          p.targetKind === "script" || p.targetKind === "skill"
+            ? p.targetKind
+            : isScript
+              ? "script"
+              : "skill";
+        const rawPath =
+          typeof p.targetPath === "string" && p.targetPath.trim() ? p.targetPath : defaultPath;
+        const targetPath = canonicalHarnessPath(targetKind, rawPath);
+        if (targetKind === "script") {
+          const syntax = await verifyScriptSyntax(targetPath, p.content);
+          if (!syntax.ok) {
+            return {
+              skipped: true,
+              reason: `Synthesized script failed syntax check (${targetPath}): ${syntax.error ?? "invalid syntax"}`,
+            };
+          }
+        }
+        const existingArtifact = input
+          .getState()
+          .artifacts.find((a) => a.crewId === input.crew.id && a.path === targetPath);
+        const diskExisting = join(input.dataDir, "crews", slug, targetPath);
+        const prev =
+          existingArtifact?.content ??
+          (existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : "");
+        return {
+          skipped: false,
+          targetKind,
+          targetPath,
+          title:
+            typeof p.title === "string" && p.title.trim()
+              ? p.title.trim()
+              : `${AGENT_LABELS[kind]} (${nextVersion})`,
+          rationale:
+            typeof p.rationale === "string" && p.rationale.trim()
+              ? p.rationale.trim()
+              : `Synthesized from ${input.sessions.length} recorded sessions.`,
+          content: p.content,
+          diffPreview: makeDiff(prev, p.content),
+        };
+      }
+    } catch {
+      // Malformed JSON from live model -> skip cleanly instead of falling back to boilerplate.
+    }
+    return {
+      skipped: true,
+      reason: "Skipped Meta-Loop: live model returned no actionable patch content.",
+    };
   }
 
   const diskExisting = join(input.dataDir, "crews", slug, defaultPath);

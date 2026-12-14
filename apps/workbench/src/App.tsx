@@ -1,0 +1,778 @@
+import {
+  type CrewMode,
+  type CrewModelTier,
+  type CrewPlan,
+  type HorizonWorkbenchState,
+  type InboxResolutionInput,
+  type SandboxPool,
+  addGuardrail,
+  addNudge,
+  appendThreadMessage,
+  applyRefiningCorrection,
+  archiveCrew,
+  assignCrewToSandbox,
+  createInitialWorkbenchState,
+  evaluateInterCrewBoundary,
+  launchCrew,
+  modePatch,
+  removeGuardrail,
+  removeNudge,
+  resolveInboxItem,
+  rollbackCanary,
+  rollbackMetaPatch,
+  simulateScenarios,
+  startThread,
+  toggleCollaborator,
+  toggleGuardrail,
+  updateCrewSettings,
+  updateGuardrail,
+  updateMetricTarget,
+  visibleThreads,
+} from "@horizon/core";
+import { useEffect, useMemo, useState } from "react";
+import {
+  API_BASE,
+  type JoinSession,
+  createControlPlane,
+  mergeServerState,
+  toBusEvent,
+} from "./api/controlPlane";
+import { Sidebar } from "./shell/Sidebar";
+import { type Crumb, type SearchEntry, TopBar } from "./shell/TopBar";
+import {
+  CREW_TAB_LABEL,
+  type CrewTab,
+  type Route,
+  hashForRoute,
+  routeFromHash,
+} from "./shell/route";
+import { ReviewView } from "./views/ReviewView";
+import { ThreadView } from "./views/ThreadView";
+import { ActivityView } from "./views/activity/ActivityView";
+import { type CrewActions, CrewView } from "./views/crew/CrewView";
+import { CrewsHome } from "./views/home/CrewsHome";
+import { NewCrewChat } from "./views/new-crew/NewCrewChat";
+import { JoinView } from "./views/onboarding/JoinView";
+import { SetupWizard } from "./views/onboarding/SetupWizard";
+import {
+  type Connection,
+  type OrgDraft,
+  applyOrgSetup,
+  joinMember,
+  reconcileUserId,
+} from "./views/onboarding/setupFlow";
+import { WorkspaceSettingsView } from "./views/settings/WorkspaceSettingsView";
+
+const SESSION_KEY = "horizon.session";
+
+function readSession(): string | null {
+  try {
+    return localStorage.getItem(SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(token: string | null) {
+  try {
+    if (token) {
+      localStorage.setItem(SESSION_KEY, token);
+    }
+  } catch {
+    // Storage can be unavailable in private windows; the session then lasts for this tab.
+  }
+}
+
+export function App() {
+  const [state, setState] = useState<HorizonWorkbenchState>(() => createInitialWorkbenchState());
+  const [route, setRoute] = useState<Route>(() => routeFromHash(location.hash) ?? { kind: "home" });
+  const [userId, setUserId] = useState("usr-1");
+  const [reviewId, setReviewId] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [connection, setConnection] = useState<Connection>("probing");
+  const api = useMemo(() => {
+    const client = createControlPlane();
+    client.setToken(readSession());
+    return client;
+  }, []);
+  const live = connection === "live";
+
+  useEffect(() => {
+    setUserId((id) => reconcileUserId(state.orgMembers, id));
+  }, [state.orgMembers]);
+
+  useEffect(() => {
+    let stop = () => {};
+    let cancelled = false;
+    void (async () => {
+      const found = await api.probe();
+      const hydrated = found ? await api.getState() : null;
+      const org = found ? await api.getOrg() : null;
+      if (cancelled) {
+        return;
+      }
+      setConnection(found ? "live" : "offline");
+      if (org?.ok && !org.data.initialized) {
+        setRoute((prev) => (prev.kind === "join" ? prev : { kind: "setup" }));
+      }
+      if (hydrated?.ok) {
+        setState(hydrated.data);
+        stop = api.subscribe((evt) => {
+          setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
+          void api
+            .getState()
+            .then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [api]);
+
+  useEffect(() => {
+    const onHash = () => {
+      const next = routeFromHash(location.hash);
+      if (next) {
+        setRoute(next);
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    const hash = hashForRoute(route);
+    if (location.hash !== hash) {
+      history.replaceState(null, "", hash || location.pathname);
+    }
+  }, [route]);
+
+  function sync(request: Promise<{ readonly ok: boolean }>) {
+    if (live) {
+      void request.then((r) => {
+        if (!r.ok) {
+          notify("Couldn't save to the control plane.");
+        }
+      });
+    }
+  }
+
+  const threads = visibleThreads(state, userId);
+  const openInbox = state.inbox.filter((i) => i.status === "open");
+  const thread = route.kind === "thread" ? threads.find((t) => t.id === route.threadId) : undefined;
+  const activeCrewId =
+    route.kind === "crew"
+      ? route.crewId
+      : route.kind === "thread"
+        ? (thread?.crewId ?? null)
+        : null;
+  const crew = state.crews.find((c) => c.id === activeCrewId);
+
+  function notify(message: string) {
+    setToast(message);
+    window.setTimeout(() => setToast((current) => (current === message ? null : current)), 3200);
+  }
+
+  function go(next: Route) {
+    setRoute(next);
+    window.scrollTo({ top: 0 });
+  }
+
+  function openCrew(crewId: string, tab: CrewTab = "live") {
+    go({ kind: "crew", crewId, tab });
+  }
+
+  function openThread(threadId: string) {
+    go({ kind: "thread", threadId });
+  }
+
+  function handleSelectUser(nextUserId: string) {
+    setUserId(nextUserId);
+    const member = state.orgMembers.find((m) => m.id === nextUserId);
+    if (thread?.scope === "personal" && thread.ownerId !== nextUserId) {
+      openCrew(thread.crewId);
+    }
+    notify(`Switched to ${member?.name ?? "member"}'s sub-session.`);
+  }
+
+  function handleLaunch(input: {
+    readonly name: string;
+    readonly mode: CrewMode;
+    readonly plan: CrewPlan;
+    readonly modelTier?: CrewModelTier;
+    readonly dailyBudgetUsd?: number;
+  }) {
+    const slug = input.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    const base = `crew/${slug || "new"}`;
+    const crewId = state.crews.some((c) => c.id === base) ? `${base}-${Date.now()}` : base;
+    const next = launchCrew(state, { crewId, ownerId: userId, ...input });
+    const created = next.crews.find((c) => c.id === crewId);
+    const createdArtifacts = next.artifacts.filter((a) => a.crewId === crewId);
+    const createdScenarios = next.refiningScenarios.filter((s) => s.crewId === crewId);
+    setState(next);
+    if (live && created) {
+      void api
+        .createCrew(created, { artifacts: createdArtifacts, scenarios: createdScenarios })
+        .then((r) => {
+          if (!r.ok && r.error !== "not_found") {
+            notify("Couldn't save the crew to the control plane.");
+          }
+        });
+    }
+    go({ kind: "home" });
+    notify(`${input.name} is running.`);
+  }
+
+  function openInboxItem(itemId: string) {
+    setReviewId(itemId);
+    go({ kind: "inbox" });
+  }
+
+  function handleResolve(input: InboxResolutionInput) {
+    setState((prev) => resolveInboxItem(prev, input));
+    sync(api.resolveInbox(input));
+    notify(
+      input.crystallizeToMemory
+        ? "Resolved and saved to procedural memory."
+        : "Resolved and recorded in the decision ledger.",
+    );
+  }
+
+  function handleAssign(crewId: string, poolId: string) {
+    const moved = state.crews.find((c) => c.id === crewId);
+    const pool = state.sandboxPools.find((p) => p.id === poolId);
+    setState((prev) => assignCrewToSandbox(prev, crewId, poolId));
+    if (moved && pool && moved.sandboxPoolId !== poolId) {
+      sync(api.patchCrew(crewId, { sandboxPoolId: poolId }));
+      notify(`${moved.name} now runs on ${pool.name}.`);
+    }
+  }
+
+  function handleSetDefault(poolId: string) {
+    const pool = state.sandboxPools.find((p) => p.id === poolId);
+    setState((prev) => ({ ...prev, defaultSandboxPoolId: poolId }));
+    notify(`${pool?.name ?? "Pool"} is now the org default.`);
+    if (live) {
+      void api.setDefaultSandbox(poolId).then((r) => {
+        if (!r.ok && r.error !== "not_found") {
+          notify("Couldn't save the default sandbox.");
+        }
+      });
+    }
+  }
+
+  function handlePoolAdded(pool: SandboxPool) {
+    setState((prev) => ({ ...prev, sandboxPools: [...prev.sandboxPools, pool] }));
+    notify(`${pool.name} is ready for crews.`);
+  }
+
+  function handleBoundaryProbe() {
+    const result = evaluateInterCrewBoundary(
+      state,
+      "crew/revenue",
+      "crew/recruiting",
+      "ior.memory.query_raw",
+      true,
+    );
+    const now = new Date().toISOString().slice(11, 19);
+    setState((prev) => ({
+      ...prev,
+      busEvents: [
+        {
+          id: `evt_probe_${Date.now()}`,
+          timestamp: now,
+          topic: "crew.boundary.violation",
+          sourcePrincipal: "crew/revenue",
+          targetScope: "crew/recruiting",
+          boundaryStatus: result.allowed ? "allowed" : "blocked",
+          summary: result.reason,
+          payloadPreview: '{"probe":"context_extraction_test","verdict":"blocked"}',
+        },
+        ...prev.busEvents,
+      ],
+      boundaryAudits: [
+        {
+          id: `aud_probe_${Date.now()}`,
+          timestamp: now,
+          fromCrew: "Revenue & Outbound",
+          toCrew: "Recruiting Coordination",
+          topic: "ior.memory.query_raw",
+          verdict: "blocked_context_extraction",
+          detail: result.reason,
+        },
+        ...prev.boundaryAudits,
+      ],
+    }));
+    notify("Firewall blocked the cross-crew extraction probe.");
+  }
+
+  function crewActions(crewId: string): CrewActions {
+    function apply(next: (prev: HorizonWorkbenchState) => HorizonWorkbenchState, message?: string) {
+      setState(next);
+      if (message) {
+        notify(message);
+      }
+    }
+    return {
+      onStatus: (status) => {
+        sync(api.setStatus(crewId, status));
+        apply(
+          (prev) => updateCrewSettings(prev, crewId, { status }),
+          status === "paused"
+            ? "Crew paused."
+            : status === "dry_run"
+              ? "Dry run: drafting only."
+              : "Crew is active.",
+        );
+      },
+      onMode: (mode) => {
+        const patch = modePatch(mode);
+        sync(api.patchCrew(crewId, patch));
+        apply((prev) => updateCrewSettings(prev, crewId, patch), "Autonomy updated.");
+      },
+      onNudge: (text) => {
+        sync(api.nudge(crewId, text));
+        apply((prev) => addNudge(prev, crewId, text));
+      },
+      onClearNudge: (text) => apply((prev) => removeNudge(prev, crewId, text)),
+      onTarget: (metricId, target) => {
+        const next = updateMetricTarget(state, crewId, metricId, target);
+        const updated = next.crews.find((c) => c.id === crewId);
+        if (next !== state && updated) {
+          sync(api.patchCrew(crewId, { responsibilities: updated.responsibilities }));
+        }
+        apply((prev) => updateMetricTarget(prev, crewId, metricId, target), "Target updated.");
+      },
+      onAddGuardrail: (text) => {
+        const next = addGuardrail(state, crewId, text);
+        const updated = next.crews.find((c) => c.id === crewId);
+        if (next !== state && updated) {
+          sync(
+            api.patchCrew(crewId, {
+              guardrails: updated.guardrails ?? [],
+              pausedGuardrails: updated.pausedGuardrails ?? [],
+            }),
+          );
+        }
+        apply((prev) => addGuardrail(prev, crewId, text));
+      },
+      onEditGuardrail: (oldRule, nextText) => {
+        const next = updateGuardrail(state, crewId, oldRule, nextText);
+        const updated = next.crews.find((c) => c.id === crewId);
+        if (next !== state && updated) {
+          sync(
+            api.patchCrew(crewId, {
+              guardrails: updated.guardrails ?? [],
+              pausedGuardrails: updated.pausedGuardrails ?? [],
+            }),
+          );
+        }
+        apply((prev) => updateGuardrail(prev, crewId, oldRule, nextText));
+      },
+      onToggleGuardrail: (rule) => {
+        const next = toggleGuardrail(state, crewId, rule);
+        const updated = next.crews.find((c) => c.id === crewId);
+        if (next !== state && updated) {
+          sync(
+            api.patchCrew(crewId, {
+              guardrails: updated.guardrails ?? [],
+              pausedGuardrails: updated.pausedGuardrails ?? [],
+            }),
+          );
+        }
+        apply((prev) => toggleGuardrail(prev, crewId, rule));
+      },
+      onRemoveGuardrail: (rule) => {
+        const next = removeGuardrail(state, crewId, rule);
+        const updated = next.crews.find((c) => c.id === crewId);
+        if (next !== state && updated) {
+          sync(
+            api.patchCrew(crewId, {
+              guardrails: updated.guardrails ?? [],
+              pausedGuardrails: updated.pausedGuardrails ?? [],
+            }),
+          );
+        }
+        apply((prev) => removeGuardrail(prev, crewId, rule), "Guardrail removed.");
+      },
+      onTestRules: () => apply((prev) => simulateScenarios(prev, crewId)),
+      onSaveExample: (input) =>
+        apply(
+          (prev) => applyRefiningCorrection(prev, input),
+          "Saved. The crew will handle it this way.",
+        ),
+      onBudget: (usd) => {
+        sync(api.patchCrew(crewId, { dailyBudgetUsd: usd }));
+        apply(
+          (prev) => updateCrewSettings(prev, crewId, { dailyBudgetUsd: usd }),
+          "Daily cap updated.",
+        );
+      },
+      onModelTier: (modelTier) => {
+        sync(api.patchCrew(crewId, { modelTier }));
+        apply(
+          (prev) => updateCrewSettings(prev, crewId, { modelTier }),
+          "Fleet model tier updated.",
+        );
+      },
+      onTeams: (teams) => {
+        sync(api.patchCrew(crewId, { sharedTeams: teams }));
+        apply((prev) => updateCrewSettings(prev, crewId, { sharedTeams: teams }));
+      },
+      onPrivacy: (keepPrivate) => {
+        const personalToSharedPolicy = keepPrivate ? "deny" : "redact-and-confirm";
+        sync(api.patchCrew(crewId, { personalToSharedPolicy }));
+        apply((prev) => updateCrewSettings(prev, crewId, { personalToSharedPolicy }));
+      },
+      onToggleCollaborator: (peerId) => apply((prev) => toggleCollaborator(prev, crewId, peerId)),
+      onAssignPool: (poolId) => handleAssign(crewId, poolId),
+      onArchive: () => {
+        sync(api.patchCrew(crewId, { archived: true }));
+        apply((prev) => archiveCrew(prev, crewId), "Crew archived.");
+        go({ kind: "home" });
+      },
+      onRollbackPatch: (proposalId) => {
+        sync(api.patchCrew(crewId, { rollbackProposalId: proposalId }));
+        apply((prev) => rollbackMetaPatch(prev, proposalId), "Rolled back.");
+      },
+      onRollbackCanary: (canaryId) =>
+        apply((prev) => rollbackCanary(prev, crewId, canaryId), "Rolled back."),
+      onRunNow: async () => {
+        if (!live) {
+          notify("Start the control plane to run this crew.");
+          return;
+        }
+        const res = await api.runCrewNow(crewId);
+        if (!res.ok) {
+          notify("Couldn't start a run on the control plane.");
+          return;
+        }
+        const latest = await api.getState();
+        if (latest.ok) {
+          setState((prev) => mergeServerState(prev, latest.data));
+        }
+        notify("Run completed.");
+      },
+      onRunMetaLoop: async () => {
+        if (!live) {
+          notify("Start the control plane to run optimization.");
+          return;
+        }
+        const res = await api.runMetaLoopNow(crewId);
+        if (!res.ok) {
+          notify("Couldn't run optimization on the control plane.");
+          return;
+        }
+        const latest = await api.getState();
+        if (latest.ok) {
+          setState((prev) => mergeServerState(prev, latest.data));
+        }
+        notify("Optimization cycle finished.");
+      },
+      onLoadSessions: async () => {
+        if (!live) {
+          return [];
+        }
+        const res = await api.listCrewSessions(crewId);
+        return res.ok ? res.data.sessions : [];
+      },
+      onOpenInboxItem: openInboxItem,
+      onOpenThread: openThread,
+      onNewThread: () => {
+        const id = `th_${Date.now()}`;
+        setState((prev) =>
+          startThread(prev, {
+            threadId: id,
+            crewId,
+            ownerId: userId,
+            scope: "personal",
+            title: "New thread",
+          }),
+        );
+        openThread(id);
+      },
+    };
+  }
+
+  const org: Crumb = { label: state.orgName, onClick: () => go({ kind: "home" }) };
+  const crumbs: readonly Crumb[] =
+    route.kind === "home"
+      ? [org, { label: "Crews" }]
+      : route.kind === "inbox"
+        ? [org, { label: "Inbox" }]
+        : route.kind === "activity"
+          ? [org, { label: "Activity" }]
+          : route.kind === "settings"
+            ? [org, { label: "Workspace settings" }]
+            : route.kind === "new-crew"
+              ? [org, { label: "New crew" }]
+              : route.kind === "crew" && crew
+                ? [
+                    org,
+                    { label: crew.name, onClick: () => openCrew(crew.id) },
+                    { label: CREW_TAB_LABEL[route.tab] },
+                  ]
+                : crew && thread
+                  ? [
+                      org,
+                      { label: crew.name, onClick: () => openCrew(crew.id) },
+                      { label: thread.title },
+                    ]
+                  : [org];
+
+  const searchIndex: readonly SearchEntry[] = [
+    { id: "go-home", group: "Org", label: "Crews", onSelect: () => go({ kind: "home" }) },
+    { id: "go-inbox", group: "Org", label: "Inbox", onSelect: () => go({ kind: "inbox" }) },
+    {
+      id: "go-activity",
+      group: "Org",
+      label: "Activity",
+      onSelect: () => go({ kind: "activity" }),
+    },
+    {
+      id: "go-settings",
+      group: "Org",
+      label: "Workspace settings",
+      onSelect: () => go({ kind: "settings" }),
+    },
+    {
+      id: "go-new-crew",
+      group: "Create",
+      label: "New crew",
+      onSelect: () => go({ kind: "new-crew" }),
+    },
+    ...state.crews.map((c) => ({
+      id: `crew-${c.id}`,
+      group: "Crew",
+      label: c.name,
+      onSelect: () => openCrew(c.id),
+    })),
+    ...state.crews.map((c) => ({
+      id: `fleet-${c.id}`,
+      group: "How it runs",
+      label: `How ${c.name} runs`,
+      onSelect: () => openCrew(c.id, "runs"),
+    })),
+    ...openInbox.map((i) => ({
+      id: `inbox-${i.id}`,
+      group: "Inbox",
+      label: i.title,
+      onSelect: () => {
+        setReviewId(i.id);
+        go({ kind: "inbox" });
+      },
+    })),
+    ...threads.map((t) => ({
+      id: `thread-${t.id}`,
+      group: t.scope === "personal" ? "Personal thread" : "Thread",
+      label: t.title,
+      onSelect: () => openThread(t.id),
+    })),
+  ];
+
+  async function previewInvite() {
+    const result = await api.invite("member", "general");
+    if (result.ok) {
+      go({ kind: "join", token: result.data.token });
+    } else {
+      notify("Couldn't create an invite. Is the control plane running?");
+    }
+  }
+
+  async function handleCreateOrg(org: OrgDraft) {
+    const created = live ? await api.setupOrg(org) : null;
+    if (created && (created.ok || (created.error !== "offline" && created.error !== "not_found"))) {
+      if (created.ok) {
+        saveSession(api.getToken());
+      } else {
+        notify("Couldn't save the organization. Showing what the control plane has.");
+      }
+      const server = await api.getState();
+      if (server.ok) {
+        setState(server.data);
+      }
+      return;
+    }
+    setState((prev) => applyOrgSetup(prev, org));
+    setUserId("usr-admin");
+  }
+
+  function handleJoined(session: JoinSession, tools: readonly string[]) {
+    saveSession(api.getToken());
+    setState((prev) => joinMember(prev, session, tools));
+    setUserId(session.userId);
+    go({ kind: "home" });
+    notify(`Welcome, ${session.name}.`);
+  }
+
+  async function handlePlanGoal(goal: string): Promise<CrewPlan | null> {
+    if (!live) {
+      return null;
+    }
+    const planned = await api.planCrew(goal);
+    return planned.ok ? planned.data.plan : null;
+  }
+
+  if (route.kind === "setup") {
+    return (
+      <SetupWizard
+        api={api}
+        connection={connection}
+        controlPlaneUrl={state.hostAppliance.tailscaleUrl}
+        takenNames={state.crews.map((c) => c.name)}
+        onCreateOrg={handleCreateOrg}
+        onPoolAdded={handlePoolAdded}
+        onPlanGoal={handlePlanGoal}
+        onLaunch={handleLaunch}
+        onExit={() => go({ kind: "home" })}
+      />
+    );
+  }
+
+  if (route.kind === "join") {
+    return (
+      <JoinView token={route.token} orgName={state.orgName} api={api} onJoined={handleJoined} />
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen bg-[var(--bg)] text-[var(--ink)]">
+      <Sidebar
+        state={state}
+        route={route}
+        collapsed={collapsed}
+        inboxCount={openInbox.length}
+        activeCrewId={activeCrewId}
+        onNavigate={go}
+        onOpenCrew={(crewId) => openCrew(crewId)}
+        onToggleCollapsed={() => setCollapsed((v) => !v)}
+        host={live ? new URL(API_BASE || location.origin).host : null}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <TopBar
+          crumbs={crumbs}
+          members={state.orgMembers}
+          userId={userId}
+          searchIndex={searchIndex}
+          onSelectUser={handleSelectUser}
+        />
+
+        <main className="flex-1">
+          {route.kind === "home" ? (
+            <CrewsHome
+              state={state}
+              onOpenCrew={(crewId) => openCrew(crewId)}
+              onOpenInboxItem={openInboxItem}
+              onNewCrew={() => go({ kind: "new-crew" })}
+            />
+          ) : null}
+          {route.kind === "inbox" ? (
+            <ReviewView
+              items={state.inbox}
+              proposals={state.metaProposals}
+              selectedId={reviewId}
+              onSelect={setReviewId}
+              onResolve={handleResolve}
+            />
+          ) : null}
+          {route.kind === "activity" ? (
+            <ActivityView
+              crews={state.crews}
+              events={state.busEvents}
+              audits={state.boundaryAudits}
+              ledger={state.decisionLedger}
+              memory={state.proceduralMemory}
+              onProbe={handleBoundaryProbe}
+            />
+          ) : null}
+          {route.kind === "settings" ? (
+            <WorkspaceSettingsView
+              crews={state.crews}
+              pools={state.sandboxPools}
+              defaultPoolId={state.defaultSandboxPoolId}
+              routes={state.modelRoutes}
+              members={state.orgMembers}
+              controlPlaneUrl={state.hostAppliance.tailscaleUrl}
+              onAssign={handleAssign}
+              onSetDefault={handleSetDefault}
+              onPoolAdded={handlePoolAdded}
+              api={api}
+              connection={connection}
+              apiBase={API_BASE}
+              onRerunSetup={() => go({ kind: "setup" })}
+              onPreviewInvite={() => void previewInvite()}
+            />
+          ) : null}
+          {route.kind === "new-crew" ? (
+            <NewCrewChat
+              takenNames={state.crews.map((c) => c.name)}
+              mentions={[
+                ...state.orgMembers.map((m) => ({
+                  id: `person-${m.id}`,
+                  label: m.name,
+                  detail: m.role,
+                  kind: "person" as const,
+                })),
+                ...[...new Set(state.orgMembers.map((m) => m.team))].map((t) => ({
+                  id: `team-${t}`,
+                  label: t,
+                  detail: "Team",
+                  kind: "team" as const,
+                })),
+                ...state.crews.map((c) => ({
+                  id: `crew-${c.id}`,
+                  label: c.name,
+                  detail: "Crew",
+                  kind: "crew" as const,
+                })),
+              ]}
+              api={api}
+              offline={!live}
+              onOpenSettings={() => go({ kind: "settings" })}
+              onPlanGoal={handlePlanGoal}
+              onLaunch={handleLaunch}
+            />
+          ) : null}
+          {route.kind === "crew" && crew ? (
+            <CrewView
+              key={crew.id}
+              state={state}
+              crew={crew}
+              tab={route.tab}
+              threads={threads.filter((t) => t.crewId === crew.id)}
+              onTabChange={(tab) => setRoute({ kind: "crew", crewId: crew.id, tab })}
+              actions={crewActions(crew.id)}
+            />
+          ) : null}
+          {route.kind === "thread" && thread ? (
+            <ThreadView
+              key={thread.id}
+              thread={thread}
+              crew={crew}
+              owner={state.orgMembers.find((m) => m.id === thread.ownerId)}
+              onSend={(text) =>
+                setState((prev) => appendThreadMessage(prev, thread.id, userId, text))
+              }
+            />
+          ) : null}
+        </main>
+      </div>
+
+      {toast ? (
+        <output
+          aria-live="polite"
+          className="fade-in fixed right-5 bottom-5 z-[var(--z-toast)] rounded-[10px] bg-[var(--ink)] px-4 py-2.5 text-[13px] font-medium text-[var(--on-primary)] shadow-[var(--shadow-pop)]"
+        >
+          {toast}
+        </output>
+      ) : null}
+    </div>
+  );
+}

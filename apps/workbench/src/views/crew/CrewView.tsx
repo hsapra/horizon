@@ -1,0 +1,140 @@
+import {
+  type Crew,
+  type CrewStatus,
+  type HorizonWorkbenchState,
+  type SessionRecord,
+  type SessionThread,
+  crewMode,
+  crewStatus,
+} from "@horizon/core";
+import { useState } from "react";
+import { CrewEmblem, MODE_LABEL } from "../../components/CrewEmblem";
+import { Tabs } from "../../components/Tabs";
+import { CREW_TAB_LABEL, type CrewTab } from "../../shell/route";
+import { type ControlsActions, ControlsTab } from "./ControlsTab";
+import { HowItRunsTab } from "./HowItRunsTab";
+import { LiveTab } from "./LiveTab";
+import { StatusMenu } from "./StatusMenu";
+
+export interface CrewActions extends ControlsActions {
+  readonly onStatus: (status: CrewStatus) => void;
+  readonly onNudge: (text: string) => void;
+  readonly onClearNudge: (text: string) => void;
+  readonly onTarget: (metricId: string, target: string) => void;
+  readonly onOpenInboxItem: (itemId: string) => void;
+  readonly onOpenThread: (threadId: string) => void;
+  readonly onNewThread: () => void;
+  readonly onRollbackPatch: (proposalId: string) => void;
+  readonly onRollbackCanary: (canaryId: string) => void;
+  readonly onRunNow: () => void | Promise<void>;
+  readonly onRunMetaLoop: () => void | Promise<void>;
+  readonly onLoadSessions?: () => Promise<readonly SessionRecord[]>;
+}
+
+interface CrewViewProps {
+  readonly state: HorizonWorkbenchState;
+  readonly crew: Crew;
+  readonly tab: CrewTab;
+  readonly threads: readonly SessionThread[];
+  readonly onTabChange: (tab: CrewTab) => void;
+  readonly actions: CrewActions;
+}
+
+export function CrewView({ state, crew, tab, threads, onTabChange, actions }: CrewViewProps) {
+  const [focusSessionId, setFocusSessionId] = useState<string | null>(null);
+  const status = crewStatus(crew);
+  const waiting = state.inbox.filter(
+    (i) => i.crewId === crew.id && i.status === "open" && i.pausedBy,
+  );
+
+  function openTraces(sessionId?: string) {
+    setFocusSessionId(sessionId ?? null);
+    onTabChange("runs");
+  }
+
+  return (
+    <div className="mx-auto w-full max-w-[1080px] px-8 pt-7 pb-16">
+      <header className="flex items-start gap-4">
+        <CrewEmblem crew={crew} size={40} />
+        <div className="min-w-0 flex-1">
+          <h1 className="text-[19px] font-semibold tracking-[-0.01em]">{crew.name}</h1>
+          <p className="tabular-nums mt-0.5 text-[13px] text-[var(--muted)]">
+            {MODE_LABEL[crewMode(crew)]}
+          </p>
+        </div>
+        <StatusMenu crew={crew} onChange={actions.onStatus} />
+      </header>
+
+      {status !== "active" ? (
+        <p className="mt-4 flex items-center justify-between gap-4 border-y border-[var(--border)] py-2 text-[13px] text-[var(--ink-secondary)]">
+          {status === "paused"
+            ? "Paused. Nothing runs until you resume."
+            : "Dry run. It drafts everything and sends nothing."}
+          <button
+            type="button"
+            onClick={() => actions.onStatus("active")}
+            className="shrink-0 font-medium text-[var(--ink)] hover:underline"
+          >
+            {status === "paused" ? "Resume" : "Go active"}
+          </button>
+        </p>
+      ) : null}
+
+      <div className="mt-6">
+        <Tabs
+          label={`${crew.name} sections`}
+          active={tab}
+          onChange={onTabChange}
+          tabs={[
+            { id: "live", label: CREW_TAB_LABEL.live, count: waiting.length || undefined },
+            { id: "controls", label: CREW_TAB_LABEL.controls },
+            { id: "runs", label: CREW_TAB_LABEL.runs },
+          ]}
+        />
+      </div>
+      <div className="mt-6">
+        {tab === "live" ? (
+          <LiveTab
+            crew={crew}
+            waiting={waiting}
+            running={state.workingNow.filter((w) => w.crewId === crew.id)}
+            upcoming={state.upcoming.filter((u) => u.crewId === crew.id)}
+            threads={threads}
+            onNudge={actions.onNudge}
+            onClearNudge={actions.onClearNudge}
+            onTarget={actions.onTarget}
+            onOpenInboxItem={actions.onOpenInboxItem}
+            onOpenThread={actions.onOpenThread}
+            onNewThread={actions.onNewThread}
+            onRunNow={actions.onRunNow}
+            onViewTraces={() => openTraces()}
+            onInspectSession={(sessionId) => openTraces(sessionId)}
+          />
+        ) : null}
+        {tab === "controls" ? (
+          <ControlsTab
+            crew={crew}
+            crews={state.crews}
+            members={state.orgMembers}
+            pools={state.sandboxPools}
+            defaultPoolId={state.defaultSandboxPoolId}
+            scenarios={state.refiningScenarios.filter((s) => s.crewId === crew.id)}
+            actions={actions}
+          />
+        ) : null}
+        {tab === "runs" ? (
+          <HowItRunsTab
+            crew={crew}
+            artifacts={state.artifacts.filter((a) => a.crewId === crew.id)}
+            proposals={state.metaProposals.filter((p) => p.crewId === crew.id)}
+            onRollbackPatch={actions.onRollbackPatch}
+            onRollbackCanary={actions.onRollbackCanary}
+            onRunMetaLoop={actions.onRunMetaLoop}
+            {...(focusSessionId ? { initialSessionId: focusSessionId } : {})}
+            {...(actions.onLoadSessions ? { onLoadSessions: actions.onLoadSessions } : {})}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}

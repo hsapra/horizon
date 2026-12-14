@@ -1,0 +1,461 @@
+import type {
+  AutonomyTier,
+  Crew,
+  CrewAccessConfig,
+  CrewModelTier,
+  CrewPlan,
+  CrewStatus,
+  GlobalBusEvent,
+  HarnessArtifact,
+  HorizonWorkbenchState,
+  InboxResolutionInput,
+  RefiningScenario,
+  Responsibility,
+  SandboxPool,
+  SessionRecord,
+} from "@horizon/core";
+import type { ProviderLogoId } from "../components/ProviderLogo";
+
+export function resolveApiBase(envUrl: string | undefined, port: string): string {
+  return envUrl ?? (port === "5173" ? "http://127.0.0.1:4310" : "");
+}
+
+export const API_BASE: string = resolveApiBase(
+  import.meta.env.VITE_HORIZON_API_URL,
+  typeof location === "undefined" ? "" : location.port,
+);
+
+export type ApiError =
+  | "offline"
+  | "unauthorized"
+  | "not_found"
+  | "conflict"
+  | "invalid_invite"
+  | "invite_expired"
+  | "invite_used"
+  | "bad_request"
+  | "server_error";
+
+export type ApiResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly error: ApiError };
+
+export interface Health {
+  readonly status: string;
+  readonly crews: number;
+  readonly openInbox: number;
+  readonly busSeq: number;
+}
+
+export type InviteRole = "admin" | "builder" | "member";
+
+export interface Invite {
+  readonly token: string;
+  readonly joinPath: string;
+  readonly expiresAtMs: number;
+}
+
+export interface JoinSession {
+  readonly userId: string;
+  readonly name: string;
+  readonly role: InviteRole;
+  readonly team: string;
+}
+
+export interface WireBusEvent {
+  readonly seq: number;
+  readonly timestampMs: number;
+  readonly topic: string;
+  readonly sourcePrincipal: string;
+  readonly targetScope: string;
+  readonly payload: Record<string, unknown>;
+}
+
+export interface Org {
+  readonly initialized: boolean;
+  readonly orgName: string;
+  readonly teams: readonly string[];
+  readonly adminName?: string;
+}
+
+export interface OrgSetupInput {
+  readonly orgName: string;
+  readonly adminName: string;
+  readonly adminEmail?: string;
+  readonly teams: readonly string[];
+  readonly loadSamples: boolean;
+}
+
+export type ModelProvider = "anthropic" | "openai" | "gemini" | "ollama" | "openrouter";
+export type ModelMode = "cli" | "api_key" | "local";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type SpeedMode = "standard" | "fast";
+type CliProvider = "anthropic" | "openai" | "gemini";
+
+export interface CliCheck {
+  readonly id: CliProvider;
+  readonly binary: "claude" | "codex" | "agy" | "gemini";
+  readonly installed: boolean;
+  readonly authenticated: boolean;
+  readonly loginCommand: string;
+  readonly models?: readonly { readonly id: string; readonly label: string }[];
+}
+
+export interface Doctor {
+  readonly nodeVersion: string;
+  readonly nodeOk: boolean;
+  readonly sandbox: { readonly kind: string; readonly binary: string } | null;
+  readonly ollamaReachable: boolean;
+  readonly ollamaModels: readonly string[];
+  readonly proxyActive: boolean;
+  readonly clis: readonly CliCheck[];
+  readonly githubCli?: {
+    readonly installed: boolean;
+    readonly authenticated: boolean;
+    readonly login?: string;
+  };
+}
+
+const DEFAULT_CLIS: readonly CliCheck[] = [
+  {
+    id: "anthropic",
+    binary: "claude",
+    installed: false,
+    authenticated: false,
+    loginCommand: "claude auth login",
+  },
+  {
+    id: "openai",
+    binary: "codex",
+    installed: false,
+    authenticated: false,
+    loginCommand: "codex login",
+  },
+  {
+    id: "gemini",
+    binary: "agy",
+    installed: false,
+    authenticated: false,
+    loginCommand: "agy login",
+  },
+];
+
+export interface ConfigField {
+  readonly key: string;
+  readonly label: string;
+  readonly type: "string" | "secret" | "url" | "number";
+  readonly required: boolean;
+  readonly placeholder?: string;
+}
+
+export interface SandboxProviderManifest {
+  readonly id: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly logoId: ProviderLogoId;
+  readonly isolation: "microvm" | "oci-container" | "remote-host";
+  readonly outboundOnly: boolean;
+  readonly supportsPauseResume: boolean;
+  readonly configFields: readonly ConfigField[];
+}
+
+export type ConnectorId = "slack" | "github" | "teams";
+export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
+
+export interface ConnectorStatusEntry {
+  readonly connected: boolean;
+  readonly account?: string;
+}
+
+export interface CrewPatch {
+  readonly status?: CrewStatus;
+  readonly autonomy?: AutonomyTier;
+  readonly modelTier?: CrewModelTier;
+  readonly guardrails?: readonly string[];
+  readonly pausedGuardrails?: readonly string[];
+  readonly dailyBudgetUsd?: number;
+  readonly sharedTeams?: readonly string[];
+  readonly personalToSharedPolicy?: CrewAccessConfig["personalToSharedPolicy"];
+  readonly sandboxPoolId?: string;
+  readonly responsibilities?: readonly Responsibility[];
+  readonly archived?: boolean;
+  readonly rollbackProposalId?: string;
+}
+
+export interface McpPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly logoId: ProviderLogoId;
+  readonly description: string;
+  readonly defaultUrl: string;
+  readonly authPlaceholder: string;
+}
+
+export interface McpTool {
+  readonly name: string;
+  readonly description: string;
+  readonly effect: "read" | "write";
+  readonly permission: McpToolPermission;
+}
+
+export interface ConnectedMcpServer {
+  readonly id: string;
+  readonly name: string;
+  readonly logoId: ProviderLogoId;
+  readonly url: string;
+  readonly status: "connected" | "error";
+  readonly tools: readonly McpTool[];
+}
+
+export interface OrgModelStatus {
+  readonly orgModel: {
+    readonly provider: ModelProvider;
+    readonly mode: ModelMode;
+    readonly model?: string;
+    readonly reasoningEffort?: ReasoningEffort;
+    readonly speedMode?: SpeedMode;
+    readonly monthlyCapUsd: number;
+  };
+  readonly savedApiKeys: Readonly<Record<Exclude<ModelProvider, "ollama">, boolean>>;
+}
+
+export interface CheckResult {
+  readonly healthy: boolean;
+  readonly detail: string;
+  readonly latencyMs?: number;
+  readonly models?: readonly string[];
+  readonly account?: string;
+}
+
+const KNOWN_ERRORS: readonly ApiError[] = ["invalid_invite", "invite_expired", "invite_used"];
+
+export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof fetch = fetch) {
+  let token: string | null = null;
+
+  async function call<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
+    let res: Response;
+    try {
+      res = await fetchImpl(`${baseUrl}${path}`, {
+        ...init,
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...init?.headers,
+        },
+      });
+    } catch {
+      return { ok: false, error: "offline" };
+    }
+    const body: unknown = await res.json().catch(() => null);
+    if (res.ok) {
+      return { ok: true, data: body as T };
+    }
+    const code = (body as { error?: string } | null)?.error;
+    const known = KNOWN_ERRORS.find((e) => e === code);
+    const byStatus =
+      ({ 401: "unauthorized", 404: "not_found", 409: "conflict" } as const)[
+        res.status as 401 | 404 | 409
+      ] ?? null;
+    return {
+      ok: false,
+      error: known ?? byStatus ?? (res.status < 500 ? "bad_request" : "server_error"),
+    };
+  }
+
+  const post = <T>(path: string, body: object) =>
+    call<T>(path, { method: "POST", body: JSON.stringify(body) });
+  const patch = <T>(path: string, body: object) =>
+    call<T>(path, { method: "PATCH", body: JSON.stringify(body) });
+  const crewPath = (crewId: string, action: string) =>
+    `/api/crews/${encodeURIComponent(crewId)}/${action}`;
+
+  function keepToken<T extends { readonly sessionToken?: string }>(
+    result: ApiResult<T>,
+  ): ApiResult<T> {
+    if (result.ok && result.data.sessionToken) {
+      token = result.data.sessionToken;
+    }
+    return result;
+  }
+
+  return {
+    setToken(next: string | null) {
+      token = next;
+    },
+    getToken: () => token,
+    async probe(timeoutMs = 1200): Promise<Health | null> {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const result = await call<Health>("/api/health", { signal: controller.signal });
+      clearTimeout(timer);
+      return result.ok ? result.data : null;
+    },
+    getState: () => call<HorizonWorkbenchState>("/api/state"),
+    setStatus: (crewId: string, status: CrewStatus) => post(crewPath(crewId, "status"), { status }),
+    patchCrew: (crewId: string, body: CrewPatch) =>
+      patch<{ ok: true }>(`/api/crews/${encodeURIComponent(crewId)}`, body),
+    runCrewNow: (crewId: string) =>
+      post<{ ok: true; session?: unknown }>(crewPath(crewId, "tick"), {}),
+    runMetaLoopNow: (crewId: string) => post<{ ok: true }>(crewPath(crewId, "meta-loop"), {}),
+    listCrewSessions: (crewId: string) =>
+      call<{ sessions: readonly SessionRecord[] }>(crewPath(crewId, "sessions")),
+    nudge: (crewId: string, text: string) => post(crewPath(crewId, "nudge"), { text }),
+    planCrew: (goal: string) =>
+      post<{ plan: CrewPlan; source: "llm" | "fallback" }>("/api/crews/plan", { goal }),
+    createCrew: (
+      crew: Crew,
+      extras?: {
+        readonly artifacts?: readonly HarnessArtifact[];
+        readonly scenarios?: readonly RefiningScenario[];
+      },
+    ) => post<{ ok: true; crew: Crew }>("/api/crews", { crew, ...extras }),
+    setDefaultSandbox: (poolId: string) =>
+      post<{ ok: true; defaultSandboxPoolId: string }>("/api/settings/default-sandbox", { poolId }),
+    setOrgUrl: (url: string) => post<{ ok: true; url: string }>("/api/settings/org-url", { url }),
+    addSandboxPool: (input: {
+      readonly providerId: string;
+      readonly name: string;
+      readonly config: Record<string, string>;
+      readonly maxMachines?: number;
+    }) => post<{ ok: true; pool: SandboxPool }>("/api/sandboxes/pools", input),
+    listMcpServers: () =>
+      call<{
+        presets: readonly McpPreset[];
+        servers: readonly ConnectedMcpServer[];
+      }>("/api/mcp/servers"),
+    connectMcpServer: (input: {
+      readonly presetId?: string;
+      readonly name?: string;
+      readonly url?: string;
+      readonly token?: string;
+    }) => post<{ ok: true; server: ConnectedMcpServer }>("/api/mcp/servers", input),
+    setMcpToolPermission: (serverId: string, toolName: string, permission: McpToolPermission) =>
+      post<{ ok: true }>(`/api/mcp/servers/${encodeURIComponent(serverId)}/permissions`, {
+        toolName,
+        permission,
+      }),
+    resolveInbox: ({ itemId, ...rest }: InboxResolutionInput) =>
+      post(`/api/inbox/${encodeURIComponent(itemId)}/resolve`, rest),
+    invite: (role: InviteRole, team: string, ttlMs = 86_400_000) =>
+      post<Invite>("/api/auth/invite", { role, team, ttlMs }),
+    async join(invite: string, name: string): Promise<ApiResult<JoinSession>> {
+      const result = keepToken(
+        await post<{ session: JoinSession; sessionToken?: string }>("/api/auth/join", {
+          token: invite,
+          name,
+        }),
+      );
+      return result.ok ? { ok: true, data: result.data.session } : result;
+    },
+    getOrg: () => call<Org>("/api/org"),
+    setupOrg: async (input: OrgSetupInput) =>
+      keepToken(
+        await post<{ ok: true; orgName: string; sessionToken: string }>("/api/org/setup", input),
+      ),
+    async getDoctor(): Promise<ApiResult<Doctor>> {
+      const result = await call<Partial<Doctor> & Omit<Doctor, "clis" | "ollamaModels">>(
+        "/api/doctor",
+      );
+      return result.ok
+        ? {
+            ok: true,
+            data: {
+              ...result.data,
+              clis: result.data.clis ?? DEFAULT_CLIS,
+              ollamaModels: result.data.ollamaModels ?? [],
+            },
+          }
+        : result;
+    },
+    listSandboxProviders: () =>
+      call<{ providers: readonly SandboxProviderManifest[] }>("/api/sandboxes/providers"),
+    testSandboxProvider: (providerId: string, config: Record<string, string>) =>
+      post<CheckResult>("/api/sandboxes/test", { providerId, config }),
+    createRunnerPairing: (controlPlaneUrl: string) =>
+      post<{ pairingToken: string; command: string }>("/api/sandboxes/pairing", {
+        controlPlaneUrl,
+      }),
+    testModelProvider: (input: {
+      provider: ModelProvider;
+      mode: ModelMode;
+      apiKey?: string;
+      baseUrl?: string;
+    }) => post<CheckResult>("/api/models/test", input),
+    getModelStatus: () => call<OrgModelStatus>("/api/models/status"),
+    setModelConfig: (input: {
+      readonly provider: ModelProvider;
+      readonly mode: ModelMode;
+      readonly model: string;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly speedMode?: SpeedMode;
+    }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
+    getConnectorStatus: () =>
+      call<{ readonly connected: Record<ConnectorId, ConnectorStatusEntry> }>(
+        "/api/connectors/status",
+      ),
+    connectGitHubCli: () =>
+      post<CheckResult>("/api/connectors/test", { connector: "github", mode: "cli" }),
+    testConnector: (connector: ConnectorId, secret: string) =>
+      post<CheckResult>("/api/connectors/test", { connector, token: secret }),
+    subscribe(onEvent: (event: WireBusEvent) => void): () => void {
+      const source = new EventSource(`${baseUrl}/api/events`);
+      source.addEventListener("bus", (e) => onEvent(JSON.parse((e as MessageEvent<string>).data)));
+      return () => source.close();
+    },
+  };
+}
+
+export type ControlPlane = ReturnType<typeof createControlPlane>;
+
+export function mergeServerState(
+  local: HorizonWorkbenchState,
+  server: HorizonWorkbenchState,
+): HorizonWorkbenchState {
+  const localIds = new Set(local.crews.map((c) => c.id));
+  const mergedCrews = local.crews.map((c) => {
+    const remote = server.crews.find((s) => s.id === c.id);
+    return remote
+      ? {
+          ...c,
+          status: remote.status,
+          modelTier: remote.modelTier ?? c.modelTier,
+          responsibilities: remote.responsibilities,
+          goal: remote.goal,
+          evalPassRate: remote.evalPassRate,
+          spentTodayUsd: remote.spentTodayUsd,
+          harnessVersion: remote.harnessVersion,
+          codeShareHistory: remote.codeShareHistory,
+          codeShareTimestamps: remote.codeShareTimestamps,
+          fleet: remote.fleet ?? c.fleet,
+        }
+      : c;
+  });
+  const addedCrews = server.crews.filter((s) => !localIds.has(s.id));
+  return {
+    ...local,
+    hostAppliance: server.hostAppliance,
+    crews: [...mergedCrews, ...addedCrews],
+    artifacts: server.artifacts,
+    workingNow: server.workingNow,
+    metaProposals: server.metaProposals,
+    sandboxPools: server.sandboxPools,
+    defaultSandboxPoolId: server.defaultSandboxPoolId,
+    modelRoutes: server.modelRoutes,
+    inbox: server.inbox,
+    proceduralMemory: server.proceduralMemory,
+    decisionLedger: server.decisionLedger,
+  };
+}
+
+export function toBusEvent(evt: WireBusEvent): GlobalBusEvent {
+  return {
+    id: `bus_${evt.seq}`,
+    timestamp: new Date(evt.timestampMs).toISOString().slice(11, 19),
+    topic: evt.topic,
+    sourcePrincipal: evt.sourcePrincipal,
+    targetScope: evt.targetScope,
+    boundaryStatus: "allowed",
+    summary: `${evt.topic.replaceAll(".", " ")} · ${evt.targetScope}`,
+    payloadPreview: JSON.stringify(evt.payload),
+  };
+}

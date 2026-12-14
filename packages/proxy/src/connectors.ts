@@ -1,0 +1,575 @@
+import type { RpcToolDefinition } from "./types.js";
+
+export interface ConnectorOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly apiBaseUrl?: string;
+}
+
+/**
+ * Real GitHub REST API v3 connector tools plugged straight into `@horizon/proxy`.
+ * Credentials stay strictly on the host vault (`connector: "github"`); every call
+ * declares explicit `effect: "read" | "write"` for replay & recording parity.
+ */
+export function createGitHubConnectorTools(
+  options?: ConnectorOptions,
+): readonly RpcToolDefinition[] {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const baseUrl = (options?.apiBaseUrl ?? "https://api.github.com").replace(/\/$/, "");
+
+  const ghHeaders = (token: string) => ({
+    authorization: `Bearer ${token}`,
+    accept: "application/vnd.github+json",
+    "content-type": "application/json",
+    "x-github-api-version": "2022-11-28",
+    "user-agent": "horizon-control-plane/0.1",
+  });
+
+  return [
+    {
+      name: "github.listRepos",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      description: "List recently updated repositories for the authenticated account",
+      inputSchema: "{ limit?: number }",
+      async handler({ injectedSecret, args }) {
+        const limit = clampInt(args.limit, 1, 50, 20);
+        const res = await fetchFn(`${baseUrl}/user/repos?sort=updated&per_page=${limit}`, {
+          headers: ghHeaders(injectedSecret),
+        });
+        if (!res.ok) {
+          throw new Error(`GitHub listRepos failed (HTTP ${res.status})`);
+        }
+        const items = (await res.json()) as {
+          full_name: string;
+          private?: boolean;
+          description?: string | null;
+          open_issues_count?: number;
+          updated_at?: string;
+          html_url: string;
+        }[];
+        return {
+          repos: items.map((r) => ({
+            fullName: r.full_name,
+            private: Boolean(r.private),
+            description: r.description ?? "",
+            openIssues: r.open_issues_count ?? 0,
+            updatedAt: r.updated_at ?? "",
+            url: r.html_url,
+          })),
+        };
+      },
+    },
+    {
+      name: "github.listPullRequests",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      description: "List pull requests for a repository",
+      inputSchema: '{ repo: "owner/name", state?: "open"|"closed"|"all", limit?: number }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const state = args.state === "closed" || args.state === "all" ? args.state : "open";
+        const limit = clampInt(args.limit, 1, 50, 20);
+        const res = await fetchFn(
+          `${baseUrl}/repos/${repo}/pulls?state=${state}&per_page=${limit}`,
+          { headers: ghHeaders(injectedSecret) },
+        );
+        if (!res.ok) {
+          throw new Error(`GitHub listPullRequests failed (HTTP ${res.status})`);
+        }
+        const items = (await res.json()) as {
+          number: number;
+          title: string;
+          state: string;
+          draft?: boolean;
+          user?: { login?: string } | null;
+          html_url: string;
+        }[];
+        return {
+          repo,
+          pullRequests: items.map((pr) => ({
+            number: pr.number,
+            title: pr.title,
+            state: pr.state,
+            draft: Boolean(pr.draft),
+            user: pr.user?.login ?? "",
+            url: pr.html_url,
+          })),
+        };
+      },
+    },
+    {
+      name: "github.getIssue",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      description: "Fetch a single issue or pull request summary and body",
+      inputSchema: '{ repo: "owner/name", issueNumber: number }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const issueNumber = Number(args.issueNumber);
+        if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+          throw new Error("github.getIssue requires positive integer issueNumber");
+        }
+        const res = await fetchFn(`${baseUrl}/repos/${repo}/issues/${issueNumber}`, {
+          headers: ghHeaders(injectedSecret),
+        });
+        if (!res.ok) {
+          throw new Error(`GitHub getIssue failed (HTTP ${res.status})`);
+        }
+        const item = (await res.json()) as {
+          number: number;
+          title: string;
+          state: string;
+          body?: string | null;
+          labels?: { name?: string }[];
+          html_url: string;
+        };
+        return {
+          repo,
+          number: item.number,
+          title: item.title,
+          state: item.state,
+          body: (item.body ?? "").slice(0, 2000),
+          labels: (item.labels ?? []).map((l) => l.name ?? "").filter(Boolean),
+          url: item.html_url,
+        };
+      },
+    },
+    {
+      name: "github.listIssues",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      description: "List issues for a repository",
+      inputSchema: '{ repo: "owner/name", state?: "open"|"closed"|"all", limit?: number }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const state = args.state === "closed" || args.state === "all" ? args.state : "open";
+        const limit = clampInt(args.limit, 1, 50, 20);
+        const res = await fetchFn(
+          `${baseUrl}/repos/${repo}/issues?state=${state}&per_page=${limit}`,
+          { headers: ghHeaders(injectedSecret) },
+        );
+        if (!res.ok) {
+          throw new Error(`GitHub listIssues failed (HTTP ${res.status})`);
+        }
+        const items = (await res.json()) as {
+          number: number;
+          title: string;
+          state: string;
+          html_url: string;
+          labels?: { name?: string }[];
+        }[];
+        return {
+          repo,
+          issues: items.map((i) => ({
+            number: i.number,
+            title: i.title,
+            state: i.state,
+            url: i.html_url,
+            labels: (i.labels ?? []).map((l) => l.name ?? "").filter(Boolean),
+          })),
+        };
+      },
+    },
+    {
+      name: "github.commentIssue",
+      connector: "github",
+      scope: "service",
+      effect: "write",
+      description: "Post a comment on an issue or pull request",
+      inputSchema: '{ repo: "owner/name", issueNumber: number, body: string }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const issueNumber = Number(args.issueNumber);
+        const body = typeof args.body === "string" ? args.body.trim() : "";
+        if (!Number.isInteger(issueNumber) || issueNumber <= 0 || !body) {
+          throw new Error(
+            "github.commentIssue requires positive integer issueNumber and non-empty body",
+          );
+        }
+        const res = await fetchFn(`${baseUrl}/repos/${repo}/issues/${issueNumber}/comments`, {
+          method: "POST",
+          headers: ghHeaders(injectedSecret),
+          body: JSON.stringify({ body }),
+        });
+        if (!res.ok) {
+          throw new Error(`GitHub commentIssue failed (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as { id?: number; html_url?: string };
+        return { commentId: data.id, url: data.html_url };
+      },
+    },
+    {
+      name: "github.getFile",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      description:
+        "Read a text file (with optional startLine/endLine pagination) or list a directory in a repository",
+      inputSchema:
+        '{ repo: "owner/name", path: string, ref?: string, startLine?: number, endLine?: number }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const filePath = typeof args.path === "string" ? args.path.replace(/^\/+/, "").trim() : "";
+        if (filePath.includes("..")) {
+          throw new Error("github.getFile requires a valid relative path");
+        }
+        const ref =
+          typeof args.ref === "string" && args.ref.trim()
+            ? `?ref=${encodeURIComponent(args.ref.trim())}`
+            : "";
+        const res = await fetchFn(`${baseUrl}/repos/${repo}/contents/${filePath}${ref}`, {
+          headers: ghHeaders(injectedSecret),
+        });
+        if (!res.ok) {
+          throw new Error(`GitHub getFile failed (HTTP ${res.status})`);
+        }
+        const raw: unknown = await res.json();
+        if (Array.isArray(raw)) {
+          return {
+            repo,
+            path: filePath || "/",
+            kind: "directory",
+            entries: raw.slice(0, 60).map((item) => {
+              const e = item as { name?: string; path?: string; type?: string; size?: number };
+              return { name: e.name ?? "", path: e.path ?? "", type: e.type ?? "file" };
+            }),
+          };
+        }
+        const data = raw as {
+          path?: string;
+          sha?: string;
+          content?: string;
+          encoding?: string;
+          html_url?: string;
+        };
+        const decoded =
+          data.encoding === "base64" && typeof data.content === "string"
+            ? Buffer.from(data.content, "base64").toString("utf8")
+            : (data.content ?? "");
+        const lines = decoded.split("\n");
+        const startLine =
+          typeof args.startLine === "number" && Number.isFinite(args.startLine)
+            ? Math.max(1, Math.floor(args.startLine))
+            : 1;
+        const endLine =
+          typeof args.endLine === "number" && Number.isFinite(args.endLine)
+            ? Math.min(lines.length, Math.max(startLine, Math.floor(args.endLine)))
+            : Math.min(lines.length, startLine + 249);
+        const sliced = lines.slice(startLine - 1, endLine).join("\n");
+        return {
+          repo,
+          path: data.path ?? filePath,
+          sha: data.sha ?? "",
+          totalLines: lines.length,
+          startLine,
+          endLine,
+          content: sliced.slice(0, 6_000),
+          url: data.html_url ?? "",
+        };
+      },
+    },
+    {
+      name: "github.listPrComments",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      description: "Read issue and review comments on a pull request",
+      inputSchema: '{ repo: "owner/name", pullNumber: number }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const pr = Number(args.pullNumber ?? args.issueNumber);
+        if (!Number.isInteger(pr) || pr <= 0) {
+          throw new Error("github.listPrComments requires positive integer pullNumber");
+        }
+        const [issueRes, reviewRes] = await Promise.all([
+          fetchFn(`${baseUrl}/repos/${repo}/issues/${pr}/comments?per_page=30`, {
+            headers: ghHeaders(injectedSecret),
+          }),
+          fetchFn(`${baseUrl}/repos/${repo}/pulls/${pr}/comments?per_page=30`, {
+            headers: ghHeaders(injectedSecret),
+          }),
+        ]);
+        const parse = async (r: Response) =>
+          r.ok
+            ? ((await r.json()) as {
+                id: number;
+                user?: { login?: string };
+                body?: string;
+                path?: string;
+                created_at?: string;
+              }[])
+            : [];
+        const comments = [...(await parse(issueRes)), ...(await parse(reviewRes))].map((c) => ({
+          id: c.id,
+          author: c.user?.login ?? "unknown",
+          body: (c.body ?? "").slice(0, 600),
+          ...(c.path ? { path: c.path } : {}),
+          createdAt: c.created_at ?? "",
+        }));
+        return { repo, pullNumber: pr, comments };
+      },
+    },
+    {
+      name: "github.createPullRequest",
+      connector: "github",
+      scope: "service",
+      effect: "write",
+      description:
+        "Create a feature branch from the default branch, commit a file update, and open a GitHub Pull Request",
+      inputSchema:
+        '{ repo: "owner/name", branch: string, title: string, body: string, path: string, content: string, commitMessage?: string, draft?: boolean }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const branch =
+          typeof args.branch === "string"
+            ? args.branch.trim().replace(/[^a-zA-Z0-9/_-]/g, "-")
+            : "";
+        const title = typeof args.title === "string" ? args.title.trim() : "";
+        const body = typeof args.body === "string" ? args.body.trim() : "";
+        const filePath = typeof args.path === "string" ? args.path.replace(/^\/+/, "").trim() : "";
+        const content = typeof args.content === "string" ? args.content : "";
+        if (
+          !branch ||
+          branch === "main" ||
+          branch === "master" ||
+          !title ||
+          !filePath ||
+          !content
+        ) {
+          throw new Error(
+            "github.createPullRequest requires non-main branch, title, path, and content",
+          );
+        }
+        const headers = ghHeaders(injectedSecret);
+        const repoRes = await fetchFn(`${baseUrl}/repos/${repo}`, { headers });
+        if (!repoRes.ok) {
+          throw new Error(`GitHub getRepo failed (HTTP ${repoRes.status})`);
+        }
+        const repoMeta = (await repoRes.json()) as { default_branch?: string };
+        const baseBranch = repoMeta.default_branch ?? "main";
+
+        const refRes = await fetchFn(`${baseUrl}/repos/${repo}/git/ref/heads/${baseBranch}`, {
+          headers,
+        });
+        if (!refRes.ok) {
+          throw new Error(`GitHub getRef(${baseBranch}) failed (HTTP ${refRes.status})`);
+        }
+        const refData = (await refRes.json()) as { object?: { sha?: string } };
+        const baseSha = refData.object?.sha;
+        if (!baseSha) {
+          throw new Error("Could not resolve base branch SHA");
+        }
+
+        // Create branch (ignore 422 if branch already exists so crews can push follow-up commits)
+        const createRef = await fetchFn(`${baseUrl}/repos/${repo}/git/refs`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseSha }),
+        });
+        if (!createRef.ok && createRef.status !== 422) {
+          throw new Error(`GitHub createBranch failed (HTTP ${createRef.status})`);
+        }
+
+        // Read existing file SHA on branch if updating an existing file
+        const existingRes = await fetchFn(
+          `${baseUrl}/repos/${repo}/contents/${filePath}?ref=${encodeURIComponent(branch)}`,
+          { headers },
+        );
+        const existingSha = existingRes.ok
+          ? ((await existingRes.json()) as { sha?: string }).sha
+          : undefined;
+
+        const commitMsg =
+          typeof args.commitMessage === "string" && args.commitMessage.trim()
+            ? args.commitMessage.trim()
+            : title;
+        const putRes = await fetchFn(`${baseUrl}/repos/${repo}/contents/${filePath}`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({
+            message: commitMsg,
+            content: Buffer.from(content, "utf8").toString("base64"),
+            branch,
+            ...(existingSha ? { sha: existingSha } : {}),
+          }),
+        });
+        if (!putRes.ok) {
+          throw new Error(`GitHub commitFile failed (HTTP ${putRes.status})`);
+        }
+
+        const prRes = await fetchFn(`${baseUrl}/repos/${repo}/pulls`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            title,
+            head: branch,
+            base: baseBranch,
+            body: body || title,
+            draft: Boolean(args.draft),
+          }),
+        });
+        if (!prRes.ok) {
+          const errText = await prRes.text().catch(() => "");
+          throw new Error(
+            `GitHub createPullRequest failed (HTTP ${prRes.status}): ${errText.slice(0, 200)}`,
+          );
+        }
+        const prData = (await prRes.json()) as {
+          number?: number;
+          html_url?: string;
+          state?: string;
+        };
+        return {
+          repo,
+          branch,
+          baseBranch,
+          pullNumber: prData.number,
+          url: prData.html_url,
+          state: prData.state ?? "open",
+        };
+      },
+    },
+  ];
+}
+
+/**
+ * Real Slack Web API connector tools plugged straight into `@horizon/proxy`.
+ * Uses org bot token from host vault (`connector: "slack"`).
+ */
+export function createSlackConnectorTools(
+  options?: ConnectorOptions,
+): readonly RpcToolDefinition[] {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const baseUrl = (options?.apiBaseUrl ?? "https://slack.com/api").replace(/\/$/, "");
+
+  return [
+    {
+      name: "slack.listChannels",
+      connector: "slack",
+      scope: "service",
+      effect: "read",
+      description: "List accessible Slack channels",
+      inputSchema: "{ limit?: number }",
+      async handler({ injectedSecret, args }) {
+        const limit = clampInt(args.limit, 1, 100, 30);
+        const res = await fetchFn(`${baseUrl}/conversations.list?limit=${limit}`, {
+          headers: { authorization: `Bearer ${injectedSecret}` },
+        });
+        if (!res.ok) {
+          throw new Error(`Slack listChannels failed (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          channels?: { id: string; name: string; is_private?: boolean }[];
+        };
+        if (!data.ok) {
+          throw new Error(`Slack API error: ${data.error ?? "unknown"}`);
+        }
+        return {
+          channels: (data.channels ?? []).map((c) => ({
+            id: c.id,
+            name: c.name,
+            isPrivate: Boolean(c.is_private),
+          })),
+        };
+      },
+    },
+    {
+      name: "slack.readChannel",
+      connector: "slack",
+      scope: "service",
+      effect: "read",
+      description: "Read recent messages from a Slack channel",
+      inputSchema: "{ channel: string, limit?: number }",
+      async handler({ injectedSecret, args }) {
+        const channel = typeof args.channel === "string" ? args.channel.trim() : "";
+        if (!channel) {
+          throw new Error("slack.readChannel requires channel");
+        }
+        const limit = clampInt(args.limit, 1, 100, 20);
+        const res = await fetchFn(
+          `${baseUrl}/conversations.history?channel=${encodeURIComponent(channel)}&limit=${limit}`,
+          { headers: { authorization: `Bearer ${injectedSecret}` } },
+        );
+        if (!res.ok) {
+          throw new Error(`Slack readChannel failed (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          messages?: { ts?: string; user?: string; text?: string }[];
+        };
+        if (!data.ok) {
+          throw new Error(`Slack API error: ${data.error ?? "unknown"}`);
+        }
+        return {
+          channel,
+          messages: (data.messages ?? []).map((m) => ({
+            ts: m.ts ?? "",
+            user: m.user ?? "",
+            text: m.text ?? "",
+          })),
+        };
+      },
+    },
+    {
+      name: "slack.postMessage",
+      connector: "slack",
+      scope: "service",
+      effect: "write",
+      description: "Post a message or threaded reply to a Slack channel",
+      inputSchema: "{ channel: string, text: string, threadTs?: string }",
+      async handler({ injectedSecret, args }) {
+        const channel = typeof args.channel === "string" ? args.channel.trim() : "";
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        const threadTs = typeof args.threadTs === "string" ? args.threadTs : undefined;
+        if (!channel || !text) {
+          throw new Error("slack.postMessage requires channel and text");
+        }
+        const res = await fetchFn(`${baseUrl}/chat.postMessage`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${injectedSecret}`,
+            "content-type": "application/json; charset=utf-8",
+          },
+          body: JSON.stringify({
+            channel,
+            text,
+            ...(threadTs ? { thread_ts: threadTs } : {}),
+          }),
+        });
+        if (!res.ok) {
+          throw new Error(`Slack postMessage failed (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          ts?: string;
+          channel?: string;
+        };
+        if (!data.ok) {
+          throw new Error(`Slack API error: ${data.error ?? "unknown"}`);
+        }
+        return { ts: data.ts, channel: data.channel };
+      },
+    },
+  ];
+}
+
+function requireRepo(raw: unknown): string {
+  const repo = typeof raw === "string" ? raw.trim() : "";
+  if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repo)) {
+    throw new Error('repo must be in "owner/name" format');
+  }
+  return repo;
+}
+
+function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(raw);
+  return Number.isInteger(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}

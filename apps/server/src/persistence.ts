@@ -1,0 +1,96 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import type { ServerResponse } from "node:http";
+import { extname, join, resolve } from "node:path";
+import type { HorizonWorkbenchState } from "@horizon/core";
+import type { ConnectedMcpServer } from "@horizon/proxy";
+import type { OrgModelConfig } from "./llm-adapter.js";
+
+export interface PersistedOrgMeta {
+  readonly initialized: boolean;
+  readonly orgName: string;
+  readonly teams: readonly string[];
+  readonly adminName?: string;
+}
+
+export type OrgConnectorId = "github" | "slack" | "teams";
+
+export interface PersistedControlPlaneData {
+  readonly org: PersistedOrgMeta;
+  readonly state: HorizonWorkbenchState;
+  readonly mcpServers?: readonly ConnectedMcpServer[];
+  readonly orgModel?: OrgModelConfig;
+  readonly connectorAccounts?: Partial<Record<OrgConnectorId, string>>;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+export function loadPersistedData(dataDir: string): PersistedControlPlaneData | null {
+  const filePath = join(dataDir, "workbench-state.json");
+  if (!existsSync(filePath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as PersistedControlPlaneData;
+    if (parsed && typeof parsed === "object" && parsed.state && parsed.org) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistedData(dataDir: string, data: PersistedControlPlaneData): void {
+  mkdirSync(dataDir, { recursive: true });
+  const filePath = join(dataDir, "workbench-state.json");
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  renameSync(tmpPath, filePath);
+}
+
+/**
+ * Serves the built Workbench SPA bundle with path-traversal protection so
+ * `horizon start` delivers both API and UI from one single port.
+ */
+export function serveStaticAsset(
+  staticDir: string,
+  pathname: string,
+  res: ServerResponse,
+): boolean {
+  const root = resolve(staticDir);
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const candidate = resolve(root, rel);
+
+  // Strict path traversal guard
+  if (candidate !== root && !candidate.startsWith(`${root}/`)) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return true;
+  }
+
+  let target = candidate;
+  if (!existsSync(target) || statSync(target).isDirectory()) {
+    target = join(root, "index.html");
+    if (!existsSync(target)) {
+      return false;
+    }
+  }
+
+  const ext = extname(target).toLowerCase();
+  const content = readFileSync(target);
+  res.writeHead(200, {
+    "content-type": MIME_TYPES[ext] ?? "application/octet-stream",
+    "content-length": content.byteLength,
+  });
+  res.end(content);
+  return true;
+}

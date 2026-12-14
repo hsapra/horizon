@@ -1,0 +1,517 @@
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { hostname } from "node:os";
+import {
+  type HorizonWorkbenchState,
+  type SandboxPool,
+  createInitialWorkbenchState,
+} from "@horizon/core";
+import {
+  type ConnectedMcpServer,
+  MCP_PRESETS,
+  type McpToolPermission,
+  discoverMcpTools,
+} from "@horizon/proxy";
+import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/sandbox";
+import { runHostDoctor, testModelProvider, testOrgConnector } from "../doctor.js";
+import type { OrgConnectorId } from "../persistence.js";
+import { type RouteContext, readJson, sendJson, toStringMap } from "./context.js";
+
+function buildCleanState(
+  orgName: string,
+  adminName: string,
+  teams: readonly string[],
+  hostUrl: string,
+  localIsolation: string,
+): HorizonWorkbenchState {
+  const hostName = hostname();
+  const localPoolId = "pool-local-host";
+  return {
+    orgName,
+    hostAppliance: {
+      name: hostName,
+      hardware: `${process.platform} (${process.arch})`,
+      daemonStatus: "healthy",
+      uptime: "Active",
+      idlePowerWatts: 0,
+      tailscaleUrl: hostUrl,
+    },
+    crews: [],
+    artifacts: [],
+    metaProposals: [],
+    sandboxPools: [
+      {
+        id: localPoolId,
+        name: "Local Host Container",
+        provider: "mac-mini-local",
+        location: hostName,
+        isolation: localIsolation,
+        latencyLabel: "< 1ms",
+        status: "online",
+        capacityUsed: 0,
+        capacityMax: 6,
+        outboundOnly: false,
+      },
+    ],
+    defaultSandboxPoolId: localPoolId,
+    inbox: [],
+    bootstrappingSources: [],
+    knownUnknowns: [],
+    refiningScenarios: [],
+    busEvents: [],
+    boundaryAudits: [],
+    iorEntities: [],
+    decisionLedger: [],
+    proceduralMemory: [],
+    workingNow: [],
+    upcoming: [],
+    threads: [],
+    modelRoutes: [],
+    orgMembers: [
+      {
+        id: "usr_admin",
+        name: adminName,
+        role: "Org Admin",
+        team: teams[0] ?? "Engineering",
+        personalConnectors: [],
+        subSessionPolicy: "Private sub-session",
+      },
+    ],
+  };
+}
+
+function connectorStatusEntry(
+  ctx: RouteContext,
+  id: OrgConnectorId,
+): { readonly connected: boolean; readonly account?: string } {
+  const connected = Boolean(ctx.secretVault.getNamed(id));
+  const account = ctx.getConnectorAccounts()[id];
+  return connected && account ? { connected, account } : { connected };
+}
+
+export async function handlePublicSetupRoutes(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  if (method === "GET" && path === "/api/org") {
+    sendJson(res, 200, ctx.getOrgMeta());
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/org/setup") {
+    if (ctx.getOrgMeta().initialized) {
+      sendJson(res, 409, { error: "already_initialized" });
+      return true;
+    }
+    const body = await readJson(req);
+    const orgName = typeof body.orgName === "string" ? body.orgName.trim() : "";
+    const adminName = typeof body.adminName === "string" ? body.adminName.trim() : "";
+    if (!orgName || !adminName) {
+      sendJson(res, 400, { error: "org_and_admin_required" });
+      return true;
+    }
+    const rawTeams = Array.isArray(body.teams)
+      ? body.teams.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      : [];
+    const teams =
+      rawTeams.length > 0 ? rawTeams : ["Engineering", "Product", "Sales", "Operations"];
+    const loadSamples = Boolean(body.loadSamples);
+
+    ctx.setOrgMeta({ initialized: true, orgName, teams, adminName });
+    const driver = ctx.skipCliProbes ? null : await detectLocalSandboxDriver();
+    const localIsolation = driver
+      ? `${driver.binary === "docker" ? "Docker OCI" : driver.kind} + Read-Only Rootfs`
+      : "Local Host Sandbox";
+    const cpUrl = ctx.getControlPlaneUrl();
+    const nextState = loadSamples
+      ? {
+          ...createInitialWorkbenchState(),
+          orgName,
+          hostAppliance: {
+            ...createInitialWorkbenchState().hostAppliance,
+            tailscaleUrl: cpUrl,
+          },
+        }
+      : buildCleanState(orgName, adminName, teams, cpUrl, localIsolation);
+    ctx.setState(nextState);
+    ctx.persist();
+
+    const sessionToken = `hrz_ses_${randomBytes(16).toString("hex")}`;
+    ctx.validSessionTokens.add(sessionToken);
+    await ctx.bus.publish({
+      topic: "org.initialized",
+      sourcePrincipal: "user/admin",
+      targetScope: "org",
+      payload: { orgName, teams, loadSamples },
+    });
+    sendJson(res, 200, { ok: true, orgName, sessionToken });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/doctor") {
+    const report = await runHostDoctor(ctx.fetchImpl, ctx.skipCliProbes);
+    sendJson(res, 200, report);
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/sandboxes/providers") {
+    sendJson(res, 200, { providers: ctx.sandboxRegistry.list() });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/connectors/status") {
+    sendJson(res, 200, {
+      connected: {
+        github: connectorStatusEntry(ctx, "github"),
+        slack: connectorStatusEntry(ctx, "slack"),
+        teams: connectorStatusEntry(ctx, "teams"),
+      },
+    });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/mcp/servers") {
+    sendJson(res, 200, { presets: MCP_PRESETS, servers: ctx.getMcpServers() });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/models/status") {
+    sendJson(res, 200, {
+      orgModel: ctx.getOrgModel(),
+      savedApiKeys: {
+        anthropic: Boolean(ctx.secretVault.getNamed("llm:anthropic")),
+        openai: Boolean(ctx.secretVault.getNamed("llm:openai")),
+        gemini: Boolean(ctx.secretVault.getNamed("llm:gemini")),
+        openrouter: Boolean(ctx.secretVault.getNamed("llm:openrouter")),
+      },
+    });
+    return true;
+  }
+
+  return false;
+}
+
+export async function handleMutatingSetupRoutes(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  if (method === "POST" && path === "/api/sandboxes/test") {
+    const body = await readJson(req);
+    const providerId = typeof body.providerId === "string" ? body.providerId : "";
+    const plugin = ctx.sandboxRegistry.get(providerId);
+    if (!plugin) {
+      sendJson(res, 404, { error: "unknown_provider" });
+      return true;
+    }
+    const health = await plugin.healthCheck(toStringMap(body.config));
+    sendJson(res, 200, health);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/sandboxes/pairing") {
+    const body = await readJson(req);
+    const cpUrl =
+      typeof body.controlPlaneUrl === "string" && body.controlPlaneUrl.trim()
+        ? body.controlPlaneUrl.trim()
+        : ctx.getControlPlaneUrl();
+    sendJson(res, 200, generateRemoteRunnerPairing(cpUrl));
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/settings/default-sandbox") {
+    const body = await readJson(req);
+    const poolId = typeof body.poolId === "string" ? body.poolId : "";
+    const state = ctx.getState();
+    if (!poolId || !state.sandboxPools.some((p) => p.id === poolId)) {
+      sendJson(res, 404, { error: "pool_not_found" });
+      return true;
+    }
+    ctx.setState({ ...state, defaultSandboxPoolId: poolId });
+    ctx.persist();
+    sendJson(res, 200, { ok: true, defaultSandboxPoolId: poolId });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/sandboxes/pools") {
+    const body = await readJson(req);
+    const providerId = typeof body.providerId === "string" ? body.providerId : "";
+    const plugin = ctx.sandboxRegistry.get(providerId);
+    if (!plugin) {
+      sendJson(res, 404, { error: "unknown_provider" });
+      return true;
+    }
+    const config = toStringMap(body.config);
+    const errors = plugin.validateConfig(config);
+    if (errors.length > 0) {
+      sendJson(res, 400, { error: "invalid_config", detail: errors.join("; ") });
+      return true;
+    }
+    if (config.apiKey) {
+      ctx.secretVault.setNamed(`sandbox:${providerId}`, config.apiKey);
+    }
+    const name =
+      typeof body.name === "string" && body.name.trim()
+        ? body.name.trim()
+        : plugin.manifest.displayName;
+    const maxMachines =
+      typeof body.maxMachines === "number" && body.maxMachines > 0 ? body.maxMachines : 16;
+    const providerKey: SandboxPool["provider"] =
+      providerId === "e2b" || providerId === "modal" || providerId === "daytona"
+        ? providerId
+        : providerId === "remote-runner"
+          ? "horizond-remote"
+          : "mac-mini-local";
+    const pool: SandboxPool = {
+      id: `sb_${providerId}_${randomBytes(3).toString("hex")}`,
+      name,
+      provider: providerKey,
+      location: config.baseUrl ? new URL(config.baseUrl).hostname : plugin.manifest.displayName,
+      isolation:
+        plugin.manifest.isolation === "microvm"
+          ? "MicroVM"
+          : plugin.manifest.isolation === "remote-host"
+            ? "Outbound Remote Runner"
+            : "Container",
+      latencyLabel: plugin.manifest.outboundOnly ? "Outbound" : "Cloud",
+      status: "online",
+      capacityUsed: 0,
+      capacityMax: maxMachines,
+      outboundOnly: plugin.manifest.outboundOnly,
+    };
+    const state = ctx.getState();
+    ctx.setState({ ...state, sandboxPools: [...state.sandboxPools, pool] });
+    ctx.persist();
+    sendJson(res, 201, { ok: true, pool });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/models/test") {
+    const body = await readJson(req);
+    const provider =
+      body.provider === "anthropic" ||
+      body.provider === "openai" ||
+      body.provider === "gemini" ||
+      body.provider === "ollama" ||
+      body.provider === "openrouter"
+        ? body.provider
+        : "anthropic";
+    const mode = body.mode === "cli" || body.mode === "local" ? body.mode : "api_key";
+    const apiKey = typeof body.apiKey === "string" ? body.apiKey : undefined;
+    const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl : undefined;
+    const result = await testModelProvider(
+      {
+        provider,
+        mode,
+        ...(apiKey ? { apiKey } : {}),
+        ...(baseUrl ? { baseUrl } : {}),
+      },
+      ctx.fetchImpl,
+    );
+    if (result.healthy) {
+      if (mode === "api_key" && apiKey) {
+        ctx.secretVault.setNamed(`llm:${provider}`, apiKey.trim());
+      }
+      ctx.setOrgModel({
+        ...ctx.getOrgModel(),
+        provider,
+        mode,
+        ...(typeof body.model === "string" && body.model.trim()
+          ? { model: body.model.trim() }
+          : {}),
+      });
+      ctx.persist();
+    }
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/models/config") {
+    const body = await readJson(req);
+    const current = ctx.getOrgModel();
+    const provider =
+      body.provider === "anthropic" ||
+      body.provider === "openai" ||
+      body.provider === "gemini" ||
+      body.provider === "ollama" ||
+      body.provider === "openrouter"
+        ? body.provider
+        : current.provider;
+    const mode =
+      body.mode === "cli" || body.mode === "api_key" || body.mode === "local"
+        ? body.mode
+        : current.mode;
+    const monthlyCapUsd =
+      typeof body.monthlyCapUsd === "number" && body.monthlyCapUsd >= 0
+        ? body.monthlyCapUsd
+        : current.monthlyCapUsd;
+    const reasoningEffort =
+      body.reasoningEffort === "low" ||
+      body.reasoningEffort === "medium" ||
+      body.reasoningEffort === "high" ||
+      body.reasoningEffort === "xhigh" ||
+      body.reasoningEffort === "max"
+        ? body.reasoningEffort
+        : current.reasoningEffort;
+    const speedMode =
+      body.speedMode === "standard" || body.speedMode === "fast"
+        ? body.speedMode
+        : current.speedMode;
+    const nextModel = {
+      ...current,
+      provider,
+      mode,
+      monthlyCapUsd,
+      ...(typeof body.model === "string" && body.model.trim() ? { model: body.model.trim() } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(speedMode ? { speedMode } : {}),
+    };
+    ctx.setOrgModel(nextModel);
+    ctx.persist();
+    sendJson(res, 200, { ok: true, orgModel: nextModel });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/connectors/test") {
+    const body = await readJson(req);
+    const connector: OrgConnectorId | null =
+      body.connector === "slack" || body.connector === "github" || body.connector === "teams"
+        ? body.connector
+        : null;
+    if (!connector) {
+      sendJson(res, 400, { error: "unsupported_connector" });
+      return true;
+    }
+    const mode = body.mode === "cli" ? "cli" : "token";
+    let token = typeof body.token === "string" ? body.token.trim() : "";
+    if (connector === "github" && mode === "cli") {
+      const cliToken = await ctx.readGitHubCliToken();
+      if (!cliToken) {
+        sendJson(res, 200, {
+          healthy: false,
+          detail: "GitHub CLI is not authenticated. Run `gh auth login` on this host.",
+        });
+        return true;
+      }
+      token = cliToken;
+    }
+    const result = await testOrgConnector(connector, token, ctx.fetchImpl);
+    if (result.healthy) {
+      ctx.secretVault.setNamed(connector, token);
+      ctx.setConnectorAccount(connector, result.account);
+      ctx.persist();
+    }
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/mcp/servers") {
+    const body = await readJson(req);
+    const preset = MCP_PRESETS.find((p) => p.id === body.presetId);
+    const urlStr =
+      typeof body.url === "string" && body.url.trim()
+        ? body.url.trim()
+        : (preset?.defaultUrl ?? "");
+    const name =
+      typeof body.name === "string" && body.name.trim()
+        ? body.name.trim()
+        : (preset?.name ?? "Custom MCP");
+    const token = typeof body.token === "string" ? body.token.trim() : undefined;
+    if (!urlStr) {
+      sendJson(res, 400, { error: "url_required" });
+      return true;
+    }
+    try {
+      const tools = await discoverMcpTools(urlStr, token, ctx.fetchImpl);
+      const secretId = token ? ctx.secretVault.setNamed(`mcp:${name}`, token) : undefined;
+      const id = preset?.id ?? `mcp_${randomBytes(4).toString("hex")}`;
+      const serverEntry: ConnectedMcpServer = {
+        id,
+        name,
+        logoId: preset?.logoId ?? "mcp",
+        url: urlStr,
+        ...(secretId ? { secretId } : {}),
+        status: "connected",
+        tools,
+      };
+      ctx.setMcpServers([...ctx.getMcpServers().filter((s) => s.id !== id), serverEntry]);
+      ctx.persist();
+      sendJson(res, 201, { ok: true, server: serverEntry });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: "mcp_connect_failed",
+        detail: err instanceof Error ? err.message : "Failed to discover MCP tools",
+      });
+    }
+    return true;
+  }
+
+  const mcpPermMatch = /^\/api\/mcp\/servers\/([^/]+)\/permissions$/.exec(path);
+  if (method === "POST" && mcpPermMatch?.[1]) {
+    const serverId = decodeURIComponent(mcpPermMatch[1]);
+    const body = await readJson(req);
+    const toolName = typeof body.toolName === "string" ? body.toolName : "";
+    const permission: McpToolPermission | null =
+      body.permission === "ask_inbox" ||
+      body.permission === "allow" ||
+      body.permission === "disabled"
+        ? body.permission
+        : null;
+    if (!toolName || !permission) {
+      sendJson(res, 400, { error: "invalid_permission" });
+      return true;
+    }
+    const servers = ctx.getMcpServers();
+    if (!servers.some((s) => s.id === serverId)) {
+      sendJson(res, 404, { error: "mcp_server_not_found" });
+      return true;
+    }
+    ctx.setMcpServers(
+      servers.map((s) =>
+        s.id === serverId
+          ? {
+              ...s,
+              tools: s.tools.map((t) => (t.name === toolName ? { ...t, permission } : t)),
+            }
+          : s,
+      ),
+    );
+    ctx.persist();
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/settings/org-url") {
+    const body = await readJson(req);
+    const raw = typeof body.url === "string" ? body.url.trim().replace(/\/+$/, "") : "";
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      sendJson(res, 400, { error: "invalid_url" });
+      return true;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      sendJson(res, 400, { error: "invalid_url" });
+      return true;
+    }
+    const state = ctx.getState();
+    ctx.setState({
+      ...state,
+      hostAppliance: {
+        ...state.hostAppliance,
+        tailscaleUrl: raw,
+      },
+    });
+    ctx.persist();
+    sendJson(res, 200, { ok: true, url: raw });
+    return true;
+  }
+
+  return false;
+}

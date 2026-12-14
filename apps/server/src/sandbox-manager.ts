@@ -1,0 +1,485 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { extname, join, relative, resolve } from "node:path";
+import { promisify } from "node:util";
+import type { Crew, SandboxPool } from "@horizon/core";
+import {
+  DEFAULT_SANDBOX_IMAGE,
+  type SandboxBrowserRequest,
+  type SandboxBrowserResult,
+  type SandboxCapabilities,
+  type SandboxDriver,
+  type SandboxFsRequest,
+  type SandboxHandle,
+  type SandboxProviderRegistry,
+  boundOutput,
+  createScopedWorkspaceDriver,
+  detectLocalSandboxDriver,
+  executeFsOperation,
+  probeSandboxCapabilities,
+  runSandboxBrowser,
+  safeWorkspacePath,
+  writePythonSdk,
+} from "@horizon/sandbox";
+import { crewSlug } from "./daemon-helpers.js";
+import type { EncryptedHostVault } from "./vault.js";
+
+const execFileAsync = promisify(execFile);
+
+interface SandboxLease {
+  readonly crewId: string;
+  readonly workspaceDir: string;
+  readonly driver: SandboxDriver;
+  readonly handle: SandboxHandle;
+  readonly isolation: SandboxCapabilities["isolation"];
+  readonly capabilities: SandboxCapabilities;
+  paused: boolean;
+}
+
+export interface SandboxManagerOptions {
+  readonly dataDir: string;
+  readonly secretVault: EncryptedHostVault;
+  readonly sandboxRegistry: SandboxProviderRegistry;
+  readonly getPools: () => readonly SandboxPool[];
+  readonly getControlPlaneUrl: () => string;
+  /** Disables container daemon probing in unit tests for deterministic fast execution. */
+  readonly skipContainerProbes?: boolean;
+}
+
+export interface SandboxExecInput {
+  readonly command: string;
+  readonly cwd?: string;
+  readonly timeoutSec?: number;
+}
+
+export interface SandboxExecOutput {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly isolation: SandboxCapabilities["isolation"];
+}
+
+export interface SandboxRepoSyncInput {
+  readonly owner: string;
+  readonly repo: string;
+  readonly branch?: string;
+  readonly dir?: string;
+}
+
+export interface SandboxRunCodeInput {
+  readonly path: string;
+  readonly args?: readonly string[];
+  readonly input?: Record<string, unknown>;
+  readonly timeoutSec?: number;
+}
+
+async function hasLocalImage(binary: string, image: string): Promise<boolean> {
+  try {
+    await execFileAsync(binary, ["image", "inspect", image], { timeout: 3_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveLocalImage(binary: string): Promise<string | null> {
+  for (const candidate of [DEFAULT_SANDBOX_IMAGE, "node:22-bookworm-slim", "node:22-slim"]) {
+    if (await hasLocalImage(binary, candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export interface SandboxManager {
+  workspaceDirFor(crewId: string): string;
+  exec(crew: Crew, input: SandboxExecInput): Promise<SandboxExecOutput>;
+  fs(crew: Crew, req: SandboxFsRequest): Promise<Record<string, unknown>>;
+  repoSync(crew: Crew, input: SandboxRepoSyncInput): Promise<Record<string, unknown>>;
+  browser(crew: Crew, req: SandboxBrowserRequest): Promise<SandboxBrowserResult>;
+  runCode(crew: Crew, input: SandboxRunCodeInput): Promise<Record<string, unknown>>;
+  status(crew: Crew): Promise<Record<string, unknown>>;
+  pauseIdle(crewId: string): Promise<void>;
+  disposeAll(): Promise<void>;
+}
+
+/**
+ * Manages persistent, pool-aware per-crew sandbox leases decoupled from crew session logs:
+ * - Cloud MicroVM pools (E2B / Modal / Daytona / HTTP MicroVM) when configured + paused on idle
+ * - Local OCI / Apple Container when daemon + image are available (zero host secrets, read-only rootfs)
+ * - Strictly scoped local workspace fallback with positive env allowlist when no container daemon is running
+ */
+export function createSandboxManager(options: SandboxManagerOptions): SandboxManager {
+  const leases = new Map<string, SandboxLease>();
+  const sdkDir = resolve(options.dataDir, "sandbox-sdk");
+  mkdirSync(sdkDir, { recursive: true });
+  writePythonSdk(sdkDir);
+
+  function workspaceDirFor(crewId: string): string {
+    const dir = resolve(options.dataDir, "crews", crewSlug(crewId));
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  async function createLease(crew: Crew): Promise<SandboxLease> {
+    const workspaceDir = workspaceDirFor(crew.id);
+    const pools = options.getPools();
+    const pool = pools.find((p) => p.id === crew.sandboxPoolId) ?? pools[0];
+    const providerId =
+      pool?.provider === "e2b" || pool?.provider === "modal" || pool?.provider === "daytona"
+        ? pool.provider
+        : null;
+
+    // 1. Configured cloud MicroVM provider (E2B / Modal / Daytona)
+    if (providerId && !options.skipContainerProbes) {
+      const apiKey = options.secretVault.getNamed(`sandbox:${providerId}`);
+      if (apiKey) {
+        try {
+          const driver = await options.sandboxRegistry.createDriver(providerId, { apiKey });
+          const handle = await driver.start({
+            sandboxId: `${crewSlug(crew.id)}-${Date.now().toString(36)}`,
+            workspaceDir,
+            sdkDir,
+            proxyUrl: options.getControlPlaneUrl(),
+            accessToken: "",
+            refreshToken: "",
+          });
+          const capabilities = await probeSandboxCapabilities(driver, handle, "cloud-microvm");
+          return {
+            crewId: crew.id,
+            workspaceDir,
+            driver,
+            handle,
+            isolation: "cloud-microvm",
+            capabilities,
+            paused: false,
+          };
+        } catch {
+          // Fall through cleanly to local container or scoped workspace so crews never deadlock.
+        }
+      }
+    }
+
+    // 2. Local Apple Container / Podman / Docker (only when daemon is live + image exists)
+    if (!options.skipContainerProbes) {
+      const localDriver = await detectLocalSandboxDriver();
+      if (localDriver) {
+        const image = await resolveLocalImage(localDriver.binary);
+        if (image) {
+          try {
+            const handle = await localDriver.start({
+              sandboxId: `${crewSlug(crew.id)}-${Date.now().toString(36)}`,
+              workspaceDir,
+              sdkDir,
+              proxyUrl: options.getControlPlaneUrl().replace("127.0.0.1", "host.docker.internal"),
+              accessToken: "",
+              refreshToken: "",
+              image,
+            });
+            const capabilities = await probeSandboxCapabilities(localDriver, handle, "container");
+            return {
+              crewId: crew.id,
+              workspaceDir,
+              driver: localDriver,
+              handle,
+              isolation: "container",
+              capabilities,
+              paused: false,
+            };
+          } catch {
+            // Fall through cleanly to scoped workspace driver.
+          }
+        }
+      }
+    }
+
+    // 3. Strictly scoped workspace subprocess sandbox (positive env allowlist, zero host secrets)
+    const scopedDriver = createScopedWorkspaceDriver(workspaceDir);
+    const handle = await scopedDriver.start({
+      sandboxId: crewSlug(crew.id),
+      workspaceDir,
+      sdkDir,
+      accessToken: "",
+      refreshToken: "",
+    });
+    const capabilities = await probeSandboxCapabilities(scopedDriver, handle, "scoped-host");
+    return {
+      crewId: crew.id,
+      workspaceDir,
+      driver: scopedDriver,
+      handle,
+      isolation: "scoped-host",
+      capabilities,
+      paused: false,
+    };
+  }
+
+  async function acquire(crew: Crew): Promise<SandboxLease> {
+    const existing = leases.get(crew.id);
+    if (existing) {
+      if (existing.paused && existing.driver.resume) {
+        try {
+          await existing.driver.resume(existing.handle);
+          existing.paused = false;
+        } catch {
+          leases.delete(crew.id);
+          const fresh = await createLease(crew);
+          leases.set(crew.id, fresh);
+          return fresh;
+        }
+      }
+      return existing;
+    }
+    const lease = await createLease(crew);
+    leases.set(crew.id, lease);
+    return lease;
+  }
+
+  return {
+    workspaceDirFor,
+
+    async exec(crew, input): Promise<SandboxExecOutput> {
+      const lease = await acquire(crew);
+      const timeoutMs = Math.min(180_000, Math.max(5_000, (input.timeoutSec ?? 60) * 1000));
+      const root = safeWorkspacePath(lease.workspaceDir, ".");
+      const relCwd = input.cwd ? relative(root, safeWorkspacePath(root, input.cwd)) : ".";
+      const baseDir = lease.isolation === "container" ? "/workspace" : root;
+      const targetCwd = relCwd && relCwd !== "." ? join(baseDir, relCwd) : baseDir;
+      const wrapped = `cd ${shellQuote(targetCwd)} && ${input.command}`;
+
+      const t0 = Date.now();
+      const res = await lease.driver.exec(lease.handle, ["sh", "-c", wrapped], timeoutMs);
+      return {
+        exitCode: res.exitCode,
+        stdout: boundOutput(res.stdout, 8_000),
+        stderr: boundOutput(res.stderr, 4_000),
+        timedOut: res.timedOut,
+        durationMs: Date.now() - t0,
+        isolation: lease.isolation,
+      };
+    },
+
+    async fs(crew, req): Promise<Record<string, unknown>> {
+      const workspaceDir = workspaceDirFor(crew.id);
+      return executeFsOperation(workspaceDir, req);
+    },
+
+    async repoSync(crew, input): Promise<Record<string, unknown>> {
+      const owner = input.owner.trim();
+      const repo = input.repo.trim();
+      if (!owner || !repo || /[^a-zA-Z0-9._-]/.test(owner) || /[^a-zA-Z0-9._-]/.test(repo)) {
+        return { error: "Invalid GitHub owner or repo name" };
+      }
+      const workspaceDir = workspaceDirFor(crew.id);
+      const repoFolder = (input.dir?.trim() || repo).replace(/[^a-zA-Z0-9._-]+/g, "-");
+      const relPath = join("repos", repoFolder);
+      const targetDir = safeWorkspacePath(workspaceDir, relPath);
+      const cleanUrl = `https://github.com/${owner}/${repo}.git`;
+
+      // Pass host vault GitHub token strictly via ephemeral git -c header (never persisted in .git/config).
+      const ghToken = options.secretVault.getNamed("github");
+      const authArgs = ghToken
+        ? [
+            "-c",
+            `http.extraheader=AUTHORIZATION: basic ${Buffer.from(`x-access-token:${ghToken}`).toString("base64")}`,
+          ]
+        : [];
+
+      const gitEnv = {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: join(workspaceDir, ".sandbox-env", "home"),
+        GIT_TERMINAL_PROMPT: "0",
+      };
+      mkdirSync(gitEnv.HOME, { recursive: true });
+
+      try {
+        if (existsSync(join(targetDir, ".git"))) {
+          await execFileAsync(
+            "git",
+            [
+              ...authArgs,
+              "fetch",
+              "--depth",
+              "1",
+              "origin",
+              ...(input.branch ? [input.branch] : []),
+            ],
+            { cwd: targetDir, env: gitEnv, timeout: 45_000 },
+          );
+          if (input.branch) {
+            await execFileAsync("git", ["checkout", "-B", input.branch, "FETCH_HEAD"], {
+              cwd: targetDir,
+              env: gitEnv,
+              timeout: 15_000,
+            });
+          } else {
+            await execFileAsync("git", ["reset", "--hard", "FETCH_HEAD"], {
+              cwd: targetDir,
+              env: gitEnv,
+              timeout: 15_000,
+            });
+          }
+        } else {
+          mkdirSync(resolve(targetDir, ".."), { recursive: true });
+          await execFileAsync(
+            "git",
+            [
+              ...authArgs,
+              "clone",
+              "--depth",
+              "1",
+              ...(input.branch ? ["--branch", input.branch] : []),
+              cleanUrl,
+              targetDir,
+            ],
+            { env: gitEnv, timeout: 60_000 },
+          );
+        }
+
+        const { stdout: sha } = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], {
+          cwd: targetDir,
+          env: gitEnv,
+          timeout: 5_000,
+        });
+        const { stdout: branch } = await execFileAsync(
+          "git",
+          ["rev-parse", "--abbrev-ref", "HEAD"],
+          {
+            cwd: targetDir,
+            env: gitEnv,
+            timeout: 5_000,
+          },
+        );
+        const topEntries = readdirSync(targetDir)
+          .filter((name) => name !== ".git")
+          .slice(0, 40);
+
+        return {
+          ok: true,
+          path: relPath,
+          repo: `${owner}/${repo}`,
+          branch: branch.trim(),
+          commit: sha.trim(),
+          topLevel: topEntries,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          error: `Failed to sync ${owner}/${repo}: ${boundOutput(msg, 600)}`,
+        };
+      }
+    },
+
+    async browser(crew, req): Promise<SandboxBrowserResult> {
+      const lease = await acquire(crew);
+      return runSandboxBrowser(
+        lease.driver,
+        lease.handle,
+        lease.workspaceDir,
+        req,
+        lease.isolation === "container",
+      );
+    },
+
+    async runCode(crew, input): Promise<Record<string, unknown>> {
+      const lease = await acquire(crew);
+      const root = safeWorkspacePath(lease.workspaceDir, ".");
+      const hostTarget = safeWorkspacePath(root, input.path);
+      if (!existsSync(hostTarget)) {
+        return { error: `Code file not found: ${input.path}` };
+      }
+      const rel = relative(root, hostTarget);
+      const baseDir = lease.isolation === "container" ? "/workspace" : root;
+      const execTarget = join(baseDir, rel);
+      const ext = extname(hostTarget).toLowerCase();
+      const runner =
+        ext === ".py"
+          ? "python3"
+          : ext === ".js" || ext === ".mjs" || ext === ".cjs"
+            ? "node"
+            : ext === ".sh"
+              ? "sh"
+              : null;
+      if (!runner) {
+        return {
+          error: `Unsupported runnable file extension "${ext}" (use .py, .js, .mjs, or .sh)`,
+        };
+      }
+
+      const cliArgs = (input.args ?? []).map(shellQuote).join(" ");
+      let stdinRedir = "";
+      if (input.input !== undefined) {
+        const envDir = join(root, ".sandbox-env");
+        mkdirSync(envDir, { recursive: true });
+        writeFileSync(join(envDir, "code-input.json"), JSON.stringify(input.input), "utf8");
+        stdinRedir = ` < ${shellQuote(join(baseDir, ".sandbox-env", "code-input.json"))}`;
+      }
+      const cmd = `cd ${shellQuote(baseDir)} && ${runner} ${shellQuote(execTarget)}${cliArgs ? ` ${cliArgs}` : ""}${stdinRedir}`;
+      const timeoutMs = Math.min(180_000, Math.max(5_000, (input.timeoutSec ?? 60) * 1000));
+      const t0 = Date.now();
+      const res = await lease.driver.exec(lease.handle, ["sh", "-c", cmd], timeoutMs);
+      let parsedJson: unknown;
+      try {
+        const trimmed = res.stdout.trim();
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+          parsedJson = JSON.parse(trimmed);
+        }
+      } catch {
+        // Plain text stdout is fine.
+      }
+      return {
+        exitCode: res.exitCode,
+        stdout: boundOutput(res.stdout, 8_000),
+        stderr: boundOutput(res.stderr, 4_000),
+        ...(parsedJson !== undefined ? { json: parsedJson } : {}),
+        timedOut: res.timedOut,
+        durationMs: Date.now() - t0,
+        isolation: lease.isolation,
+        path: rel,
+      };
+    },
+
+    async status(crew): Promise<Record<string, unknown>> {
+      const lease = await acquire(crew);
+      const reposDir = join(lease.workspaceDir, "repos");
+      const screenshotsDir = join(lease.workspaceDir, ".artifacts", "screenshots");
+      return {
+        isolation: lease.isolation,
+        capabilities: lease.capabilities,
+        repos: existsSync(reposDir) ? readdirSync(reposDir) : [],
+        screenshots: existsSync(screenshotsDir)
+          ? readdirSync(screenshotsDir).map((f) => `.artifacts/screenshots/${f}`)
+          : [],
+      };
+    },
+
+    async pauseIdle(crewId): Promise<void> {
+      const lease = leases.get(crewId);
+      if (lease && !lease.paused && lease.driver.pause) {
+        try {
+          await lease.driver.pause(lease.handle);
+          lease.paused = true;
+        } catch {
+          // Ignore pause failures; next acquire will recreate if needed.
+        }
+      }
+    },
+
+    async disposeAll(): Promise<void> {
+      for (const lease of leases.values()) {
+        try {
+          await lease.driver.stop(lease.handle);
+        } catch {
+          // Ignore stop failures on shutdown.
+        }
+      }
+      leases.clear();
+    },
+  };
+}

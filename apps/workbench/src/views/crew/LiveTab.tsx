@@ -1,0 +1,310 @@
+import {
+  type Crew,
+  type InboxItem,
+  type SessionThread,
+  type UpcomingRoutine,
+  type WorkingNowItem,
+  crewStatus,
+} from "@horizon/core";
+import { CirclePause, MessageCircle, Play, Plus, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { LiveSpinner } from "../../components/LiveSpinner";
+import { GoalsPanel } from "./GoalsPanel";
+
+function formatElapsed(seconds: number): string {
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+function useSecondsSinceMount(): number {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return seconds;
+}
+
+interface LiveTabProps {
+  readonly crew: Crew;
+  readonly waiting: readonly InboxItem[];
+  readonly running: readonly WorkingNowItem[];
+  readonly upcoming: readonly UpcomingRoutine[];
+  readonly threads: readonly SessionThread[];
+  readonly onNudge: (text: string) => void;
+  readonly onClearNudge: (text: string) => void;
+  readonly onTarget: (metricId: string, target: string) => void;
+  readonly onOpenInboxItem: (itemId: string) => void;
+  readonly onOpenThread: (threadId: string) => void;
+  readonly onNewThread: () => void;
+  readonly onRunNow: () => void | Promise<void>;
+  readonly onViewTraces: () => void;
+  readonly onInspectSession: (sessionId: string) => void;
+}
+
+export function LiveTab(props: LiveTabProps) {
+  const { crew } = props;
+  const [draft, setDraft] = useState("");
+  const nudges = crew.nudges ?? [];
+
+  function nudge(text: string) {
+    if (text.trim()) {
+      props.onNudge(text);
+      setDraft("");
+    }
+  }
+
+  return (
+    <div className="space-y-7">
+      <section aria-label="Steer this crew">
+        <form
+          className="flex items-center gap-2 rounded-[10px] border border-[var(--border-strong)] py-1 pr-1 pl-3 transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
+          onSubmit={(e) => {
+            e.preventDefault();
+            nudge(draft);
+          }}
+        >
+          <input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            aria-label="Nudge this crew"
+            placeholder="Nudge this crew, e.g. Focus on EMEA this week, or stop mentioning Q3 pricing"
+            className="h-8 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--faint)]"
+          />
+          <button
+            type="submit"
+            disabled={!draft.trim()}
+            className="h-8 shrink-0 rounded-[7px] bg-[var(--primary)] px-3 text-[13px] font-medium text-[var(--on-primary)] transition-opacity duration-150 disabled:opacity-30"
+          >
+            Nudge
+          </button>
+        </form>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {nudges.map((n) => (
+            <span
+              key={n}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] py-1 pr-1 pl-2.5 text-[12.5px] text-[var(--ink)]"
+            >
+              Steering: {n}
+              <button
+                type="button"
+                aria-label={`Stop steering: ${n}`}
+                onClick={() => props.onClearNudge(n)}
+                className="flex h-5 w-5 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--surface-hover)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      </section>
+
+      <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_300px]">
+        <div className="min-w-0 space-y-8">
+          <GoalProgressSummary crew={crew} onViewTraces={props.onViewTraces} />
+          {props.waiting.length > 0 ? (
+            <section aria-labelledby="waiting-heading">
+              <h2 id="waiting-heading" className="text-[13px] font-semibold">
+                Waiting on you
+              </h2>
+              <ul className="mt-2 divide-y divide-[var(--border)] border-y border-[var(--border)]">
+                {props.waiting.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => props.onOpenInboxItem(item.id)}
+                      className="flex w-full items-start gap-2.5 py-2.5 text-left transition-colors duration-150 hover:bg-[var(--surface-subtle)]"
+                    >
+                      <CirclePause
+                        aria-hidden="true"
+                        className="mt-0.5 h-4 w-4 shrink-0 text-[var(--muted)]"
+                        strokeWidth={1.75}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-[13px] text-[var(--ink)]">{item.title}</span>
+                      </span>
+                      <span className="shrink-0 text-[12.5px] font-medium text-[var(--ink)]">
+                        Review
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          <GoalsPanel
+            crew={crew}
+            onTarget={props.onTarget}
+            onInspectSession={props.onInspectSession}
+          />
+        </div>
+
+        <aside aria-label="Activity" className="space-y-7">
+          <WorkingOnNow crew={crew} items={props.running} onRunNow={props.onRunNow} />
+          <section aria-labelledby="next-heading">
+            <h2 id="next-heading" className="text-[13px] font-semibold">
+              Up next
+            </h2>
+            <ul className="mt-2 space-y-1.5">
+              {props.upcoming.slice(0, 2).map((u) => (
+                <li key={u.id} className="flex items-baseline justify-between gap-3 text-[12.5px]">
+                  <span className="truncate text-[var(--ink)]">{u.label}</span>
+                  <span className="tabular-nums shrink-0 text-[var(--muted)]">
+                    {u.scheduledFor}
+                  </span>
+                </li>
+              ))}
+              {props.upcoming.length === 0 ? (
+                <li className="text-[12.5px] text-[var(--muted)]">Nothing scheduled.</li>
+              ) : null}
+            </ul>
+          </section>
+          <section aria-labelledby="threads-heading">
+            <div className="flex items-center justify-between">
+              <h2 id="threads-heading" className="text-[13px] font-semibold">
+                Recent threads
+              </h2>
+              <button
+                type="button"
+                onClick={props.onNewThread}
+                className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)]"
+              >
+                <Plus aria-hidden="true" className="h-3 w-3" /> New
+              </button>
+            </div>
+            <ul className="mt-2 space-y-0.5">
+              {props.threads.slice(0, 2).map((t) => (
+                <li key={t.id}>
+                  <button
+                    type="button"
+                    onClick={() => props.onOpenThread(t.id)}
+                    className="flex w-full items-center gap-2 rounded-[6px] px-1 py-1 text-left text-[12.5px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                  >
+                    <MessageCircle
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]"
+                    />
+                    <span className="truncate">{t.title}</span>
+                  </button>
+                </li>
+              ))}
+              {props.threads.length === 0 ? (
+                <li className="text-[12.5px] text-[var(--muted)]">No threads yet.</li>
+              ) : null}
+            </ul>
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function GoalProgressSummary({
+  crew,
+  onViewTraces,
+}: {
+  readonly crew: Crew;
+  readonly onViewTraces: () => void;
+}) {
+  const goalText = crew.goal?.headline ?? crew.summary;
+  const progressText =
+    crew.goal?.progressSummary ??
+    crew.responsibilities[0]?.latest?.headline ??
+    "Just launched — completing its first baseline check.";
+  const nextStep = crew.goal?.nextStep;
+  const statsLine = crew.goal?.secondary;
+
+  return (
+    <section aria-labelledby="overview-heading">
+      <div className="flex items-baseline justify-between gap-4">
+        <h2 id="overview-heading" className="text-[13px] font-semibold">
+          Goal & progress
+        </h2>
+        <button
+          type="button"
+          onClick={onViewTraces}
+          className="text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:text-[var(--ink)] hover:underline"
+        >
+          View traces
+        </button>
+      </div>
+      <div className="mt-2 space-y-3 border-y border-[var(--border)] py-4">
+        <p className="text-[14.5px] leading-[1.45] font-medium text-[var(--ink)]">{goalText}</p>
+        <dl className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-[var(--border)] pt-3 text-[13px] leading-[1.5] sm:grid-cols-[118px_minmax(0,1fr)]">
+          <dt className="text-[var(--muted)]">Overall progress</dt>
+          <dd className="text-[var(--ink-secondary)]">{progressText}</dd>
+          {nextStep ? (
+            <>
+              <dt className="text-[var(--muted)]">Next milestone</dt>
+              <dd className="text-[var(--ink)]">{nextStep}</dd>
+            </>
+          ) : null}
+          {statsLine ? (
+            <>
+              <dt className="text-[var(--muted)]">Activity</dt>
+              <dd className="tabular-nums text-[12.5px] text-[var(--muted)]">{statsLine}</dd>
+            </>
+          ) : null}
+        </dl>
+      </div>
+    </section>
+  );
+}
+
+function WorkingOnNow({
+  crew,
+  items,
+  onRunNow,
+}: {
+  readonly crew: Crew;
+  readonly items: readonly WorkingNowItem[];
+  readonly onRunNow: () => void | Promise<void>;
+}) {
+  const elapsed = useSecondsSinceMount();
+  const [runningNow, setRunningNow] = useState(false);
+  const status = crewStatus(crew);
+  const paused = status === "paused";
+  return (
+    <section aria-labelledby="now-heading">
+      <div className="flex items-center justify-between gap-2">
+        <h2 id="now-heading" className="text-[13px] font-semibold">
+          Working on now
+        </h2>
+        <button
+          type="button"
+          disabled={paused || runningNow}
+          onClick={() => {
+            setRunningNow(true);
+            void Promise.resolve(onRunNow()).finally(() => setRunningNow(false));
+          }}
+          className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <Play aria-hidden="true" className="h-3 w-3" />
+          {runningNow ? "Running…" : "Run now"}
+        </button>
+      </div>
+      <ul className={`mt-2 space-y-2 ${paused ? "opacity-45" : ""}`}>
+        {items.map((item) => (
+          <li key={item.id} className="flex items-start gap-2 text-[12.5px]">
+            {paused ? (
+              <span
+                aria-hidden="true"
+                className="mt-[3px] h-3 w-3 shrink-0 rounded-full border-[1.5px] border-dashed border-[var(--faint)]"
+              />
+            ) : (
+              <LiveSpinner />
+            )}
+            <span className="min-w-0 flex-1">
+              <span className="block text-[var(--ink)]">{item.label}</span>
+            </span>
+            <span className="tabular-nums shrink-0 text-[11.5px] text-[var(--muted)]">
+              {paused ? "—" : formatElapsed(item.startedSecondsAgo + elapsed)}
+            </span>
+          </li>
+        ))}
+        {items.length === 0 ? (
+          <li className="text-[12.5px] text-[var(--muted)]">Idle until the next trigger.</li>
+        ) : null}
+      </ul>
+    </section>
+  );
+}

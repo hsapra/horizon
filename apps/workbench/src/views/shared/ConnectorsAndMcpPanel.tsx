@@ -1,0 +1,327 @@
+import { Check, Copy, ExternalLink } from "lucide-react";
+import { useEffect, useState } from "react";
+import type {
+  ConnectorId,
+  ConnectorStatusEntry,
+  ControlPlane,
+  Doctor,
+} from "../../api/controlPlane";
+import { ProviderLogo } from "../../components/ProviderLogo";
+import { CheckLine, useCheck } from "./CheckLine";
+import { McpPanel } from "./McpPanel";
+import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
+
+const SURFACES: readonly {
+  readonly id: ConnectorId;
+  readonly name: string;
+  readonly detail: string;
+  readonly placeholder: string;
+}[] = [
+  { id: "slack", name: "Slack", detail: "Approvals and updates", placeholder: "xoxb-…" },
+  { id: "github", name: "GitHub", detail: "Repos and pull requests", placeholder: "ghp_…" },
+  {
+    id: "teams",
+    name: "Microsoft Teams",
+    detail: "Approvals in channels",
+    placeholder: "https://… webhook URL or bot token",
+  },
+];
+
+const SURFACE_GUIDES: Partial<
+  Record<
+    ConnectorId,
+    {
+      readonly linkLabel?: string;
+      readonly linkUrl?: string;
+      readonly steps: readonly string[];
+    }
+  >
+> = {
+  github: {
+    linkLabel: "Create GitHub token",
+    linkUrl: "https://github.com/settings/tokens/new?scopes=repo,read:user&description=Horizon",
+    steps: [
+      "Click “Create GitHub token” (scopes repo and read:user are pre-selected) and generate it.",
+      "Paste the ghp_… token above and click Connect & test.",
+    ],
+  },
+  teams: {
+    steps: [
+      "In Microsoft Teams, open the target channel → click “…” → Workflows.",
+      "Choose “Post to a channel when a webhook request is received” and copy the generated https://… URL.",
+      "Paste the webhook URL above and click Connect & test.",
+    ],
+  },
+};
+
+function slackAppManifest(controlPlaneUrl: string | undefined): string {
+  const base = (
+    controlPlaneUrl?.trim() ||
+    (typeof location !== "undefined" ? location.origin : "http://127.0.0.1:4310")
+  ).replace(/\/+$/, "");
+  const isPublicHttps = /^https:\/\/(?!localhost\b|127\.0\.0\.1\b)/i.test(base);
+  const webhook = `${base}/api/webhooks/slack`;
+  return [
+    "display_information:",
+    "  name: Horizon",
+    "  description: Persistent crew approvals and updates",
+    "features:",
+    "  bot_user:",
+    "    display_name: Horizon",
+    "    always_online: true",
+    "oauth_config:",
+    "  scopes:",
+    "    bot:",
+    "      - app_mentions:read",
+    "      - channels:read",
+    "      - channels:history",
+    "      - chat:write",
+    "settings:",
+    ...(isPublicHttps
+      ? [
+          "  event_subscriptions:",
+          `    request_url: ${webhook}`,
+          "    bot_events:",
+          "      - app_mention",
+          "  interactivity:",
+          "    is_enabled: true",
+          `    request_url: ${webhook}`,
+        ]
+      : []),
+    "  org_deploy_enabled: false",
+    "  socket_mode_enabled: false",
+  ].join("\n");
+}
+
+function slackCreateAppUrl(manifestYaml: string): string {
+  return `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(manifestYaml)}`;
+}
+
+export function ConnectorsAndMcpPanel({
+  api,
+  offline,
+  doctor,
+  controlPlaneUrl,
+}: {
+  readonly api: ControlPlane;
+  readonly offline: boolean;
+  readonly doctor?: Doctor | null;
+  readonly controlPlaneUrl?: string;
+}) {
+  const [status, setStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>({});
+
+  useEffect(() => {
+    if (offline) {
+      return;
+    }
+    let cancelled = false;
+    void api.getConnectorStatus().then((result) => {
+      if (!cancelled && result.ok) {
+        setStatus(result.data.connected);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, offline]);
+
+  return (
+    <>
+      <Band title="Surfaces">
+        {SURFACES.map((s) => (
+          <SurfaceRow
+            key={s.id}
+            surface={s}
+            api={api}
+            offline={offline}
+            doctor={doctor}
+            controlPlaneUrl={controlPlaneUrl}
+            entry={status[s.id]}
+            onConnected={(account) =>
+              setStatus((prev) => ({
+                ...prev,
+                [s.id]: account ? { connected: true, account } : { connected: true },
+              }))
+            }
+          />
+        ))}
+      </Band>
+      <McpPanel api={api} offline={offline} />
+    </>
+  );
+}
+
+function SurfaceRow({
+  surface,
+  api,
+  offline,
+  doctor,
+  controlPlaneUrl,
+  entry,
+  onConnected,
+}: {
+  readonly surface: (typeof SURFACES)[number];
+  readonly api: ControlPlane;
+  readonly offline: boolean;
+  readonly doctor?: Doctor | null | undefined;
+  readonly controlPlaneUrl?: string | undefined;
+  readonly entry?: ConnectorStatusEntry | undefined;
+  readonly onConnected: (account?: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [secret, setSecret] = useState("");
+  const [copiedManifest, setCopiedManifest] = useState(false);
+  const [check, runCheck] = useCheck(offline);
+  const connected = Boolean(entry?.connected) || check.kind === "ok";
+  const account = entry?.account;
+  const ghCli =
+    surface.id === "github" && doctor?.githubCli?.authenticated ? doctor.githubCli : null;
+  const ghLogin = ghCli?.login ? `@${ghCli.login.replace(/^@/, "")}` : undefined;
+  const manifest = surface.id === "slack" ? slackAppManifest(controlPlaneUrl) : null;
+
+  return (
+    <div>
+      <Row
+        icon={<ProviderLogo id={surface.id} />}
+        name={surface.name}
+        detail={surface.detail}
+        trailing={
+          connected ? (
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] text-[var(--ink-secondary)]">
+              {account ? <span>{account}</span> : null}
+              <Ready />
+            </span>
+          ) : (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {ghCli ? (
+                <RowButton
+                  disabled={check.kind === "running"}
+                  onClick={() =>
+                    runCheck(async () => {
+                      const result = await api.connectGitHubCli();
+                      if (result.ok && result.data.healthy) {
+                        onConnected(result.data.account ?? ghLogin);
+                      }
+                      return result;
+                    })
+                  }
+                >
+                  {ghLogin ? `Use gh CLI (${ghLogin})` : "Use gh CLI"}
+                </RowButton>
+              ) : null}
+              <RowButton aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+                Connect
+              </RowButton>
+            </div>
+          )
+        }
+      />
+      {!connected && (open || check.kind !== "idle") ? (
+        <Panel>
+          {open ? (
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                runCheck(async () => {
+                  const result = await api.testConnector(surface.id, secret);
+                  if (result.ok && result.data.healthy) {
+                    onConnected(result.data.account);
+                  }
+                  return result;
+                });
+              }}
+            >
+              <input
+                type="password"
+                autoComplete="off"
+                aria-label={`${surface.name} token`}
+                placeholder={surface.placeholder}
+                value={secret}
+                onChange={(e) => setSecret(e.target.value)}
+                className={`${INPUT} flex-1`}
+              />
+              <RowButton type="submit" disabled={!secret.trim() || check.kind === "running"}>
+                Connect & test
+              </RowButton>
+            </form>
+          ) : null}
+          {open && manifest ? (
+            <div className="space-y-2.5 pt-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={slackCreateAppUrl(manifest)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-[7px] bg-[var(--primary)] px-2.5 text-[12px] font-medium text-[var(--on-primary)] transition-opacity duration-150 hover:opacity-90"
+                >
+                  Create Slack app
+                  <ExternalLink aria-hidden="true" className="h-3 w-3" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(manifest);
+                    setCopiedManifest(true);
+                    window.setTimeout(() => setCopiedManifest(false), 1800);
+                  }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[var(--border)] px-2.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                >
+                  {copiedManifest ? (
+                    <>
+                      <Check aria-hidden="true" className="h-3 w-3" /> Copied YAML
+                    </>
+                  ) : (
+                    <>
+                      <Copy aria-hidden="true" className="h-3 w-3" /> Copy manifest YAML
+                    </>
+                  )}
+                </button>
+              </div>
+              <ol className="list-decimal space-y-0.5 pl-4 text-[12px] leading-relaxed text-[var(--muted)]">
+                <li>
+                  Click “Create Slack app” (manifest is pre-filled), pick your workspace, and click
+                  Create.
+                </li>
+                <li>Open “OAuth & Permissions” → click “Install to Workspace”.</li>
+                <li>
+                  Copy the Bot User OAuth Token (starts with{" "}
+                  <code className="font-mono-code">xoxb-</code>) and paste it above.
+                </li>
+              </ol>
+              <details>
+                <summary className="cursor-pointer text-[12px] text-[var(--muted)] hover:text-[var(--ink)]">
+                  Preview manifest YAML
+                </summary>
+                <pre className="font-mono-code mt-1.5 overflow-x-auto rounded-[8px] border border-[var(--border)] p-2.5 text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
+                  {manifest}
+                </pre>
+              </details>
+            </div>
+          ) : null}
+          {open && !manifest && SURFACE_GUIDES[surface.id] ? (
+            <div className="space-y-2 pt-2">
+              {SURFACE_GUIDES[surface.id]?.linkUrl ? (
+                <a
+                  href={SURFACE_GUIDES[surface.id]?.linkUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-[7px] bg-[var(--primary)] px-2.5 text-[12px] font-medium text-[var(--on-primary)] transition-opacity duration-150 hover:opacity-90"
+                >
+                  {SURFACE_GUIDES[surface.id]?.linkLabel}
+                  <ExternalLink aria-hidden="true" className="h-3 w-3" />
+                </a>
+              ) : null}
+              <ol className="list-decimal space-y-0.5 pl-4 text-[12px] leading-relaxed text-[var(--muted)]">
+                {SURFACE_GUIDES[surface.id]?.steps.map((s) => (
+                  <li key={s}>{s}</li>
+                ))}
+              </ol>
+            </div>
+          ) : null}
+          <CheckLine check={check} />
+        </Panel>
+      ) : null}
+    </div>
+  );
+}

@@ -1,0 +1,544 @@
+import type {
+  ExecutionPlane,
+  FleetTriggerKind,
+  GlobalBusEvent,
+  HorizonWorkbenchState,
+  InboxItem,
+  MetaProposal,
+} from "./types.js";
+
+export type ClockMode = "live" | "simulated";
+
+export interface Clock {
+  readonly mode: ClockMode;
+  nowMs(): number;
+}
+
+export type ToolEffect = "read" | "write";
+export type ToolScope = "service" | "personal";
+
+export type FieldProvenanceKind = "recorded" | "overlay" | "inferred";
+
+export interface FieldProvenanceEntry {
+  readonly path: string; // JSON pointer, e.g. "/account/status"
+  readonly kind: FieldProvenanceKind;
+  readonly sourceEventSeq?: number;
+  readonly confidence?: number;
+}
+
+export type MockResolutionTier = "exact_recorded" | "overlay" | "evidence_search" | "inferred";
+
+export interface MockAnswer<T = unknown> {
+  readonly value: T;
+  readonly resolutionTier: MockResolutionTier;
+  readonly provenance: readonly FieldProvenanceEntry[];
+  readonly writeBackToOverlay: boolean;
+}
+
+export interface ToolCallRequest {
+  readonly tool: string;
+  readonly effect: ToolEffect;
+  readonly scope: ToolScope;
+  readonly args: Record<string, unknown>;
+}
+
+export interface ToolTransport {
+  readonly mode: "live" | "replay";
+  invoke(req: ToolCallRequest): Promise<MockAnswer>;
+}
+
+/**
+ * Unified append-only event format shared by production and replay sessions (ADR 0004).
+ * Carries `atMs` on every event + `clock_advance` jumps (no noisy `clock_read` events).
+ */
+export type TraceEvent =
+  | {
+      readonly seq: number;
+      readonly atMs: number;
+      readonly kind: "inbound_trigger";
+      readonly triggerKind: FleetTriggerKind;
+      readonly actor: string;
+      readonly topic: string;
+      readonly payload: Record<string, unknown>;
+      readonly scope: ToolScope;
+      readonly provenance: FieldProvenanceKind;
+    }
+  | {
+      readonly seq: number;
+      readonly atMs: number;
+      readonly kind: "llm_turn";
+      readonly model: string;
+      readonly durationMs: number;
+      readonly inputTokens: number;
+      readonly outputTokens: number;
+      readonly costUsd: number;
+      readonly promptPreview: string;
+      readonly responsePreview: string;
+    }
+  | {
+      readonly seq: number;
+      readonly atMs: number;
+      readonly kind: "tool_call";
+      readonly tool: string;
+      readonly effect: ToolEffect;
+      readonly scope: ToolScope;
+      readonly args: Record<string, unknown>;
+      readonly result: unknown;
+      readonly durationMs?: number;
+      readonly provenance: readonly FieldProvenanceEntry[];
+      readonly resolutionTier?: MockResolutionTier;
+    }
+  | {
+      readonly seq: number;
+      readonly atMs: number;
+      readonly kind: "clock_advance";
+      readonly fromMs: number;
+      readonly toMs: number;
+      readonly reason: "thinking" | "idle_jump";
+    }
+  | {
+      readonly seq: number;
+      readonly atMs: number;
+      readonly kind: "decision";
+      readonly plane: ExecutionPlane;
+      readonly summary: string;
+      readonly outcome?: string;
+    };
+
+export interface ReplayForkMetadata {
+  readonly forkedFromSessionId: string;
+  readonly forkEventSeq: number;
+  readonly configVersion: string;
+  readonly proposalId: string;
+  readonly caseId: string;
+  readonly runIndex: number;
+  readonly arm: "control" | "candidate";
+}
+
+export interface SessionRecord {
+  readonly sessionId: string;
+  readonly crewId: string;
+  readonly configVersion: string;
+  readonly startedAtMs: number;
+  readonly mode: "live" | "replay";
+  readonly scope: ToolScope;
+  readonly fork?: ReplayForkMetadata;
+  readonly events: readonly TraceEvent[];
+  readonly outcome?: {
+    readonly passed: boolean;
+    readonly primaryScore: number;
+    readonly counterMetric: number;
+    readonly summary?: string;
+    readonly kpiReadings?: Readonly<
+      Record<
+        string,
+        {
+          readonly value: number;
+          readonly display?: string;
+          readonly evidence: string;
+        }
+      >
+    >;
+  };
+}
+
+export interface WorldEvent {
+  readonly id: string;
+  readonly dueAtMs: number;
+  readonly triggerKind: FleetTriggerKind;
+  readonly actor: string;
+  readonly topic: string;
+  readonly payload: Record<string, unknown>;
+  readonly groundingSessionIds?: readonly string[];
+}
+
+export interface WorldSchedulerDecision {
+  readonly scheduled: readonly WorldEvent[];
+  readonly nextIdleJumpMs: number | null;
+  readonly rationale?: string;
+}
+
+export type ReplayCaseRole = "target" | "guard";
+
+export type ReplayCaseOrigin =
+  | "inbox_feedback"
+  | "outcome_anomaly"
+  | "refining"
+  | "history_guard"
+  | "watchdog_rollback";
+
+export interface ReplayCase {
+  readonly id: string;
+  readonly crewId: string;
+  readonly role: ReplayCaseRole;
+  readonly title: string;
+  readonly sourceSessionId: string;
+  readonly forkEventSeq: number;
+  readonly origin: ReplayCaseOrigin;
+  readonly expectedOutcome: string;
+  readonly baselinePassed: boolean;
+  readonly linkedInboxItemId?: string;
+}
+
+export type PatchTargetKind =
+  | "script"
+  | "skill"
+  | "strategy_arm"
+  | "hard_policy"
+  | "budget_cap"
+  | "connector_scope";
+
+export interface HarnessPatch {
+  readonly id: string;
+  readonly targetKind: PatchTargetKind;
+  readonly targetPath: string;
+  readonly summary: string;
+  readonly version: string;
+}
+
+export interface CaseRunSummary {
+  readonly caseId: string;
+  readonly role: ReplayCaseRole;
+  readonly runsTotal: number;
+  readonly runsPassed: number;
+  readonly controlRunsTotal: number;
+  readonly controlRunsPassed: number;
+  readonly inferredFieldRatio: number;
+  readonly counterMetricMax: number;
+  readonly sampleSessionIds: readonly string[];
+}
+
+export interface MockHoldoutReport {
+  readonly sessionsTested: number;
+  readonly fieldAccuracy: number;
+  readonly eventTimingAccuracy: number;
+  readonly measuredAtMs: number;
+}
+
+export interface ReplayVerdict {
+  readonly proposalId: string;
+  readonly configVersion: string;
+  readonly runsPerCase: number;
+  readonly cases: readonly CaseRunSummary[];
+  readonly targetPassRate: number;
+  readonly guardPassRate: number;
+  readonly controlGuardPassRate: number;
+  readonly avgPrimaryScore: number;
+  readonly controlAvgPrimaryScore: number;
+  readonly avgCostUsd: number;
+  readonly controlAvgCostUsd: number;
+  readonly maxCounterMetric: number;
+  readonly inferredFieldRatio: number;
+  readonly holdout?: MockHoldoutReport;
+}
+
+export type PromotionGateOutcome = "promote" | "revise" | "route_to_inbox";
+
+export interface PromotionGateDecision {
+  readonly proposalId: string;
+  readonly outcome: PromotionGateOutcome;
+  readonly reason: string;
+  readonly verdict: ReplayVerdict;
+  readonly evaluatedAtMs: number;
+}
+
+export interface PromotionGatePolicy {
+  readonly maxAllowedCounterMetric: number;
+  readonly minTargetPassRate?: number; // default 1.0
+  readonly guardRegressionTolerance?: number; // default 0 (paired candidate vs control arm)
+  readonly minHoldoutAccuracy?: number; // optional floor; routes to inbox if mock drifts
+  readonly maxInferredFieldRatio?: number; // optional cap; routes to inbox if too synthetic
+}
+
+const HUMAN_GATED_KINDS = new Set<PatchTargetKind>([
+  "hard_policy",
+  "budget_cap",
+  "connector_scope",
+]);
+
+/**
+ * Pure control-arm promotion gate (ADR 0004):
+ * - Enforces Hard-Policy Safety Floor -> `route_to_inbox`
+ * - Enforces Anti-Gaming counter-metric ceiling -> `revise`
+ * - Enforces target pass rate across N trials -> `revise`
+ * - Judges guard regressions relative to the unpatched control arm so stochastic mock
+ *   noise hitting BOTH control and candidate does not block valid patches.
+ * - Routes to Inbox if mock holdout accuracy or inferred-field ratio falls below trust bounds.
+ */
+export function evaluatePromotionGate(
+  patch: HarnessPatch,
+  verdict: ReplayVerdict,
+  policy: PromotionGatePolicy,
+  evaluatedAtMs = 0,
+): PromotionGateDecision {
+  if (HUMAN_GATED_KINDS.has(patch.targetKind)) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "route_to_inbox",
+      reason: `Safety floor: ${patch.targetKind} edits never auto-promote and require human Inbox approval.`,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  if (verdict.maxCounterMetric > policy.maxAllowedCounterMetric) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "revise",
+      reason: `Anti-gaming veto: counter-metric (${verdict.maxCounterMetric.toFixed(3)}) exceeded guardrail ceiling (${policy.maxAllowedCounterMetric.toFixed(3)}).`,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  const minTarget = policy.minTargetPassRate ?? 1;
+  const targetCases = verdict.cases.filter((c) => c.role === "target");
+  if (targetCases.length > 0 && verdict.targetPassRate < minTarget - 1e-6) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "revise",
+      reason: `Target cases pass rate (${(verdict.targetPassRate * 100).toFixed(1)}%) fell below required ${(minTarget * 100).toFixed(1)}%.`,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  // Paired control-arm guard check: only fail when candidate regresses BELOW control arm.
+  const tolerance = policy.guardRegressionTolerance ?? 0;
+  for (const c of verdict.cases) {
+    if (c.role !== "guard" || c.runsTotal === 0 || c.controlRunsTotal === 0) {
+      continue;
+    }
+    const candRate = c.runsPassed / c.runsTotal;
+    const ctrlRate = c.controlRunsPassed / c.controlRunsTotal;
+    if (candRate < ctrlRate - tolerance - 1e-6) {
+      return {
+        proposalId: verdict.proposalId,
+        outcome: "revise",
+        reason: `Guard regression on "${c.caseId}": candidate ${(candRate * 100).toFixed(0)}% vs control ${(ctrlRate * 100).toFixed(0)}% over ${c.runsTotal} runs.`,
+        verdict,
+        evaluatedAtMs,
+      };
+    }
+  }
+
+  if (
+    policy.minHoldoutAccuracy !== undefined &&
+    verdict.holdout !== undefined &&
+    verdict.holdout.fieldAccuracy < policy.minHoldoutAccuracy
+  ) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "route_to_inbox",
+      reason: `Mock holdout accuracy (${(verdict.holdout.fieldAccuracy * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; routing to human Inbox.`,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  if (
+    policy.maxInferredFieldRatio !== undefined &&
+    verdict.inferredFieldRatio > policy.maxInferredFieldRatio
+  ) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "route_to_inbox",
+      reason: `Replay relied heavily on inferred fields (${(verdict.inferredFieldRatio * 100).toFixed(0)}%); routing to human Inbox.`,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  const kpiHeld = verdict.avgPrimaryScore >= verdict.controlAvgPrimaryScore - 1e-6;
+  const kpiImproved = verdict.avgPrimaryScore > verdict.controlAvgPrimaryScore + 1e-6;
+  const costImproved = verdict.avgCostUsd < verdict.controlAvgCostUsd - 1e-6;
+  const targetsFixed = targetCases.some(
+    (c) =>
+      c.runsTotal > 0 &&
+      c.controlRunsTotal > 0 &&
+      c.runsPassed / c.runsTotal > c.controlRunsPassed / c.controlRunsTotal,
+  );
+
+  if (!kpiHeld || (!kpiImproved && !costImproved && !targetsFixed)) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "revise",
+      reason: "Candidate did not fix target cases, lift KPI, or reduce cost relative to control.",
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  return {
+    proposalId: verdict.proposalId,
+    outcome: "promote",
+    reason: `Cleared control-arm gate (targets ${(verdict.targetPassRate * 100).toFixed(0)}%, guards ${(verdict.guardPassRate * 100).toFixed(0)}% vs control ${(verdict.controlGuardPassRate * 100).toFixed(0)}%, cost $${verdict.avgCostUsd.toFixed(4)}).`,
+    verdict,
+    evaluatedAtMs,
+  };
+}
+
+export interface LiveOutcomeWindow {
+  readonly activeVersion: string;
+  readonly previousVersion: string;
+  readonly observedPrimaryScore: number;
+  readonly observedCounterMetric: number;
+  readonly failingSession?: SessionRecord;
+}
+
+/**
+ * Post-Promote Reality Watchdog (ADR 0004): catches Sim-to-Real gaps after promotion,
+ * triggers version revert, and pins the failing session as a `watchdog_rollback` target case.
+ */
+export function checkRealityWatchdog(
+  live: LiveOutcomeWindow,
+  guardrails: { readonly minPrimaryScore: number; readonly maxCounterMetric: number },
+):
+  | { readonly status: "healthy" }
+  | {
+      readonly status: "rollback";
+      readonly revertToVersion: string;
+      readonly reason: string;
+      readonly newGoldenCaseId: string;
+    } {
+  if (live.observedCounterMetric > guardrails.maxCounterMetric) {
+    return {
+      status: "rollback",
+      revertToVersion: live.previousVersion,
+      reason: `Live counter-metric spiked to ${live.observedCounterMetric.toFixed(3)} (cap ${guardrails.maxCounterMetric.toFixed(3)}) — Sim-to-Real gap detected.`,
+      newGoldenCaseId: `golden_watchdog_${live.activeVersion}`,
+    };
+  }
+  if (live.observedPrimaryScore < guardrails.minPrimaryScore) {
+    return {
+      status: "rollback",
+      revertToVersion: live.previousVersion,
+      reason: `Live primary KPI dropped to ${live.observedPrimaryScore.toFixed(3)} (floor ${guardrails.minPrimaryScore.toFixed(3)}).`,
+      newGoldenCaseId: `golden_watchdog_${live.activeVersion}`,
+    };
+  }
+  return { status: "healthy" };
+}
+
+/**
+ * Pure workbench state transition attaching a ReplayVerdict + PromotionGateDecision to a
+ * MetaProposal, emitting `meta.gate.evaluated`, and queuing an Inbox item when human-gated.
+ */
+export function recordReplayVerdict(
+  state: HorizonWorkbenchState,
+  decision: PromotionGateDecision,
+): HorizonWorkbenchState {
+  const proposal = state.metaProposals.find((p) => p.id === decision.proposalId);
+  if (!proposal) {
+    return state;
+  }
+
+  const nextStatus: MetaProposal["status"] =
+    decision.outcome === "promote"
+      ? "ready_to_promote"
+      : decision.outcome === "route_to_inbox"
+        ? "needs_review"
+        : "dismissed";
+
+  const derivedPassPct = Number(
+    (((decision.verdict.targetPassRate + decision.verdict.guardPassRate) / 2) * 100).toFixed(1),
+  );
+
+  const updatedProposals = state.metaProposals.map((p) =>
+    p.id === decision.proposalId
+      ? {
+          ...p,
+          status: nextStatus,
+          simPassRate: derivedPassPct,
+          replayVerdict: decision.verdict,
+          gateDecision: decision,
+        }
+      : p,
+  );
+
+  const crew = state.crews.find((c) => c.id === proposal.crewId);
+  const stamp = new Date(decision.evaluatedAtMs).toISOString().slice(11, 19);
+  const busEvent: GlobalBusEvent = {
+    id: `evt_gate_${decision.proposalId}_${decision.evaluatedAtMs}`,
+    timestamp: stamp,
+    topic: "meta.gate.evaluated",
+    sourcePrincipal: `meta/${proposal.metaAgentKind}`,
+    targetScope: proposal.crewId,
+    boundaryStatus: "allowed",
+    summary: `Replay gate (${decision.outcome}) for "${proposal.title}": ${decision.reason}`,
+    payloadPreview: JSON.stringify({
+      proposalId: decision.proposalId,
+      outcome: decision.outcome,
+      targetPassRate: decision.verdict.targetPassRate,
+      guardPassRate: decision.verdict.guardPassRate,
+      controlGuardPassRate: decision.verdict.controlGuardPassRate,
+    }),
+  };
+
+  let nextInbox: readonly InboxItem[] = state.inbox;
+  if (
+    decision.outcome === "route_to_inbox" &&
+    !state.inbox.some((i) => i.proposalId === proposal.id && i.status === "open")
+  ) {
+    const newItem: InboxItem = {
+      id: `inb_gate_${proposal.id}`,
+      crewId: proposal.crewId,
+      crewName: crew?.name ?? proposal.crewId,
+      category: "meta_proposal",
+      proposalId: proposal.id,
+      assignedTo: crew?.access.owner.split(" (")[0] ?? "Crew Builder",
+      assignedRole: "Crew Owner",
+      title: proposal.title,
+      summary: `${proposal.rationale} ${decision.reason}`,
+      contextEntity: `Harness Patch · ${proposal.targetPath}`,
+      proposedAction: `Promote ${proposal.targetPath} to live harness`,
+      confidence: decision.verdict.targetPassRate,
+      createdAt: "just now",
+      status: "open",
+      pausedBy: decision.reason,
+    };
+    nextInbox = [newItem, ...state.inbox];
+  }
+
+  return {
+    ...state,
+    metaProposals: updatedProposals,
+    inbox: nextInbox,
+    busEvents: [busEvent, ...state.busEvents],
+  };
+}
+
+const HARNESS_LAYOUT: Record<PatchTargetKind, { readonly dir: string; readonly ext: string }> = {
+  script: { dir: "scripts", ext: ".py" },
+  skill: { dir: "skills", ext: ".md" },
+  strategy_arm: { dir: "skills", ext: ".md" },
+  hard_policy: { dir: "policies", ext: ".md" },
+  budget_cap: { dir: "policies", ext: ".json" },
+  connector_scope: { dir: "policies", ext: ".json" },
+};
+
+/**
+ * Normalizes any proposed harness file path into Horizon's canonical directory layout
+ * (`scripts/`, `skills/`, `policies/`, or `software/`), preventing traversal or foreign
+ * tool-specific directories (such as `.claude/`).
+ */
+export function canonicalHarnessPath(kind: PatchTargetKind, rawPath: string): string {
+  const layout = HARNESS_LAYOUT[kind];
+  const segments = rawPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== "." && s !== ".." && !s.startsWith("."));
+  const filePart = segments.at(-1) ?? `patch${layout.ext}`;
+  const safeBase = filePart.replace(/[^a-zA-Z0-9_.-]/g, "_").replace(/^\.+/, "");
+  const hasExt = /\.[a-z0-9]{1,8}$/i.test(safeBase);
+  const finalName = hasExt ? safeBase : `${safeBase || "patch"}${layout.ext}`;
+  if (kind === "script" && segments[0] === "software" && segments.length >= 2) {
+    const subdirs = segments
+      .slice(1, -1)
+      .map((s) => s.replace(/[^a-zA-Z0-9_-]/g, "_"))
+      .filter(Boolean);
+    return ["software", ...subdirs, finalName].join("/");
+  }
+  return `${layout.dir}/${finalName}`;
+}

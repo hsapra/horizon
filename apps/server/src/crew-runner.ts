@@ -136,9 +136,11 @@ type RunnerStep =
       readonly summary: string;
       readonly overallProgress?: string;
       readonly nextMilestone?: string;
+      readonly planUpdate?: string;
       readonly nextCheckSeconds: number;
       readonly inboxQuestion?: string;
       readonly kpiReadings?: Readonly<Record<string, KpiReadingEntry>>;
+      readonly parseFailed?: boolean;
     };
 
 export function buildLiveConnectorTools(params: {
@@ -299,14 +301,47 @@ function describeWriteTarget(tool: string, args: Record<string, unknown>): strin
   return channel || tool;
 }
 
-function parseRunnerStep(raw: string): RunnerStep {
+function extractFirstJsonObject(raw: string): string | null {
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced?.[1] ?? raw;
   const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start >= 0 && end > start) {
+  if (start === -1) {
+    return null;
+  }
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < candidate.length; i += 1) {
+    const ch = candidate[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return candidate.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function parseRunnerStep(raw: string): RunnerStep {
+  const jsonText = extractFirstJsonObject(raw);
+  if (jsonText) {
     try {
-      const parsed = JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+      const parsed = JSON.parse(jsonText) as Record<string, unknown>;
       if (parsed.type === "tool_call" && typeof parsed.tool === "string" && parsed.tool.trim()) {
         const args =
           parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)
@@ -363,6 +398,10 @@ function parseRunnerStep(raw: string): RunnerStep {
         typeof parsed.nextMilestone === "string" && parsed.nextMilestone.trim()
           ? trimClean(parsed.nextMilestone, 110)
           : undefined;
+      const planUpdate =
+        typeof parsed.planUpdate === "string" && parsed.planUpdate.trim()
+          ? parsed.planUpdate.trim()
+          : undefined;
       return {
         type: "final",
         status,
@@ -376,6 +415,7 @@ function parseRunnerStep(raw: string): RunnerStep {
             : "Completed crew cycle.",
         ...(overallProgress ? { overallProgress } : {}),
         ...(nextMilestone ? { nextMilestone } : {}),
+        ...(planUpdate ? { planUpdate } : {}),
         nextCheckSeconds: Math.max(15, Math.min(600, Math.round(rawNext))),
         ...(inboxQuestion ? { inboxQuestion } : {}),
         ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
@@ -390,6 +430,7 @@ function parseRunnerStep(raw: string): RunnerStep {
     action: "advance_goal",
     summary: raw.trim().slice(0, 160) || "Completed crew cycle.",
     nextCheckSeconds: 120,
+    parseFailed: true,
   };
 }
 
@@ -501,8 +542,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const builtInToolLines = [
     ...sandboxToolLines,
     '- fleet.delegate (read) — Dynamically spawn 1-4 parallel specialist sub-agents (e.g. Architect, Frontend Engineer, Backend Engineer, QA Reviewer) to analyze, design, draft code, or review sub-tasks simultaneously | args: { specialists: [{ role: string, tier?: "lead"|"specialist"|"fast", task: string }] }',
-    "- wiki.search (read) — Search org-wiki playbooks and knowledge | args: { query: string }",
-    "- crew.updatePlan (write workspace) — Update persistent PLAN.md with next milestones | args: { plan: string }",
+    "- wiki.list (read) — List all readable Org LLM Wiki playbooks and memory files | args: {}",
+    "- wiki.search (read) — Search Org LLM Wiki playbooks and knowledge | args: { query: string }",
+    "- wiki.read (read) — Read a Markdown page from Org LLM Wiki | args: { path: string }",
+    '- wiki.write (write) — Create or update a persistent Markdown LLM Wiki page for procedures, repo maps, architecture notes, or lessons learned | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
+    "- crew.updatePlan (write workspace) — Update persistent PLAN.md with current status and next milestones | args: { plan: string }",
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
     "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
     "- workspace.writeFile (write workspace) — Write reusable deterministic modules, software, or skills under software/, scripts/, or skills/ | args: { path: string, content: string, summary?: string }",
@@ -510,6 +554,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
   const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
   const currentPlan = isReplay ? "" : readCrewPlan(crewDir);
+  const wikiCaller = { teamIds: [...input.crew.access.sharedTeams] };
+  const wikiIndex = input.wiki
+    .listPages(wikiCaller)
+    .slice(0, 12)
+    .map((p) => `- ${p.path}: ${p.title}`);
   const harnessContext = (input.harnessFiles ?? [])
     .slice(0, 6)
     .map((f) => `### ${f.path}\n${f.content.slice(0, 1_200)}`)
@@ -517,9 +566,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
   const systemPrompt = [
     "You are an autonomous Horizon crew lead orchestrating a dynamic fleet of specialists + structured deterministic software inside the Horizon Control Plane.",
-    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Invoke ANY listed tool by replying with strictly one JSON object in the tool_call format below; Horizon executes it and returns the real JSON result in the next message. Never claim a listed tool is unavailable.",
+    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Invoke ONE listed tool per message by replying with strictly ONE JSON object in the tool_call format below (never emit two JSON objects in one message); Horizon executes it and returns the real JSON result in the next message.",
     `Model routing for this crew (${input.crew.modelTier ?? "balanced"} tier): lead=${fleetModels.lead}, specialist=${fleetModels.specialist}, fast=${fleetModels.fast}. Use fleet.delegate whenever a complex or end-to-end task benefits from parallel specialist sub-agents working concurrently.`,
-    "You are persistent and continuous: maintain a living PLAN.md, use your persistent sandbox workstation (sandbox.repoSync, sandbox.fs, sandbox.exec, sandbox.browser, sandbox.runCode) to inspect complete repos, run real test suites, verify live UI flows in Chromium, and build reusable deterministic software under software/ whenever work repeats. Respect all guardrails and set nextCheckSeconds (15-600) to pace your next autonomous cycle.",
+    "You are persistent and continuous: maintain a living PLAN.md AND build/maintain durable Markdown memory pages in the Org LLM Wiki (wiki.write / wiki.read / wiki.list) for reusable playbooks, repo architecture maps, gotchas, and how-to guides so every future cycle compounds on prior learnings. Use your persistent sandbox workstation (sandbox.repoSync, sandbox.fs, sandbox.exec, sandbox.browser, sandbox.runCode) to inspect full repos, run real tests, verify live UI flows, and build reusable deterministic software under software/ whenever work repeats.",
     "",
     "Available tools:",
     ...builtInToolLines,
@@ -527,7 +576,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     "",
     `Reply with strictly ONE valid JSON object (max ${maxSteps} steps):`,
     '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
-    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this specific run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far (what has been achieved overall and where things stand — no internal milestone IDs like M1/M2 or raw tool debug details)","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","nextCheckSeconds":60,"inboxQuestion":"only when genuinely blocked on a human product/business/policy decision that cannot be solved in your sandbox","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this specific run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far (what has been achieved overall and where things stand — no internal milestone IDs like M1/M2 or raw tool debug details)","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional concise updated PLAN.md markdown so the next run picks up seamlessly","nextCheckSeconds":60,"inboxQuestion":"only when genuinely blocked on a human product/business/policy decision that cannot be solved in your sandbox","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
     "Only include a kpiReadings entry when you directly observed or measured that KPI using your tools in this run; never guess or invent counts.",
     ...(harnessContext ? ["", "Active harness files:", harnessContext] : []),
   ].join("\n");
@@ -579,6 +628,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           ? [`Learned rules & human Inbox answers (MUST follow): ${input.learnedRules.join(" | ")}`]
           : []),
         `Workspace files: ${workspaceFiles.join(", ") || "None yet"}`,
+        ...(wikiIndex.length > 0
+          ? [
+              `Org LLM Wiki pages (read via wiki.read / update via wiki.write):\n${wikiIndex.join("\n")}`,
+            ]
+          : ["Org LLM Wiki pages: None yet — create playbooks & learnings with wiki.write"]),
         ...(currentPlan ? [`Current PLAN.md:\n${currentPlan}`] : []),
         ...(input.trigger?.feedbackText
           ? [
@@ -880,13 +934,72 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         );
         observation = boundJsonValue({ delegatedCount: results.length, results });
       }
+    } else if (step.tool === "wiki.list") {
+      const pages = input.wiki
+        .listPages(wikiCaller)
+        .slice(0, 30)
+        .map((p) => ({
+          path: p.path,
+          title: p.title,
+          visibility: p.visibility,
+          snippet: p.snippet,
+        }));
+      observation = boundJsonValue({ count: pages.length, pages });
     } else if (step.tool === "wiki.search") {
       const query = typeof step.args.query === "string" ? step.args.query : "";
       const hits = input.wiki
-        .search(query, { teamIds: [...input.crew.access.sharedTeams] })
-        .slice(0, 5)
+        .search(query, wikiCaller)
+        .slice(0, 8)
         .map((h) => ({ path: h.path, title: h.title, snippet: h.snippet }));
       observation = boundJsonValue({ query, hits });
+    } else if (step.tool === "wiki.read") {
+      const reqPath = typeof step.args.path === "string" ? step.args.path.trim() : "";
+      try {
+        const page = reqPath ? input.wiki.readPage(reqPath, wikiCaller) : null;
+        observation = page
+          ? boundJsonValue(
+              {
+                path: page.path,
+                title: page.title,
+                visibility: page.visibility,
+                updatedAt: page.updatedAt,
+                body: page.body,
+              },
+              30,
+              6_000,
+            )
+          : { error: "not_found_or_forbidden", path: reqPath };
+      } catch (err) {
+        observation = { error: err instanceof Error ? err.message : String(err) };
+      }
+    } else if (step.tool === "wiki.write") {
+      effect = "write";
+      const reqPath = typeof step.args.path === "string" ? step.args.path.trim() : "";
+      const title = typeof step.args.title === "string" ? step.args.title.trim() : "";
+      const body = typeof step.args.body === "string" ? step.args.body.trim() : "";
+      const reason = typeof step.args.reason === "string" ? step.args.reason.trim() : step.reason;
+      const scope = step.args.scope === "team" ? "team" : "org";
+      const primaryTeam = input.crew.access.sharedTeams[0];
+      const visibility =
+        scope === "team" && primaryTeam ? (`team:${primaryTeam}` as const) : "org-shared";
+      if (!reqPath || !title || !body) {
+        observation = { error: "wiki.write requires path, title, and body" };
+      } else if (isReplay) {
+        observation = { saved: true, path: reqPath, replaySimulated: true };
+      } else {
+        try {
+          const saved = input.wiki.writePage(reqPath, {
+            title,
+            visibility,
+            ownerCrew: input.crew.name,
+            body,
+            reason,
+          });
+          observation = { saved: true, path: saved.path, title: saved.title, visibility };
+        } catch (err) {
+          observation = { error: err instanceof Error ? err.message : String(err) };
+        }
+      }
     } else if (step.tool === "crew.updatePlan") {
       effect = "write";
       const planText = typeof step.args.plan === "string" ? step.args.plan.trim() : "";
@@ -1141,10 +1254,61 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       durationMs: Math.max(0, toolFinishedAt - stepAtMs),
       provenance: [{ path: "/", kind: "recorded" }],
     });
+    const remainingSteps = maxSteps - (stepIdx + 1);
+    const stepHint =
+      remainingSteps === 1
+        ? " [Last tool step remaining — save key learnings via wiki.write/crew.updatePlan or return your final JSON now.]"
+        : remainingSteps === 0
+          ? " [Step limit reached — wrap up next.]"
+          : ` [Step ${stepIdx + 1}/${maxSteps}]`;
     messages.push({
       role: "user",
-      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}\nRespond with the next tool_call JSON or final JSON.`,
+      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}\nRespond with strictly ONE tool_call JSON or final JSON.`,
     });
+  }
+
+  // If the crew exhausted its tool steps without emitting a final JSON summary, run one wrap-up turn
+  // so overallProgress, nextMilestone, grounded kpiReadings, and PLAN.md are always persisted cleanly.
+  if (!finalStep && !isReplay) {
+    messages.push({
+      role: "user",
+      content:
+        'You have used all tool steps for this cycle. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing what you found, overallProgress, nextMilestone, any kpiReadings you directly measured, and planUpdate (concise updated PLAN.md so the next cycle picks up seamlessly).',
+    });
+    const wrapStart = input.nowMs();
+    const wrapRes = await invokeOrgModel(
+      input.orgModel,
+      { model: fleetModels.lead, messages, estimatedMaxCostUsd: 0.04 },
+      {
+        ...(apiKey ? { apiKey } : {}),
+        fetchImpl: input.fetchImpl,
+        allowLiveCli: input.allowLiveCli,
+        modelOverride: fleetModels.lead,
+      },
+    );
+    const wrapEnd = input.nowMs();
+    totalCostUsd += wrapRes.actualCostUsd;
+    events.push({
+      seq: nextSeq(),
+      atMs: wrapStart,
+      kind: "llm_turn",
+      model: `${fleetModels.lead} · wrap-up`,
+      durationMs: Math.max(0, wrapEnd - wrapStart),
+      inputTokens: wrapRes.inputTokens,
+      outputTokens: wrapRes.outputTokens,
+      costUsd: wrapRes.actualCostUsd,
+      promptPreview: "Wrap-up cycle summary & PLAN.md persistence",
+      responsePreview: wrapRes.content.slice(0, 1_800),
+    });
+    const parsedWrap = parseRunnerStep(wrapRes.content);
+    if (parsedWrap.type === "final") {
+      finalStep = parsedWrap;
+    }
+  }
+
+  if (!isReplay && finalStep?.planUpdate) {
+    mkdirSync(crewDir, { recursive: true });
+    writeFileSync(join(crewDir, "PLAN.md"), finalStep.planUpdate, "utf8");
   }
 
   const finishedAt = input.nowMs();
@@ -1223,7 +1387,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       ? finalStep.kpiReadings
       : undefined;
 
-  const passed = status === "progressed" && !hadToolError;
+  const passed =
+    Boolean(finalStep) && !finalStep?.parseFailed && status === "progressed" && !hadToolError;
   return {
     session: {
       sessionId: input.runId,

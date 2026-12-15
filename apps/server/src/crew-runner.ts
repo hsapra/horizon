@@ -346,7 +346,12 @@ function buildSystemPrompt(params: {
       : []),
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
     `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
-    'FLEET ORCHESTRATION (Orchestrator -> Tool-Using Workers -> Independent Verifier): Do NOT fill your own context with 15+ raw file reads. Dynamically spawn granular ad-hoc workers via fleet.delegate as you discover subsystems (e.g. parallel "read_only" workers to audit/compress findings, "manager" depth-1 leads for broad multi-module workstreams, and scoped "coder" workers for clean minimal edits — keep concurrent writes on disjoint files/branches). Before opening any PR or external write, spawn a fresh-context "verify" worker to run tests/linters and audit git diff independently; proceed only on verdict "pass".',
+    "FLEET ORCHESTRATION (domain-agnostic spawning policy — Orchestrator -> Tool-Using Workers -> Independent Verifier):",
+    "- SPAWN 2-5 parallel `read_only` workers via `fleet.delegate` whenever: (a) >= 2 independent questions, subsystems, repos, accounts, or data sources can be investigated in parallel, OR (b) answering a question requires reading > 5 files/logs/web pages (use workers as isolated context-compression engines so raw output never bloats your context).",
+    "- SPAWN a depth-1 `manager` worker when one broad workstream splits into >= 3 sub-investigations that benefit from parallel depth-2 leaf workers and one synthesized brief.",
+    "- SPAWN scoped `coder` workers for clean minimal edits on disjoint files/branches (keep concurrent edits strictly disjoint; never let two coders edit the same file).",
+    "- SPAWN a fresh-context `verify` worker before any PR, external write, or major deliverable to independently check diffs, tests, facts, and guardrails; proceed only on verdict `pass`.",
+    "- STAY single-threaded (do NOT delegate) for trivial 1-2 step lookups or tightly coupled sequential edits where step B depends directly on step A.",
     ...(params.specialistSpecs.length > 0
       ? [
           "Active evolved specialist agents in your fleet (invoke via fleet.delegate with their exact role name):",
@@ -552,6 +557,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let totalCostUsd = 0;
   let finalStep: Extract<RunnerStep, { type: "final" }> | null = null;
   let consecutiveParseFailures = 0;
+  let sequentialDirectReads = 0;
   let hitDailyBudgetMidRun = false;
   let memorySavedThisRun = false;
   const toolAuditLog: string[] = [];
@@ -833,17 +839,29 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       durationMs: Math.max(0, toolFinishedAt - stepAtMs),
       provenance: [{ path: "/", kind: "recorded" }],
     });
+    if (step.tool === "fleet.delegate" || effect === "write") {
+      sequentialDirectReads = 0;
+    } else {
+      sequentialDirectReads += 1;
+    }
     const remainingSteps = maxSteps - (stepIdx + 1);
     const budgetTag =
       !isReplay && dailyCap > 0
         ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${dailyCap.toFixed(0)} daily budget`
+        : "";
+    const delegationHint =
+      !isReplay &&
+      remainingSteps > 3 &&
+      sequentialDirectReads > 0 &&
+      sequentialDirectReads % 6 === 0
+        ? " [Context hint: 6 sequential reads/commands in your own context — if multiple independent areas remain, fan out parallel read_only workers via fleet.delegate to compress context.]"
         : "";
     const stepHint =
       remainingSteps === 0
         ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
         : remainingSteps <= 2
           ? ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write or return final JSON.]`
-          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]`;
+          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]${delegationHint}`;
     messages.push({
       role: "user",
       content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}\nRespond with strictly ONE tool_call JSON or final JSON.`,

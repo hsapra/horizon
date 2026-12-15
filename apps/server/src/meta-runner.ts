@@ -143,10 +143,18 @@ async function synthesizePatch(
       resolveWriterModel(input.orgModel) ?? resolveFleetModels(input.orgModel, "frontier").lead;
     const forensicDigest = buildForensicDigest(input, feedback);
 
+    const synthesisOrgModel: OrgModelConfig = {
+      ...input.orgModel,
+      ...(input.orgModel.reasoningEffort === "high" ||
+      input.orgModel.reasoningEffort === "xhigh" ||
+      input.orgModel.reasoningEffort === "max"
+        ? { reasoningEffort: "medium" }
+        : {}),
+    };
     let resContent = "";
     try {
       const res = await invokeOrgModel(
-        input.orgModel,
+        synthesisOrgModel,
         {
           model: frontierModel,
           estimatedMaxCostUsd: 0.08,
@@ -518,7 +526,7 @@ export async function runTraceReplayedMetaLoop(
       wiki: input.wiki,
       secretVault: input.secretVault,
       mcpServers: input.mcpServers,
-      orgModel: input.orgModel,
+      orgModel: { ...input.orgModel, reasoningEffort: "low" },
       fetchImpl: input.fetchImpl,
       allowLiveCli: input.allowLiveCli,
       pendingWrites: new Map(),
@@ -633,7 +641,7 @@ export async function runTraceReplayedMetaLoop(
             gateReason: decision.reason,
             diffPreview: proposal.diffPreview,
           },
-          orgModel: input.orgModel,
+          orgModel: { ...input.orgModel, reasoningEffort: "low" },
           ...(writerApiKey ? { apiKey: writerApiKey } : {}),
           fetchImpl: input.fetchImpl,
           allowLiveCli: input.allowLiveCli,

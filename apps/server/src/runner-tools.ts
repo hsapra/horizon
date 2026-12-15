@@ -308,6 +308,42 @@ export async function executeBuiltInTool(
         };
       }
     }
+    if (tool === "sandbox.worktree") {
+      const op =
+        args.op === "create" || args.op === "remove" || args.op === "list" ? args.op : null;
+      const repoDir = typeof args.repoDir === "string" ? args.repoDir.trim() : "";
+      if (!op || !repoDir) {
+        return {
+          handled: true,
+          effect: "read",
+          observation: {
+            error: 'sandbox.worktree requires op ("create"|"remove"|"list") and repoDir',
+          },
+        };
+      }
+      try {
+        const observation = boundJsonValue(
+          await ctx.sandboxManager.worktree(ctx.crew, {
+            op,
+            repoDir,
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            ...(typeof args.branch === "string" ? { branch: args.branch } : {}),
+            ...(typeof args.base === "string" ? { base: args.base } : {}),
+            ...(Array.isArray(args.linkDirs)
+              ? { linkDirs: args.linkDirs.filter((d): d is string => typeof d === "string") }
+              : {}),
+          }),
+          4_000,
+        );
+        return { handled: true, effect: op === "list" ? "read" : "write", observation };
+      } catch (err) {
+        return {
+          handled: true,
+          effect: op === "list" ? "read" : "write",
+          observation: { error: err instanceof Error ? err.message : String(err) },
+        };
+      }
+    }
   }
 
   // --- Host-proxied read-only web research ---

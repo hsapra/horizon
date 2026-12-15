@@ -3,12 +3,15 @@ import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { afterEach, describe, expect, it } from "vitest";
 import { collectRecentVerificationEvidence, hydratePrFilesFromSandbox } from "./crew-runner.js";
 import { isToolAllowedForWorker, parseWorkerMode } from "./fleet-worker.js";
 import { buildForensicDigest } from "./meta-forensics.js";
 import { appendEntityMemory, parseRunnerStep, readEntityMemory } from "./runner-helpers.js";
+import { createSandboxManager } from "./sandbox-manager.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
+import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -2429,5 +2432,82 @@ describe("@horizon/server live control plane integration", () => {
     expect(json.wokenCrews).toContain(crew.id);
     expect(seenPrompts[0]).toContain("sentry/issue-99");
     expect(seenPrompts[0]).toContain("connection pool timeout");
+  });
+
+  it("creates, lists, and removes isolated git worktrees with optional linkDirs for parallel workstreams", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-wt-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const cp = createHorizonControlPlane({ dataDir: dir, skipCliProbes: true });
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    const sm = createSandboxManager({
+      dataDir: dir,
+      secretVault: createEncryptedHostVault(dir),
+      sandboxRegistry: createSandboxProviderRegistry(),
+      getPools: () => [],
+      getControlPlaneUrl: () => "http://127.0.0.1:4310",
+      skipContainerProbes: true,
+    });
+    cleanups.push(async () => {
+      await sm.disposeAll();
+    });
+
+    const repoDir = join(sm.workspaceDirFor(crew.id), "repos", "demo");
+    mkdirSync(join(repoDir, ".cache-deps"), { recursive: true });
+    writeFileSync(join(repoDir, ".cache-deps", "marker.txt"), "cached", "utf8");
+    writeFileSync(join(repoDir, ".gitignore"), ".cache-deps/\n", "utf8");
+    writeFileSync(join(repoDir, "README.md"), "# Demo\n", "utf8");
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Horizon",
+          GIT_AUTHOR_EMAIL: "horizon@example.com",
+          GIT_COMMITTER_NAME: "Horizon",
+          GIT_COMMITTER_EMAIL: "horizon@example.com",
+        },
+        stdio: "ignore",
+      });
+    git("init", "-b", "main");
+    git("add", ".");
+    git("commit", "-m", "init");
+
+    const wtA = await sm.worktree(crew, {
+      op: "create",
+      repoDir: "repos/demo",
+      name: "pillar-security",
+      branch: "fix/security",
+      linkDirs: [".cache-deps"],
+    });
+    const wtB = await sm.worktree(crew, {
+      op: "create",
+      repoDir: "repos/demo",
+      name: "pillar-quality",
+      branch: "refactor/quality",
+    });
+    expect(wtA.ok).toBe(true);
+    expect(wtA.path).toBe("worktrees/pillar-security");
+    expect(wtA.linkedDirs).toEqual([".cache-deps"]);
+    expect(wtB.path).toBe("worktrees/pillar-quality");
+    expect(
+      existsSync(
+        join(sm.workspaceDirFor(crew.id), "worktrees/pillar-security/.cache-deps/marker.txt"),
+      ),
+    ).toBe(true);
+
+    const listed = await sm.worktree(crew, { op: "list", repoDir: "repos/demo" });
+    expect((listed.worktrees as unknown[]).length).toBe(3);
+
+    const removed = await sm.worktree(crew, {
+      op: "remove",
+      repoDir: "repos/demo",
+      name: "pillar-quality",
+    });
+    expect(removed.ok).toBe(true);
   });
 });

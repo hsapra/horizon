@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Crew, SandboxPool } from "@horizon/core";
@@ -75,6 +75,15 @@ export interface SandboxRunCodeInput {
   readonly timeoutSec?: number;
 }
 
+export interface SandboxWorktreeInput {
+  readonly op: "create" | "remove" | "list";
+  readonly repoDir: string;
+  readonly name?: string;
+  readonly branch?: string;
+  readonly base?: string;
+  readonly linkDirs?: readonly string[];
+}
+
 async function hasLocalImage(binary: string, image: string): Promise<boolean> {
   try {
     await execFileAsync(binary, ["image", "inspect", image], { timeout: 3_000 });
@@ -102,6 +111,7 @@ export interface SandboxManager {
   exec(crew: Crew, input: SandboxExecInput): Promise<SandboxExecOutput>;
   fs(crew: Crew, req: SandboxFsRequest): Promise<Record<string, unknown>>;
   repoSync(crew: Crew, input: SandboxRepoSyncInput): Promise<Record<string, unknown>>;
+  worktree(crew: Crew, input: SandboxWorktreeInput): Promise<Record<string, unknown>>;
   browser(crew: Crew, req: SandboxBrowserRequest): Promise<SandboxBrowserResult>;
   runCode(crew: Crew, input: SandboxRunCodeInput): Promise<Record<string, unknown>>;
   status(crew: Crew): Promise<Record<string, unknown>>;
@@ -450,6 +460,101 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         durationMs: Date.now() - t0,
         isolation: lease.isolation,
         path: rel,
+      };
+    },
+
+    async worktree(crew, input): Promise<Record<string, unknown>> {
+      const lease = await acquire(crew);
+      const root = safeWorkspacePath(lease.workspaceDir, ".");
+      const repoHost = safeWorkspacePath(root, input.repoDir);
+      if (!existsSync(join(repoHost, ".git"))) {
+        return { error: `Git repository not found at ${input.repoDir}` };
+      }
+      if (input.op === "list") {
+        const { stdout } = await execFileAsync("git", ["worktree", "list", "--porcelain"], {
+          cwd: repoHost,
+          timeout: 10_000,
+        });
+        const worktrees = stdout
+          .split(/\n\n+/)
+          .map((block) => {
+            const wt = block.match(/^worktree (.+)$/m)?.[1];
+            const br = block.match(/^branch refs\/heads\/(.+)$/m)?.[1];
+            return wt ? { path: relative(root, wt) || ".", ...(br ? { branch: br } : {}) } : null;
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+        return { repoDir: input.repoDir, worktrees };
+      }
+      const slug = (input.name ?? input.branch ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 64);
+      if (!slug) {
+        return { error: "sandbox.worktree requires a non-empty name or branch" };
+      }
+      const worktreesRoot = join(root, "worktrees");
+      mkdirSync(worktreesRoot, { recursive: true });
+      const targetHost = safeWorkspacePath(root, join("worktrees", slug));
+      const relTarget = relative(root, targetHost);
+
+      if (input.op === "remove") {
+        await execFileAsync("git", ["worktree", "remove", "--force", targetHost], {
+          cwd: repoHost,
+          timeout: 15_000,
+        });
+        return { ok: true, removed: relTarget };
+      }
+
+      const branch = input.branch?.trim();
+      const base = input.base?.trim() || "HEAD";
+      if (!existsSync(targetHost)) {
+        if (branch) {
+          let branchExists = false;
+          try {
+            await execFileAsync(
+              "git",
+              ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+              {
+                cwd: repoHost,
+                timeout: 5_000,
+              },
+            );
+            branchExists = true;
+          } catch {
+            branchExists = false;
+          }
+          const addArgs = branchExists
+            ? ["worktree", "add", targetHost, branch]
+            : ["worktree", "add", "-b", branch, targetHost, base];
+          await execFileAsync("git", addArgs, { cwd: repoHost, timeout: 30_000 });
+        } else {
+          await execFileAsync("git", ["worktree", "add", "--detach", targetHost, base], {
+            cwd: repoHost,
+            timeout: 30_000,
+          });
+        }
+      }
+
+      const linked: string[] = [];
+      for (const rawDir of input.linkDirs ?? []) {
+        const clean = rawDir.trim().replace(/^\/+/, "");
+        if (!clean || clean.includes("..")) {
+          continue;
+        }
+        const src = safeWorkspacePath(repoHost, clean);
+        const dst = safeWorkspacePath(targetHost, clean);
+        if (existsSync(src) && !existsSync(dst)) {
+          symlinkSync(src, dst, "dir");
+          linked.push(clean);
+        }
+      }
+      return {
+        ok: true,
+        path: relTarget,
+        ...(branch ? { branch } : {}),
+        ...(linked.length > 0 ? { linkedDirs: linked } : {}),
       };
     },
 

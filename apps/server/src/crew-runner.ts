@@ -451,6 +451,7 @@ function buildSystemPrompt(params: {
         "- sandbox.exec (read) — Run terminal commands inside /workspace (tests, builds, linters, git diff) with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
         '- sandbox.browser (read) — Headless Chromium verification: optionally boot an app server, load a URL, click/fill/wait/eval, collect errors, capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, steps?: [{ action: "click"|"fill"|"wait"|"eval", selector?: string, value?: string, script?: string, ms?: number }] }',
         "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
+        '- sandbox.worktree (write workspace) — Create/list/remove isolated git worktrees under worktrees/<name> (optionally symlinking local caches via linkDirs) so parallel workstreams edit, build, and test on separate branches simultaneously | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
       ]
     : [];
 
@@ -485,7 +486,8 @@ function buildSystemPrompt(params: {
     "DELEGATE-FIRST ORCHESTRATION (Director -> Managers -> Specialists -> Independent Verifier, up to depth 3):",
     "- YOU ARE THE ORCHESTRATOR, NOT A SOLO GRIND WORKER: spend 1-2 turns orienting (PLAN.md, MEMORY.md, git status, or incoming trigger), then delegate execution via `fleet.delegate` instead of running long chains of raw `sandbox.exec` / `sandbox.fs` loops in your own context.",
     "- SPAWN `manager` workers for compound workstreams (they decompose further, spawn depth-2/3 `read_only`, `coder`, and `verify` specialists, and can persist recurring role blueprints under `agents/<role>.md`).",
-    "- SPAWN 2-6 parallel `read_only` / `coder` / `verify` workers whenever multiple subsystems, branches, PRs, issues, or accounts can progress concurrently (keep concurrent `coder` edits on disjoint files/branches).",
+    "- SPAWN 2-6 parallel `read_only` / `coder` / `verify` workers whenever multiple subsystems, branches, PRs, issues, or accounts can progress concurrently.",
+    "- MULTI-WORKSTREAM PARALLELISM & RECONCILIATION: When a goal or steering spans multiple independent pillars/workstreams, launch parallel `manager` workstreams simultaneously from Turn 1 instead of finishing one pillar before starting the next. Give parallel repo workstreams isolated branches via `sandbox.worktree` so they edit, build, and test concurrently without colliding. When workstreams return, reconcile overlapping findings into PLAN.md/MEMORY.md/Wiki; if two code branches overlap or `main` advances after a PR merges, rebase the worktree onto latest `main`, re-verify, and push idempotently to the same branch.",
     "- ALWAYS attach `entityKey` (e.g. `branch/<name>`, `pr/<num>`, `issue/<num>`, `account/<id>`) when delegating work on a specific entity so workers inherit persistent `entities/<key>.md` state across runs without context rot.",
     "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) whenever a recurring role emerges so future runs inherit it automatically.",
     "- ALWAYS spawn a fresh-context `verify` worker before any PR or external write; proceed only on verdict `pass`.",

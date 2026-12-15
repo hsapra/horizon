@@ -91,6 +91,12 @@ export function isToolAllowedForWorker(
   if (tool === "sandbox.browser") {
     return mode === "verify" || mode === "coder";
   }
+  if (tool === "sandbox.worktree") {
+    if (mode === "read_only") {
+      return args.op === "list";
+    }
+    return true;
+  }
   if (tool === "workspace.writeFile") {
     if (mode === "coder") {
       return true;
@@ -114,6 +120,7 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
         : '- sandbox.fs (read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
       "- sandbox.exec — Run commands/tests/git diff inside /workspace | args: { command: string, cwd?: string, timeoutSec?: number }",
       "- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[] }",
+      '- sandbox.worktree — Create/list/remove isolated git worktrees under worktrees/<name> so parallel workers never collide on branches | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
     );
     if (mode === "verify" || mode === "coder") {
       lines.push(

@@ -319,7 +319,7 @@ export function createGitHubConnectorTools(
       scope: "service",
       effect: "write",
       description:
-        "Open a GitHub Pull Request from an already-pushed feature branch, or create/update a feature branch with one or more files and open a PR",
+        "Create/update a feature branch via the host proxy and open a GitHub Pull Request (pass files: [{ path, content }] or reference a local branch committed in repos/<repo>; never run git push inside the sandbox)",
       inputSchema:
         '{ repo: "owner/name", branch: string, base?: string, title: string, body: string, files?: [{ path: string, content: string }], path?: string, content?: string, commitMessage?: string, draft?: boolean }',
       async handler({ injectedSecret, args }) {

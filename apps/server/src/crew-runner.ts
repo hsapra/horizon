@@ -1,4 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   AgentHarnessSpec,
@@ -233,6 +234,125 @@ async function invokeLiveTool(params: {
   }
 }
 
+const MAX_HYDRATED_PR_FILES = 25;
+const MAX_HYDRATED_FILE_BYTES = 256_000;
+
+/**
+ * When a crew commits verified edits to a local branch in `repos/<repo>` and calls
+ * `github.createPullRequest` without inlining `files`, read the committed A/M files
+ * host-side from git so the proxy can push the branch via GitHub API without ever
+ * putting credentials inside the sandbox.
+ */
+export function hydratePrFilesFromSandbox(
+  dataDir: string,
+  crewId: string,
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const hasInlineFiles =
+    (Array.isArray(args.files) && args.files.length > 0) ||
+    (typeof args.path === "string" && typeof args.content === "string");
+  if (hasInlineFiles) {
+    return args;
+  }
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
+  const base = typeof args.base === "string" && args.base.trim() ? args.base.trim() : "main";
+  const repoName = repo.split("/")[1]?.trim();
+  if (!repoName || !branch || branch === "main" || branch === "master") {
+    return args;
+  }
+  const repoDir = join(dataDir, "crews", crewSlug(crewId), "repos", repoName);
+  if (!existsSync(join(repoDir, ".git"))) {
+    return args;
+  }
+  const runGit = (gitArgs: readonly string[], maxBuffer = 2_000_000): string | null => {
+    try {
+      return execFileSync("git", [...gitArgs], {
+        cwd: repoDir,
+        encoding: "utf8",
+        timeout: 10_000,
+        maxBuffer,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return null;
+    }
+  };
+  const diffList =
+    runGit(["diff", "--name-only", "--diff-filter=AM", `${base}..${branch}`]) ??
+    runGit(["diff", "--name-only", "--diff-filter=AM", `origin/${base}..${branch}`]);
+  if (!diffList) {
+    return args;
+  }
+  const paths = diffList
+    .split(/\r?\n/)
+    .map((p) => p.trim())
+    .filter((p) => p && !p.includes(".."))
+    .slice(0, MAX_HYDRATED_PR_FILES);
+  if (paths.length === 0) {
+    return args;
+  }
+  const files: { readonly path: string; readonly content: string }[] = [];
+  for (const filePath of paths) {
+    const content = runGit(["show", `${branch}:${filePath}`], MAX_HYDRATED_FILE_BYTES + 1024);
+    if (content === null || Buffer.byteLength(content, "utf8") > MAX_HYDRATED_FILE_BYTES) {
+      continue;
+    }
+    if (content.includes("\u0000")) {
+      continue;
+    }
+    files.push({ path: filePath, content });
+  }
+  return files.length > 0 ? { ...args, files } : args;
+}
+
+/**
+ * Summarizes recent recorded verification evidence (shell test/build exits and independent
+ * verify-worker verdicts) so the Action Firewall evaluates precondition guardrails against
+ * actual observed tool results rather than self-reports alone.
+ */
+export function collectRecentVerificationEvidence(
+  events: readonly TraceEvent[],
+): readonly string[] {
+  const lines: string[] = [];
+  for (const evt of events) {
+    if (evt.kind !== "tool_call") {
+      continue;
+    }
+    if (evt.tool === "sandbox.exec" && evt.result && typeof evt.result === "object") {
+      const cmd = typeof evt.args.command === "string" ? evt.args.command.slice(0, 120) : "";
+      const res = evt.result as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown };
+      const exitCode = typeof res.exitCode === "number" ? res.exitCode : "?";
+      const snippet =
+        typeof res.stdout === "string"
+          ? res.stdout.trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 180)
+          : "";
+      lines.push(
+        `- sandbox.exec \`${cmd}\` -> exit=${exitCode}${res.timedOut ? " (timedOut)" : ""}${snippet ? ` | ${snippet}` : ""}`,
+      );
+    } else if (evt.tool === "fleet.delegate" && evt.result && typeof evt.result === "object") {
+      const res = evt.result as { results?: unknown };
+      if (!Array.isArray(res.results)) {
+        continue;
+      }
+      for (const item of res.results) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          continue;
+        }
+        const w = item as Record<string, unknown>;
+        if (w.mode === "verify" || w.verdict === "pass" || w.verdict === "fail") {
+          const role = typeof w.role === "string" ? w.role : "verifier";
+          const verdict = typeof w.verdict === "string" ? w.verdict : "completed";
+          const out =
+            typeof w.output === "string" ? w.output.replace(/\s+/g, " ").slice(0, 240) : "";
+          lines.push(`- independent verify worker (${role}) -> verdict=${verdict}: ${out}`);
+        }
+      }
+    }
+  }
+  return lines.slice(-6);
+}
+
 /**
  * Executes a queued guarded write tool ONCE (idempotently backed by `RuntimeStore` outbox)
  * after human Inbox approval.
@@ -240,6 +360,7 @@ async function invokeLiveTool(params: {
 export async function executeApprovedWrite(params: {
   readonly itemId: string;
   readonly crew: Crew | undefined;
+  readonly dataDir?: string;
   readonly pendingWrites: Map<string, PendingToolWrite>;
   readonly store: RuntimeStore;
   readonly secretVault: EncryptedHostVault;
@@ -266,12 +387,16 @@ export async function executeApprovedWrite(params: {
   if (!entry) {
     throw new Error(`Approved write tool "${pending.tool}" is not connected`);
   }
+  const resolvedArgs =
+    pending.tool === "github.createPullRequest" && params.dataDir
+      ? hydratePrFilesFromSandbox(params.dataDir, pending.crewId, pending.args)
+      : pending.args;
   const invoked = await invokeLiveTool({
     def: entry.def,
     runId: pending.runId,
     crew: params.crew,
     crewId: pending.crewId,
-    args: pending.args,
+    args: resolvedArgs,
     secretVault: params.secretVault,
     nowSec: Math.floor(params.nowMs() / 1000),
   });
@@ -360,6 +485,7 @@ function buildSystemPrompt(params: {
       : []),
     "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has three memory layers: (1) PLAN.md (living roadmap), (2) MEMORY.md & notes/ (working scratchpad for findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (3) Org LLM Wiki (wiki.write/read/list for durable playbooks). Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
     'AUTONOMY: Solve technical, library, and architecture questions yourself using web.search, web.fetch, sandbox.browser, and sandbox.exec. Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep shipping other unblocked work.',
+    "GIT & PR WORKFLOW: The sandbox intentionally has zero git/API credentials — NEVER run `git push` inside `sandbox.exec` (it will fail or hang). Commit verified changes to a local feature branch in `repos/<repo>`, then call `github.createPullRequest` (passing `files: [{ path, content }]` or referencing your committed branch) so the host proxy creates the remote branch and opens the PR.",
     "",
     "Available tools:",
     ...builtInToolLines,
@@ -698,8 +824,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       } else {
         effect = "write";
         const eventSeq = seq + 1;
+        const writeArgs =
+          entry.def.name === "github.createPullRequest"
+            ? hydratePrFilesFromSandbox(input.dataDir, input.crew.id, step.args)
+            : step.args;
         if (isDryRun) {
-          observation = { status: "dry_run_drafted", tool: entry.def.name, args: step.args };
+          observation = { status: "dry_run_drafted", tool: entry.def.name, args: writeArgs };
         } else {
           let pausedBy: string | null = null;
           if (input.crew.autonomy === "propose") {
@@ -710,8 +840,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               crewGoal: goalHeadline,
               guardrails: input.crew.guardrails ?? [],
               tool: entry.def.name,
-              args: step.args,
+              args: writeArgs,
               reason: step.reason,
+              recentEvidence: collectRecentVerificationEvidence(events),
               orgModel: input.orgModel,
               ...(input.crew.modelTier ? { modelTier: input.crew.modelTier } : {}),
               ...(apiKey ? { apiKey } : {}),
@@ -732,7 +863,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               runId: input.runId,
               crewId: input.crew.id,
               tool: entry.def.name,
-              args: step.args,
+              args: writeArgs,
               createdAtMs: stepAtMs,
             });
             input.store.saveOutbox({
@@ -754,7 +885,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               );
             });
             const targetAssignee = taggedOwner ?? input.assignee;
-            const target = describeWriteTarget(entry.def.name, step.args);
+            const target = describeWriteTarget(entry.def.name, writeArgs);
             const brief = await composeInboxBrief({
               category: "approval",
               crewName: input.crew.name,
@@ -762,7 +893,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               rawTitle: `Approve ${entry.def.name} on ${target}`,
               rawContext: step.reason,
               pausedBy,
-              toolCall: { tool: entry.def.name, args: step.args },
+              toolCall: { tool: entry.def.name, args: writeArgs },
               orgModel: input.orgModel,
               ...(apiKey ? { apiKey } : {}),
               fetchImpl: input.fetchImpl,
@@ -801,7 +932,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               runId: input.runId,
               crew: input.crew,
               crewId: input.crew.id,
-              args: step.args,
+              args: writeArgs,
               secretVault: input.secretVault,
               nowSec: Math.floor(stepAtMs / 1000),
             });

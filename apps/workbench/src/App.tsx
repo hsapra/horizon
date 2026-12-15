@@ -162,11 +162,11 @@ export function App() {
     }
   }, [route]);
 
-  function sync(request: Promise<{ readonly ok: boolean }>) {
+  function sync(request: Promise<{ readonly ok: boolean; readonly message?: string }>) {
     if (live) {
       void request.then((r) => {
         if (!r.ok) {
-          notify("Couldn't save to the control plane.");
+          notify(r.message ?? "Couldn't save to the control plane.");
         }
       });
     }
@@ -247,13 +247,28 @@ export function App() {
   }
 
   function handleResolve(input: InboxResolutionInput) {
+    const previous = state;
     setState((prev) => resolveInboxItem(prev, input));
-    sync(api.resolveInbox(input));
-    notify(
-      input.crystallizeToMemory
-        ? "Resolved and saved to procedural memory."
-        : "Resolved and recorded in the decision ledger.",
-    );
+    if (!live) {
+      notify(
+        input.crystallizeToMemory
+          ? "Resolved and saved to procedural memory."
+          : "Resolved and recorded in the decision ledger.",
+      );
+      return;
+    }
+    void api.resolveInbox(input).then((r) => {
+      if (!r.ok) {
+        setState(previous);
+        notify(r.message ?? "Couldn't save to the control plane.");
+        return;
+      }
+      notify(
+        input.crystallizeToMemory
+          ? "Resolved and saved to procedural memory."
+          : "Resolved and recorded in the decision ledger.",
+      );
+    });
   }
 
   function handleAssign(crewId: string, poolId: string) {

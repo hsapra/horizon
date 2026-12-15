@@ -1,8 +1,10 @@
+import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { collectRecentVerificationEvidence, hydratePrFilesFromSandbox } from "./crew-runner.js";
 import { isToolAllowedForWorker, parseWorkerMode } from "./fleet-worker.js";
 import { buildForensicDigest } from "./meta-forensics.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
@@ -2249,5 +2251,77 @@ describe("@horizon/server live control plane integration", () => {
     const updated = cp.getState().crews.find((c) => c.id === crew.id);
     expect(updated?.goal?.progressSummary).not.toContain("<invoke");
     expect(updated?.goal?.progressSummary).toContain("Workspace inspected cleanly");
+  });
+
+  it("hydrates PR files from a committed sandbox branch and extracts verification evidence for guardrail checks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-pr-hydrate-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const repoDir = join(dir, "crews", "crew-oss", "repos", "demo");
+    mkdirSync(repoDir, { recursive: true });
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Horizon",
+          GIT_AUTHOR_EMAIL: "horizon@example.com",
+          GIT_COMMITTER_NAME: "Horizon",
+          GIT_COMMITTER_EMAIL: "horizon@example.com",
+        },
+        stdio: "ignore",
+      });
+    git("init", "-b", "main");
+    writeFileSync(join(repoDir, "README.md"), "# Demo\n", "utf8");
+    git("add", "README.md");
+    git("commit", "-m", "initial");
+    git("checkout", "-b", "fix/short-socket");
+    writeFileSync(join(repoDir, "README.md"), "# Demo\nUpdated.\n", "utf8");
+    git("add", "README.md");
+    git("commit", "-m", "update readme");
+
+    const hydrated = hydratePrFilesFromSandbox(dir, "crew/oss", {
+      repo: "acme/demo",
+      branch: "fix/short-socket",
+      base: "main",
+      title: "Update README",
+    });
+    expect(Array.isArray(hydrated.files)).toBe(true);
+    expect(hydrated.files).toEqual([{ path: "README.md", content: "# Demo\nUpdated.\n" }]);
+
+    const evidence = collectRecentVerificationEvidence([
+      {
+        seq: 1,
+        atMs: 1000,
+        kind: "tool_call",
+        tool: "sandbox.exec",
+        effect: "read",
+        scope: "service",
+        args: { command: "make check" },
+        result: { exitCode: 0, stdout: "Tests 117 passed (117)\n" },
+        provenance: [],
+      },
+      {
+        seq: 2,
+        atMs: 2000,
+        kind: "tool_call",
+        tool: "fleet.delegate",
+        effect: "read",
+        scope: "service",
+        args: {},
+        result: {
+          results: [
+            { role: "verifier", mode: "verify", verdict: "pass", output: "make check exit=0" },
+          ],
+        },
+        provenance: [],
+      },
+    ]);
+    expect(evidence).toHaveLength(2);
+    expect(evidence[0]).toContain("make check");
+    expect(evidence[0]).toContain("exit=0");
+    expect(evidence[1]).toContain("verdict=pass");
   });
 });

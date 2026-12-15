@@ -38,7 +38,7 @@ export type ApiError =
 
 export type ApiResult<T> =
   | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly error: ApiError };
+  | { readonly ok: false; readonly error: ApiError; readonly message?: string };
 
 export interface Health {
   readonly status: string;
@@ -294,7 +294,12 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     if (res.ok) {
       return { ok: true, data: body as T };
     }
-    const code = (body as { error?: string } | null)?.error;
+    const errBody = body as { error?: string; message?: string } | null;
+    const code = errBody?.error;
+    const message =
+      typeof errBody?.message === "string" && errBody.message.trim()
+        ? errBody.message.trim()
+        : undefined;
     const known = KNOWN_ERRORS.find((e) => e === code);
     const byStatus =
       ({ 401: "unauthorized", 404: "not_found", 409: "conflict" } as const)[
@@ -303,6 +308,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     return {
       ok: false,
       error: known ?? byStatus ?? (res.status < 500 ? "bad_request" : "server_error"),
+      ...(message ? { message } : {}),
     };
   }
 

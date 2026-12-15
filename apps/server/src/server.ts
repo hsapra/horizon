@@ -25,6 +25,7 @@ import {
   serveStaticAsset,
 } from "./persistence.js";
 import {
+  InvalidJsonError,
   PayloadTooLargeError,
   type RouteContext,
   applyCorsHeaders,
@@ -80,10 +81,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const fetchImpl = options.fetchImpl ?? fetch;
   const persisted = loadPersistedData(options.dataDir);
 
-  // Clear any stale in-flight workingNow rows left behind by a prior crashed/restarted process.
-  let state: HorizonWorkbenchState = persisted?.state
-    ? { ...persisted.state, workingNow: [] }
-    : createInitialWorkbenchState();
+  let state: HorizonWorkbenchState = persisted?.state ?? createInitialWorkbenchState();
   let orgMeta: PersistedOrgMeta = persisted?.org ?? {
     initialized: false,
     orgName: state.orgName,
@@ -95,21 +93,14 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     ...(persisted?.connectorAccounts ?? {}),
   };
   let controlPlaneUrl = "http://127.0.0.1:4310";
-  const persist = () => {
-    try {
-      savePersistedData(options.dataDir, {
-        org: orgMeta,
-        state,
-        mcpServers,
-        orgModel,
-        connectorAccounts,
-      });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code ?? "ERR";
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[horizon-server] Failed to persist state (${code}): ${msg}\n`);
-    }
-  };
+  const persist = () =>
+    savePersistedData(options.dataDir, {
+      org: orgMeta,
+      state,
+      mcpServers,
+      orgModel,
+      connectorAccounts,
+    });
 
   const secretVault = createEncryptedHostVault(options.dataDir);
   const bus = createGlobalEventBus(nowMs);
@@ -186,15 +177,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   bus.subscribe("*", (evt) => {
     const frame = `event: bus\ndata: ${JSON.stringify(evt)}\n\n`;
     for (const res of sseClients) {
-      if (res.destroyed || res.writableEnded) {
-        sseClients.delete(res);
-        continue;
-      }
-      try {
-        res.write(frame);
-      } catch {
-        sseClients.delete(res);
-      }
+      res.write(frame);
     }
   });
 
@@ -287,10 +270,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         });
         res.write(": connected\n\n");
         sseClients.add(res);
-        const dropClient = () => sseClients.delete(res);
-        req.on("close", dropClient);
-        res.on("error", dropClient);
-        res.on("close", dropClient);
+        req.on("close", () => sseClients.delete(res));
         return;
       }
 
@@ -322,6 +302,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       sendJson(res, 404, { error: "not_found" });
     } catch (err) {
+      if (err instanceof InvalidJsonError) {
+        sendJson(res, 400, { error: "invalid_json" });
+        return;
+      }
       if (err instanceof PayloadTooLargeError) {
         sendJson(res, 413, { error: "payload_too_large" });
         return;

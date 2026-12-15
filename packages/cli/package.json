@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@horizon/bus": "*",
+    "@horizon/core": "*",
     "@horizon/meta": "*",
     "@horizon/proxy": "*",
     "@horizon/runtime": "*",

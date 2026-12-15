@@ -81,7 +81,7 @@ function parseAgyModels(output: string): readonly DetectedCliModel[] {
   return models;
 }
 
-export function resolveCliExecutable(binary: string): string {
+function resolveCliExecutable(binary: string): string {
   const home = homedir();
   for (const dir of [
     join(home, ".local", "bin"),

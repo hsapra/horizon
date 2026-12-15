@@ -80,9 +80,7 @@ function median(values: readonly number[]): number {
   return Number(((prevVal + midVal) / 2).toFixed(1));
 }
 
-export function summarizeEmpiricalSessions(
-  sessions: readonly SessionRecord[],
-): EmpiricalCrewSummary {
+function summarizeEmpiricalSessions(sessions: readonly SessionRecord[]): EmpiricalCrewSummary {
   const runsCompleted = sessions.length;
   let passedRuns = 0;
   let scriptEvents = 0;

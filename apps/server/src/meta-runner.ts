@@ -155,7 +155,7 @@ async function synthesizePatch(
               role: "system",
               content: [
                 "You are a senior staff engineer serving as a Horizon Meta-Agent evolving an autonomous crew factory to the core. Analyze the full forensic session dossier and propose AT MOST ONE genuinely high-leverage harness upgrade across:",
-                "- `agent` (`agents/lead.md` to evolve the lead agent's core strategy/verification/model tier, OR `agents/<specialist>.md` to create, specialize, re-tier, or retire a specialist sub-agent using YAML frontmatter: name, role, tier: lead|specialist|fast, status: active|retired, followed by its system instructions)",
+                "- `agent` (`agents/lead.md` to evolve the Orchestrator's planning/delegation/stall-recovery heuristics, `agents/verifier.md` to harden Independent Verifier PR/diff/test gates from real rejections, OR `agents/<specialist>.md` to crystallize a winning ad-hoc worker, re-tier a worker's model, or retire an underperforming role using YAML frontmatter: name, role, tier: lead|specialist|fast, status: active|retired, followed by its system instructions)",
                 "- `script` (`scripts/<name>.py` — compile repeated work into $0 deterministic code)",
                 "- `routine` (`routines/<name>.md` — multi-step repeatable pipeline instructions)",
                 "- `eval` (`evals/<name>.py` — automated regression check distilled from failures or PR feedback)",

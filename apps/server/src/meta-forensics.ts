@@ -187,6 +187,24 @@ export function buildForensicDigest(
 
   const toolCounts = new Map<string, number>();
   const execCmdCounts = new Map<string, number>();
+  const persistedAgentNames = new Set(
+    existingArtifacts
+      .filter((a) => a.path.startsWith("agents/") && a.path.endsWith(".md"))
+      .map((a) => a.path.slice("agents/".length, -".md".length).toLowerCase()),
+  );
+  const workerStats = new Map<
+    string,
+    {
+      role: string;
+      mode: string;
+      runs: number;
+      totalSteps: number;
+      totalTools: number;
+      totalCost: number;
+      passCount: number;
+      failCount: number;
+    }
+  >();
   for (const s of input.sessions) {
     for (const evt of s.events) {
       if (evt.kind !== "tool_call") {
@@ -197,8 +215,62 @@ export function buildForensicDigest(
         const key = evt.args.command.trim().slice(0, 90);
         execCmdCounts.set(key, (execCmdCounts.get(key) ?? 0) + 1);
       }
+      if (
+        evt.tool === "fleet.delegate" &&
+        evt.result &&
+        typeof evt.result === "object" &&
+        !Array.isArray(evt.result)
+      ) {
+        const resRec = evt.result as { results?: unknown };
+        const items = Array.isArray(resRec.results) ? resRec.results : [];
+        for (const item of items) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            continue;
+          }
+          const w = item as Record<string, unknown>;
+          const role = typeof w.role === "string" ? w.role.trim() : "";
+          if (!role) {
+            continue;
+          }
+          const mode = typeof w.mode === "string" ? w.mode : "read_only";
+          const key = `${role.toLowerCase()}::${mode}`;
+          const prev = workerStats.get(key) ?? {
+            role,
+            mode,
+            runs: 0,
+            totalSteps: 0,
+            totalTools: 0,
+            totalCost: 0,
+            passCount: 0,
+            failCount: 0,
+          };
+          prev.runs += 1;
+          prev.totalSteps += typeof w.stepsUsed === "number" ? w.stepsUsed : 1;
+          prev.totalTools += typeof w.toolCalls === "number" ? w.toolCalls : 0;
+          prev.totalCost += typeof w.costUsd === "number" ? w.costUsd : 0;
+          if (w.verdict === "pass") {
+            prev.passCount += 1;
+          } else if (w.verdict === "fail") {
+            prev.failCount += 1;
+          }
+          workerStats.set(key, prev);
+        }
+      }
     }
   }
+  const workerLines = [...workerStats.values()]
+    .sort((a, b) => b.runs - a.runs)
+    .slice(0, 10)
+    .map((w) => {
+      const slugRole = w.role
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      const origin = persistedAgentNames.has(slugRole) ? "persisted" : "ad-hoc";
+      const verdictPart =
+        w.passCount + w.failCount > 0 ? ` verdicts=${w.passCount}pass/${w.failCount}fail` : "";
+      return `  - ${w.role} [${w.mode}, ${origin}]: ${w.runs} run(s), avgSteps=${(w.totalSteps / w.runs).toFixed(1)}, avgTools=${(w.totalTools / w.runs).toFixed(1)}, cost=$${w.totalCost.toFixed(3)}${verdictPart}`;
+    });
   const topTools = [...toolCounts.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 10)
@@ -243,6 +315,12 @@ export function buildForensicDigest(
     ...(kpiLines.length > 0 ? kpiLines : ["- None"]),
     "",
     `Tool frequency across ${input.sessions.length} runs: ${topTools.join(", ") || "none"}`,
+    ...(workerLines.length > 0
+      ? [
+          "Delegated worker performance (promote high-value ad-hoc roles into agents/<role>.md, re-tier/prune expensive roles, or compile repeated read_only audits into scripts/):",
+          ...workerLines,
+        ]
+      : []),
     ...(repeatedCmds.length > 0
       ? [`Repeated shell commands:\n${repeatedCmds.map((c) => `  - ${c}`).join("\n")}`]
       : []),

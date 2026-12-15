@@ -320,7 +320,7 @@ function buildSystemPrompt(params: {
     ...sandboxToolLines,
     "- web.search (read) — Search the public internet for docs, API references, and error fixes | args: { query: string, maxResults?: number }",
     "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
-    '- fleet.delegate (read) — Spawn 1-4 parallel specialist sub-agents (matching agents/*.md or ad-hoc roles) | args: { specialists: [{ role: string, tier?: "lead"|"specialist"|"fast", task: string }] }',
+    '- fleet.delegate (read) — Spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or agents/*.md spec). Modes: "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail), "manager" (depth-1 workstream lead that can delegate depth-2 leaf workers) | args: { specialists: [{ role: string, mode?: "read_only"|"coder"|"verify"|"manager", tier?: "lead"|"specialist"|"fast", task: string, maxSteps?: number }] }',
     "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
     "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
     "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
@@ -343,7 +343,8 @@ function buildSystemPrompt(params: {
         ]
       : []),
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Invoke ONE listed tool per message by replying with strictly ONE JSON object in the tool_call format below; Horizon executes it and returns the JSON result in the next message.",
-    `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}. Use fleet.delegate whenever tasks benefit from parallel specialists.`,
+    `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
+    'FLEET ORCHESTRATION (Orchestrator -> Tool-Using Workers -> Independent Verifier): Do NOT fill your own context with 15+ raw file reads. Dynamically spawn granular ad-hoc workers via fleet.delegate as you discover subsystems (e.g. parallel "read_only" workers to audit/compress findings, "manager" depth-1 leads for broad multi-module workstreams, and scoped "coder" workers for clean minimal edits — keep concurrent writes on disjoint files/branches). Before opening any PR or external write, spawn a fresh-context "verify" worker to run tests/linters and audit git diff independently; proceed only on verdict "pass".',
     ...(params.specialistSpecs.length > 0
       ? [
           "Active evolved specialist agents in your fleet (invoke via fleet.delegate with their exact role name):",
@@ -623,6 +624,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         allowLiveCli: input.allowLiveCli,
         nowMs: input.nowMs,
         nextSeq,
+        delegationDepth: 0,
+        isBudgetExhausted: () =>
+          !isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap,
+        ...(input.onProgress ? { onProgress: input.onProgress } : {}),
         addCostUsd: (usd) => {
           totalCostUsd += usd;
         },

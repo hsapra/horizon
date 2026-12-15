@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { type HorizonProxyServer, createHorizonProxyServer } from "@horizon/proxy";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildContainerRunArgs, detectLocalSandboxDriver } from "./drivers.js";
+import { buildContainerRunArgs, containerLaunchEnv, detectLocalSandboxDriver } from "./drivers.js";
 import { writePythonSdk } from "./sdk.js";
 
 const execFileAsync = promisify(execFile);
@@ -49,6 +49,14 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
     expect(ociArgs).toContain("/tmp/proxy.sock:/run/horizon/proxy.sock");
     // Only the 4 explicit capability env vars are passed (no host secret keys).
     expect(ociArgs.filter((a) => a === "-e")).toHaveLength(4);
+    // Token values must never appear in process argv; they are forwarded by name only.
+    expect(ociArgs.join(" ")).not.toContain("jwt_short");
+    expect(ociArgs.join(" ")).not.toContain("rt_short");
+    expect(ociArgs).toContain("HORIZON_ACCESS_TOKEN");
+    expect(ociArgs).toContain("HORIZON_REFRESH_TOKEN");
+    const launchEnv = containerLaunchEnv(opts);
+    expect(launchEnv.HORIZON_ACCESS_TOKEN).toBe("jwt_short");
+    expect(launchEnv.HORIZON_REFRESH_TOKEN).toBe("rt_short");
 
     const appleArgs = buildContainerRunArgs("apple-container", opts);
     expect(appleArgs).toContain("--read-only");

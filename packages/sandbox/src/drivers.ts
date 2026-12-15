@@ -35,10 +35,12 @@ export function buildContainerRunArgs(
     useSocket
       ? `HORIZON_PROXY_SOCKET=${CONTAINER_SOCKET_PATH}`
       : `HORIZON_PROXY_URL=${options.proxyUrl ?? ""}`,
+    // Pass tokens by name only; values are supplied via the docker CLI's own env
+    // (see containerLaunchEnv) so they never appear in process argv.
     "-e",
-    `HORIZON_ACCESS_TOKEN=${options.accessToken}`,
+    "HORIZON_ACCESS_TOKEN",
     "-e",
-    `HORIZON_REFRESH_TOKEN=${options.refreshToken}`,
+    "HORIZON_REFRESH_TOKEN",
     "-e",
     `PYTHONPATH=${CONTAINER_SDK_PATH}`,
   ];
@@ -113,6 +115,18 @@ export function buildContainerRunArgs(
   ];
 }
 
+/**
+ * Environment for the container CLI child process. Token values are supplied here
+ * so `-e NAME` (by-name forwarding) can pick them up without exposing them in argv.
+ */
+export function containerLaunchEnv(options: SandboxStartOptions): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    HORIZON_ACCESS_TOKEN: options.accessToken,
+    HORIZON_REFRESH_TOKEN: options.refreshToken,
+  };
+}
+
 export function createContainerDriver(kind: LocalSandboxKind, binary: string): SandboxDriver {
   return {
     kind,
@@ -121,7 +135,10 @@ export function createContainerDriver(kind: LocalSandboxKind, binary: string): S
     async start(options): Promise<SandboxHandle> {
       const args = buildContainerRunArgs(kind, options);
       const containerName = args[args.indexOf("--name") + 1] ?? `horizon-sb-${options.sandboxId}`;
-      await execFileAsync(binary, [...args], { timeout: 15_000 });
+      await execFileAsync(binary, [...args], {
+        timeout: 15_000,
+        env: containerLaunchEnv(options),
+      });
       return { id: options.sandboxId, kind, containerName };
     },
 

@@ -1,0 +1,30 @@
+services:
+  horizon:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${HORIZON_PORT:-4310}:4310"
+    environment:
+      HORIZON_HOST: "0.0.0.0"
+      HORIZON_PORT: "4310"
+      HORIZON_DATA_DIR: "/data"
+      HORIZON_REQUIRE_AUTH: "${HORIZON_REQUIRE_AUTH:-true}"
+      HORIZON_ADMIN_TOKEN: "${HORIZON_ADMIN_TOKEN:-}"
+      HORIZON_PUBLIC_URL: "${HORIZON_PUBLIC_URL:-}"
+      HORIZON_ALLOWED_ORIGINS: "${HORIZON_ALLOWED_ORIGINS:-}"
+      HORIZON_REQUIRE_SIGNED_WEBHOOKS: "${HORIZON_REQUIRE_SIGNED_WEBHOOKS:-true}"
+      HORIZON_GITHUB_WEBHOOK_SECRET: "${HORIZON_GITHUB_WEBHOOK_SECRET:-}"
+      HORIZON_SLACK_WEBHOOK_SECRET: "${HORIZON_SLACK_WEBHOOK_SECRET:-}"
+      HORIZON_WEBHOOK_SECRET: "${HORIZON_WEBHOOK_SECRET:-}"
+      # Optional BYOK cloud sandbox credentials (also configurable via Workspace Settings UI)
+      MODAL_TOKEN_ID: "${MODAL_TOKEN_ID:-}"
+      MODAL_TOKEN_SECRET: "${MODAL_TOKEN_SECRET:-}"
+      E2B_API_KEY: "${E2B_API_KEY:-}"
+      DAYTONA_API_KEY: "${DAYTONA_API_KEY:-}"
+    volumes:
+      - horizon-data:/data
+
+volumes:
+  horizon-data:

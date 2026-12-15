@@ -4,6 +4,7 @@ import type { ControlPlane, Doctor } from "../../api/controlPlane";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
 import { Band } from "../shared/Rows";
+import { WebhooksBand } from "./WebhooksBand";
 
 const POLICY_COPY: Record<Crew["access"]["personalToSharedPolicy"], string> = {
   deny: "Deny",
@@ -50,6 +51,7 @@ export function AccessPanel({
             onOrgUrlChange={setEffectiveUrl}
           />
         </Band>
+        <WebhooksBand api={api} offline={offline} orgUrl={effectiveUrl} />
         <Band title="Team">
           <InviteRow api={api} offline={offline} team={team} orgUrl={effectiveUrl} />
         </Band>

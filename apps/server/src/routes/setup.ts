@@ -168,6 +168,39 @@ export async function handlePublicSetupRoutes(
     return true;
   }
 
+  const poolCfgMatch = /^\/api\/sandboxes\/pools\/([^/]+)\/config$/.exec(path);
+  if (method === "GET" && poolCfgMatch?.[1]) {
+    const poolId = decodeURIComponent(poolCfgMatch[1]);
+    const pool = ctx.getState().sandboxPools.find((p) => p.id === poolId);
+    if (!pool) {
+      sendJson(res, 404, { error: "pool_not_found" });
+      return true;
+    }
+    const providerId =
+      pool.providerId ??
+      (pool.provider === "horizond-remote"
+        ? "remote-runner"
+        : pool.provider === "mac-mini-local"
+          ? "local-container"
+          : pool.provider);
+    const plugin = ctx.sandboxRegistry.get(providerId);
+    const config = ctx.getSandboxPoolConfig(pool.id, providerId);
+    const savedSecrets: Record<string, boolean> = {};
+    for (const field of plugin?.manifest.configFields ?? []) {
+      if (field.type === "secret") {
+        savedSecrets[field.key] = Boolean(
+          ctx.secretVault.getNamed(`sandbox:${pool.id}:${field.key}`) ??
+            ctx.secretVault.getNamed(`sandbox:${providerId}:${field.key}`) ??
+            (field.key === "apiKey" || field.key === "tokenSecret"
+              ? ctx.secretVault.getNamed(`sandbox:${providerId}`)
+              : undefined),
+        );
+      }
+    }
+    sendJson(res, 200, { poolId: pool.id, providerId, config, savedSecrets });
+    return true;
+  }
+
   if (method === "GET" && path === "/api/connectors/status") {
     const connected = Object.fromEntries(
       DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [id, connectorStatusEntry(ctx, id)]),
@@ -207,12 +240,31 @@ export async function handleMutatingSetupRoutes(
   if (method === "POST" && path === "/api/sandboxes/test") {
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId : "";
+    const poolId = typeof body.poolId === "string" ? body.poolId.trim() : "";
     const plugin = ctx.sandboxRegistry.get(providerId);
     if (!plugin) {
       sendJson(res, 404, { error: "unknown_provider" });
       return true;
     }
-    const health = await plugin.healthCheck(toStringMap(body.config));
+    const submitted = toStringMap(body.config);
+    const merged: Record<string, string> = {
+      ...(poolId ? ctx.getSandboxPoolConfig(poolId, providerId) : {}),
+      ...submitted,
+    };
+    for (const field of plugin.manifest.configFields) {
+      if (field.type === "secret" && !merged[field.key]?.trim()) {
+        const saved =
+          (poolId ? ctx.secretVault.getNamed(`sandbox:${poolId}:${field.key}`) : undefined) ??
+          ctx.secretVault.getNamed(`sandbox:${providerId}:${field.key}`) ??
+          (field.key === "apiKey" || field.key === "tokenSecret"
+            ? ctx.secretVault.getNamed(`sandbox:${providerId}`)
+            : undefined);
+        if (saved) {
+          merged[field.key] = saved;
+        }
+      }
+    }
+    const health = await plugin.healthCheck(merged);
     sendJson(res, 200, health);
     return true;
   }
@@ -255,9 +307,27 @@ export async function handleMutatingSetupRoutes(
       sendJson(res, 400, { error: "invalid_config", detail: errors.join("; ") });
       return true;
     }
-    if (config.apiKey) {
-      ctx.secretVault.setNamed(`sandbox:${providerId}`, config.apiKey);
+    const poolId = `sb_${providerId}_${randomBytes(3).toString("hex")}`;
+    const secretKeys = new Set(
+      plugin.manifest.configFields.filter((f) => f.type === "secret").map((f) => f.key),
+    );
+    const nonSecretConfig: Record<string, string> = {};
+    for (const [key, rawVal] of Object.entries(config)) {
+      const val = rawVal.trim();
+      if (!val) {
+        continue;
+      }
+      if (secretKeys.has(key) || key === "apiKey" || key === "tokenSecret") {
+        ctx.secretVault.setNamed(`sandbox:${poolId}:${key}`, val);
+        ctx.secretVault.setNamed(`sandbox:${providerId}:${key}`, val);
+        if (key === "apiKey" || key === "tokenSecret") {
+          ctx.secretVault.setNamed(`sandbox:${providerId}`, val);
+        }
+      } else {
+        nonSecretConfig[key] = val;
+      }
     }
+    ctx.setSandboxPoolConfig(poolId, nonSecretConfig);
     const name =
       typeof body.name === "string" && body.name.trim()
         ? body.name.trim()
@@ -265,16 +335,25 @@ export async function handleMutatingSetupRoutes(
     const maxMachines =
       typeof body.maxMachines === "number" && body.maxMachines > 0 ? body.maxMachines : 16;
     const providerKey: SandboxPool["provider"] =
-      providerId === "e2b" || providerId === "modal" || providerId === "daytona"
+      providerId === "e2b" ||
+      providerId === "modal" ||
+      providerId === "daytona" ||
+      providerId === "http-microvm"
         ? providerId
         : providerId === "remote-runner"
           ? "horizond-remote"
           : "mac-mini-local";
+    const locationLabel = config.baseUrl?.trim()
+      ? new URL(config.baseUrl.trim()).hostname
+      : [config.region?.trim(), config.gpu?.trim(), config.appName?.trim()]
+          .filter(Boolean)
+          .join(" · ") || plugin.manifest.displayName;
     const pool: SandboxPool = {
-      id: `sb_${providerId}_${randomBytes(3).toString("hex")}`,
+      id: poolId,
       name,
       provider: providerKey,
-      location: config.baseUrl ? new URL(config.baseUrl).hostname : plugin.manifest.displayName,
+      providerId,
+      location: locationLabel,
       isolation:
         plugin.manifest.isolation === "microvm"
           ? "MicroVM"
@@ -291,6 +370,100 @@ export async function handleMutatingSetupRoutes(
     ctx.setState({ ...state, sandboxPools: [...state.sandboxPools, pool] });
     ctx.persist();
     sendJson(res, 201, { ok: true, pool });
+    return true;
+  }
+
+  const patchPoolMatch = /^\/api\/sandboxes\/pools\/([^/]+)$/.exec(path);
+  if (method === "PATCH" && patchPoolMatch?.[1]) {
+    const poolId = decodeURIComponent(patchPoolMatch[1]);
+    const state = ctx.getState();
+    const existing = state.sandboxPools.find((p) => p.id === poolId);
+    if (!existing) {
+      sendJson(res, 404, { error: "pool_not_found" });
+      return true;
+    }
+    const body = await readJson(req);
+    const providerId =
+      existing.providerId ??
+      (existing.provider === "horizond-remote"
+        ? "remote-runner"
+        : existing.provider === "mac-mini-local"
+          ? "local-container"
+          : existing.provider);
+    const plugin = ctx.sandboxRegistry.get(providerId);
+    if (!plugin) {
+      sendJson(res, 404, { error: "unknown_provider" });
+      return true;
+    }
+    const incoming = toStringMap(body.config);
+    const currentNonSecret = ctx.getSandboxPoolConfig(poolId, providerId);
+    const secretKeys = new Set(
+      plugin.manifest.configFields.filter((f) => f.type === "secret").map((f) => f.key),
+    );
+    const mergedForValidation: Record<string, string> = { ...currentNonSecret };
+    const nextNonSecret: Record<string, string> = { ...currentNonSecret };
+    for (const [key, rawVal] of Object.entries(incoming)) {
+      const val = rawVal.trim();
+      if (secretKeys.has(key) || key === "apiKey" || key === "tokenSecret") {
+        if (val) {
+          mergedForValidation[key] = val;
+        }
+      } else if (val) {
+        nextNonSecret[key] = val;
+        mergedForValidation[key] = val;
+      } else {
+        delete nextNonSecret[key];
+        delete mergedForValidation[key];
+      }
+    }
+    for (const key of secretKeys) {
+      if (!mergedForValidation[key]) {
+        const saved =
+          ctx.secretVault.getNamed(`sandbox:${poolId}:${key}`) ??
+          ctx.secretVault.getNamed(`sandbox:${providerId}:${key}`) ??
+          (key === "apiKey" || key === "tokenSecret"
+            ? ctx.secretVault.getNamed(`sandbox:${providerId}`)
+            : undefined);
+        if (saved) {
+          mergedForValidation[key] = saved;
+        }
+      }
+    }
+    const errors = plugin.validateConfig(mergedForValidation);
+    if (errors.length > 0) {
+      sendJson(res, 400, { error: "invalid_config", detail: errors.join("; ") });
+      return true;
+    }
+    for (const [key, rawVal] of Object.entries(incoming)) {
+      const val = rawVal.trim();
+      if (val && (secretKeys.has(key) || key === "apiKey" || key === "tokenSecret")) {
+        ctx.secretVault.setNamed(`sandbox:${poolId}:${key}`, val);
+        ctx.secretVault.setNamed(`sandbox:${providerId}:${key}`, val);
+        if (key === "apiKey" || key === "tokenSecret") {
+          ctx.secretVault.setNamed(`sandbox:${providerId}`, val);
+        }
+      }
+    }
+    ctx.setSandboxPoolConfig(poolId, nextNonSecret);
+    const nextName =
+      typeof body.name === "string" && body.name.trim() ? body.name.trim() : existing.name;
+    const nextLocation = nextNonSecret.baseUrl
+      ? new URL(nextNonSecret.baseUrl).hostname
+      : [nextNonSecret.region, nextNonSecret.gpu, nextNonSecret.appName]
+          .filter(Boolean)
+          .join(" · ") || existing.location;
+    const updatedPool: SandboxPool = {
+      ...existing,
+      name: nextName,
+      providerId,
+      location: nextLocation,
+    };
+    ctx.setState({
+      ...state,
+      sandboxPools: state.sandboxPools.map((p) => (p.id === poolId ? updatedPool : p)),
+    });
+    ctx.persist();
+    sendJson(res, 200, { ok: true, pool: updatedPool, config: nextNonSecret });
     return true;
   }
 
@@ -534,14 +707,7 @@ export async function handleMutatingSetupRoutes(
       sendJson(res, 400, { error: "invalid_url" });
       return true;
     }
-    const state = ctx.getState();
-    ctx.setState({
-      ...state,
-      hostAppliance: {
-        ...state.hostAppliance,
-        tailscaleUrl: raw,
-      },
-    });
+    ctx.setPublicUrl(raw);
     ctx.persist();
     sendJson(res, 200, { ok: true, url: raw });
     return true;

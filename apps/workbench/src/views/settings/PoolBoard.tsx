@@ -5,6 +5,9 @@ import type { ControlPlane, SandboxProviderManifest } from "../../api/controlPla
 import { ProviderLogo, type ProviderLogoId } from "../../components/ProviderLogo";
 import { StatusDot } from "../../components/StatusDot";
 import { crewsInPool } from "../onboarding/setupFlow";
+import { CheckLine, useCheck } from "../shared/CheckLine";
+import { ConfigFields } from "../shared/ConfigFields";
+import { RowButton } from "../shared/Rows";
 import { SandboxPickerPanel } from "../shared/SandboxPickerPanel";
 
 const POOL_MARK: Record<SandboxProvider, ProviderLogoId> = {
@@ -12,8 +15,22 @@ const POOL_MARK: Record<SandboxProvider, ProviderLogoId> = {
   e2b: "e2b",
   modal: "modal",
   daytona: "daytona",
+  "http-microvm": "http-microvm",
   "horizond-remote": "remote-runner",
 };
+
+function resolvePoolProviderId(pool: SandboxPool): string {
+  if (pool.providerId) {
+    return pool.providerId;
+  }
+  if (pool.provider === "horizond-remote") {
+    return "remote-runner";
+  }
+  if (pool.provider === "mac-mini-local") {
+    return "local-container";
+  }
+  return pool.provider;
+}
 
 interface PoolBoardProps {
   readonly crews: readonly Crew[];
@@ -42,6 +59,7 @@ export function PoolBoard({
 }: PoolBoardProps) {
   const [dragCrewId, setDragCrewId] = useState<string | null>(null);
   const [overPoolId, setOverPoolId] = useState<string | null>(null);
+  const [editingPoolId, setEditingPoolId] = useState<string | null>(null);
 
   return (
     <div className="space-y-10">
@@ -75,8 +93,25 @@ export function PoolBoard({
                 pool={pool}
                 used={members.length}
                 isDefault={pool.id === defaultPoolId}
+                configurable={Boolean(
+                  providers.find((p) => p.id === resolvePoolProviderId(pool))?.configFields.length,
+                )}
+                editing={editingPoolId === pool.id}
+                onToggleEdit={() => setEditingPoolId((cur) => (cur === pool.id ? null : pool.id))}
                 onSetDefault={() => onSetDefault(pool.id)}
               />
+              {editingPoolId === pool.id ? (
+                <PoolConfigEditor
+                  pool={pool}
+                  provider={providers.find((p) => p.id === resolvePoolProviderId(pool))}
+                  api={api}
+                  offline={offline}
+                  onSaved={(updated) => {
+                    onPoolAdded(updated);
+                    setEditingPoolId(null);
+                  }}
+                />
+              ) : null}
               <ul className="mt-4 min-h-[44px] divide-y divide-[var(--border)] border-t border-[var(--border)]">
                 {members.map((crew) => (
                   <li
@@ -150,11 +185,17 @@ function PoolHeader({
   pool,
   used,
   isDefault,
+  configurable,
+  editing,
+  onToggleEdit,
   onSetDefault,
 }: {
   readonly pool: SandboxPool;
   readonly used: number;
   readonly isDefault: boolean;
+  readonly configurable: boolean;
+  readonly editing: boolean;
+  readonly onToggleEdit: () => void;
   readonly onSetDefault: () => void;
 }) {
   const percent = Math.min(100, Math.round((used / Math.max(1, pool.capacityMax)) * 100));
@@ -189,6 +230,15 @@ function PoolHeader({
           {used}/{pool.capacityMax} slots
         </span>
         <span>{pool.latencyLabel}</span>
+        {configurable ? (
+          <button
+            type="button"
+            onClick={onToggleEdit}
+            className="shrink-0 text-[var(--ink)] hover:underline"
+          >
+            {editing ? "Close" : "Configure"}
+          </button>
+        ) : null}
         {isDefault ? null : (
           <button
             type="button"
@@ -199,6 +249,100 @@ function PoolHeader({
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+function PoolConfigEditor({
+  pool,
+  provider,
+  api,
+  offline,
+  onSaved,
+}: {
+  readonly pool: SandboxPool;
+  readonly provider?: SandboxProviderManifest;
+  readonly api: ControlPlane;
+  readonly offline: boolean;
+  readonly onSaved: (pool: SandboxPool) => void;
+}) {
+  const [loaded, setLoaded] = useState(false);
+  const [name, setName] = useState(pool.name);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [savedSecrets, setSavedSecrets] = useState<Record<string, boolean>>({});
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [check, runCheck] = useCheck(offline);
+
+  if (!loaded && !offline) {
+    setLoaded(true);
+    void api.getSandboxPoolConfig(pool.id).then((res) => {
+      if (res.ok) {
+        setValues(res.data.config);
+        setSavedSecrets(res.data.savedSecrets);
+      }
+    });
+  }
+
+  if (!provider) {
+    return null;
+  }
+
+  const fieldsWithHints = provider.configFields.map((f) =>
+    f.type === "secret" && savedSecrets[f.key]
+      ? { ...f, placeholder: "Saved in vault (leave blank to keep)" }
+      : f,
+  );
+
+  async function save() {
+    if (!provider) {
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    const res = await api.updateSandboxPool(pool.id, {
+      name: name.trim() || pool.name,
+      config: values,
+    });
+    setSaving(false);
+    if (res.ok) {
+      onSaved(res.data.pool);
+    } else {
+      setError(res.message ?? "Couldn't save pool settings.");
+    }
+  }
+
+  return (
+    <div className="mt-4 space-y-3 border-t border-[var(--border)] pt-4">
+      <div>
+        <label
+          htmlFor={`edit-pool-name-${pool.id}`}
+          className="block text-[12px] text-[var(--muted)]"
+        >
+          Pool name
+        </label>
+        <input
+          id={`edit-pool-name-${pool.id}`}
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="mt-1 h-8 w-full rounded-[6px] border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+        />
+      </div>
+      <ConfigFields fields={fieldsWithHints} values={values} onChange={setValues} />
+      <div className="flex flex-wrap items-center gap-2">
+        <RowButton
+          disabled={offline || check.kind === "running"}
+          onClick={() => runCheck(() => api.testSandboxProvider(provider.id, values, pool.id))}
+        >
+          Test connection
+        </RowButton>
+        <RowButton disabled={offline || saving} onClick={() => void save()}>
+          {saving ? "Saving…" : "Save changes"}
+        </RowButton>
+        <CheckLine check={check} />
+      </div>
+      {error ? <p className="text-[12.5px] text-[var(--danger)]">{error}</p> : null}
     </div>
   );
 }

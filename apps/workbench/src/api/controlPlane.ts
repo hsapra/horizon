@@ -271,6 +271,35 @@ export interface CheckResult {
   readonly account?: string;
 }
 
+export interface SandboxPoolConfigResponse {
+  readonly poolId: string;
+  readonly providerId: string;
+  readonly config: Record<string, string>;
+  readonly savedSecrets: Record<string, boolean>;
+}
+
+export interface WebhookConfigResponse {
+  readonly publicUrl: string;
+  readonly urls: {
+    readonly github: string;
+    readonly slack: string;
+    readonly event: string;
+  };
+  readonly secrets: {
+    readonly github: boolean;
+    readonly slack: boolean;
+    readonly generic: boolean;
+  };
+  readonly requireSignedWebhooks: boolean;
+  readonly poller: {
+    readonly running: boolean;
+    readonly intervalMs: number;
+    readonly lastPollAtMs: number | null;
+    readonly trackedRepos: readonly string[];
+    readonly liveWebhookRepos: readonly string[];
+  };
+}
+
 const KNOWN_ERRORS: readonly ApiError[] = ["invalid_invite", "invite_expired", "invite_used"];
 
 export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof fetch = fetch) {
@@ -294,12 +323,15 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     if (res.ok) {
       return { ok: true, data: body as T };
     }
-    const errBody = body as { error?: string; message?: string } | null;
+    const errBody = body as { error?: string; message?: string; detail?: string } | null;
     const code = errBody?.error;
-    const message =
+    const rawMsg =
       typeof errBody?.message === "string" && errBody.message.trim()
         ? errBody.message.trim()
-        : undefined;
+        : typeof errBody?.detail === "string" && errBody.detail.trim()
+          ? errBody.detail.trim()
+          : undefined;
+    const message = rawMsg;
     const known = KNOWN_ERRORS.find((e) => e === code);
     const byStatus =
       ({ 401: "unauthorized", 404: "not_found", 409: "conflict" } as const)[
@@ -368,6 +400,16 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       readonly config: Record<string, string>;
       readonly maxMachines?: number;
     }) => post<{ ok: true; pool: SandboxPool }>("/api/sandboxes/pools", input),
+    getSandboxPoolConfig: (poolId: string) =>
+      call<SandboxPoolConfigResponse>(`/api/sandboxes/pools/${encodeURIComponent(poolId)}/config`),
+    updateSandboxPool: (
+      poolId: string,
+      input: { readonly name?: string; readonly config: Record<string, string> },
+    ) =>
+      patch<{ ok: true; pool: SandboxPool; config: Record<string, string> }>(
+        `/api/sandboxes/pools/${encodeURIComponent(poolId)}`,
+        input,
+      ),
     listMcpServers: () =>
       call<{
         presets: readonly McpPreset[];
@@ -419,8 +461,28 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     },
     listSandboxProviders: () =>
       call<{ providers: readonly SandboxProviderManifest[] }>("/api/sandboxes/providers"),
-    testSandboxProvider: (providerId: string, config: Record<string, string>) =>
-      post<CheckResult>("/api/sandboxes/test", { providerId, config }),
+    testSandboxProvider: (providerId: string, config: Record<string, string>, poolId?: string) =>
+      post<CheckResult>("/api/sandboxes/test", {
+        providerId,
+        config,
+        ...(poolId ? { poolId } : {}),
+      }),
+    getWebhookConfig: () => call<WebhookConfigResponse>("/api/webhooks/config"),
+    updateWebhookConfig: (input: {
+      readonly publicUrl?: string;
+      readonly requireSignedWebhooks?: boolean;
+      readonly githubSecret?: string;
+      readonly slackSecret?: string;
+      readonly genericSecret?: string;
+    }) => post<{ ok: true } & Omit<WebhookConfigResponse, "poller">>("/api/webhooks/config", input),
+    triggerWebhookPoll: () =>
+      post<{
+        readonly ok: true;
+        readonly polledRepos: readonly string[];
+        readonly newEvents: number;
+        readonly notModified: number;
+        readonly poller: WebhookConfigResponse["poller"];
+      }>("/api/webhooks/poll", {}),
     createRunnerPairing: (controlPlaneUrl: string) =>
       post<{ pairingToken: string; command: string }>("/api/sandboxes/pairing", {
         controlPlaneUrl,
@@ -498,7 +560,8 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly updatedPages: readonly string[];
       }>("/api/wiki/lint", {}),
     subscribe(onEvent: (event: WireBusEvent) => void): () => void {
-      const source = new EventSource(`${baseUrl}/api/events`);
+      const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+      const source = new EventSource(`${baseUrl}/api/events${qs}`);
       source.addEventListener("bus", (e) => onEvent(JSON.parse((e as MessageEvent<string>).data)));
       return () => source.close();
     },

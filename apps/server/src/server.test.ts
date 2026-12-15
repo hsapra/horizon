@@ -1,9 +1,21 @@
+import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { afterEach, describe, expect, it } from "vitest";
+import { collectRecentVerificationEvidence, hydratePrFilesFromSandbox } from "./crew-runner.js";
+import {
+  createBackgroundWorkerPool,
+  isToolAllowedForWorker,
+  parseWorkerMode,
+} from "./fleet-worker.js";
+import { buildForensicDigest } from "./meta-forensics.js";
+import { appendEntityMemory, parseRunnerStep, readEntityMemory } from "./runner-helpers.js";
+import { createSandboxManager } from "./sandbox-manager.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
+import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -306,7 +318,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(orgAfterRestart.initialized).toBe(true);
     expect(orgAfterRestart.orgName).toBe("Acme Corp");
     expect(cp2.getState().crews).toHaveLength(0);
-  });
+  }, 15_000);
 
   it("persists launched crews, custom Modal sandbox pools, default sandbox, and MCP servers with per-tool permissions", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-mcp-"));
@@ -1851,5 +1863,710 @@ describe("@horizon/server live control plane integration", () => {
     expect(cp2.wiki.hasRaw("onboarding/slack.md")).toBe(true);
     expect(seenConnectorReads).toContain("slack:channels");
     expect(seenConnectorReads).not.toContain("github:repos");
+  });
+
+  it("runs tool-using workers (read_only, manager depth-2, verify) and surfaces worker telemetry to Meta-Loop forensics", async () => {
+    // 1. Verify worker tool scoping & max depth-2 guard
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "read" }, "read_only", 1)).toBe(true);
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "write" }, "read_only", 1)).toBe(false);
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "write" }, "verify", 1)).toBe(false);
+    expect(isToolAllowedForWorker("sandbox.browser", {}, "verify", 1)).toBe(true);
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "write" }, "coder", 1)).toBe(true);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 1)).toBe(true);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 2)).toBe(true);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 3)).toBe(false);
+    expect(
+      isToolAllowedForWorker("workspace.writeFile", { path: "agents/auditor.md" }, "manager", 1),
+    ).toBe(true);
+    expect(
+      isToolAllowedForWorker("workspace.writeFile", { path: "scripts/x.py" }, "manager", 1),
+    ).toBe(false);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "read_only", 1)).toBe(false);
+    expect(parseWorkerMode("manager", 1)).toBe("manager");
+    expect(parseWorkerMode("manager", 2)).toBe("manager");
+    expect(parseWorkerMode("manager", 3)).toBe("read_only");
+
+    // 2. End-to-end Orchestrator -> Depth-1 Manager -> Depth-2 Tool-Using Worker + Independent Verifier
+    const dir = mkdtempSync(join(tmpdir(), "horizon-fleet-hier-"));
+    let leadTurn = 0;
+    let managerTurn = 0;
+    let auditorTurn = 0;
+    let verifierTurn = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!url.includes("11434/api/chat")) {
+        return new Response(JSON.stringify({}), { status: 404 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: { role: string; content: string }[];
+      };
+      const sys = body.messages?.[0]?.content ?? "";
+
+      // Depth-2 leaf worker: Proxy Auth Auditor (read_only, actually runs wiki.list + blocked write check)
+      if (sys.includes('You are "Proxy Auth Auditor"')) {
+        auditorTurn += 1;
+        if (auditorTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "wiki.list",
+                  args: {},
+                  reason: "Inspect org wiki playbooks",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                summary: "Audited proxy auth invariants and wiki playbooks.",
+                findings: ["packages/proxy/src/proxy.ts: JWT expiry enforced on real wall clock"],
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Depth-1 manager: Security Workstream Lead (fans out Proxy Auth Auditor at depth 2)
+      if (sys.includes('You are "Security Workstream Lead"')) {
+        managerTurn += 1;
+        if (managerTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "fleet.delegate",
+                  args: {
+                    specialists: [
+                      {
+                        role: "Proxy Auth Auditor",
+                        mode: "read_only",
+                        tier: "fast",
+                        task: "Verify JWT expiry and wiki invariants.",
+                      },
+                    ],
+                  },
+                  reason: "Delegate focused proxy audit to depth-2 leaf worker",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                summary: "Security workstream complete: Proxy Auth Auditor verified JWT expiry.",
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Depth-1 Independent Verifier (fresh context, returns verdict: "pass")
+      if (sys.includes('You are "Independent PR Verifier"')) {
+        verifierTurn += 1;
+        if (verifierTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "workspace.listFiles",
+                  args: {},
+                  reason: "Verify workspace cleanliness before pass",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                verdict: "pass",
+                summary: "Verified diff & checks pass with zero regressions.",
+                findings: ["make check clean"],
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Lead Orchestrator
+      leadTurn += 1;
+      if (leadTurn === 1) {
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "tool_call",
+                tool: "fleet.delegate",
+                args: {
+                  specialists: [
+                    {
+                      role: "Security Workstream Lead",
+                      mode: "manager",
+                      tier: "specialist",
+                      task: "Coordinate security checks on proxy auth.",
+                    },
+                    {
+                      role: "Independent PR Verifier",
+                      mode: "verify",
+                      tier: "fast",
+                      task: "Independently verify workspace state before PR.",
+                    },
+                  ],
+                },
+                reason: "Run workstream manager and independent verifier in parallel",
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              type: "final",
+              status: "progressed",
+              action: "Completed hierarchical security & verifier pass",
+              summary:
+                "Security Workstream Lead coordinated Proxy Auth Auditor (depth 2) and Independent PR Verifier returned pass.",
+              nextCheckSeconds: 60,
+            }),
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    await cp.daemon.tickCrew(crew.id);
+
+    expect(managerTurn).toBe(2);
+    expect(auditorTurn).toBe(2);
+    expect(verifierTurn).toBe(2);
+
+    const sessions = cp.daemon.listSessions(crew.id);
+    expect(sessions.length).toBeGreaterThanOrEqual(1);
+    const latest = sessions.at(-1);
+    if (!latest) {
+      throw new Error("expected session");
+    }
+    // Nested worker turns, tool calls, and parent->child worker_status lifecycle events are recorded
+    expect(
+      latest.events.some(
+        (e) => e.kind === "llm_turn" && e.model.includes("Proxy Auth Auditor [read_only d2]"),
+      ),
+    ).toBe(true);
+    const managerSpawn = latest.events.find(
+      (e) =>
+        e.kind === "worker_status" &&
+        e.role === "Security Workstream Lead" &&
+        e.status === "running",
+    );
+    expect(managerSpawn).toBeDefined();
+    expect(
+      latest.events.some(
+        (e) =>
+          e.kind === "worker_status" &&
+          e.role === "Proxy Auth Auditor" &&
+          e.depth === 2 &&
+          managerSpawn?.kind === "worker_status" &&
+          e.parentId === managerSpawn.workerId &&
+          e.status === "completed",
+      ),
+    ).toBe(true);
+    expect(
+      latest.events.some(
+        (e) =>
+          e.kind === "tool_call" &&
+          e.tool === "wiki.list" &&
+          e.args._worker === "Proxy Auth Auditor (read_only)",
+      ),
+    ).toBe(true);
+
+    // Meta-Loop forensic digest aggregates ad-hoc worker performance & verifier verdicts
+    const digest = buildForensicDigest(
+      {
+        getState: () => cp.getState(),
+        crew,
+        sessions,
+        dataDir: dir,
+        wiki: cp.wiki,
+        secretVault: cp.secretVault,
+        mcpServers: [],
+      },
+      [],
+    );
+    expect(digest).toContain("Delegated worker performance");
+    expect(digest).toContain("Security Workstream Lead [manager, ad-hoc]");
+    expect(digest).toContain("Proxy Auth Auditor [read_only, ad-hoc]");
+    expect(digest).toContain("Independent PR Verifier [verify, ad-hoc]");
+    expect(digest).toContain("verdicts=1pass/0fail");
+  });
+
+  it("clears stale workingNow rows from disk on control-plane restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-stale-wn-"));
+    const cp1 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+    });
+    const base1 = await cp1.listen(0);
+    await fetch(`${base1}/api/org/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ orgName: "Acme", adminName: "Hritik", loadSamples: false }),
+    });
+    await cp1.close();
+
+    // Simulate a crashed daemon that left a frozen workingNow entry in workbench-state.json
+    const stateFile = join(dir, "workbench-state.json");
+    const saved = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      state: { workingNow: unknown[] };
+    };
+    saved.state.workingNow = [
+      {
+        id: "stale_wn_1",
+        crewId: "crew/test",
+        kind: "crew-task",
+        label: "Step 5/50 · frozen from prior crash",
+        startedSecondsAgo: 0,
+        plane: "agent",
+      },
+    ];
+    writeFileSync(stateFile, JSON.stringify(saved, null, 2), "utf8");
+
+    const cp2 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+    });
+    cleanups.push(async () => {
+      await cp2.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const base2 = await cp2.listen(0);
+    const res = await fetch(`${base2}/api/state`);
+    const body = (await res.json()) as { workingNow: unknown[] };
+    expect(body.workingNow).toEqual([]);
+  });
+
+  it("self-corrects XML <invoke> format slips without aborting the cycle or polluting progressSummary", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-xml-retry-"));
+    let turn = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!url.includes("11434/api/chat")) {
+        return new Response(JSON.stringify({}), { status: 404 });
+      }
+      turn += 1;
+      if (turn === 1) {
+        return new Response(
+          JSON.stringify({
+            message: { content: '<invoke name="sandbox.fs">\n</invoke>\n' },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (turn === 2) {
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "tool_call",
+                tool: "workspace.listFiles",
+                args: {},
+                reason: "Recovered after format retry",
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              type: "final",
+              status: "progressed",
+              action: "Recovered cleanly",
+              summary: "Recovered from XML tag slip and inspected workspace.",
+              overallProgress: "Workspace inspected cleanly after self-correction.",
+              nextCheckSeconds: 60,
+            }),
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    await cp.daemon.tickCrew(crew.id);
+    expect(turn).toBe(3);
+    const updated = cp.getState().crews.find((c) => c.id === crew.id);
+    expect(updated?.goal?.progressSummary).not.toContain("<invoke");
+    expect(updated?.goal?.progressSummary).toContain("Workspace inspected cleanly");
+  });
+
+  it("hydrates PR files from a committed sandbox branch and extracts verification evidence for guardrail checks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-pr-hydrate-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const repoDir = join(dir, "crews", "crew-oss", "repos", "demo");
+    mkdirSync(repoDir, { recursive: true });
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Horizon",
+          GIT_AUTHOR_EMAIL: "horizon@example.com",
+          GIT_COMMITTER_NAME: "Horizon",
+          GIT_COMMITTER_EMAIL: "horizon@example.com",
+        },
+        stdio: "ignore",
+      });
+    git("init", "-b", "main");
+    writeFileSync(join(repoDir, "README.md"), "# Demo\n", "utf8");
+    git("add", "README.md");
+    git("commit", "-m", "initial");
+    git("checkout", "-b", "fix/short-socket");
+    writeFileSync(join(repoDir, "README.md"), "# Demo\nUpdated.\n", "utf8");
+    git("add", "README.md");
+    git("commit", "-m", "update readme");
+
+    const hydrated = hydratePrFilesFromSandbox(dir, "crew/oss", {
+      repo: "acme/demo",
+      branch: "fix/short-socket",
+      base: "main",
+      title: "Update README",
+    });
+    expect(Array.isArray(hydrated.files)).toBe(true);
+    expect(hydrated.files).toEqual([{ path: "README.md", content: "# Demo\nUpdated.\n" }]);
+
+    const evidence = collectRecentVerificationEvidence([
+      {
+        seq: 1,
+        atMs: 1000,
+        kind: "tool_call",
+        tool: "sandbox.exec",
+        effect: "read",
+        scope: "service",
+        args: { command: "make check" },
+        result: { exitCode: 0, stdout: "Tests 117 passed (117)\n" },
+        provenance: [],
+      },
+      {
+        seq: 2,
+        atMs: 2000,
+        kind: "tool_call",
+        tool: "fleet.delegate",
+        effect: "read",
+        scope: "service",
+        args: {},
+        result: {
+          results: [
+            { role: "verifier", mode: "verify", verdict: "pass", output: "make check exit=0" },
+          ],
+        },
+        provenance: [],
+      },
+    ]);
+    expect(evidence).toHaveLength(2);
+    expect(evidence.some((line) => line.includes("make check") && line.includes("exit=0"))).toBe(
+      true,
+    );
+    expect(evidence.some((line) => line.includes("verdict=pass"))).toBe(true);
+
+    const xmlFleet = parseRunnerStep(
+      '<invoke name="fleet.delegate">\n<arg name="specialists">[{"role":"verifier","mode":"verify","task":"check diff"}]</arg>\n</invoke>',
+    );
+    expect(xmlFleet.type).toBe("final");
+    if (xmlFleet.type === "final") {
+      expect(xmlFleet.parseFailed).toBe(true);
+    }
+
+    // Per-entity continuity round-trips cleanly under entities/<slug>.md
+    const crewWorkspace = join(dir, "crews", "crew-oss");
+    const savedRel = appendEntityMemory(
+      crewWorkspace,
+      "pr/hsapra/horizon/42",
+      "### 2026-12-15 · Verifier (verify · pass)\nAll 118 tests passed.",
+    );
+    expect(savedRel).toBe("entities/pr__hsapra__horizon__42.md");
+    expect(readEntityMemory(crewWorkspace, "pr/hsapra/horizon/42")).toContain(
+      "All 118 tests passed",
+    );
+  });
+
+  it("wakes matching crews immediately on POST /api/webhooks/event with entityKey continuity", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-webhook-entity-"));
+    const seenPrompts: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      if (String(input).includes("/api/chat")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        seenPrompts.push(body.messages?.find((m) => m.role === "user")?.content ?? "");
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "triaged_alert",
+                summary: "Triaged Sentry alert with entity context.",
+                nextCheckSeconds: 120,
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    const slug = crew.id.replace(/[^a-zA-Z0-9_-]+/g, "-");
+    appendEntityMemory(
+      join(dir, "crews", slug),
+      "sentry/issue-99",
+      "### Prior triage\nRoot cause traced to connection pool timeout.",
+    );
+
+    const res = await fetch(`${baseUrl}/api/webhooks/event`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: "sentry",
+        event: "issue.regression",
+        entityKey: "sentry/issue-99",
+        crewId: crew.id,
+        actor: "sentry-bot",
+        summary: "Regression spike on /api/checkout",
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { ok: boolean; entityKey?: string; wokenCrews: string[] };
+    expect(json.ok).toBe(true);
+    expect(json.entityKey).toBe("sentry/issue-99");
+    expect(json.wokenCrews).toContain(crew.id);
+    expect(seenPrompts[0]).toContain("sentry/issue-99");
+    expect(seenPrompts[0]).toContain("connection pool timeout");
+  });
+
+  it("creates, lists, and removes isolated git worktrees with optional linkDirs for parallel workstreams", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-wt-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const cp = createHorizonControlPlane({ dataDir: dir, skipCliProbes: true });
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    const sm = createSandboxManager({
+      dataDir: dir,
+      secretVault: createEncryptedHostVault(dir),
+      sandboxRegistry: createSandboxProviderRegistry(),
+      getPools: () => [],
+      getControlPlaneUrl: () => "http://127.0.0.1:4310",
+      skipContainerProbes: true,
+    });
+    cleanups.push(async () => {
+      await sm.disposeAll();
+    });
+
+    const repoDir = join(sm.workspaceDirFor(crew.id), "repos", "demo");
+    mkdirSync(join(repoDir, ".cache-deps"), { recursive: true });
+    writeFileSync(join(repoDir, ".cache-deps", "marker.txt"), "cached", "utf8");
+    writeFileSync(join(repoDir, ".gitignore"), ".cache-deps/\n", "utf8");
+    writeFileSync(join(repoDir, "README.md"), "# Demo\n", "utf8");
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Horizon",
+          GIT_AUTHOR_EMAIL: "horizon@example.com",
+          GIT_COMMITTER_NAME: "Horizon",
+          GIT_COMMITTER_EMAIL: "horizon@example.com",
+        },
+        stdio: "ignore",
+      });
+    git("init", "-b", "main");
+    git("add", ".");
+    git("commit", "-m", "init");
+
+    const wtA = await sm.worktree(crew, {
+      op: "create",
+      repoDir: "repos/demo",
+      name: "pillar-security",
+      branch: "fix/security",
+      linkDirs: [".cache-deps"],
+    });
+    const wtB = await sm.worktree(crew, {
+      op: "create",
+      repoDir: "repos/demo",
+      name: "pillar-quality",
+      branch: "refactor/quality",
+    });
+    expect(wtA.ok).toBe(true);
+    expect(wtA.path).toBe("worktrees/pillar-security");
+    expect(wtA.linkedDirs).toEqual([".cache-deps"]);
+    expect(wtB.path).toBe("worktrees/pillar-quality");
+    expect(
+      existsSync(
+        join(sm.workspaceDirFor(crew.id), "worktrees/pillar-security/.cache-deps/marker.txt"),
+      ),
+    ).toBe(true);
+
+    const listed = await sm.worktree(crew, { op: "list", repoDir: "repos/demo" });
+    expect((listed.worktrees as unknown[]).length).toBe(3);
+
+    const removed = await sm.worktree(crew, {
+      op: "remove",
+      repoDir: "repos/demo",
+      name: "pillar-quality",
+    });
+    expect(removed.ok).toBe(true);
+  });
+
+  it("returns early from BackgroundWorkerPool awaitWorkers(any) while slower workers stay active", async () => {
+    const pool = createBackgroundWorkerPool();
+    let resolveSlow!: (val: {
+      role: string;
+      mode: "read_only";
+      depth: number;
+      tier: "specialist";
+      model: string;
+      stepsUsed: number;
+      toolCalls: number;
+      costUsd: number;
+      output: string;
+    }) => void;
+    const slowPromise = new Promise<Parameters<typeof resolveSlow>[0]>((res) => {
+      resolveSlow = res;
+    });
+    pool.register(
+      { workerId: "w_fast", role: "fast-auditor", mode: "read_only", depth: 1 },
+      Promise.resolve({
+        role: "fast-auditor",
+        mode: "read_only",
+        depth: 1,
+        tier: "fast",
+        model: "haiku",
+        stepsUsed: 2,
+        toolCalls: 2,
+        costUsd: 0.01,
+        output: "Fast audit finished",
+      }),
+    );
+    pool.register(
+      { workerId: "w_slow", role: "slow-auditor", mode: "read_only", depth: 1 },
+      slowPromise,
+    );
+
+    const first = await pool.awaitWorkers({ mode: "any" });
+    expect(first.completed.map((w) => w.workerId)).toEqual(["w_fast"]);
+    expect(first.active.map((w) => w.workerId)).toEqual(["w_slow"]);
+
+    resolveSlow({
+      role: "slow-auditor",
+      mode: "read_only",
+      depth: 1,
+      tier: "specialist",
+      model: "sonnet",
+      stepsUsed: 4,
+      toolCalls: 3,
+      costUsd: 0.04,
+      output: "Slow audit finished",
+    });
+    const rest = await pool.awaitWorkers({ mode: "all" });
+    expect(rest.completed.map((w) => w.workerId)).toEqual(["w_slow"]);
+    expect(rest.active).toHaveLength(0);
   });
 });

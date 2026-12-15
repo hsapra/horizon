@@ -266,5 +266,51 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
     });
     expect(holdout.sessionsTested).toBe(1);
     expect(holdout.fieldAccuracy).toBe(1);
+
+    // Long multi-line text blobs score smoothly by token overlap instead of brittle byte-equality.
+    const longTextSession: SessionRecord = {
+      sessionId: "sess_long_text",
+      crewId: "crew/eng",
+      configVersion: "v0.1.0",
+      startedAtMs: T0,
+      mode: "live",
+      scope: "service",
+      events: [
+        {
+          seq: 1,
+          atMs: T0,
+          kind: "tool_call",
+          tool: "custom.runSuite",
+          effect: "read",
+          scope: "service",
+          args: { suite: "unit" },
+          result: {
+            ok: true,
+            log: "Running test suite\npackages/core passed 10/10 tests\npackages/meta passed 4/4 tests\nAll checks passed",
+          },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 2,
+          atMs: T0 + 1000,
+          kind: "tool_call",
+          tool: "custom.runSuite",
+          effect: "read",
+          scope: "service",
+          args: { suite: "unit", retry: 1 },
+          result: {
+            ok: true,
+            log: "Running test suite\npackages/core passed 10/10 tests\npackages/meta passed 4/4 tests\nAll checks passed in 2.1s",
+          },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+      ],
+    };
+    const textHoldout = await runMockHoldoutTest({
+      sessions: [longTextSession],
+      measuredAtMs: T0 + 10_000,
+    });
+    expect(textHoldout.sessionsTested).toBe(1);
+    expect(textHoldout.fieldAccuracy).toBeGreaterThan(0.8);
   });
 });

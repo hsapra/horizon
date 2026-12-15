@@ -112,6 +112,7 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
     cleanupFns.push(async () => {
       await server.close();
       rmSync(sdkDir, { recursive: true, force: true });
+      rmSync(socketPath, { force: true });
     });
 
     const tokens = server.issueRunTokens({
@@ -212,6 +213,7 @@ print(json.dumps({
     cleanupFns.push(async () => {
       await server.close();
       rmSync(sdkDir, { recursive: true, force: true });
+      rmSync(socketPath, { force: true });
     });
 
     const tokens = server.issueRunTokens({

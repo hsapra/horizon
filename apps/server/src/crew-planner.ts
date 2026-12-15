@@ -233,7 +233,7 @@ function normalizePlan(
       const role = asNonEmptyString(rec.role);
       return agentName && role ? [{ name: agentName, role }] : [];
     })
-    .slice(0, 5);
+    .slice(0, 8);
 
   const rawGuardrails = Array.isArray(raw.guardrails)
     ? raw.guardrails
@@ -372,7 +372,7 @@ export async function planCrewWithModel(
             '- "sources": array of 1-3 real context sources actually connected or referenced above',
             '- "trigger": { "kind": "webhook" | "schedule" | "event" | "slack", "label": string }',
             '- "scripts": array of 1-4 reusable, structured deterministic software modules this crew will build & maintain under software/ (e.g. { "path": "software/test_runner.py", "does": "short 6-10 word description" }) — size dynamically to the goal complexity, never verbose paragraphs',
-            '- "agents": array of 1-5 dynamic specialist roles the crew can spin up in parallel as needed { "name": string, "role": "short 6-10 word description" } — size naturally to the scope (e.g. 3-5 specialists for an end-to-end engineering product, 1-2 for narrow monitoring)',
+            '- "agents": array of 2-8 initial specialist & verifier roles (e.g. include an Independent Verifier + focused domain roles sized to scope; the Lead can also dynamically spawn ad-hoc workers and depth-2 workstream leads at runtime) { "name": string, "role": "short 6-10 word description" }',
             '- "guardrails": array of 2-3 short, plain-English guardrails honoring every constraint the user asked for',
             '- "scenarios": array of 2 concise, plain-English dry-run checks { "account": "4-7 word situation title (never just the repo name)", "situation": "1 plain-English sentence: what happened", "action": "1 plain-English sentence: what the crew will do (NO internal filenames or sub-agent names)", "copy": "1-2 sentence example message/PR comment it would post" } grounded in THIS exact repo/goal',
             '- "dailyBudgetUsd": number if the user mentioned a daily spend cap (e.g. 15)',

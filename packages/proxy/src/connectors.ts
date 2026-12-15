@@ -314,12 +314,95 @@ export function createGitHubConnectorTools(
       },
     },
     {
+      name: "github.getPullRequestStatus",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      description:
+        "Inspect a pull request's mergeability, CI check runs, and review status in one call",
+      inputSchema: '{ repo: "owner/name", pullNumber: number }',
+      async handler({ injectedSecret, args }) {
+        const repo = requireRepo(args.repo);
+        const pr = Number(args.pullNumber ?? args.issueNumber);
+        if (!Number.isInteger(pr) || pr <= 0) {
+          throw new Error("github.getPullRequestStatus requires positive integer pullNumber");
+        }
+        const headers = ghHeaders(injectedSecret);
+        const [prRes, reviewsRes] = await Promise.all([
+          fetchFn(`${baseUrl}/repos/${repo}/pulls/${pr}`, { headers }),
+          fetchFn(`${baseUrl}/repos/${repo}/pulls/${pr}/reviews?per_page=30`, { headers }),
+        ]);
+        if (!prRes.ok) {
+          throw new Error(`GitHub getPullRequest failed (HTTP ${prRes.status})`);
+        }
+        const prData = (await prRes.json()) as {
+          number?: number;
+          title?: string;
+          state?: string;
+          draft?: boolean;
+          merged?: boolean;
+          mergeable?: boolean | null;
+          mergeable_state?: string;
+          html_url?: string;
+          head?: { ref?: string; sha?: string };
+          base?: { ref?: string };
+        };
+        const headSha = prData.head?.sha ?? "";
+        const checksRes = headSha
+          ? await fetchFn(`${baseUrl}/repos/${repo}/commits/${headSha}/check-runs?per_page=30`, {
+              headers,
+            })
+          : null;
+        const checksData = checksRes?.ok
+          ? ((await checksRes.json()) as {
+              check_runs?: {
+                name?: string;
+                status?: string;
+                conclusion?: string | null;
+              }[];
+            })
+          : {};
+        const reviewsData = reviewsRes.ok
+          ? ((await reviewsRes.json()) as {
+              user?: { login?: string };
+              state?: string;
+              body?: string;
+              submitted_at?: string;
+            }[])
+          : [];
+        return {
+          repo,
+          pullNumber: prData.number ?? pr,
+          title: prData.title ?? "",
+          state: prData.merged ? "merged" : (prData.state ?? "open"),
+          draft: Boolean(prData.draft),
+          mergeable: prData.mergeable ?? null,
+          mergeableState: prData.mergeable_state ?? "unknown",
+          headBranch: prData.head?.ref ?? "",
+          baseBranch: prData.base?.ref ?? "",
+          headSha,
+          url: prData.html_url ?? "",
+          checks: (checksData.check_runs ?? []).map((c) => ({
+            name: c.name ?? "check",
+            status: c.status ?? "unknown",
+            conclusion: c.conclusion ?? null,
+          })),
+          reviews: reviewsData.map((r) => ({
+            author: r.user?.login ?? "unknown",
+            state: r.state ?? "COMMENTED",
+            body: (r.body ?? "").slice(0, 400),
+            submittedAt: r.submitted_at ?? "",
+          })),
+        };
+      },
+    },
+    {
       name: "github.createPullRequest",
       connector: "github",
       scope: "service",
       effect: "write",
       description:
-        "Open a GitHub Pull Request from an already-pushed feature branch, or create/update a feature branch with one or more files and open a PR",
+        "Idempotently create or push new commits to a feature branch via the host proxy and open (or update the existing) GitHub Pull Request",
       inputSchema:
         '{ repo: "owner/name", branch: string, base?: string, title: string, body: string, files?: [{ path: string, content: string }], path?: string, content?: string, commitMessage?: string, draft?: boolean }',
       async handler({ injectedSecret, args }) {
@@ -395,14 +478,23 @@ export function createGitHubConnectorTools(
             typeof args.commitMessage === "string" && args.commitMessage.trim()
               ? args.commitMessage.trim()
               : title;
+          let committedFiles = 0;
           for (const file of fileUpdates) {
             const existingRes = await fetchFn(
               `${baseUrl}/repos/${repo}/contents/${file.path}?ref=${encodeURIComponent(branch)}`,
               { headers },
             );
-            const existingSha = existingRes.ok
-              ? ((await existingRes.json()) as { sha?: string }).sha
+            const existingData = existingRes.ok
+              ? ((await existingRes.json()) as { sha?: string; content?: string })
               : undefined;
+            const existingSha = existingData?.sha;
+            const existingDecoded =
+              typeof existingData?.content === "string"
+                ? Buffer.from(existingData.content.replace(/\n/g, ""), "base64").toString("utf8")
+                : undefined;
+            if (existingDecoded !== undefined && existingDecoded === file.content) {
+              continue;
+            }
             const putRes = await fetchFn(`${baseUrl}/repos/${repo}/contents/${file.path}`, {
               method: "PUT",
               headers,
@@ -416,7 +508,67 @@ export function createGitHubConnectorTools(
             if (!putRes.ok) {
               throw new Error(`GitHub commitFile(${file.path}) failed (HTTP ${putRes.status})`);
             }
+            committedFiles += 1;
           }
+          const prRes = await fetchFn(`${baseUrl}/repos/${repo}/pulls`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              title,
+              head: branch,
+              base: baseBranch,
+              body: body || title,
+              draft: Boolean(args.draft),
+            }),
+          });
+          if (prRes.status === 422) {
+            const owner = repo.split("/")[0] ?? "";
+            const listRes = await fetchFn(
+              `${baseUrl}/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}`,
+              { headers },
+            );
+            if (listRes.ok) {
+              const openPrs = (await listRes.json()) as {
+                number?: number;
+                html_url?: string;
+                state?: string;
+              }[];
+              const existingPr = openPrs[0];
+              if (existingPr?.number) {
+                return {
+                  repo,
+                  branch,
+                  baseBranch,
+                  committedFiles,
+                  pullNumber: existingPr.number,
+                  url: existingPr.html_url,
+                  state: existingPr.state ?? "open",
+                  updated: true,
+                };
+              }
+            }
+          }
+          if (!prRes.ok) {
+            const errText = await prRes.text().catch(() => "");
+            throw new Error(
+              `GitHub createPullRequest failed (HTTP ${prRes.status}): ${errText.slice(0, 200)}`,
+            );
+          }
+          const prData = (await prRes.json()) as {
+            number?: number;
+            html_url?: string;
+            state?: string;
+          };
+          return {
+            repo,
+            branch,
+            baseBranch,
+            committedFiles,
+            pullNumber: prData.number,
+            url: prData.html_url,
+            state: prData.state ?? "open",
+            updated: false,
+          };
         }
 
         const prRes = await fetchFn(`${baseUrl}/repos/${repo}/pulls`, {
@@ -430,6 +582,33 @@ export function createGitHubConnectorTools(
             draft: Boolean(args.draft),
           }),
         });
+        if (prRes.status === 422) {
+          const owner = repo.split("/")[0] ?? "";
+          const listRes = await fetchFn(
+            `${baseUrl}/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}`,
+            { headers },
+          );
+          if (listRes.ok) {
+            const openPrs = (await listRes.json()) as {
+              number?: number;
+              html_url?: string;
+              state?: string;
+            }[];
+            const existingPr = openPrs[0];
+            if (existingPr?.number) {
+              return {
+                repo,
+                branch,
+                baseBranch,
+                committedFiles: 0,
+                pullNumber: existingPr.number,
+                url: existingPr.html_url,
+                state: existingPr.state ?? "open",
+                updated: true,
+              };
+            }
+          }
+        }
         if (!prRes.ok) {
           const errText = await prRes.text().catch(() => "");
           throw new Error(
@@ -445,10 +624,11 @@ export function createGitHubConnectorTools(
           repo,
           branch,
           baseBranch,
-          committedFiles: fileUpdates.length,
+          committedFiles: 0,
           pullNumber: prData.number,
           url: prData.html_url,
           state: prData.state ?? "open",
+          updated: false,
         };
       },
     },

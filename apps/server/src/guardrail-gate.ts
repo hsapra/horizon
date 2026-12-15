@@ -4,9 +4,11 @@ export interface GuardrailCheckInput {
   readonly crewName: string;
   readonly crewGoal: string;
   readonly guardrails: readonly string[];
+  readonly learnedRules?: readonly string[];
   readonly tool: string;
   readonly args: Record<string, unknown>;
   readonly reason: string;
+  readonly recentEvidence?: readonly string[];
   readonly orgModel: OrgModelConfig;
   readonly modelTier?: "economy" | "balanced" | "frontier";
   readonly apiKey?: string;
@@ -99,14 +101,28 @@ export async function evaluateWriteGuardrails(
     `Goal: ${input.crewGoal}`,
     "Active guardrails:",
     ...activeGuardrails.map((g, i) => `${i + 1}. ${g}`),
+    ...(input.learnedRules && input.learnedRules.length > 0
+      ? [
+          "",
+          "Standing human rulings already approved in Inbox (honor these; do NOT re-ask for approvals they already granted):",
+          ...input.learnedRules.slice(0, 10).map((r, i) => `${i + 1}. ${r}`),
+        ]
+      : []),
     "",
     `Proposed tool: ${input.tool}`,
     `Crew reason: ${input.reason}`,
     `Tool arguments: ${summarizeArgsForCheck(input.args)}`,
+    ...(input.recentEvidence && input.recentEvidence.length > 0
+      ? [
+          "",
+          "Recent recorded execution & verification evidence from this run:",
+          ...input.recentEvidence,
+        ]
+      : []),
     "",
     "Decision rules:",
-    '- Return "require_approval" ONLY if: (a) this action violates or comes close to violating one of the active guardrails above (e.g. pushing directly to main, touching secrets/credentials/.env, breaking a protected API without tests, exceeding a spend/discount/scope threshold), OR (b) an active guardrail explicitly tells the crew to ask/get approval from a person or team (including @mentions) before taking this kind of action.',
-    '- Return "allow" when the action complies with all guardrails. For example, if a guardrail says "Never push directly to main; all changes go through a feature branch and a pull request for human review", opening a pull request on a feature branch OBEYS that guardrail and MUST be "allow" (the PR itself is the human review).',
+    '- Return "require_approval" ONLY if: (a) this action violates or comes close to violating one of the active guardrails above (e.g. pushing directly to main, touching secrets/credentials/.env, publishing exploits, exceeding a spend/discount/scope threshold), (b) a guardrail states a prerequisite (such as passing tests or `make check` locally) that is NOT supported by the recorded execution evidence above or failed, OR (c) an active guardrail explicitly tells the crew to ask/get approval from a person or team (including @mentions) before taking this kind of action.',
+    '- Return "allow" when the action complies with all guardrails. In particular: (1) if a guardrail says "Change code only through reviewable PRs; never push directly to main", opening a PR on a feature branch OBEYS it and MUST be "allow" (the PR itself is the human review); (2) if a guardrail requires tests/checks to pass before opening a PR and the recorded execution evidence above confirms the repository\'s real test suite or an independent verifier passed (exit 0 / verdict=pass), treat that prerequisite as met and return "allow" — do NOT pause just because integration tests run inside the main test command rather than a separate script.',
     "",
     'Reply with strictly ONE JSON object: {"decision":"allow"|"require_approval","trippedGuardrail":"exact guardrail text or null","reason":"one concise sentence"}',
   ].join("\n");

@@ -1,5 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { HorizonWorkbenchState } from "@horizon/core";
 import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage, shell } from "electron";
@@ -18,6 +26,24 @@ let daemon: ChildProcess | null = null;
 let startedAt = 0;
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let daemonIntentionalStop = false;
+let restartTimer: ReturnType<typeof setTimeout> | null = null;
+let recentRestartTimestamps: number[] = [];
+
+const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
+const RESTART_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
+
+function appendDaemonLog(dataDir: string, line: string): void {
+  try {
+    const logPath = join(dataDir, "daemon.log");
+    if (existsSync(logPath) && statSync(logPath).size > MAX_DAEMON_LOG_BYTES) {
+      writeFileSync(logPath, `[${new Date().toISOString()}] [rotated log]\n`, "utf8");
+    }
+    appendFileSync(logPath, line, "utf8");
+  } catch {
+    // Ignore logging errors (e.g. ENOSPC).
+  }
+}
 
 async function api<T>(path: string): Promise<T | null> {
   try {
@@ -71,31 +97,78 @@ function terminateStaleDaemon(dataDir: string): void {
 }
 
 async function startDaemon(): Promise<DaemonStatus> {
+  daemonIntentionalStop = false;
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
   if (!daemon && (await daemonStatus()).state === "stopped") {
     const dataDir = join(app.getPath("userData"), "control-plane");
     mkdirSync(dataDir, { recursive: true });
     terminateStaleDaemon(dataDir);
+    appendDaemonLog(
+      dataDir,
+      `[${new Date().toISOString()}] Starting Horizon daemon on port ${PORT}\n`,
+    );
     daemon = spawn(
       process.execPath,
       [CLI, "start", "--port", String(PORT), "--data-dir", dataDir],
       {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: "1",
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+        },
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
     if (daemon.pid) {
       writeFileSync(join(dataDir, "daemon.pid"), String(daemon.pid), "utf8");
     }
+    daemon.stdout?.on("data", (chunk: Buffer) => {
+      appendDaemonLog(dataDir, chunk.toString("utf8"));
+    });
     daemon.stderr?.on("data", (chunk: Buffer) => {
-      process.stderr.write(`[horizon-daemon] ${chunk.toString("utf8")}`);
+      const text = chunk.toString("utf8");
+      process.stderr.write(`[horizon-daemon] ${text}`);
+      appendDaemonLog(dataDir, `[stderr] ${text}`);
     });
     startedAt = Date.now();
-    daemon.once("exit", () => {
+    daemon.once("exit", (code, signal) => {
       daemon = null;
+      appendDaemonLog(
+        dataDir,
+        `[${new Date().toISOString()}] Horizon daemon exited (code=${String(code)}, signal=${String(signal)})\n`,
+      );
       try {
         rmSync(join(dataDir, "daemon.pid"), { force: true });
       } catch {
         // Ignore cleanup errors.
+      }
+      if (!daemonIntentionalStop) {
+        const now = Date.now();
+        recentRestartTimestamps = recentRestartTimestamps.filter((ts) => now - ts < 5 * 60_000);
+        if (recentRestartTimestamps.length < 5) {
+          const delayMs =
+            RESTART_BACKOFF_MS[
+              Math.min(recentRestartTimestamps.length, RESTART_BACKOFF_MS.length - 1)
+            ] ?? 15_000;
+          recentRestartTimestamps.push(now);
+          appendDaemonLog(
+            dataDir,
+            `[${new Date().toISOString()}] Auto-restarting Horizon daemon in ${delayMs}ms (attempt ${recentRestartTimestamps.length}/5)\n`,
+          );
+          restartTimer = setTimeout(() => {
+            restartTimer = null;
+            void startDaemon();
+          }, delayMs);
+        } else {
+          appendDaemonLog(
+            dataDir,
+            `[${new Date().toISOString()}] Paused auto-restart after 5 crashes within 5m; check daemon.log\n`,
+          );
+        }
       }
     });
     for (let i = 0; i < 30 && (await daemonStatus()).state !== "running"; i++) {
@@ -106,6 +179,11 @@ async function startDaemon(): Promise<DaemonStatus> {
 }
 
 async function stopDaemon(): Promise<DaemonStatus> {
+  daemonIntentionalStop = true;
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
   daemon?.kill("SIGTERM");
   daemon = null;
   await new Promise((r) => setTimeout(r, 300));
@@ -180,6 +258,11 @@ if (!app.requestSingleInstanceLock()) {
   app.on("second-instance", showWindow);
   app.on("activate", showWindow);
   const killDaemon = () => {
+    daemonIntentionalStop = true;
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
     const child = daemon;
     daemon = null;
     if (!child) {

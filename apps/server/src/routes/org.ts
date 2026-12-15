@@ -163,16 +163,25 @@ export async function handleMutatingOrgRoutes(
 
     let executedWrite: ExecutedWriteOutcome | null = null;
     if (decision === "approve" && ctx.pendingWrites.has(itemId)) {
-      executedWrite = await executeApprovedWrite({
-        itemId,
-        crew,
-        pendingWrites: ctx.pendingWrites,
-        store: ctx.store,
-        secretVault: ctx.secretVault,
-        mcpServers: ctx.getMcpServers(),
-        fetchImpl: ctx.fetchImpl,
-        nowMs: ctx.nowMs,
-      });
+      try {
+        executedWrite = await executeApprovedWrite({
+          itemId,
+          crew,
+          dataDir: ctx.dataDir,
+          pendingWrites: ctx.pendingWrites,
+          store: ctx.store,
+          secretVault: ctx.secretVault,
+          mcpServers: ctx.getMcpServers(),
+          fetchImpl: ctx.fetchImpl,
+          nowMs: ctx.nowMs,
+        });
+      } catch (err) {
+        sendJson(res, 422, {
+          error: "write_failed",
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return true;
+      }
     } else if (decision === "reject" && ctx.pendingWrites.has(itemId)) {
       ctx.pendingWrites.delete(itemId);
     }

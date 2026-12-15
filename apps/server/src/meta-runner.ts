@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   type Crew,
   type HarnessArtifact,
@@ -8,13 +6,11 @@ import {
   type MetaAgentKind,
   type MetaProposal,
   type SessionRecord,
-  canonicalHarnessPath,
   evaluatePromotionGate,
   promoteMetaPatch,
   recordReplayVerdict,
 } from "@horizon/core";
 import {
-  type FeedbackMatchInput,
   type SimTask,
   createLlmPerToolMock,
   evaluateWithControlArm,
@@ -35,45 +31,11 @@ import {
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
 import { composeInboxBrief } from "./inbox-writer.js";
-import {
-  type OrgModelConfig,
-  invokeOrgModel,
-  resolveFleetModels,
-  resolveWriterModel,
-} from "./llm-adapter.js";
-import {
-  buildForensicDigest,
-  collectSignals,
-  makeDiff,
-  verifyScriptSyntax,
-} from "./meta-forensics.js";
-import { extractFirstJsonObject } from "./runner-helpers.js";
+import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
+import { collectSignals } from "./meta-forensics.js";
+import { AGENT_LABELS, hasLiveModel, synthesizePatch } from "./meta-synthesis.js";
+import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
-
-const AGENT_LABELS: Record<MetaAgentKind, string> = {
-  "eval-synthesizer": "Eval Synthesizer",
-  "model-bias-calibrator": "Model Bias Calibrator",
-  "entropy-explorer": "Entropy Explorer",
-  "cost-compressor": "Cost & Script Compressor",
-  "boundary-auditor": "Boundary Auditor",
-};
-
-type MetaTargetKind = "agent" | "script" | "skill" | "routine" | "eval";
-
-type SynthesisOutcome =
-  | {
-      readonly skipped: true;
-      readonly reason: string;
-    }
-  | {
-      readonly skipped: false;
-      readonly targetKind: MetaTargetKind;
-      readonly targetPath: string;
-      readonly title: string;
-      readonly rationale: string;
-      readonly content: string;
-      readonly diffPreview: string;
-    };
 
 export interface MetaLoopRunInput {
   readonly getState: () => HorizonWorkbenchState;
@@ -84,6 +46,7 @@ export interface MetaLoopRunInput {
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
   readonly secretVault: EncryptedHostVault;
+  readonly sandboxManager?: SandboxManager;
   readonly mcpServers: readonly ConnectedMcpServer[];
   readonly orgModel: OrgModelConfig;
   readonly nowMs: number;
@@ -109,202 +72,6 @@ function satisfiesRuleText(rule: string, corpus: string): boolean {
   return words.length === 0
     ? lower.includes(rule.toLowerCase().trim())
     : words.filter((w) => lower.includes(w)).length >= Math.max(1, Math.ceil(words.length * 0.6));
-}
-
-function hasLiveModel(input: MetaLoopRunInput): boolean {
-  return (
-    input.allowLiveCli ||
-    (input.orgModel.mode === "api_key" &&
-      Boolean(input.secretVault.getNamed(`llm:${input.orgModel.provider}`)))
-  );
-}
-
-async function synthesizePatch(
-  input: MetaLoopRunInput,
-  kind: MetaAgentKind,
-  feedback: readonly FeedbackMatchInput[],
-  errorTools: readonly string[],
-  observedTools: readonly string[],
-  nextVersion: string,
-): Promise<SynthesisOutcome> {
-  const slug = crewSlug(input.crew.id);
-  const isScript = kind === "cost-compressor";
-  const defaultPath = canonicalHarnessPath(
-    isScript ? "script" : "skill",
-    isScript ? `${slug}_check_${input.cycleNumber}.py` : `${slug}_${kind}_${input.cycleNumber}.md`,
-  );
-
-  if (hasLiveModel(input)) {
-    const apiKey =
-      input.orgModel.mode === "api_key"
-        ? input.secretVault.getNamed(`llm:${input.orgModel.provider}`)
-        : undefined;
-    const frontierModel =
-      resolveWriterModel(input.orgModel) ?? resolveFleetModels(input.orgModel, "frontier").lead;
-    const forensicDigest = buildForensicDigest(input, feedback);
-
-    let resContent = "";
-    try {
-      const res = await invokeOrgModel(
-        input.orgModel,
-        {
-          model: frontierModel,
-          estimatedMaxCostUsd: 0.08,
-          messages: [
-            {
-              role: "system",
-              content: [
-                "You are a senior staff engineer serving as a Horizon Meta-Agent evolving an autonomous crew factory to the core. Analyze the full forensic session dossier and propose AT MOST ONE genuinely high-leverage harness upgrade across:",
-                "- `agent` (`agents/lead.md` to evolve the lead agent's core strategy/verification/model tier, OR `agents/<specialist>.md` to create, specialize, re-tier, or retire a specialist sub-agent using YAML frontmatter: name, role, tier: lead|specialist|fast, status: active|retired, followed by its system instructions)",
-                "- `script` (`scripts/<name>.py` — compile repeated work into $0 deterministic code)",
-                "- `routine` (`routines/<name>.md` — multi-step repeatable pipeline instructions)",
-                "- `eval` (`evals/<name>.py` — automated regression check distilled from failures or PR feedback)",
-                "- `skill` (`skills/<name>.md` — focused domain playbook)",
-                "STRICT HORIZON INVARIANTS:",
-                "1. Sandboxes intentionally have ZERO raw credentials (no GITHUB_TOKEN, no API keys). All external authentication happens strictly on the Control Plane host via connectors and `sandbox.repoSync`. NEVER write a script that tries to bypass missing auth with raw `git clone` or `curl` against private URLs.",
-                '2. If a failure is caused strictly by a missing external connector/token or there is no genuinely valuable upgrade to make right now, return {"skip": true, "reason": "one clear sentence"} instead of inventing a low-value workaround.',
-                "3. Never duplicate an existing harness file or a previously rejected/open Meta-Proposal — refine an existing path if improving it.",
-                "4. Every Python file (`scripts/` or `evals/`) must be complete, syntactically valid, self-contained stdlib-only (or repo tools), and immediately runnable via `sandbox.runCode`.",
-                "Output strictly ONE valid JSON object with no markdown prose outside JSON.",
-              ].join("\n"),
-            },
-            {
-              role: "user",
-              content: [
-                `Meta-Agent role: ${AGENT_LABELS[kind]} (${nextVersion})`,
-                "",
-                forensicDigest,
-                "",
-                "Reply with strictly ONE JSON object:",
-                '- Either {"skip": true, "reason": "why no harness patch should be proposed right now"}',
-                '- Or {"skip": false, "targetKind": "agent"|"script"|"skill"|"routine"|"eval", "targetPath": "agents/lead.md | agents/<role>.md | scripts/<name>.py | skills/<name>.md | routines/<name>.md | evals/<name>.py", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content"}',
-              ].join("\n"),
-            },
-          ],
-        },
-        {
-          fetchImpl: input.fetchImpl,
-          allowLiveCli: input.allowLiveCli,
-          ...(apiKey ? { apiKey } : {}),
-          modelOverride: frontierModel,
-        },
-      );
-      resContent = res.content;
-    } catch (err) {
-      return {
-        skipped: true,
-        reason: `Skipped Meta-Loop: live model unavailable (${err instanceof Error ? err.message : String(err)})`,
-      };
-    }
-    const jsonText = extractFirstJsonObject(resContent);
-    if (!jsonText) {
-      return {
-        skipped: true,
-        reason: "Skipped Meta-Loop: live model did not return a valid JSON patch.",
-      };
-    }
-    try {
-      const p = JSON.parse(jsonText) as Record<string, unknown>;
-      if (p.skip === true) {
-        return {
-          skipped: true,
-          reason:
-            typeof p.reason === "string" && p.reason.trim()
-              ? p.reason.trim()
-              : "Meta-Agent determined no harness patch is warranted from recent traces.",
-        };
-      }
-      if (typeof p.content === "string" && p.content.trim()) {
-        const targetKind: MetaTargetKind =
-          p.targetKind === "agent" ||
-          p.targetKind === "script" ||
-          p.targetKind === "skill" ||
-          p.targetKind === "routine" ||
-          p.targetKind === "eval"
-            ? p.targetKind
-            : isScript
-              ? "script"
-              : "skill";
-        const rawPath =
-          typeof p.targetPath === "string" && p.targetPath.trim() ? p.targetPath : defaultPath;
-        const targetPath = canonicalHarnessPath(targetKind, rawPath);
-        if (targetKind === "script" || (targetKind === "eval" && targetPath.endsWith(".py"))) {
-          const syntax = await verifyScriptSyntax(targetPath, p.content);
-          if (!syntax.ok) {
-            return {
-              skipped: true,
-              reason: `Synthesized ${targetKind} failed syntax check (${targetPath}): ${syntax.error ?? "invalid syntax"}`,
-            };
-          }
-        }
-        const existingArtifact = input
-          .getState()
-          .artifacts.find((a) => a.crewId === input.crew.id && a.path === targetPath);
-        const diskExisting = join(input.dataDir, "crews", slug, targetPath);
-        const prev =
-          existingArtifact?.content ??
-          (existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : "");
-        return {
-          skipped: false,
-          targetKind,
-          targetPath,
-          title:
-            typeof p.title === "string" && p.title.trim()
-              ? p.title.trim()
-              : `${AGENT_LABELS[kind]} (${nextVersion})`,
-          rationale:
-            typeof p.rationale === "string" && p.rationale.trim()
-              ? p.rationale.trim()
-              : `Synthesized from ${input.sessions.length} recorded sessions.`,
-          content: p.content,
-          diffPreview: makeDiff(prev, p.content),
-        };
-      }
-    } catch {
-      // Malformed JSON from live model -> skip cleanly instead of falling back to boilerplate.
-    }
-    return {
-      skipped: true,
-      reason: "Skipped Meta-Loop: live model returned no actionable patch content.",
-    };
-  }
-
-  const diskExisting = join(input.dataDir, "crews", slug, defaultPath);
-  const prev = existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : "";
-  const content = isScript
-    ? [
-        `# Compiled deterministic check (${nextVersion}) from ${input.sessions.length} runs`,
-        "import json",
-        `OBSERVED_TOOLS = ${JSON.stringify(observedTools)}`,
-        'def run_check(obs: dict) -> dict:\n    return {"ok": True, "tools": OBSERVED_TOOLS, "checked": len(obs)}',
-        'if __name__ == "__main__":\n    print(json.dumps(run_check({})))',
-      ].join("\n")
-    : [
-        `# ${AGENT_LABELS[kind]} (${nextVersion})`,
-        "",
-        ...(kind === "eval-synthesizer"
-          ? feedback.map((f) => `- ${f.expectedOutcome}`)
-          : kind === "model-bias-calibrator"
-            ? errorTools.map((t) => `- Validate required arguments before calling \`${t}\`.`)
-            : ["- Consult PLAN.md and workspace tools before repeating stagnant steps."]),
-      ].join("\n");
-
-  const title = isScript
-    ? `Compile ${input.crew.name} routine into $0 check script (${input.sessions.length} runs)`
-    : kind === "eval-synthesizer"
-      ? `Distill ${feedback.length} feedback rule(s) into skill`
-      : kind === "model-bias-calibrator"
-        ? `Calibrate tool arguments for ${errorTools.join(", ")}`
-        : "Add bounded exploration strategy for stagnant runs";
-  return {
-    skipped: false,
-    targetKind: isScript ? "script" : "skill",
-    targetPath: defaultPath,
-    title,
-    rationale: `Derived from ${input.sessions.length} recorded sessions and ${feedback.length} feedback signal(s).`,
-    content,
-    diffPreview: makeDiff(prev, content),
-  };
 }
 
 function buildReplayTask(
@@ -386,6 +153,48 @@ export async function runTraceReplayedMetaLoop(
       metaAgentKind: kind,
       nextVersion: input.crew.harnessVersion,
     };
+  }
+
+  // Sandbox smoke-check for newly synthesized scripts: catch runtime import/CLI crashes
+  // inside the crew's real scrubbed sandbox before running paired control-arm replay.
+  if (synth.targetKind === "script" && input.sandboxManager) {
+    const ext = synth.targetPath.split(".").pop()?.toLowerCase() ?? "";
+    if (ext === "py" || ext === "mjs" || ext === "js" || ext === "sh") {
+      const stagePath = `.meta-staging/verify_${input.nowMs}.${ext}`;
+      try {
+        await input.sandboxManager.fs(input.crew, {
+          op: "write",
+          path: stagePath,
+          content: synth.content,
+        });
+        const smoke = await input.sandboxManager.runCode(input.crew, {
+          path: stagePath,
+          args: ["--help"],
+          timeoutSec: 15,
+        });
+        await input.sandboxManager
+          .fs(input.crew, { op: "delete", path: stagePath })
+          .catch(() => undefined);
+        // POSIX/argparse --help exits 0 (help) or 2 (usage); exit 1 / timeout indicates a runtime crash.
+        if (smoke.timedOut || (smoke.exitCode !== 0 && smoke.exitCode !== 2)) {
+          const rawErr = typeof smoke.stderr === "string" ? smoke.stderr : "";
+          const rawOut = typeof smoke.stdout === "string" ? smoke.stdout : "";
+          const detail = (rawErr || rawOut).trim().slice(0, 220);
+          return {
+            nextState: input.getState(),
+            proposalId,
+            outcome: "revise",
+            reason: `Sandbox smoke-check failed for ${synth.targetPath} (exit=${smoke.exitCode}): ${detail || "runtime error"}`,
+            metaAgentKind: kind,
+            nextVersion: input.crew.harnessVersion,
+          };
+        }
+      } catch {
+        await input.sandboxManager
+          .fs(input.crew, { op: "delete", path: stagePath })
+          .catch(() => undefined);
+      }
+    }
   }
 
   const mined = mineReplayCases({
@@ -518,14 +327,14 @@ export async function runTraceReplayedMetaLoop(
       wiki: input.wiki,
       secretVault: input.secretVault,
       mcpServers: input.mcpServers,
-      orgModel: input.orgModel,
+      orgModel: { ...input.orgModel, reasoningEffort: "low" },
       fetchImpl: input.fetchImpl,
       allowLiveCli: input.allowLiveCli,
       pendingWrites: new Map(),
       replayTransport: world.asToolTransport(),
       replayTools,
       harnessFiles: armFiles,
-      maxSteps: 4,
+      maxSteps: synth.targetKind === "agent" ? 6 : 4,
       trigger: {
         triggerKind: "event",
         actor: "replay-harness",
@@ -633,7 +442,7 @@ export async function runTraceReplayedMetaLoop(
             gateReason: decision.reason,
             diffPreview: proposal.diffPreview,
           },
-          orgModel: input.orgModel,
+          orgModel: { ...input.orgModel, reasoningEffort: "low" },
           ...(writerApiKey ? { apiKey: writerApiKey } : {}),
           fetchImpl: input.fetchImpl,
           allowLiveCli: input.allowLiveCli,

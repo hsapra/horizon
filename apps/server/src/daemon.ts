@@ -5,6 +5,7 @@ import {
   type DecisionRecord,
   type HorizonWorkbenchState,
   type SessionRecord,
+  type TraceEvent,
   crewStatus,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
@@ -96,6 +97,16 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
   const consecutiveModelFailures = new Map<string, number>();
   const crewSpendDate = new Map<string, string>();
   const crewTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const liveSessions = new Map<
+    string,
+    {
+      readonly sessionId: string;
+      readonly crewId: string;
+      readonly configVersion: string;
+      readonly startedAtMs: number;
+      readonly events: TraceEvent[];
+    }
+  >();
   let coordinatorTimer: ReturnType<typeof setInterval> | null = null;
 
   function scheduleCrewNext(crewId: string, delayMs: number): void {
@@ -147,7 +158,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     appendFileSync(sessionFile(crewId), `${JSON.stringify(record)}\n`, "utf8");
   }
 
-  function listSessions(crewId: string): readonly SessionRecord[] {
+  function listPersistedSessions(crewId: string): readonly SessionRecord[] {
     const file = sessionFile(crewId);
     if (!existsSync(file)) {
       return [];
@@ -164,6 +175,32 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       });
   }
 
+  function listSessions(crewId: string): readonly SessionRecord[] {
+    const persisted = listPersistedSessions(crewId);
+    const live = liveSessions.get(crewId);
+    if (!live) {
+      return persisted;
+    }
+    return [
+      ...persisted,
+      {
+        sessionId: live.sessionId,
+        crewId: live.crewId,
+        configVersion: live.configVersion,
+        startedAtMs: live.startedAtMs,
+        mode: "live",
+        scope: "service",
+        events: [...live.events],
+        outcome: {
+          passed: true,
+          primaryScore: 0,
+          counterMetric: 0,
+          summary: `Running live (${live.events.length} trace events recorded so far)…`,
+        },
+      },
+    ];
+  }
+
   async function runMetaLoopInner(crewId: string): Promise<{
     readonly proposalId: string;
     readonly outcome: "promote" | "revise" | "route_to_inbox";
@@ -174,7 +211,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     if (!crew) {
       return null;
     }
-    const sessions = listSessions(crewId);
+    const sessions = listPersistedSessions(crewId);
     if (sessions.length === 0) {
       return null;
     }
@@ -189,6 +226,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       store: options.store,
       wiki: options.wiki,
       secretVault: options.secretVault,
+      ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
       mcpServers: options.getMcpServers(),
       orgModel: options.getOrgModel(),
       nowMs: options.nowMs(),
@@ -325,6 +363,13 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           .map((i) => `${i.title}: ${i.resolutionNote}`),
       ].slice(0, 12);
       let runOut: Awaited<ReturnType<typeof executeCrewRun>>;
+      liveSessions.set(crewId, {
+        sessionId: runId,
+        crewId,
+        configVersion: activeCrew.harnessVersion,
+        startedAtMs: now,
+        events: [],
+      });
       try {
         runOut = await executeCrewRun({
           runId,
@@ -349,6 +394,9 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           harnessFiles,
           learnedRules,
           ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
+          onTraceEvent: (evt) => {
+            liveSessions.get(crewId)?.events.push(evt);
+          },
           onProgress: (label) => {
             const cur = options.getState();
             options.setState({
@@ -365,6 +413,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           ...(trigger ? { trigger } : {}),
         });
       } catch (err) {
+        liveSessions.delete(crewId);
         const cur = options.getState();
         const reason = err instanceof Error ? err.message : String(err);
         const failures = (consecutiveModelFailures.get(crewId) ?? 0) + 1;
@@ -400,6 +449,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         }
         return null;
       }
+      liveSessions.delete(crewId);
       consecutiveModelFailures.delete(crewId);
 
       appendSession(crewId, runOut.session);
@@ -407,7 +457,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       const finishedAt = options.nowMs();
       options.store.recordSpend(crewId, runOut.costUsd, finishedAt);
 
-      const allSessions = listSessions(crewId);
+      const allSessions = listPersistedSessions(crewId);
       const latestState = options.getState();
       const nextCrews = latestState.crews.map((c) => {
         if (c.id !== crewId) {
@@ -430,15 +480,27 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         }
         if (runOut.spawnedSpecialists && runOut.spawnedSpecialists.length > 0 && updated.fleet) {
           const existingNames = new Set(updated.fleet.agents.map((a) => a.name.toLowerCase()));
-          const addedAgents = runOut.spawnedSpecialists
-            .filter((s) => !existingNames.has(s.role.toLowerCase()))
-            .map((s, idx) => ({
+          const addedAgents: {
+            readonly id: string;
+            readonly name: string;
+            readonly role: string;
+            readonly model: string;
+            readonly costPerRunUsd: number;
+          }[] = [];
+          for (const [idx, s] of runOut.spawnedSpecialists.entries()) {
+            const key = s.role.toLowerCase();
+            if (existingNames.has(key)) {
+              continue;
+            }
+            existingNames.add(key);
+            addedAgents.push({
               id: `${crewId}/dyn_${finishedAt}_${idx}`,
               name: s.role,
               role: "Dynamically spawned specialist",
               model: s.model,
               costPerRunUsd: Number(s.costUsd.toFixed(4)),
-            }));
+            });
+          }
           if (addedAgents.length > 0) {
             updated = {
               ...updated,

@@ -92,6 +92,8 @@ export function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [connection, setConnection] = useState<Connection>("probing");
+  const [wikiRevision, setWikiRevision] = useState(0);
+  const [traceRevision, setTraceRevision] = useState(0);
   const api = useMemo(() => {
     const client = createControlPlane();
     client.setToken(readSession());
@@ -121,6 +123,15 @@ export function App() {
         setState(hydrated.data);
         stop = api.subscribe((evt) => {
           setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
+          if (evt.topic === "wiki.page.updated") {
+            setWikiRevision((n) => n + 1);
+          } else if (
+            evt.topic === "crew.run.progress" ||
+            evt.topic === "crew.kpi.updated" ||
+            evt.topic === "meta.loop.completed"
+          ) {
+            setTraceRevision((n) => n + 1);
+          }
           void api
             .getState()
             .then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
@@ -151,11 +162,11 @@ export function App() {
     }
   }, [route]);
 
-  function sync(request: Promise<{ readonly ok: boolean }>) {
+  function sync(request: Promise<{ readonly ok: boolean; readonly message?: string }>) {
     if (live) {
       void request.then((r) => {
         if (!r.ok) {
-          notify("Couldn't save to the control plane.");
+          notify(r.message ?? "Couldn't save to the control plane.");
         }
       });
     }
@@ -236,13 +247,28 @@ export function App() {
   }
 
   function handleResolve(input: InboxResolutionInput) {
+    const previous = state;
     setState((prev) => resolveInboxItem(prev, input));
-    sync(api.resolveInbox(input));
-    notify(
-      input.crystallizeToMemory
-        ? "Resolved and saved to procedural memory."
-        : "Resolved and recorded in the decision ledger.",
-    );
+    if (!live) {
+      notify(
+        input.crystallizeToMemory
+          ? "Resolved and saved to procedural memory."
+          : "Resolved and recorded in the decision ledger.",
+      );
+      return;
+    }
+    void api.resolveInbox(input).then((r) => {
+      if (!r.ok) {
+        setState(previous);
+        notify(r.message ?? "Couldn't save to the control plane.");
+        return;
+      }
+      notify(
+        input.crystallizeToMemory
+          ? "Resolved and saved to procedural memory."
+          : "Resolved and recorded in the decision ledger.",
+      );
+    });
   }
 
   function handleAssign(crewId: string, poolId: string) {
@@ -692,7 +718,12 @@ export function App() {
             />
           ) : null}
           {route.kind === "knowledge" ? (
-            <KnowledgeView api={api} offline={!live} onNotify={notify} />
+            <KnowledgeView
+              api={api}
+              offline={!live}
+              onNotify={notify}
+              wikiRevision={wikiRevision}
+            />
           ) : null}
           {route.kind === "activity" ? (
             <ActivityView
@@ -761,6 +792,7 @@ export function App() {
               threads={threads.filter((t) => t.crewId === crew.id)}
               onTabChange={(tab) => setRoute({ kind: "crew", crewId: crew.id, tab })}
               actions={crewActions(crew.id)}
+              traceRevision={traceRevision}
             />
           ) : null}
           {route.kind === "thread" && thread ? (

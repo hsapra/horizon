@@ -12,6 +12,7 @@ interface KnowledgeViewProps {
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly onNotify: (msg: string) => void;
+  readonly wikiRevision?: number;
 }
 
 function namespaceOf(path: string): string {
@@ -298,7 +299,7 @@ function renderWikiMarkdown(body: string, onOpenLink: (target: string) => void) 
   return blocks;
 }
 
-export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
+export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: KnowledgeViewProps) {
   const [pages, setPages] = useState<readonly WikiPageSummary[]>([]);
   const [lint, setLint] = useState<WikiLintSummary | null>(null);
   const [log, setLog] = useState<readonly string[]>([]);
@@ -327,13 +328,17 @@ export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
     }
   }, [api, offline]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-fetch wiki list live on SSE wiki.page.updated events
   useEffect(() => {
     void loadList();
-  }, [loadList]);
+  }, [loadList, wikiRevision]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh currently viewed page on SSE updates unless editing
   useEffect(() => {
-    if (offline || !selectedPath) {
-      setDetail(null);
+    if (offline || !selectedPath || editing) {
+      if (!selectedPath) {
+        setDetail(null);
+      }
       return;
     }
     let cancelled = false;
@@ -345,7 +350,6 @@ export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
         setDetail(res.data.page);
         setEditTitle(res.data.page.title);
         setEditBody(res.data.page.body);
-        setEditing(false);
       } else {
         setDetail(null);
       }
@@ -353,7 +357,7 @@ export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [api, offline, selectedPath]);
+  }, [api, offline, selectedPath, wikiRevision]);
 
   useEffect(() => {
     if (offline || !query.trim()) {

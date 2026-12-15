@@ -23,6 +23,7 @@ interface HowItRunsTabProps {
   readonly onRunMetaLoop: () => void | Promise<void>;
   readonly onLoadSessions?: () => Promise<readonly SessionRecord[]>;
   readonly initialSessionId?: string;
+  readonly traceRevision?: number;
 }
 
 function formatHistoryLabels(
@@ -78,6 +79,7 @@ export function HowItRunsTab({
   onRunMetaLoop,
   onLoadSessions,
   initialSessionId,
+  traceRevision = 0,
 }: HowItRunsTabProps) {
   const [showFiles, setShowFiles] = useState(false);
   const [sessions, setSessions] = useState<readonly SessionRecord[]>([]);
@@ -88,25 +90,29 @@ export function HowItRunsTab({
   loadSessionsRef.current = onLoadSessions;
   const hasSessionLoader = Boolean(onLoadSessions);
 
-  const loadTraces = useCallback(async () => {
+  const loadTraces = useCallback(async (silent = false) => {
     const loader = loadSessionsRef.current;
     if (!loader) {
       return;
     }
-    setLoadingTraces(true);
+    if (!silent) {
+      setLoadingTraces(true);
+    }
     try {
       setSessions(await loader());
     } finally {
-      setLoadingTraces(false);
+      if (!silent) {
+        setLoadingTraces(false);
+      }
     }
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reload traces only when switching crew or toggling live loader
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload traces on crew switch or live SSE progress events
   useEffect(() => {
     if (hasSessionLoader) {
-      void loadTraces();
+      void loadTraces(traceRevision > 0);
     }
-  }, [crew.id, hasSessionLoader, loadTraces]);
+  }, [crew.id, hasSessionLoader, loadTraces, traceRevision]);
   const fleet = crew.fleet;
   const code = crewCodeShare(crew);
   const history = crew.codeShareHistory ?? [];

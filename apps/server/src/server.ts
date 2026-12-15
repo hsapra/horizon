@@ -80,7 +80,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const fetchImpl = options.fetchImpl ?? fetch;
   const persisted = loadPersistedData(options.dataDir);
 
-  let state: HorizonWorkbenchState = persisted?.state ?? createInitialWorkbenchState();
+  // Clear any stale in-flight workingNow rows left behind by a prior crashed/restarted process.
+  let state: HorizonWorkbenchState = persisted?.state
+    ? { ...persisted.state, workingNow: [] }
+    : createInitialWorkbenchState();
   let orgMeta: PersistedOrgMeta = persisted?.org ?? {
     initialized: false,
     orgName: state.orgName,
@@ -92,14 +95,21 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     ...(persisted?.connectorAccounts ?? {}),
   };
   let controlPlaneUrl = "http://127.0.0.1:4310";
-  const persist = () =>
-    savePersistedData(options.dataDir, {
-      org: orgMeta,
-      state,
-      mcpServers,
-      orgModel,
-      connectorAccounts,
-    });
+  const persist = () => {
+    try {
+      savePersistedData(options.dataDir, {
+        org: orgMeta,
+        state,
+        mcpServers,
+        orgModel,
+        connectorAccounts,
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code ?? "ERR";
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[horizon-server] Failed to persist state (${code}): ${msg}\n`);
+    }
+  };
 
   const secretVault = createEncryptedHostVault(options.dataDir);
   const bus = createGlobalEventBus(nowMs);
@@ -176,7 +186,15 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   bus.subscribe("*", (evt) => {
     const frame = `event: bus\ndata: ${JSON.stringify(evt)}\n\n`;
     for (const res of sseClients) {
-      res.write(frame);
+      if (res.destroyed || res.writableEnded) {
+        sseClients.delete(res);
+        continue;
+      }
+      try {
+        res.write(frame);
+      } catch {
+        sseClients.delete(res);
+      }
     }
   });
 
@@ -269,7 +287,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         });
         res.write(": connected\n\n");
         sseClients.add(res);
-        req.on("close", () => sseClients.delete(res));
+        const dropClient = () => sseClients.delete(res);
+        req.on("close", dropClient);
+        res.on("error", dropClient);
+        res.on("close", dropClient);
         return;
       }
 

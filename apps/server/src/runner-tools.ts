@@ -5,13 +5,22 @@ import type {
   ArtifactKind,
   Crew,
   HarnessArtifact,
+  ToolTransport,
   TraceEvent,
 } from "@horizon/core";
-import { canonicalHarnessPath } from "@horizon/core";
+import { canonicalHarnessPath, parseAgentHarnessSpec } from "@horizon/core";
 import type { SandboxBrowserRequest, SandboxFsRequest } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
-import { type OrgModelConfig, boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
+import {
+  type BackgroundWorkerPool,
+  MAX_DELEGATION_DEPTH,
+  MAX_PARALLEL_WORKERS,
+  type WorkerMode,
+  parseWorkerMode,
+  runDelegatedWorker,
+} from "./fleet-worker.js";
+import { type OrgModelConfig, boundJsonValue } from "./llm-adapter.js";
 import { listWorkspaceFiles, writeCrewMemory } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import { runWebFetch, runWebSearch } from "./web-research.js";
@@ -38,6 +47,12 @@ export interface BuiltInToolContext {
   readonly wikiCaller: { readonly teamIds: string[] };
   readonly wikiLibrarian?: WikiLibrarian;
   readonly sandboxManager?: SandboxManager;
+  readonly replayTransport?: ToolTransport;
+  readonly readOnlyConnectors?: {
+    readonly toolLines: readonly string[];
+    readonly has: (tool: string) => boolean;
+    readonly invoke: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
+  };
   readonly orgModel: OrgModelConfig;
   readonly apiKey?: string;
   readonly fetchImpl: typeof fetch;
@@ -45,11 +60,21 @@ export interface BuiltInToolContext {
   readonly nowMs: () => number;
   readonly nextSeq: () => number;
   readonly addCostUsd: (usd: number) => void;
+  readonly delegationDepth?: number;
+  readonly parentWorkerId?: string;
+  readonly workerPool?: BackgroundWorkerPool;
+  readonly isBudgetExhausted?: () => boolean;
+  readonly onProgress?: (label: string) => void;
   readonly recordEvent: (evt: TraceEvent) => void;
   readonly recordArtifact: (art: HarnessArtifact) => void;
   readonly recordSpecialist: (entry: {
     readonly role: string;
+    readonly mode?: WorkerMode;
+    readonly depth?: number;
     readonly model: string;
+    readonly stepsUsed?: number;
+    readonly toolCalls?: number;
+    readonly verdict?: "pass" | "fail";
     readonly costUsd: number;
   }) => void;
 }
@@ -285,6 +310,42 @@ export async function executeBuiltInTool(
         };
       }
     }
+    if (tool === "sandbox.worktree") {
+      const op =
+        args.op === "create" || args.op === "remove" || args.op === "list" ? args.op : null;
+      const repoDir = typeof args.repoDir === "string" ? args.repoDir.trim() : "";
+      if (!op || !repoDir) {
+        return {
+          handled: true,
+          effect: "read",
+          observation: {
+            error: 'sandbox.worktree requires op ("create"|"remove"|"list") and repoDir',
+          },
+        };
+      }
+      try {
+        const observation = boundJsonValue(
+          await ctx.sandboxManager.worktree(ctx.crew, {
+            op,
+            repoDir,
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            ...(typeof args.branch === "string" ? { branch: args.branch } : {}),
+            ...(typeof args.base === "string" ? { base: args.base } : {}),
+            ...(Array.isArray(args.linkDirs)
+              ? { linkDirs: args.linkDirs.filter((d): d is string => typeof d === "string") }
+              : {}),
+          }),
+          4_000,
+        );
+        return { handled: true, effect: op === "list" ? "read" : "write", observation };
+      } catch (err) {
+        return {
+          handled: true,
+          effect: op === "list" ? "read" : "write",
+          observation: { error: err instanceof Error ? err.message : String(err) },
+        };
+      }
+    }
   }
 
   // --- Host-proxied read-only web research ---
@@ -307,8 +368,17 @@ export async function executeBuiltInTool(
     };
   }
 
-  // --- Parallel specialist fleet delegation ---
+  // --- Parallel tool-using worker fleet delegation (max depth 2) ---
   if (tool === "fleet.delegate") {
+    const parentDepth = ctx.delegationDepth ?? 0;
+    const childDepth = parentDepth + 1;
+    if (childDepth > MAX_DELEGATION_DEPTH) {
+      return {
+        handled: true,
+        effect: "read",
+        observation: { error: "max_delegation_depth_exceeded", maxDepth: MAX_DELEGATION_DEPTH },
+      };
+    }
     const rawList = Array.isArray(args.specialists) ? args.specialists : [];
     const specs = rawList
       .flatMap((entry) => {
@@ -318,86 +388,112 @@ export async function executeBuiltInTool(
         const rec = entry as Record<string, unknown>;
         const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "";
         const task = typeof rec.task === "string" && rec.task.trim() ? rec.task.trim() : "";
-        const matchedSpec = role ? findSpecialistSpec(ctx.specialistSpecs, role) : undefined;
+        const entityKey =
+          typeof rec.entityKey === "string" && rec.entityKey.trim()
+            ? rec.entityKey.trim().slice(0, 96)
+            : undefined;
+        const roleSlug = role
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+        const diskAgentPath =
+          !ctx.isReplay && roleSlug ? join(ctx.crewDir, "agents", `${roleSlug}.md`) : "";
+        const matchedSpec =
+          (role ? findSpecialistSpec(ctx.specialistSpecs, role) : undefined) ??
+          (diskAgentPath && existsSync(diskAgentPath)
+            ? parseAgentHarnessSpec(`agents/${roleSlug}.md`, readFileSync(diskAgentPath, "utf8"))
+            : undefined);
         const tier: "lead" | "specialist" | "fast" =
           rec.tier === "lead" || rec.tier === "fast" || rec.tier === "specialist"
             ? rec.tier
             : (matchedSpec?.tier ?? "specialist");
+        const mode = parseWorkerMode(rec.mode, childDepth);
+        const maxSteps =
+          typeof rec.maxSteps === "number" && Number.isFinite(rec.maxSteps)
+            ? Math.max(1, Math.min(12, Math.floor(rec.maxSteps)))
+            : mode === "manager"
+              ? 6
+              : 6;
         return role && task
           ? [
               {
                 role: (matchedSpec?.name ?? role).slice(0, 48),
+                mode,
                 tier,
-                task: task.slice(0, 1_800),
+                task: task.slice(0, 2_000),
+                maxSteps,
+                ...(entityKey ? { entityKey } : {}),
                 ...(matchedSpec ? { agentSpec: matchedSpec } : {}),
               },
             ]
           : [];
       })
-      .slice(0, 4);
+      .slice(0, MAX_PARALLEL_WORKERS);
 
     if (specs.length === 0) {
       return { handled: true, effect: "read", observation: { error: "specialists_required" } };
     }
-    const results = await Promise.all(
-      specs.map(async (spec) => {
-        const specModel = ctx.fleetModels[spec.tier];
-        const specStart = ctx.nowMs();
-        const specSystemPrompt = spec.agentSpec?.prompt
-          ? [
-              `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized agent inside a Horizon crew fleet.`,
-              spec.agentSpec.prompt.slice(0, 2_400),
-              "Return concrete, high-signal deliverables (exact code, diffs, findings, or action items) — no filler.",
-            ].join("\n\n")
-          : "You are a specialist sub-agent inside a Horizon crew fleet. Return concrete, high-signal engineering/domain deliverables (exact code, diffs, findings, or action items) in plain text or JSON — no filler.";
-        const specPrompt = [
-          `Crew: ${ctx.crew.name}`,
-          `Overall goal: ${ctx.goalHeadline}`,
-          `Guardrails: ${(ctx.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
-          ...(ctx.currentPlan ? [`Current PLAN.md:\n${ctx.currentPlan.slice(0, 900)}`] : []),
-          ...(ctx.currentMemory ? [`Current MEMORY.md:\n${ctx.currentMemory.slice(0, 900)}`] : []),
-          `Your specialist role: ${spec.role}`,
-          `Assigned task:\n${spec.task}`,
-        ].join("\n\n");
-        const res = await invokeOrgModel(
-          ctx.orgModel,
-          {
-            model: specModel,
-            estimatedMaxCostUsd: 0.06,
-            messages: [
-              { role: "system", content: specSystemPrompt },
-              { role: "user", content: specPrompt },
-            ],
-          },
-          {
-            fetchImpl: ctx.fetchImpl,
-            allowLiveCli: ctx.allowLiveCli,
-            ...(ctx.apiKey ? { apiKey: ctx.apiKey } : {}),
-            modelOverride: specModel,
-          },
-        );
-        const specEnd = ctx.nowMs();
-        ctx.addCostUsd(res.actualCostUsd);
-        ctx.recordSpecialist({ role: spec.role, model: specModel, costUsd: res.actualCostUsd });
-        ctx.recordEvent({
-          seq: ctx.nextSeq(),
-          atMs: specStart,
-          kind: "llm_turn",
-          model: `${specModel} · ${spec.role}`,
-          durationMs: Math.max(0, specEnd - specStart),
-          inputTokens: res.inputTokens,
-          outputTokens: res.outputTokens,
-          costUsd: res.actualCostUsd,
-          promptPreview: spec.task.slice(0, 1_000),
-          responsePreview: res.content.slice(0, 1_800),
+    const isAsync = args.async === true && !ctx.isReplay && Boolean(ctx.workerPool);
+    if (isAsync && ctx.workerPool) {
+      const launched = specs.map((spec) => {
+        const spawnSeq = ctx.nextSeq();
+        const workerId = `w_${childDepth}_${spawnSeq}`;
+        const handle = {
+          workerId,
+          role: spec.role,
+          mode: spec.mode,
+          depth: childDepth,
+          ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
+        };
+        const promise = runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool, {
+          workerId,
+          spawnSeq,
         });
-        return { role: spec.role, model: specModel, output: res.content.slice(0, 1_600) };
-      }),
+        ctx.workerPool?.register(handle, promise);
+        return handle;
+      });
+      return {
+        handled: true,
+        effect: "read",
+        observation: boundJsonValue({
+          delegatedCount: launched.length,
+          depth: childDepth,
+          async: true,
+          launched,
+          activeCount: ctx.workerPool.activeHandles().length,
+        }),
+      };
+    }
+    const results = await Promise.all(
+      specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
     );
     return {
       handled: true,
       effect: "read",
-      observation: boundJsonValue({ delegatedCount: results.length, results }),
+      observation: boundJsonValue({
+        delegatedCount: results.length,
+        depth: childDepth,
+        results,
+      }),
+    };
+  }
+
+  if (tool === "fleet.await") {
+    if (!ctx.workerPool) {
+      return { handled: true, effect: "read", observation: { completed: [], active: [] } };
+    }
+    const mode = args.mode === "all" ? "all" : "any";
+    const workerIds = Array.isArray(args.workerIds)
+      ? args.workerIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : undefined;
+    const awaited = await ctx.workerPool.awaitWorkers({
+      mode,
+      ...(workerIds && workerIds.length > 0 ? { workerIds } : {}),
+    });
+    return {
+      handled: true,
+      effect: "read",
+      observation: boundJsonValue(awaited, 30, 8_000),
     };
   }
 

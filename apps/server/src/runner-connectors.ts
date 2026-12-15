@@ -1,0 +1,331 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import type { Crew, TraceEvent } from "@horizon/core";
+import {
+  type CapabilityClaims,
+  type ConnectedMcpServer,
+  DEFAULT_CONNECTOR_REGISTRY,
+  type RpcToolDefinition,
+  createMcpProxyTools,
+} from "@horizon/proxy";
+import type { RuntimeStore } from "@horizon/runtime";
+import { crewSlug } from "./daemon-helpers.js";
+import type { EncryptedHostVault } from "./vault.js";
+
+export interface PendingToolWrite {
+  readonly itemId: string;
+  readonly idempotencyKey: string;
+  readonly runId: string;
+  readonly crewId: string;
+  readonly tool: string;
+  readonly args: Record<string, unknown>;
+  readonly createdAtMs: number;
+}
+
+export interface ExecutedWriteOutcome {
+  readonly tool: string;
+  readonly result: unknown;
+  readonly alreadyExecuted: boolean;
+}
+
+export interface ResolvedToolEntry {
+  readonly def: RpcToolDefinition;
+  readonly requireInboxApproval: boolean;
+}
+
+export function buildLiveConnectorTools(params: {
+  readonly secretVault: EncryptedHostVault;
+  readonly mcpServers: readonly ConnectedMcpServer[];
+  readonly fetchImpl: typeof fetch;
+  readonly allowAskInbox?: boolean;
+}): Map<string, ResolvedToolEntry> {
+  const map = new Map<string, ResolvedToolEntry>();
+  for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
+    if (!params.secretVault.getNamed(plugin.id)) {
+      continue;
+    }
+    for (const def of plugin.createTools({ fetchImpl: params.fetchImpl })) {
+      map.set(def.name, { def, requireInboxApproval: false });
+    }
+  }
+  for (const server of params.mcpServers) {
+    if (server.status !== "connected") {
+      continue;
+    }
+    const effectiveServer: ConnectedMcpServer = params.allowAskInbox
+      ? {
+          ...server,
+          tools: server.tools.map((t) =>
+            t.permission === "ask_inbox" ? { ...t, permission: "allow" } : t,
+          ),
+        }
+      : server;
+    const askSet = new Set(
+      server.tools.filter((t) => t.permission === "ask_inbox").map((t) => t.name),
+    );
+    for (const def of createMcpProxyTools(effectiveServer, params.fetchImpl)) {
+      const rawName = def.name.split(".").slice(2).join(".");
+      map.set(def.name, {
+        def,
+        requireInboxApproval: !params.allowAskInbox && askSet.has(rawName),
+      });
+    }
+  }
+  return map;
+}
+
+function makeClaims(
+  runId: string,
+  crew: Crew | undefined,
+  crewId: string,
+  allowedTools: readonly string[],
+  nowSec: number,
+): CapabilityClaims {
+  return {
+    runId,
+    crewId: crew?.id ?? crewId,
+    responsibilityId: crew?.responsibilities[0]?.id ?? `${crewId}/resp-1`,
+    goalId: crew?.goal?.kpiLabel ?? crewId,
+    authMode: "service-only",
+    allowedTools,
+    budgetCapUsd: crew?.dailyBudgetUsd ?? 25,
+    iat: nowSec,
+    exp: nowSec + 300,
+  };
+}
+
+export async function invokeLiveTool(params: {
+  readonly def: RpcToolDefinition;
+  readonly runId: string;
+  readonly crew: Crew | undefined;
+  readonly crewId: string;
+  readonly args: Record<string, unknown>;
+  readonly secretVault: EncryptedHostVault;
+  readonly nowSec: number;
+}): Promise<
+  { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly error: string }
+> {
+  const secret =
+    params.secretVault.getNamed(params.def.connector) ??
+    params.secretVault.getById(params.def.connector) ??
+    (params.def.name.startsWith("mcp.") ? "mcp_public" : undefined);
+  if (!secret) {
+    return { ok: false, error: `missing_credential:${params.def.connector}` };
+  }
+  const claims = makeClaims(
+    params.runId,
+    params.crew,
+    params.crewId,
+    [params.def.name],
+    params.nowSec,
+  );
+  try {
+    const result = await params.def.handler({ claims, injectedSecret: secret, args: params.args });
+    return { ok: true, result };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const MAX_HYDRATED_PR_FILES = 25;
+const MAX_HYDRATED_FILE_BYTES = 256_000;
+
+/**
+ * When a crew commits verified edits to a local branch in `repos/<repo>` and calls
+ * `github.createPullRequest` without inlining `files`, read the committed A/M files
+ * host-side from git so the proxy can push the branch via GitHub API without ever
+ * putting credentials inside the sandbox.
+ */
+export function hydratePrFilesFromSandbox(
+  dataDir: string,
+  crewId: string,
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const hasInlineFiles =
+    (Array.isArray(args.files) && args.files.length > 0) ||
+    (typeof args.path === "string" && typeof args.content === "string");
+  if (hasInlineFiles) {
+    return args;
+  }
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
+  const base = typeof args.base === "string" && args.base.trim() ? args.base.trim() : "main";
+  const repoName = repo.split("/")[1]?.trim();
+  if (!repoName || !branch || branch === "main" || branch === "master") {
+    return args;
+  }
+  const repoDir = join(dataDir, "crews", crewSlug(crewId), "repos", repoName);
+  if (!existsSync(join(repoDir, ".git"))) {
+    return args;
+  }
+  const runGit = (gitArgs: readonly string[], maxBuffer = 2_000_000): string | null => {
+    try {
+      return execFileSync("git", [...gitArgs], {
+        cwd: repoDir,
+        encoding: "utf8",
+        timeout: 10_000,
+        maxBuffer,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return null;
+    }
+  };
+  const diffList =
+    runGit(["diff", "--name-only", "--diff-filter=AM", `${base}..${branch}`]) ??
+    runGit(["diff", "--name-only", "--diff-filter=AM", `origin/${base}..${branch}`]);
+  if (!diffList) {
+    return args;
+  }
+  const paths = diffList
+    .split(/\r?\n/)
+    .map((p) => p.trim())
+    .filter((p) => p && !p.includes(".."))
+    .slice(0, MAX_HYDRATED_PR_FILES);
+  if (paths.length === 0) {
+    return args;
+  }
+  const files: { readonly path: string; readonly content: string }[] = [];
+  for (const filePath of paths) {
+    const content = runGit(["show", `${branch}:${filePath}`], MAX_HYDRATED_FILE_BYTES + 1024);
+    if (content === null || Buffer.byteLength(content, "utf8") > MAX_HYDRATED_FILE_BYTES) {
+      continue;
+    }
+    if (content.includes("\u0000")) {
+      continue;
+    }
+    files.push({ path: filePath, content });
+  }
+  return files.length > 0 ? { ...args, files } : args;
+}
+
+/**
+ * Summarizes recorded verification evidence (all independent verify-worker verdicts from the
+ * session plus recent top-level shell exits) so the Action Firewall evaluates precondition
+ * guardrails against actual observed tool results without earlier verify passes getting
+ * evicted by unrelated shell calls.
+ */
+export function collectRecentVerificationEvidence(
+  events: readonly TraceEvent[],
+): readonly string[] {
+  const verifyLines: string[] = [];
+  const execLines: string[] = [];
+  for (const evt of events) {
+    if (evt.kind !== "tool_call") {
+      continue;
+    }
+    if (
+      (evt.tool === "fleet.delegate" || evt.tool === "fleet.await") &&
+      evt.result &&
+      typeof evt.result === "object"
+    ) {
+      const res = evt.result as { results?: unknown; completed?: unknown };
+      const list = Array.isArray(res.results)
+        ? res.results
+        : Array.isArray(res.completed)
+          ? res.completed
+          : null;
+      if (!list) {
+        continue;
+      }
+      for (const item of list) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          continue;
+        }
+        const w = item as Record<string, unknown>;
+        if (w.mode === "verify" || w.verdict === "pass" || w.verdict === "fail") {
+          const role = typeof w.role === "string" ? w.role : "verifier";
+          const verdict = typeof w.verdict === "string" ? w.verdict : "completed";
+          const entity = typeof w.entityKey === "string" ? ` [${w.entityKey}]` : "";
+          const out =
+            typeof w.output === "string" ? w.output.replace(/\s+/g, " ").slice(0, 320) : "";
+          verifyLines.push(
+            `- independent verify worker (${role}${entity}) -> verdict=${verdict}: ${out}`,
+          );
+        }
+      }
+    } else if (
+      evt.tool === "sandbox.exec" &&
+      !evt.args._workerId &&
+      evt.result &&
+      typeof evt.result === "object"
+    ) {
+      const cmd = typeof evt.args.command === "string" ? evt.args.command.slice(0, 120) : "";
+      const res = evt.result as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown };
+      const exitCode = typeof res.exitCode === "number" ? res.exitCode : "?";
+      const snippet =
+        typeof res.stdout === "string"
+          ? res.stdout.trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 180)
+          : "";
+      execLines.push(
+        `- sandbox.exec \`${cmd}\` -> exit=${exitCode}${res.timedOut ? " (timedOut)" : ""}${snippet ? ` | ${snippet}` : ""}`,
+      );
+    }
+  }
+  return [...verifyLines.slice(-12), ...execLines.slice(-6)];
+}
+
+/**
+ * Executes a queued guarded write tool ONCE (idempotently backed by `RuntimeStore` outbox)
+ * after human Inbox approval.
+ */
+export async function executeApprovedWrite(params: {
+  readonly itemId: string;
+  readonly crew: Crew | undefined;
+  readonly dataDir?: string;
+  readonly pendingWrites: Map<string, PendingToolWrite>;
+  readonly store: RuntimeStore;
+  readonly secretVault: EncryptedHostVault;
+  readonly mcpServers: readonly ConnectedMcpServer[];
+  readonly fetchImpl: typeof fetch;
+  readonly nowMs: () => number;
+}): Promise<ExecutedWriteOutcome | null> {
+  const pending = params.pendingWrites.get(params.itemId);
+  if (!pending) {
+    return null;
+  }
+  const existing = params.store.getOutbox(pending.idempotencyKey);
+  if (existing?.status === "sent") {
+    params.pendingWrites.delete(params.itemId);
+    return { tool: pending.tool, result: existing.result, alreadyExecuted: true };
+  }
+  const tools = buildLiveConnectorTools({
+    secretVault: params.secretVault,
+    mcpServers: params.mcpServers,
+    fetchImpl: params.fetchImpl,
+    allowAskInbox: true,
+  });
+  const entry = tools.get(pending.tool);
+  if (!entry) {
+    throw new Error(`Approved write tool "${pending.tool}" is not connected`);
+  }
+  const resolvedArgs =
+    pending.tool === "github.createPullRequest" && params.dataDir
+      ? hydratePrFilesFromSandbox(params.dataDir, pending.crewId, pending.args)
+      : pending.args;
+  const invoked = await invokeLiveTool({
+    def: entry.def,
+    runId: pending.runId,
+    crew: params.crew,
+    crewId: pending.crewId,
+    args: resolvedArgs,
+    secretVault: params.secretVault,
+    nowSec: Math.floor(params.nowMs() / 1000),
+  });
+  if (!invoked.ok) {
+    throw new Error(invoked.error);
+  }
+  params.store.saveOutbox({
+    idempotencyKey: pending.idempotencyKey,
+    runId: pending.runId,
+    stepKey: pending.itemId,
+    actionType: pending.tool,
+    idempotent: true,
+    status: "sent",
+    result: invoked.result,
+    updatedAt: params.nowMs(),
+  });
+  params.pendingWrites.delete(params.itemId);
+  return { tool: pending.tool, result: invoked.result, alreadyExecuted: false };
+}

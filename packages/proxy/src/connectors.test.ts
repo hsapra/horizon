@@ -526,4 +526,159 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
       await server.close();
     }
   });
+
+  it("reads PR checks/reviews via github.getPullRequestStatus and updates existing PRs idempotently", async () => {
+    const putFiles: string[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/repos/acme/app")) {
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      }
+      if (url.endsWith("/repos/acme/app/git/ref/heads/main")) {
+        return new Response(JSON.stringify({ object: { sha: "base_sha" } }), { status: 200 });
+      }
+      if (url.endsWith("/repos/acme/app/git/refs") && method === "POST") {
+        return new Response(JSON.stringify({ message: "Reference already exists" }), {
+          status: 422,
+        });
+      }
+      if (url.includes("/contents/unchanged.ts") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            sha: "sha_unchanged",
+            content: Buffer.from("export const a = 1;\n", "utf8").toString("base64"),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/contents/changed.ts") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            sha: "sha_old",
+            content: Buffer.from("export const b = 1;\n", "utf8").toString("base64"),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/contents/") && method === "PUT") {
+        putFiles.push(url.split("/contents/")[1] ?? "");
+        return new Response(JSON.stringify({ commit: { sha: "new_sha" } }), { status: 200 });
+      }
+      if (url.endsWith("/repos/acme/app/pulls") && method === "POST") {
+        return new Response(JSON.stringify({ message: "A pull request already exists" }), {
+          status: 422,
+        });
+      }
+      if (url.includes("/repos/acme/app/pulls?state=open&head=")) {
+        return new Response(
+          JSON.stringify([
+            { number: 42, html_url: "https://github.com/acme/app/pull/42", state: "open" },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/repos/acme/app/pulls/42")) {
+        return new Response(
+          JSON.stringify({
+            number: 42,
+            title: "Fix checks",
+            state: "open",
+            draft: false,
+            merged: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            html_url: "https://github.com/acme/app/pull/42",
+            head: { ref: "fix/ci", sha: "head_sha_42" },
+            base: { ref: "main" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/commits/head_sha_42/check-runs")) {
+        return new Response(
+          JSON.stringify({
+            check_runs: [{ name: "make check", status: "completed", conclusion: "success" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/repos/acme/app/pulls/42/reviews")) {
+        return new Response(
+          JSON.stringify([
+            {
+              user: { login: "reviewer" },
+              state: "APPROVED",
+              body: "LGTM",
+              submitted_at: "2026-12-15T00:00:00Z",
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const server = createHorizonProxyServer({
+      credentials: {
+        getServiceSecret: () => "ghp_test",
+        getPersonalSecret: () => undefined,
+      },
+      tools: createGitHubConnectorTools({ fetchImpl: fakeFetch }),
+      async llmHandler() {
+        return { content: "", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
+      },
+    });
+    const baseUrl = await server.listen({ port: 0 });
+    try {
+      const tokens = server.issueRunTokens({
+        runId: "run_pr_status",
+        crewId: "crew/eng",
+        responsibilityId: "resp-1",
+        goalId: "goal-1",
+        authMode: "service-only",
+        allowedTools: ["github.createPullRequest", "github.getPullRequestStatus"],
+        budgetCapUsd: 1,
+      });
+      const client = new HorizonProxyClient({
+        transport: { baseUrl },
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      });
+
+      const updated = await client.callTool<{
+        pullNumber: number;
+        committedFiles: number;
+        updated: boolean;
+      }>("github.createPullRequest", {
+        repo: "acme/app",
+        branch: "fix/ci",
+        title: "Fix checks",
+        body: "Push follow-up commit",
+        files: [
+          { path: "unchanged.ts", content: "export const a = 1;\n" },
+          { path: "changed.ts", content: "export const b = 2;\n" },
+        ],
+      });
+      expect(updated.result.pullNumber).toBe(42);
+      expect(updated.result.updated).toBe(true);
+      expect(updated.result.committedFiles).toBe(1);
+      expect(putFiles).toEqual(["changed.ts"]);
+
+      const status = await client.callTool<{
+        mergeableState: string;
+        checks: { name: string; conclusion: string | null }[];
+        reviews: { state: string }[];
+      }>("github.getPullRequestStatus", { repo: "acme/app", pullNumber: 42 });
+      expect(status.result.mergeableState).toBe("clean");
+      expect(status.result.checks[0]).toEqual({
+        name: "make check",
+        status: "completed",
+        conclusion: "success",
+      });
+      expect(status.result.reviews[0]?.state).toBe("APPROVED");
+    } finally {
+      await server.close();
+    }
+  });
 });

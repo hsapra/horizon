@@ -264,8 +264,11 @@ export function createModalProvider(
       if (baseUrl) {
         try {
           const parsed = new URL(baseUrl);
-          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-            errors.push("baseUrl must use http or https");
+          const host = parsed.hostname;
+          const isLoopback =
+            host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+          if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+            errors.push("baseUrl must use https (http is allowed only for localhost)");
           }
         } catch {
           errors.push("baseUrl must be a valid URL");

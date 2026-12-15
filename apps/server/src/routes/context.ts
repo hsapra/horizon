@@ -78,6 +78,12 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
+export class InvalidJsonError extends Error {
+  constructor() {
+    super("Request body is not valid JSON");
+  }
+}
+
 export async function readRawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -97,7 +103,12 @@ export async function readJson(req: IncomingMessage): Promise<Record<string, unk
   if (!raw) {
     return {};
   }
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new InvalidJsonError();
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {};
   }

@@ -40,6 +40,7 @@ export interface BuiltInToolContext {
   readonly currentMemory: string;
   readonly harnessFiles: readonly { readonly path: string; readonly content: string }[];
   readonly specialistSpecs: readonly AgentHarnessSpec[];
+  readonly verifierAgentSpec?: AgentHarnessSpec;
   readonly fleetModels: {
     readonly lead: string;
     readonly specialist: string;
@@ -405,11 +406,13 @@ export async function executeBuiltInTool(
           (diskAgentPath && existsSync(diskAgentPath)
             ? parseAgentHarnessSpec(`agents/${roleSlug}.md`, readFileSync(diskAgentPath, "utf8"))
             : undefined);
+        const mode = parseWorkerMode(rec.mode, childDepth);
         const tier: "lead" | "specialist" | "fast" =
           rec.tier === "lead" || rec.tier === "fast" || rec.tier === "specialist"
             ? rec.tier
-            : (matchedSpec?.tier ?? "specialist");
-        const mode = parseWorkerMode(rec.mode, childDepth);
+            : (matchedSpec?.tier ??
+              (mode === "verify" ? ctx.verifierAgentSpec?.tier : undefined) ??
+              "specialist");
         const maxSteps =
           typeof rec.maxSteps === "number" && Number.isFinite(rec.maxSteps)
             ? Math.max(1, Math.min(MAX_WORKER_STEPS, Math.floor(rec.maxSteps)))

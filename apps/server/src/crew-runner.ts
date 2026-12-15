@@ -344,7 +344,7 @@ function buildSystemPrompt(params: {
           params.leadAgentSpec.prompt.slice(0, 2_400),
         ]
       : []),
-    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Invoke ONE listed tool per message by replying with strictly ONE JSON object in the tool_call format below; Horizon executes it and returns the JSON result in the next message.",
+    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
     `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
     'FLEET ORCHESTRATION (Orchestrator -> Tool-Using Workers -> Independent Verifier): Do NOT fill your own context with 15+ raw file reads. Dynamically spawn granular ad-hoc workers via fleet.delegate as you discover subsystems (e.g. parallel "read_only" workers to audit/compress findings, "manager" depth-1 leads for broad multi-module workstreams, and scoped "coder" workers for clean minimal edits — keep concurrent writes on disjoint files/branches). Before opening any PR or external write, spawn a fresh-context "verify" worker to run tests/linters and audit git diff independently; proceed only on verdict "pass".',
     ...(params.specialistSpecs.length > 0
@@ -551,6 +551,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }[] = [];
   let totalCostUsd = 0;
   let finalStep: Extract<RunnerStep, { type: "final" }> | null = null;
+  let consecutiveParseFailures = 0;
   let hitDailyBudgetMidRun = false;
   let memorySavedThisRun = false;
   const toolAuditLog: string[] = [];
@@ -593,9 +594,20 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
     const step = parseRunnerStep(llmRes.content);
     if (step.type === "final") {
+      if (step.parseFailed && consecutiveParseFailures < 2 && stepIdx + 1 < maxSteps) {
+        consecutiveParseFailures += 1;
+        messages.push({ role: "assistant", content: llmRes.content.slice(0, 600) });
+        messages.push({
+          role: "user",
+          content:
+            'FORMAT ERROR: Do NOT emit XML <invoke> tags or prose. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","status":"progressed","action":"...","summary":"...","nextCheckSeconds":60}.',
+        });
+        continue;
+      }
       finalStep = step;
       break;
     }
+    consecutiveParseFailures = 0;
 
     messages.push({ role: "assistant", content: llmRes.content });
     input.onProgress?.(
@@ -898,16 +910,20 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }
 
   const finishedAt = input.nowMs();
+  const validFinal = finalStep && !finalStep.parseFailed ? finalStep : null;
   const action =
-    finalStep?.action ?? (hitDailyBudgetMidRun ? "checkpoint_daily_budget" : "complete_tool_steps");
+    validFinal?.action ??
+    (hitDailyBudgetMidRun ? "checkpoint_daily_budget" : "complete_tool_steps");
   const summary =
-    finalStep?.summary ??
-    (hitDailyBudgetMidRun
-      ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
-      : createdInboxItems.length > 0
-        ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
-        : "Completed continuous crew cycle.");
-  const status = finalStep?.status ?? "progressed";
+    validFinal?.summary ??
+    (finalStep?.parseFailed
+      ? "Cycle paused after malformed model output; retrying on next tick."
+      : hitDailyBudgetMidRun
+        ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
+        : createdInboxItems.length > 0
+          ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
+          : "Completed continuous crew cycle.");
+  const status = validFinal?.status ?? "progressed";
   const nextCheckSeconds = hitDailyBudgetMidRun
     ? 300
     : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
@@ -1001,7 +1017,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     },
     action,
     summary,
-    ...(finalStep?.overallProgress ? { overallProgress: finalStep.overallProgress } : {}),
+    ...(validFinal?.overallProgress ? { overallProgress: validFinal.overallProgress } : {}),
     status,
     costUsd: Number(totalCostUsd.toFixed(6)),
     nextCheckSeconds,

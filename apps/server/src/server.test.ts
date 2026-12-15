@@ -2154,4 +2154,82 @@ describe("@horizon/server live control plane integration", () => {
     const body = (await res.json()) as { workingNow: unknown[] };
     expect(body.workingNow).toEqual([]);
   });
+
+  it("self-corrects XML <invoke> format slips without aborting the cycle or polluting progressSummary", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-xml-retry-"));
+    let turn = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!url.includes("11434/api/chat")) {
+        return new Response(JSON.stringify({}), { status: 404 });
+      }
+      turn += 1;
+      if (turn === 1) {
+        return new Response(
+          JSON.stringify({
+            message: { content: '<invoke name="sandbox.fs">\n</invoke>\n' },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (turn === 2) {
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "tool_call",
+                tool: "workspace.listFiles",
+                args: {},
+                reason: "Recovered after format retry",
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              type: "final",
+              status: "progressed",
+              action: "Recovered cleanly",
+              summary: "Recovered from XML tag slip and inspected workspace.",
+              overallProgress: "Workspace inspected cleanly after self-correction.",
+              nextCheckSeconds: 60,
+            }),
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    await cp.daemon.tickCrew(crew.id);
+    expect(turn).toBe(3);
+    const updated = cp.getState().crews.find((c) => c.id === crew.id);
+    expect(updated?.goal?.progressSummary).not.toContain("<invoke");
+    expect(updated?.goal?.progressSummary).toContain("Workspace inspected cleanly");
+  });
 });

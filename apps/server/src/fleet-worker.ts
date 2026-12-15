@@ -43,6 +43,7 @@ type WorkerAction =
       readonly type: "final";
       readonly verdict?: "pass" | "fail";
       readonly output: string;
+      readonly parseFailed?: boolean;
     };
 
 const READ_ONLY_SANDBOX_FS_OPS = new Set(["list", "read", "search"]);
@@ -135,7 +136,12 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
 function parseWorkerAction(raw: string): WorkerAction {
   const jsonText = extractFirstJsonObject(raw);
   if (!jsonText) {
-    return { type: "final", output: raw.trim() };
+    const looksLikeXmlTool = raw.includes("<invoke") || raw.includes("</invoke>");
+    return {
+      type: "final",
+      output: raw.trim(),
+      ...(looksLikeXmlTool ? { parseFailed: true } : {}),
+    };
   }
   try {
     const obj = JSON.parse(jsonText) as Record<string, unknown>;
@@ -168,7 +174,7 @@ function parseWorkerAction(raw: string): WorkerAction {
       output,
     };
   } catch {
-    return { type: "final", output: raw.trim() };
+    return { type: "final", output: raw.trim(), parseFailed: true };
   }
 }
 
@@ -205,7 +211,7 @@ export async function runDelegatedWorker(
     spec.agentSpec?.prompt
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
-    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox or tool access — invoke ONE listed tool per message by replying with strictly ONE JSON object in the tool_call format below; Horizon runs it in /workspace (cloned repos live under repos/<repo>) and returns the JSON observation on the next turn.",
+    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it in /workspace (cloned repos live under repos/<repo>) and returns the JSON observation on the next turn.",
     modeInstructions[spec.mode],
     "",
     `Available tools (max ${maxSteps} steps):`,
@@ -237,6 +243,7 @@ export async function runDelegatedWorker(
   let stepsUsed = 0;
   let toolCalls = 0;
   let workerCostUsd = 0;
+  let parseRetries = 0;
   let finalVerdict: "pass" | "fail" | undefined;
   let finalOutput = "";
   const modelLabel = `${model} · ${spec.role} [${spec.mode}${depth > 1 ? ` d${depth}` : ""}]`;
@@ -280,10 +287,23 @@ export async function runDelegatedWorker(
 
     const action = parseWorkerAction(res.content);
     if (action.type === "final") {
+      if (action.parseFailed && parseRetries < 2 && stepIdx + 1 < maxSteps) {
+        parseRetries += 1;
+        messages.push({ role: "assistant", content: res.content.slice(0, 500) });
+        messages.push({
+          role: "user",
+          content:
+            'FORMAT ERROR: Never emit XML <invoke> tags. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","summary":"...","findings":[...]}.',
+        });
+        continue;
+      }
       finalVerdict = action.verdict;
-      finalOutput = action.output;
+      finalOutput = action.parseFailed
+        ? "Worker ended after malformed output; retry with explicit JSON."
+        : action.output;
       break;
     }
+    parseRetries = 0;
 
     messages.push({ role: "assistant", content: res.content });
     ctx.onProgress?.(`${spec.role} (${spec.mode}) · ${action.tool}`);

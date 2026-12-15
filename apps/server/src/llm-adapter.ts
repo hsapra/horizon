@@ -517,8 +517,12 @@ export async function invokeOrgModel(
       model,
       ...(effort ? ["--effort", effort] : []),
     ];
+    const timeoutMs =
+      model.includes("opus") || effort === "high" || effort === "xhigh" || effort === "max"
+        ? 300_000
+        : 120_000;
     try {
-      const stdout = await runCliWithStdin(resolveCliBin("claude"), args, prompt, 120_000);
+      const stdout = await runCliWithStdin(resolveCliBin("claude"), args, prompt, timeoutMs);
       const parsed = JSON.parse(stdout) as ClaudeCliJson;
       return {
         content: (parsed.result ?? "").trim(),

@@ -395,7 +395,7 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
         "",
         "## Invariants & Gotchas",
         "- Raw source extracts live under `raw/` and are immutable; compiled knowledge lives under `company/`, `repos/`, `systems/`, `customers/`, `decisions/`, and `playbooks/`.",
-        "- Crews deepen existing pages via `wiki.ingest` / `wiki.write` and cross-link with `[[namespace/page]]`.",
+        "- Crews deepen existing pages via `wiki.ingest` / `wiki.write` and cross-link pages using wikilinks.",
         "",
         "## Sources",
         ...(archivedSources.length > 0

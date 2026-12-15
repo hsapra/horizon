@@ -1,5 +1,5 @@
 import { BookOpen, FileText, Folder, Plus, RefreshCw, Search, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ControlPlane,
   WikiLintSummary,
@@ -23,94 +23,279 @@ function shortName(path: string): string {
   return path.split("/").at(-1)?.replace(/\.md$/, "") ?? path;
 }
 
-function renderWikiLine(line: string, key: number, onOpenLink: (target: string) => void) {
-  const parts: (
-    | { readonly kind: "text"; readonly offset: number; readonly text: string }
+function renderInline(text: string, keyPrefix: string, onOpenLink: (target: string) => void) {
+  type Segment =
+    | { readonly kind: "text"; readonly offset: number; readonly value: string }
+    | { readonly kind: "code"; readonly offset: number; readonly value: string }
+    | { readonly kind: "bold"; readonly offset: number; readonly value: string }
     | {
         readonly kind: "link";
         readonly offset: number;
         readonly target: string;
         readonly label: string;
-      }
-  )[] = [];
-  let cursor = 0;
-  while (cursor < line.length) {
-    const open = line.indexOf("[[", cursor);
-    if (open === -1) {
-      parts.push({ kind: "text", offset: cursor, text: line.slice(cursor) });
-      break;
-    }
-    const close = line.indexOf("]]", open + 2);
-    if (close === -1) {
-      parts.push({ kind: "text", offset: cursor, text: line.slice(cursor) });
-      break;
-    }
-    if (open > cursor) {
-      parts.push({ kind: "text", offset: cursor, text: line.slice(cursor, open) });
-    }
-    const inner = line.slice(open + 2, close);
-    const [rawTarget = "", rawLabel] = inner.split("|");
-    const target = rawTarget.trim().endsWith(".md") ? rawTarget.trim() : `${rawTarget.trim()}.md`;
-    parts.push({ kind: "link", offset: open, target, label: (rawLabel ?? rawTarget).trim() });
-    cursor = close + 2;
-  }
-  const nodes = parts.map((p) =>
-    p.kind === "text" ? (
-      <span key={`${key}-t-${p.offset}`}>{p.text}</span>
-    ) : (
-      <button
-        key={`${key}-l-${p.offset}-${p.target}`}
-        type="button"
-        onClick={() => onOpenLink(p.target)}
-        className="font-mono-code inline rounded-[4px] bg-[var(--accent-soft)] px-1 py-0.5 text-[12px] text-[var(--accent-ink)] hover:underline"
-      >
-        {p.label}
-      </button>
-    ),
-  );
+      };
 
-  if (line.startsWith("### ")) {
-    return (
-      <h3 key={key} className="mt-5 text-[14px] font-semibold text-[var(--ink)]">
-        {line.slice(4)}
-      </h3>
-    );
+  const segments: Segment[] = [];
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const nextLink = text.indexOf("[[", cursor);
+    const nextCode = text.indexOf("`", cursor);
+    const nextBold = text.indexOf("**", cursor);
+    const candidates = [
+      nextLink >= 0 ? { pos: nextLink, type: "link" as const } : null,
+      nextCode >= 0 ? { pos: nextCode, type: "code" as const } : null,
+      nextBold >= 0 ? { pos: nextBold, type: "bold" as const } : null,
+    ].filter((c): c is NonNullable<typeof c> => c !== null);
+
+    if (candidates.length === 0) {
+      segments.push({ kind: "text", offset: cursor, value: text.slice(cursor) });
+      break;
+    }
+    candidates.sort((a, b) => a.pos - b.pos);
+    const hit = candidates[0];
+    if (!hit) {
+      break;
+    }
+    if (hit.pos > cursor) {
+      segments.push({ kind: "text", offset: cursor, value: text.slice(cursor, hit.pos) });
+    }
+    if (hit.type === "link") {
+      const close = text.indexOf("]]", hit.pos + 2);
+      if (close === -1) {
+        segments.push({ kind: "text", offset: hit.pos, value: text.slice(hit.pos) });
+        break;
+      }
+      const inner = text.slice(hit.pos + 2, close);
+      const [rawTarget = "", rawLabel] = inner.split("|");
+      const trimmed = rawTarget.trim();
+      const target = trimmed.endsWith(".md") ? trimmed : `${trimmed}.md`;
+      segments.push({ kind: "link", offset: hit.pos, target, label: (rawLabel ?? trimmed).trim() });
+      cursor = close + 2;
+    } else if (hit.type === "code") {
+      const close = text.indexOf("`", hit.pos + 1);
+      if (close === -1) {
+        segments.push({ kind: "text", offset: hit.pos, value: text.slice(hit.pos) });
+        break;
+      }
+      segments.push({ kind: "code", offset: hit.pos, value: text.slice(hit.pos + 1, close) });
+      cursor = close + 1;
+    } else {
+      const close = text.indexOf("**", hit.pos + 2);
+      if (close === -1) {
+        segments.push({ kind: "text", offset: hit.pos, value: text.slice(hit.pos) });
+        break;
+      }
+      segments.push({ kind: "bold", offset: hit.pos, value: text.slice(hit.pos + 2, close) });
+      cursor = close + 2;
+    }
   }
-  if (line.startsWith("## ")) {
-    return (
-      <h2
-        key={key}
-        className="mt-6 border-b border-[var(--border)] pb-1 text-[15px] font-semibold text-[var(--ink)]"
-      >
-        {line.slice(3)}
-      </h2>
-    );
-  }
-  if (line.startsWith("# ")) {
-    return (
-      <h1 key={key} className="mt-4 text-[17px] font-semibold text-[var(--ink)]">
-        {line.slice(2)}
-      </h1>
-    );
-  }
-  if (line.startsWith("- ") || line.startsWith("* ")) {
-    return (
-      <li
-        key={key}
-        className="ml-4 list-disc text-[13.5px] leading-[1.6] text-[var(--ink-secondary)]"
-      >
-        {nodes}
-      </li>
-    );
-  }
-  if (!line.trim()) {
-    return <div key={key} className="h-2" />;
-  }
+
+  return segments.map((s) => {
+    if (s.kind === "code") {
+      return (
+        <code
+          key={`${keyPrefix}-c-${s.offset}`}
+          className="font-mono-code rounded-[4px] bg-[var(--surface-subtle)] px-1 py-0.5 text-[12px] text-[var(--ink)]"
+        >
+          {s.value}
+        </code>
+      );
+    }
+    if (s.kind === "bold") {
+      return (
+        <strong key={`${keyPrefix}-b-${s.offset}`} className="font-semibold text-[var(--ink)]">
+          {s.value}
+        </strong>
+      );
+    }
+    if (s.kind === "link") {
+      return (
+        <button
+          key={`${keyPrefix}-l-${s.offset}-${s.target}`}
+          type="button"
+          onClick={() => onOpenLink(s.target)}
+          className="font-mono-code inline rounded-[4px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[12px] text-[var(--accent-ink)] hover:underline"
+        >
+          {s.label}
+        </button>
+      );
+    }
+    return <span key={`${keyPrefix}-t-${s.offset}`}>{s.value}</span>;
+  });
+}
+
+function parseTableCells(line: string): { readonly col: number; readonly text: string }[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((c, col) => ({ col, text: c.trim() }));
+}
+
+function isTableSeparator(line: string): boolean {
+  const cells = parseTableCells(line);
   return (
-    <p key={key} className="text-[13.5px] leading-[1.65] text-[var(--ink-secondary)]">
-      {nodes}
-    </p>
+    cells.length > 0 &&
+    cells.every(({ text }) => {
+      const bare = text.replace(/^:/, "").replace(/:$/, "");
+      return bare.length >= 2 && bare.split("").every((ch) => ch === "-");
+    })
   );
+}
+
+function renderWikiMarkdown(body: string, onOpenLink: (target: string) => void) {
+  const lines = body.split("\n");
+  const blocks: ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith("```")) {
+      const start = i;
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i]?.trim().startsWith("```")) {
+        codeLines.push(lines[i] ?? "");
+        i += 1;
+      }
+      i += 1;
+      blocks.push(
+        <pre
+          key={`pre-${start}`}
+          className="font-mono-code overflow-x-auto rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] p-3 text-[12px] leading-[1.55] text-[var(--ink)]"
+        >
+          {codeLines.join("\n")}
+        </pre>,
+      );
+      continue;
+    }
+
+    // Markdown table
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? "")) {
+      const start = i;
+      const header = parseTableCells(line);
+      i += 2;
+      const rows: {
+        readonly rowLine: number;
+        readonly cells: readonly { readonly col: number; readonly text: string }[];
+      }[] = [];
+      while (i < lines.length && (lines[i] ?? "").trim().includes("|")) {
+        rows.push({ rowLine: i, cells: parseTableCells(lines[i] ?? "") });
+        i += 1;
+      }
+      blocks.push(
+        <div
+          key={`tbl-${start}`}
+          className="overflow-x-auto rounded-[8px] border border-[var(--border)]"
+        >
+          <table className="w-full border-collapse text-left text-[13px]">
+            <thead>
+              <tr className="border-b border-[var(--border)] bg-[var(--surface-subtle)]">
+                {header.map((cell) => (
+                  <th
+                    key={`h-${start}-${cell.col}`}
+                    className="px-3 py-2 font-medium text-[var(--ink)]"
+                  >
+                    {renderInline(cell.text, `th-${start}-${cell.col}`, onOpenLink)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)]">
+              {rows.map((r) => (
+                <tr key={`r-${r.rowLine}`}>
+                  {r.cells.map((cell) => (
+                    <td
+                      key={`d-${r.rowLine}-${cell.col}`}
+                      className="px-3 py-2 text-[var(--ink-secondary)]"
+                    >
+                      {renderInline(cell.text, `td-${r.rowLine}-${cell.col}`, onOpenLink)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    // Headings
+    if (trimmed.startsWith("### ")) {
+      blocks.push(
+        <h3 key={`h3-${i}`} className="pt-3 text-[14px] font-semibold text-[var(--ink)]">
+          {renderInline(trimmed.slice(4), `h3-${i}`, onOpenLink)}
+        </h3>,
+      );
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith("## ")) {
+      blocks.push(
+        <h2
+          key={`h2-${i}`}
+          className="border-b border-[var(--border)] pt-4 pb-1 text-[15px] font-semibold text-[var(--ink)]"
+        >
+          {renderInline(trimmed.slice(3), `h2-${i}`, onOpenLink)}
+        </h2>,
+      );
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith("# ")) {
+      blocks.push(
+        <h1 key={`h1-${i}`} className="pt-2 text-[17px] font-semibold text-[var(--ink)]">
+          {renderInline(trimmed.slice(2), `h1-${i}`, onOpenLink)}
+        </h1>,
+      );
+      i += 1;
+      continue;
+    }
+
+    // Bullet list
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      const start = i;
+      const items: { readonly lineNo: number; readonly text: string }[] = [];
+      while (i < lines.length) {
+        const t = (lines[i] ?? "").trim();
+        if (!t.startsWith("- ") && !t.startsWith("* ")) {
+          break;
+        }
+        items.push({ lineNo: i, text: t.slice(2).trim() });
+        i += 1;
+      }
+      blocks.push(
+        <ul
+          key={`ul-${start}`}
+          className="list-disc space-y-1 pl-5 text-[13.5px] leading-[1.6] text-[var(--ink-secondary)]"
+        >
+          {items.map((item) => (
+            <li key={`li-${item.lineNo}`}>
+              {renderInline(item.text, `li-${item.lineNo}`, onOpenLink)}
+            </li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    // Paragraph
+    blocks.push(
+      <p key={`p-${i}`} className="text-[13.5px] leading-[1.65] text-[var(--ink-secondary)]">
+        {renderInline(trimmed, `p-${i}`, onOpenLink)}
+      </p>,
+    );
+    i += 1;
+  }
+
+  return blocks;
 }
 
 export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
@@ -475,10 +660,8 @@ export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
                   className="font-mono-code w-full rounded-[8px] border border-[var(--border-strong)] bg-transparent p-3 text-[12.5px] leading-[1.6] outline-none focus:border-[var(--accent)]"
                 />
               ) : (
-                <div className="space-y-1.5">
-                  {detail.body
-                    .split("\n")
-                    .map((line, idx) => renderWikiLine(line, idx, (t) => setSelectedPath(t)))}
+                <div className="space-y-3">
+                  {renderWikiMarkdown(detail.body, (t) => setSelectedPath(t))}
                 </div>
               )}
 

@@ -49,7 +49,7 @@ typecheck: ## Run strict TypeScript typechecking across all workspaces
 test: ## Run unit and contract test suites
 	npm run test
 
-check: lint typecheck test build ## Full local CI gate (lint + typecheck + test + build)
+check: lint build typecheck test ## Full local CI gate (lint + build + typecheck + test; build first so workspace deps resolve on a clean tree)
 
 clean: ## Remove build artifacts and caches
 	rm -rf packages/*/dist apps/*/dist .turbo coverage

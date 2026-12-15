@@ -11,7 +11,7 @@
   },
   "scripts": {
     "dev": "npm --workspace @horizon/workbench run dev",
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build -w @horizon/core -w @horizon/bus -w @horizon/proxy -w @horizon/meta -w @horizon/runtime -w @horizon/wiki -w @horizon/sandbox -w @horizon/server -w @horizon/cli -w @horizon/desktop -w @horizon/workbench",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "format": "biome format --write .",

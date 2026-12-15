@@ -1,5 +1,5 @@
 import type { ConnectorOptions } from "./connectors.js";
-import { resolveOAuthAccessToken } from "./gmail-connector.js";
+import { listOAuthAccountsFromSecret, resolveOAuthAccessToken } from "./gmail-connector.js";
 import type { RpcToolDefinition } from "./types.js";
 
 const GCAL_API_BASE = "https://www.googleapis.com/calendar/v3";
@@ -35,8 +35,9 @@ export function createGoogleCalendarConnectorTools(
     rawSecret: string,
     path: string,
     init?: RequestInit,
+    account?: string,
   ): Promise<Response> => {
-    const accessToken = await resolveOAuthAccessToken(rawSecret, fetchFn);
+    const accessToken = await resolveOAuthAccessToken(rawSecret, fetchFn, undefined, account);
     return fetchFn(`${baseUrl}${path}`, {
       ...init,
       headers: {
@@ -46,17 +47,35 @@ export function createGoogleCalendarConnectorTools(
       },
     });
   };
+  const optAccount = (args: Record<string, unknown>): string | undefined =>
+    typeof args.account === "string" && args.account.trim() ? args.account.trim() : undefined;
 
   return [
+    {
+      name: "gcal.listAccounts",
+      connector: "gcal",
+      scope: "service",
+      effect: "read",
+      description: "List connected Google Calendar accounts available to target via `account`",
+      inputSchema: "{}",
+      async handler({ injectedSecret }) {
+        return { accounts: listOAuthAccountsFromSecret(injectedSecret) };
+      },
+    },
     {
       name: "gcal.listCalendars",
       connector: "gcal",
       scope: "service",
       effect: "read",
-      description: "List Google Calendars accessible to the connected account",
-      inputSchema: "{}",
-      async handler({ injectedSecret }) {
-        const res = await calFetch(injectedSecret, "/users/me/calendarList");
+      description: "List Google Calendars accessible to a connected account",
+      inputSchema: "{ account?: string }",
+      async handler({ injectedSecret, args }) {
+        const res = await calFetch(
+          injectedSecret,
+          "/users/me/calendarList",
+          undefined,
+          optAccount(args),
+        );
         if (!res.ok) {
           throw new Error(`Google Calendar listCalendars failed (HTTP ${res.status})`);
         }
@@ -87,8 +106,9 @@ export function createGoogleCalendarConnectorTools(
       effect: "read",
       description: "List upcoming or filtered events on a Google Calendar",
       inputSchema:
-        "{ calendarId?: string, timeMin?: string, timeMax?: string, query?: string, maxResults?: number }",
+        "{ calendarId?: string, timeMin?: string, timeMax?: string, query?: string, maxResults?: number, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const calendarId =
           typeof args.calendarId === "string" && args.calendarId.trim()
             ? args.calendarId.trim()
@@ -111,6 +131,8 @@ export function createGoogleCalendarConnectorTools(
         const res = await calFetch(
           injectedSecret,
           `/calendars/${encodeURIComponent(calendarId)}/events?${qs.toString()}`,
+          undefined,
+          account,
         );
         if (!res.ok) {
           throw new Error(`Google Calendar listEvents failed (HTTP ${res.status})`);
@@ -155,8 +177,9 @@ export function createGoogleCalendarConnectorTools(
       effect: "write",
       description: "Schedule a Google Calendar event (optionally inviting attendees)",
       inputSchema:
-        "{ summary: string, startIso: string, endIso: string, calendarId?: string, description?: string, location?: string, attendees?: string[], timeZone?: string }",
+        "{ summary: string, startIso: string, endIso: string, calendarId?: string, description?: string, location?: string, attendees?: string[], timeZone?: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const summary = requireNonEmpty(args.summary, "summary");
         const startIso = requireNonEmpty(args.startIso, "startIso");
         const endIso = requireNonEmpty(args.endIso, "endIso");
@@ -187,6 +210,7 @@ export function createGoogleCalendarConnectorTools(
               ...(attendees.length > 0 ? { attendees } : {}),
             }),
           },
+          account,
         );
         if (!res.ok) {
           throw new Error(`Google Calendar createEvent failed (HTTP ${res.status})`);
@@ -210,8 +234,9 @@ export function createGoogleCalendarConnectorTools(
       effect: "write",
       description: "Update an existing Google Calendar event's title, time, or description",
       inputSchema:
-        "{ eventId: string, calendarId?: string, summary?: string, startIso?: string, endIso?: string, description?: string, location?: string }",
+        "{ eventId: string, calendarId?: string, summary?: string, startIso?: string, endIso?: string, description?: string, location?: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const eventId = requireNonEmpty(args.eventId, "eventId");
         const calendarId =
           typeof args.calendarId === "string" && args.calendarId.trim()
@@ -237,6 +262,7 @@ export function createGoogleCalendarConnectorTools(
           injectedSecret,
           `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
           { method: "PATCH", body: JSON.stringify(patch) },
+          account,
         );
         if (!res.ok) {
           throw new Error(`Google Calendar updateEvent failed (HTTP ${res.status})`);
@@ -256,8 +282,9 @@ export function createGoogleCalendarConnectorTools(
       scope: "service",
       effect: "write",
       description: "Cancel / delete a Google Calendar event by ID",
-      inputSchema: "{ eventId: string, calendarId?: string }",
+      inputSchema: "{ eventId: string, calendarId?: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const eventId = requireNonEmpty(args.eventId, "eventId");
         const calendarId =
           typeof args.calendarId === "string" && args.calendarId.trim()
@@ -267,6 +294,7 @@ export function createGoogleCalendarConnectorTools(
           injectedSecret,
           `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
           { method: "DELETE" },
+          account,
         );
         if (!res.ok && res.status !== 204) {
           throw new Error(`Google Calendar deleteEvent failed (HTTP ${res.status})`);
@@ -291,8 +319,9 @@ export function createGoogleDriveConnectorTools(
     rawSecret: string,
     fullUrl: string,
     init?: RequestInit,
+    account?: string,
   ): Promise<Response> => {
-    const accessToken = await resolveOAuthAccessToken(rawSecret, fetchFn);
+    const accessToken = await resolveOAuthAccessToken(rawSecret, fetchFn, undefined, account);
     return fetchFn(fullUrl, {
       ...init,
       headers: {
@@ -301,16 +330,30 @@ export function createGoogleDriveConnectorTools(
       },
     });
   };
+  const optAccount = (args: Record<string, unknown>): string | undefined =>
+    typeof args.account === "string" && args.account.trim() ? args.account.trim() : undefined;
 
   return [
+    {
+      name: "gdrive.listAccounts",
+      connector: "gdrive",
+      scope: "service",
+      effect: "read",
+      description: "List connected Google Drive accounts available to target via `account`",
+      inputSchema: "{}",
+      async handler({ injectedSecret }) {
+        return { accounts: listOAuthAccountsFromSecret(injectedSecret) };
+      },
+    },
     {
       name: "gdrive.search",
       connector: "gdrive",
       scope: "service",
       effect: "read",
       description: "Search files, Google Docs, and Sheets in Google Drive",
-      inputSchema: "{ query?: string, pageSize?: number }",
+      inputSchema: "{ query?: string, pageSize?: number, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const pageSize = clampInt(args.pageSize, 1, 30, 15);
         const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
         const qParts = ["trashed = false"];
@@ -324,7 +367,12 @@ export function createGoogleDriveConnectorTools(
           fields: "files(id,name,mimeType,modifiedTime,webViewLink)",
           orderBy: "modifiedTime desc",
         });
-        const res = await driveFetch(injectedSecret, `${baseUrl}/files?${qs.toString()}`);
+        const res = await driveFetch(
+          injectedSecret,
+          `${baseUrl}/files?${qs.toString()}`,
+          undefined,
+          account,
+        );
         if (!res.ok) {
           throw new Error(`Google Drive search failed (HTTP ${res.status})`);
         }
@@ -355,12 +403,15 @@ export function createGoogleDriveConnectorTools(
       scope: "service",
       effect: "read",
       description: "Read a Google Doc, Sheet (CSV), or text file from Google Drive",
-      inputSchema: "{ fileId: string }",
+      inputSchema: "{ fileId: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const fileId = requireNonEmpty(args.fileId, "fileId");
         const metaRes = await driveFetch(
           injectedSecret,
           `${baseUrl}/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,webViewLink`,
+          undefined,
+          account,
         );
         if (!metaRes.ok) {
           throw new Error(`Google Drive readFile metadata failed (HTTP ${metaRes.status})`);
@@ -376,16 +427,22 @@ export function createGoogleDriveConnectorTools(
           contentRes = await driveFetch(
             injectedSecret,
             `${baseUrl}/files/${encodeURIComponent(fileId)}/export?mimeType=text/plain`,
+            undefined,
+            account,
           );
         } else if (meta.mimeType === "application/vnd.google-apps.spreadsheet") {
           contentRes = await driveFetch(
             injectedSecret,
             `${baseUrl}/files/${encodeURIComponent(fileId)}/export?mimeType=text/csv`,
+            undefined,
+            account,
           );
         } else {
           contentRes = await driveFetch(
             injectedSecret,
             `${baseUrl}/files/${encodeURIComponent(fileId)}?alt=media`,
+            undefined,
+            account,
           );
         }
         if (!contentRes.ok) {
@@ -407,8 +464,9 @@ export function createGoogleDriveConnectorTools(
       scope: "service",
       effect: "write",
       description: "Create a new Google Doc in Google Drive with plain text or Markdown content",
-      inputSchema: "{ name: string, content: string, folderId?: string }",
+      inputSchema: "{ name: string, content: string, folderId?: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const name = requireNonEmpty(args.name, "name");
         const content = requireNonEmpty(args.content, "content");
         const folderId =
@@ -440,6 +498,7 @@ export function createGoogleDriveConnectorTools(
             headers: { "content-type": `multipart/related; boundary=${boundary}` },
             body,
           },
+          account,
         );
         if (!res.ok) {
           throw new Error(`Google Drive createDoc failed (HTTP ${res.status})`);

@@ -750,6 +750,7 @@ export function App() {
               defaultPoolId={state.defaultSandboxPoolId}
               routes={state.modelRoutes}
               members={state.orgMembers}
+              activeUserId={userId}
               controlPlaneUrl={state.hostAppliance.tailscaleUrl}
               onAssign={handleAssign}
               onSetDefault={handleSetDefault}

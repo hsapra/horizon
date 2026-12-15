@@ -2715,7 +2715,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(p2.historyId).toBe("505");
     const gmailEvents = cp.bus.replay(1).filter((e) => e.topic === "webhook.gmail");
     expect(gmailEvents).toHaveLength(1);
-    expect(gmailEvents[0]?.targetScope).toBe("email/thread/th_77");
+    expect(gmailEvents[0]?.targetScope).toBe("email/alex@northstar.dev/thread/th_77");
 
     // Pub/Sub push webhook marks push active
     const pubsubData = Buffer.from(
@@ -2740,6 +2740,143 @@ describe("@horizon/server live control plane integration", () => {
     expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
     expect(cp.secretVault.getNamed("gcal")).toBeUndefined();
     expect(cp.secretVault.getNamed("gdrive")).toBeUndefined();
+  }, 15_000);
+
+  it("supports multiple accounts per person AND multiple org shared accounts with strict user isolation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-multi-oauth-"));
+    const codeToEmail: Record<string, string> = {
+      code_support: "support@acme.dev",
+      code_sales: "sales@acme.dev",
+      code_h_work: "hritik@acme.dev",
+      code_h_pers: "hritik@gmail.com",
+      code_s_work: "sarah@acme.dev",
+    };
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        const code = params.get("code") ?? "";
+        return new Response(
+          JSON.stringify({
+            access_token: `tok_${code}`,
+            refresh_token: `ref_${code}`,
+            expires_in: 3600,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://www.googleapis.com/oauth2/v2/userinfo") {
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const code = auth.replace(/^Bearer tok_/, "");
+        return new Response(JSON.stringify({ email: codeToEmail[code] ?? "unknown@acme.dev" }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/oauth/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        providerId: "google",
+        clientId: "cid.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-multi",
+      }),
+    });
+
+    const connectOne = async (
+      code: string,
+      opts: { scope: "service" | "personal"; userId?: string; label?: string },
+    ) => {
+      const start = await fetch(`${baseUrl}/api/oauth/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ providerId: "google", ...opts }),
+      });
+      const { state } = (await start.json()) as { state: string };
+      const cb = await fetch(
+        `${baseUrl}/api/oauth/google/callback?code=${code}&state=${encodeURIComponent(state)}`,
+      );
+      expect(cb.status).toBe(200);
+    };
+
+    // 2 org shared accounts + 2 personal accounts for Hritik + 1 personal account for Sarah
+    await connectOne("code_support", { scope: "service", label: "support" });
+    await connectOne("code_sales", { scope: "service", label: "sales" });
+    await connectOne("code_h_work", { scope: "personal", userId: "usr_hritik", label: "work" });
+    await connectOne("code_h_pers", { scope: "personal", userId: "usr_hritik", label: "personal" });
+    await connectOne("code_s_work", { scope: "personal", userId: "usr_sarah", label: "work" });
+
+    const orgList = (await (
+      await fetch(`${baseUrl}/api/oauth/providers?scope=service`)
+    ).json()) as {
+      providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
+    };
+    const hritikList = (await (
+      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_hritik`)
+    ).json()) as {
+      providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
+    };
+    const sarahList = (await (
+      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_sarah`)
+    ).json()) as {
+      providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
+    };
+
+    expect(orgList.providers[0]?.accounts.map((a) => a.email)).toEqual([
+      "support@acme.dev",
+      "sales@acme.dev",
+    ]);
+    expect(hritikList.providers[0]?.accounts.map((a) => a.email)).toEqual([
+      "hritik@acme.dev",
+      "hritik@gmail.com",
+    ]);
+    expect(sarahList.providers[0]?.accounts.map((a) => a.email)).toEqual(["sarah@acme.dev"]);
+
+    // Switch Hritik's default personal account & rename label
+    const defRes = await fetch(`${baseUrl}/api/oauth/google/default`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        accountId: "hritik@gmail.com",
+        scope: "personal",
+        userId: "usr_hritik",
+      }),
+    });
+    expect(defRes.status).toBe(200);
+
+    // Remove just one of Hritik's accounts -> his other account stays intact & Sarah is untouched
+    const rmRes = await fetch(`${baseUrl}/api/oauth/google/disconnect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        accountId: "hritik@acme.dev",
+        scope: "personal",
+        userId: "usr_hritik",
+      }),
+    });
+    expect(rmRes.status).toBe(200);
+
+    const hritikAfter = (await (
+      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_hritik`)
+    ).json()) as {
+      providers: { accounts: { email: string; isDefault: boolean }[] }[];
+    };
+    expect(hritikAfter.providers[0]?.accounts.map((a) => a.email)).toEqual(["hritik@gmail.com"]);
+    expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(4);
   }, 15_000);
 
   it("enforces read/write auth, persists adminToken & pool configs, enforces signed webhooks, and polls GitHub with ETags", async () => {

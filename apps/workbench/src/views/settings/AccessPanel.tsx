@@ -15,6 +15,7 @@ const POLICY_COPY: Record<Crew["access"]["personalToSharedPolicy"], string> = {
 export function AccessPanel({
   crews,
   members,
+  activeUserId,
   api,
   offline,
   doctor,
@@ -23,12 +24,14 @@ export function AccessPanel({
 }: {
   readonly crews: readonly Crew[];
   readonly members: readonly OrgMember[];
+  readonly activeUserId?: string;
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly doctor?: Doctor | null;
   readonly team: string;
   readonly orgUrl: string;
 }) {
+  const activeMember = members.find((m) => m.id === activeUserId) ?? members[0];
   const [effectiveUrl, setEffectiveUrl] = useState(orgUrl);
   useEffect(() => {
     setEffectiveUrl(orgUrl);
@@ -42,6 +45,8 @@ export function AccessPanel({
           offline={offline}
           doctor={doctor}
           controlPlaneUrl={effectiveUrl}
+          activeUserId={activeMember?.id}
+          activeUserName={activeMember?.name}
         />
         <Band title="Reach this host">
           <OrgAccessRows

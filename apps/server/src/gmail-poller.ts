@@ -2,7 +2,7 @@ import type { GlobalEventBus } from "@horizon/bus";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
 import type { InboundCrewTrigger } from "./crew-runner.js";
 import type { CrewDaemon } from "./daemon.js";
-import type { OAuthManager } from "./oauth.js";
+import type { ConnectedConnectorAccountRef, OAuthManager } from "./oauth.js";
 
 const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 const PUSH_SUPPRESS_MS = 10 * 60 * 1_000;
@@ -23,11 +23,13 @@ export interface GmailPollerStatus {
   readonly intervalMs: number;
   readonly lastPollAtMs: number | null;
   readonly lastHistoryId: string | null;
+  readonly trackedAccounts: readonly string[];
   readonly pushActive: boolean;
 }
 
 export interface GmailPollResult {
   readonly connected: boolean;
+  readonly polledAccounts: readonly string[];
   readonly newMessages: number;
   readonly historyId: string | null;
 }
@@ -35,8 +37,8 @@ export interface GmailPollResult {
 export interface GmailEventPoller {
   start(): void;
   stop(): void;
-  pollOnce(overrideStartHistoryId?: string): Promise<GmailPollResult>;
-  markPushReceived(historyId?: string): void;
+  pollOnce(overrideStartHistoryId?: string, targetEmail?: string): Promise<GmailPollResult>;
+  markPushReceived(historyId?: string, emailAddress?: string): void;
   status(): GmailPollerStatus;
 }
 
@@ -72,166 +74,187 @@ function getHeader(
   return headers?.find((h) => h.name?.toLowerCase() === lower)?.value ?? "";
 }
 
+function accountCursorKey(acct: ConnectedConnectorAccountRef): string {
+  return `${acct.scope}:${acct.ownerUserId ?? "org"}:${acct.id}`;
+}
+
 /**
- * Local-first $0-LLM Gmail `historyId` event poller + Google Pub/Sub push companion.
- * Streams new inbound Gmail threads onto the Global Event Bus with `entityKey: email/thread/<id>`
- * and wakes matching crews with per-thread continuity.
+ * Multi-account local-first $0-LLM Gmail `historyId` poller + Google Pub/Sub push companion.
+ * Maintains an isolated cursor per connected mailbox (both shared org inboxes and per-person
+ * personal inboxes) and tags every Event Bus message with `account` and `scope`.
  */
 export function createGmailEventPoller(options: GmailPollerOptions): GmailEventPoller {
   const fetchImpl = options.fetchImpl ?? fetch;
   const nowMs = options.nowMs ?? (() => Date.now());
   const intervalMs = Math.max(10_000, options.pollIntervalMs ?? 60_000);
 
+  const historyByAccount = new Map<string, string>();
+  const pushAtByEmail = new Map<string, number>();
+
   let timer: ReturnType<typeof setInterval> | null = null;
   let running = false;
   let polling = false;
   let lastPollAtMs: number | null = null;
   let lastHistoryId: string | null = null;
-  let lastPushAtMs: number | null = null;
 
-  async function pollOnce(overrideStartHistoryId?: string): Promise<GmailPollResult> {
-    if (polling) {
-      return { connected: false, newMessages: 0, historyId: lastHistoryId };
+  async function pollAccount(
+    acct: ConnectedConnectorAccountRef,
+    overrideStartHistoryId?: string,
+  ): Promise<{ readonly newMessages: number; readonly historyId: string | null }> {
+    const token = await options.oauthManager
+      .getValidAccessToken("gmail", acct.scope, acct.ownerUserId, acct.id)
+      .catch(() => null);
+    if (!token) {
+      return { newMessages: 0, historyId: null };
     }
-    polling = true;
-    try {
-      const token = await options.oauthManager.getValidAccessToken("gmail").catch(() => null);
-      lastPollAtMs = nowMs();
-      if (!token) {
-        return { connected: false, newMessages: 0, historyId: lastHistoryId };
-      }
 
-      // Skip periodic poll when live Pub/Sub push notifications arrived recently (unless explicit sync).
-      if (
-        !overrideStartHistoryId &&
-        lastPushAtMs !== null &&
-        nowMs() - lastPushAtMs < PUSH_SUPPRESS_MS
-      ) {
-        return { connected: true, newMessages: 0, historyId: lastHistoryId };
-      }
+    const cKey = accountCursorKey(acct);
+    const emailNorm = acct.email.toLowerCase();
+    const lastPush = pushAtByEmail.get(emailNorm);
+    if (
+      !overrideStartHistoryId &&
+      lastPush !== undefined &&
+      nowMs() - lastPush < PUSH_SUPPRESS_MS
+    ) {
+      return { newMessages: 0, historyId: historyByAccount.get(cKey) ?? null };
+    }
 
-      const headers = { authorization: `Bearer ${token}` };
-      const startId = overrideStartHistoryId || lastHistoryId;
-
-      if (!startId) {
-        // First observation: capture baseline historyId so restarts never replay old mail.
-        const profRes = await fetchImpl(`${GMAIL_API_BASE}/profile`, {
-          headers,
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (profRes.ok) {
-          const prof = (await profRes.json()) as { historyId?: string };
-          if (prof.historyId) {
-            lastHistoryId = String(prof.historyId);
-          }
+    const headers = { authorization: `Bearer ${token}` };
+    const startId = overrideStartHistoryId || historyByAccount.get(cKey);
+    if (!startId) {
+      const profRes = await fetchImpl(`${GMAIL_API_BASE}/profile`, {
+        headers,
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (profRes.ok) {
+        const prof = (await profRes.json()) as { historyId?: string };
+        if (prof.historyId) {
+          const hid = String(prof.historyId);
+          historyByAccount.set(cKey, hid);
+          lastHistoryId = hid;
+          return { newMessages: 0, historyId: hid };
         }
-        return { connected: true, newMessages: 0, historyId: lastHistoryId };
       }
+      return { newMessages: 0, historyId: null };
+    }
 
-      const histRes = await fetchImpl(
-        `${GMAIL_API_BASE}/history?startHistoryId=${encodeURIComponent(startId)}&historyTypes=messageAdded&maxResults=25`,
-        { headers, signal: AbortSignal.timeout(10_000) },
-      );
-      if (histRes.status === 404) {
-        // History cursor expired; reset watermark from profile.
-        lastHistoryId = null;
-        return { connected: true, newMessages: 0, historyId: null };
-      }
-      if (!histRes.ok) {
-        return { connected: true, newMessages: 0, historyId: lastHistoryId };
-      }
+    const histRes = await fetchImpl(
+      `${GMAIL_API_BASE}/history?startHistoryId=${encodeURIComponent(startId)}&historyTypes=messageAdded&maxResults=25`,
+      { headers, signal: AbortSignal.timeout(10_000) },
+    );
+    if (histRes.status === 404) {
+      historyByAccount.delete(cKey);
+      return { newMessages: 0, historyId: null };
+    }
+    if (!histRes.ok) {
+      return { newMessages: 0, historyId: startId };
+    }
 
-      const histData = (await histRes.json()) as {
-        historyId?: string;
-        history?: readonly {
-          readonly messagesAdded?: readonly {
-            readonly message?: {
-              readonly id?: string;
-              readonly threadId?: string;
-              readonly labelIds?: readonly string[];
-            };
-          }[];
+    const histData = (await histRes.json()) as {
+      historyId?: string;
+      history?: readonly {
+        readonly messagesAdded?: readonly {
+          readonly message?: {
+            readonly id?: string;
+            readonly threadId?: string;
+            readonly labelIds?: readonly string[];
+          };
         }[];
-      };
-      if (histData.historyId) {
-        lastHistoryId = String(histData.historyId);
-      }
+      }[];
+    };
+    const nextHid = histData.historyId ? String(histData.historyId) : startId;
+    historyByAccount.set(cKey, nextHid);
+    lastHistoryId = nextHid;
 
-      const seenMsgIds = new Set<string>();
-      const addedIds: string[] = [];
-      for (const entry of histData.history ?? []) {
-        for (const item of entry.messagesAdded ?? []) {
-          const msg = item.message;
-          if (!msg?.id || seenMsgIds.has(msg.id)) {
-            continue;
-          }
-          const labels = msg.labelIds ?? [];
-          // Skip self-sent messages & drafts so crews never trigger themselves in a loop.
-          if (labels.includes("SENT") || labels.includes("DRAFT")) {
-            continue;
-          }
-          seenMsgIds.add(msg.id);
-          addedIds.push(msg.id);
-          if (addedIds.length >= 10) {
-            break;
-          }
+    const seenMsgIds = new Set<string>();
+    const addedIds: string[] = [];
+    for (const entry of histData.history ?? []) {
+      for (const item of entry.messagesAdded ?? []) {
+        const msg = item.message;
+        if (!msg?.id || seenMsgIds.has(msg.id)) {
+          continue;
         }
+        const labels = msg.labelIds ?? [];
+        if (labels.includes("SENT") || labels.includes("DRAFT")) {
+          continue;
+        }
+        seenMsgIds.add(msg.id);
+        addedIds.push(msg.id);
         if (addedIds.length >= 10) {
           break;
         }
       }
-
-      if (addedIds.length === 0) {
-        return { connected: true, newMessages: 0, historyId: lastHistoryId };
+      if (addedIds.length >= 10) {
+        break;
       }
+    }
 
-      const matchedCrews = matchGmailCrews(options.getState());
-      let emitted = 0;
+    if (addedIds.length === 0) {
+      return { newMessages: 0, historyId: nextHid };
+    }
 
-      for (const msgId of addedIds) {
-        const metaRes = await fetchImpl(
-          `${GMAIL_API_BASE}/messages/${encodeURIComponent(msgId)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject`,
-          { headers, signal: AbortSignal.timeout(8_000) },
-        ).catch(() => null);
-        if (!metaRes?.ok) {
-          continue;
-        }
-        const meta = (await metaRes.json()) as {
-          id: string;
-          threadId: string;
-          labelIds?: readonly string[];
-          snippet?: string;
-          payload?: { headers?: readonly { name?: string; value?: string }[] };
-        };
-        if (meta.labelIds?.includes("SENT") || meta.labelIds?.includes("DRAFT")) {
-          continue;
-        }
-        const from = getHeader(meta.payload?.headers, "From") || "unknown";
-        const subject = getHeader(meta.payload?.headers, "Subject") || "(No subject)";
-        const entityKey = `email/thread/${meta.threadId}`;
-        const feedbackText = `${subject} — ${meta.snippet ?? ""}`.trim();
+    // Only shared org accounts wake shared org crews automatically; personal accounts stay scoped to their owner.
+    const matchedCrews = acct.scope === "service" ? matchGmailCrews(options.getState()) : [];
+    let emitted = 0;
 
-        emitted += 1;
-        await options.bus.publish({
-          topic: "webhook.gmail",
-          sourcePrincipal: `gmail/${from}`,
-          targetScope: entityKey,
-          payload: {
-            messageId: meta.id,
-            threadId: meta.threadId,
-            from,
-            subject,
-            entityKey,
-            feedbackText,
-            via: overrideStartHistoryId ? "pubsub_push" : "history_poller",
-          },
-        });
+    for (const msgId of addedIds) {
+      const metaRes = await fetchImpl(
+        `${GMAIL_API_BASE}/messages/${encodeURIComponent(msgId)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject`,
+        { headers, signal: AbortSignal.timeout(8_000) },
+      ).catch(() => null);
+      if (!metaRes?.ok) {
+        continue;
+      }
+      const meta = (await metaRes.json()) as {
+        id: string;
+        threadId: string;
+        labelIds?: readonly string[];
+        snippet?: string;
+        payload?: { headers?: readonly { name?: string; value?: string }[] };
+      };
+      if (meta.labelIds?.includes("SENT") || meta.labelIds?.includes("DRAFT")) {
+        continue;
+      }
+      const from = getHeader(meta.payload?.headers, "From") || "unknown";
+      const subject = getHeader(meta.payload?.headers, "Subject") || "(No subject)";
+      const entityKey = `email/${acct.email}/thread/${meta.threadId}`;
+      const feedbackText =
+        `[${acct.label ?? acct.email}] ${subject} — ${meta.snippet ?? ""}`.trim();
 
+      emitted += 1;
+      await options.bus.publish({
+        topic: "webhook.gmail",
+        sourcePrincipal: `gmail/${acct.email}/${from}`,
+        targetScope:
+          acct.scope === "personal" ? `personal/${acct.ownerUserId ?? "user"}` : entityKey,
+        payload: {
+          account: acct.email,
+          ...(acct.label ? { accountLabel: acct.label } : {}),
+          scope: acct.scope,
+          ...(acct.ownerUserId ? { ownerUserId: acct.ownerUserId } : {}),
+          messageId: meta.id,
+          threadId: meta.threadId,
+          from,
+          subject,
+          entityKey,
+          feedbackText,
+          via: overrideStartHistoryId ? "pubsub_push" : "history_poller",
+        },
+      });
+
+      if (matchedCrews.length > 0) {
         const trigger: InboundCrewTrigger = {
           triggerKind: "webhook",
           actor: from,
           topic: "webhook.gmail.message_received",
-          payload: { messageId: meta.id, threadId: meta.threadId, from, subject },
+          payload: {
+            account: acct.email,
+            ...(acct.label ? { accountLabel: acct.label } : {}),
+            messageId: meta.id,
+            threadId: meta.threadId,
+            from,
+            subject,
+          },
           entityKey,
           feedbackText,
         };
@@ -243,8 +266,50 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
           await Promise.all(matchedCrews.map((crew) => options.daemon.tickCrew(crew.id, trigger)));
         }
       }
+    }
 
-      return { connected: true, newMessages: emitted, historyId: lastHistoryId };
+    return { newMessages: emitted, historyId: nextHid };
+  }
+
+  async function pollOnce(
+    overrideStartHistoryId?: string,
+    targetEmail?: string,
+  ): Promise<GmailPollResult> {
+    if (polling) {
+      return { connected: false, polledAccounts: [], newMessages: 0, historyId: lastHistoryId };
+    }
+    polling = true;
+    try {
+      lastPollAtMs = nowMs();
+      const all = options.oauthManager.listAllConnectedAccounts("gmail");
+      const targets = targetEmail
+        ? all.filter((a) => a.email.toLowerCase() === targetEmail.trim().toLowerCase())
+        : all;
+      if (targets.length === 0) {
+        return {
+          connected: all.length > 0,
+          polledAccounts: [],
+          newMessages: 0,
+          historyId: lastHistoryId,
+        };
+      }
+      const polledAccounts: string[] = [];
+      let totalNew = 0;
+      let latestHid: string | null = lastHistoryId;
+      for (const acct of targets) {
+        polledAccounts.push(acct.email);
+        const res = await pollAccount(acct, overrideStartHistoryId);
+        totalNew += res.newMessages;
+        if (res.historyId) {
+          latestHid = res.historyId;
+        }
+      }
+      return {
+        connected: true,
+        polledAccounts,
+        newMessages: totalNew,
+        historyId: latestHid,
+      };
     } finally {
       polling = false;
     }
@@ -273,20 +338,26 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
 
     pollOnce,
 
-    markPushReceived(historyId?: string) {
-      lastPushAtMs = nowMs();
+    markPushReceived(historyId?: string, emailAddress?: string) {
+      const now = nowMs();
+      const key = emailAddress?.trim().toLowerCase() || "*";
+      pushAtByEmail.set(key, now);
       if (historyId && !lastHistoryId) {
         lastHistoryId = historyId;
       }
     },
 
     status(): GmailPollerStatus {
+      const now = nowMs();
+      const all = options.oauthManager.listAllConnectedAccounts("gmail");
+      const pushActive = [...pushAtByEmail.values()].some((ts) => now - ts < PUSH_SUPPRESS_MS);
       return {
         running,
         intervalMs,
         lastPollAtMs,
         lastHistoryId,
-        pushActive: lastPushAtMs !== null && nowMs() - lastPushAtMs < PUSH_SUPPRESS_MS,
+        trackedAccounts: all.map((a) => a.email),
+        pushActive,
       };
     },
   };

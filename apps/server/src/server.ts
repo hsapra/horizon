@@ -186,7 +186,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const proxy = createHorizonProxyServer({
     credentials: {
       getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
-      getPersonalSecret: () => undefined,
+      getPersonalSecret: (userId, c) => secretVault.getNamed(`personal:${userId}:${c}`),
     },
     tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((plugin) => plugin.createTools({ fetchImpl })),
     llmHandler: (req) =>

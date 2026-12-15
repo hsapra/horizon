@@ -221,11 +221,15 @@ export function ConnectorsAndMcpPanel({
   offline,
   doctor,
   controlPlaneUrl,
+  activeUserId,
+  activeUserName,
 }: {
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly doctor?: Doctor | null;
   readonly controlPlaneUrl?: string;
+  readonly activeUserId?: string;
+  readonly activeUserName?: string;
 }) {
   const [status, setStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>({});
 
@@ -249,6 +253,8 @@ export function ConnectorsAndMcpPanel({
       <OAuthConnectorsBand
         api={api}
         offline={offline}
+        activeUserId={activeUserId}
+        activeUserName={activeUserName}
         onConnected={(ids, account) =>
           setStatus((prev) => {
             const next = { ...prev };

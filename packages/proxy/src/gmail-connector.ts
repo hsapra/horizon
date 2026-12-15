@@ -14,6 +14,21 @@ export interface OAuthTokenBundle {
   readonly account?: string;
 }
 
+export interface OAuthAccountEntry {
+  readonly id: string;
+  readonly email: string;
+  readonly label?: string;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
+  readonly bundle: OAuthTokenBundle;
+}
+
+export interface OAuthAccountPool {
+  readonly kind: "oauth_account_pool";
+  readonly defaultAccountId: string;
+  readonly accounts: readonly OAuthAccountEntry[];
+}
+
 export function parseOAuthTokenBundle(raw: string): OAuthTokenBundle | null {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("{")) {
@@ -50,23 +65,119 @@ export function parseOAuthTokenBundle(raw: string): OAuthTokenBundle | null {
   }
 }
 
-/**
- * Resolves a live Bearer access token from either a plain token string or an encrypted
- * OAuthTokenBundle JSON payload, transparently refreshing via `refresh_token` when expired.
- */
-export async function resolveOAuthAccessToken(
-  rawSecret: string,
-  fetchFn: typeof fetch = fetch,
-  onRefreshed?: (updated: OAuthTokenBundle) => void,
-): Promise<string> {
-  const bundle = parseOAuthTokenBundle(rawSecret);
-  if (!bundle) {
-    return rawSecret.trim();
+export function parseOAuthAccountPool(raw: string): OAuthAccountPool | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) {
+    return null;
   }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (parsed.kind === "oauth_account_pool" && Array.isArray(parsed.accounts)) {
+      const accounts: OAuthAccountEntry[] = [];
+      for (const item of parsed.accounts) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          continue;
+        }
+        const rec = item as Record<string, unknown>;
+        const bundleRaw =
+          rec.bundle && typeof rec.bundle === "object" ? JSON.stringify(rec.bundle) : "";
+        const bundle = parseOAuthTokenBundle(bundleRaw);
+        const id = typeof rec.id === "string" ? rec.id.trim() : "";
+        const email =
+          typeof rec.email === "string" && rec.email.trim()
+            ? rec.email.trim()
+            : (bundle?.account ?? id);
+        if (!id || !bundle) {
+          continue;
+        }
+        accounts.push({
+          id,
+          email,
+          ...(typeof rec.label === "string" && rec.label.trim() ? { label: rec.label.trim() } : {}),
+          scope: rec.scope === "personal" ? "personal" : "service",
+          ...(typeof rec.ownerUserId === "string" && rec.ownerUserId.trim()
+            ? { ownerUserId: rec.ownerUserId.trim() }
+            : {}),
+          bundle,
+        });
+      }
+      if (accounts.length === 0) {
+        return null;
+      }
+      const defaultAccountId =
+        typeof parsed.defaultAccountId === "string" &&
+        accounts.some((a) => a.id === parsed.defaultAccountId)
+          ? parsed.defaultAccountId
+          : (accounts[0]?.id ?? "");
+      return { kind: "oauth_account_pool", defaultAccountId, accounts };
+    }
+  } catch {
+    return null;
+  }
+  // Upgrade legacy single OAuthTokenBundle seamlessly into a 1-account pool view.
+  const single = parseOAuthTokenBundle(trimmed);
+  if (single) {
+    const email = single.account ?? "default";
+    return {
+      kind: "oauth_account_pool",
+      defaultAccountId: email,
+      accounts: [{ id: email, email, scope: "service", bundle: single }],
+    };
+  }
+  return null;
+}
+
+export function listOAuthAccountsFromSecret(rawSecret: string): readonly {
+  readonly id: string;
+  readonly email: string;
+  readonly label?: string;
+  readonly isDefault: boolean;
+}[] {
+  const pool = parseOAuthAccountPool(rawSecret);
+  if (!pool) {
+    return [];
+  }
+  return pool.accounts.map((a) => ({
+    id: a.id,
+    email: a.email,
+    ...(a.label ? { label: a.label } : {}),
+    isDefault: a.id === pool.defaultAccountId,
+  }));
+}
+
+function selectAccountEntry(pool: OAuthAccountPool, requestedAccount?: string): OAuthAccountEntry {
+  const query = requestedAccount?.trim().toLowerCase();
+  if (query) {
+    const matched = pool.accounts.find(
+      (a) =>
+        a.id.toLowerCase() === query ||
+        a.email.toLowerCase() === query ||
+        a.label?.toLowerCase() === query,
+    );
+    if (!matched) {
+      const available = pool.accounts
+        .map((a) => (a.label ? `${a.email} (${a.label})` : a.email))
+        .join(", ");
+      throw new Error(
+        `Unknown OAuth account "${requestedAccount}". Connected accounts: ${available || "none"}`,
+      );
+    }
+    return matched;
+  }
+  return (
+    pool.accounts.find((a) => a.id === pool.defaultAccountId) ??
+    (pool.accounts[0] as OAuthAccountEntry)
+  );
+}
+
+async function refreshBundleIfNeeded(
+  bundle: OAuthTokenBundle,
+  fetchFn: typeof fetch,
+): Promise<{ readonly bundle: OAuthTokenBundle; readonly refreshed: boolean }> {
   const now = Date.now();
   const expired = bundle.expiresAtMs !== undefined && now >= bundle.expiresAtMs - 60_000;
   if (!expired || !bundle.refreshToken || !bundle.clientId || !bundle.clientSecret) {
-    return bundle.accessToken;
+    return { bundle, refreshed: false };
   }
   const tokenUrl = bundle.tokenUrl || GOOGLE_TOKEN_URL;
   const body = new URLSearchParams({
@@ -88,13 +199,41 @@ export async function resolveOAuthAccessToken(
   if (!data.access_token) {
     throw new Error("OAuth token refresh returned no access_token");
   }
-  const updated: OAuthTokenBundle = {
-    ...bundle,
-    accessToken: data.access_token,
-    expiresAtMs: now + Math.max(60, Number(data.expires_in ?? 3600)) * 1000,
+  return {
+    refreshed: true,
+    bundle: {
+      ...bundle,
+      accessToken: data.access_token,
+      expiresAtMs: now + Math.max(60, Number(data.expires_in ?? 3600)) * 1000,
+    },
   };
-  onRefreshed?.(updated);
-  return updated.accessToken;
+}
+
+/**
+ * Resolves a live Bearer access token from a plain token string, single OAuthTokenBundle,
+ * or multi-account OAuthAccountPool (matching `requestedAccount` by email, label, or ID),
+ * transparently refreshing expired tokens via `refresh_token`.
+ */
+export async function resolveOAuthAccessToken(
+  rawSecret: string,
+  fetchFn: typeof fetch = fetch,
+  onRefreshed?: (serializedNext: string) => void,
+  requestedAccount?: string,
+): Promise<string> {
+  const pool = parseOAuthAccountPool(rawSecret);
+  if (!pool) {
+    return rawSecret.trim();
+  }
+  const entry = selectAccountEntry(pool, requestedAccount);
+  const { bundle: nextBundle, refreshed } = await refreshBundleIfNeeded(entry.bundle, fetchFn);
+  if (refreshed && onRefreshed) {
+    const nextPool: OAuthAccountPool = {
+      ...pool,
+      accounts: pool.accounts.map((a) => (a.id === entry.id ? { ...a, bundle: nextBundle } : a)),
+    };
+    onRefreshed(JSON.stringify(nextPool));
+  }
+  return nextBundle.accessToken;
 }
 
 interface GmailHeader {
@@ -232,8 +371,9 @@ export function createGmailConnectorTools(
     rawSecret: string,
     path: string,
     init?: RequestInit,
+    account?: string,
   ): Promise<Response> => {
-    const accessToken = await resolveOAuthAccessToken(rawSecret, fetchFn);
+    const accessToken = await resolveOAuthAccessToken(rawSecret, fetchFn, undefined, account);
     return fetchFn(`${baseUrl}${path}`, {
       ...init,
       headers: {
@@ -244,22 +384,44 @@ export function createGmailConnectorTools(
     });
   };
 
+  const optAccount = (args: Record<string, unknown>): string | undefined =>
+    typeof args.account === "string" && args.account.trim() ? args.account.trim() : undefined;
+
   return [
+    {
+      name: "gmail.listAccounts",
+      connector: "gmail",
+      scope: "service",
+      effect: "read",
+      description:
+        "List connected Gmail accounts (email, label, default) available to target via `account`",
+      inputSchema: "{}",
+      async handler({ injectedSecret }) {
+        return { accounts: listOAuthAccountsFromSecret(injectedSecret) };
+      },
+    },
     {
       name: "gmail.search",
       connector: "gmail",
       scope: "service",
       effect: "read",
-      description: "Search Gmail messages using Gmail query syntax (e.g. is:unread, from:alice)",
-      inputSchema: "{ query?: string, maxResults?: number }",
+      description:
+        "Search Gmail messages using Gmail query syntax (e.g. is:unread, from:alice); pass `account` to target a specific inbox",
+      inputSchema: "{ query?: string, maxResults?: number, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const q = typeof args.query === "string" ? args.query.trim() : "";
         const maxResults = clampInt(args.maxResults, 1, 25, 10);
         const qs = new URLSearchParams({
           maxResults: String(maxResults),
           ...(q ? { q } : {}),
         });
-        const listRes = await gmailFetch(injectedSecret, `/messages?${qs.toString()}`);
+        const listRes = await gmailFetch(
+          injectedSecret,
+          `/messages?${qs.toString()}`,
+          undefined,
+          account,
+        );
         if (!listRes.ok) {
           throw new Error(`Gmail search failed (HTTP ${listRes.status})`);
         }
@@ -272,6 +434,8 @@ export function createGmailConnectorTools(
             const metaRes = await gmailFetch(
               injectedSecret,
               `/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`,
+              undefined,
+              account,
             );
             if (!metaRes.ok) {
               return { id, threadId: id, error: `HTTP ${metaRes.status}` };
@@ -289,7 +453,7 @@ export function createGmailConnectorTools(
             };
           }),
         );
-        return { query: q || "all", messages: summaries };
+        return { query: q || "all", ...(account ? { account } : {}), messages: summaries };
       },
     },
     {
@@ -298,12 +462,15 @@ export function createGmailConnectorTools(
       scope: "service",
       effect: "read",
       description: "Read all messages in a Gmail thread in chronological order",
-      inputSchema: "{ threadId: string }",
+      inputSchema: "{ threadId: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const threadId = requireNonEmpty(args.threadId, "threadId");
         const res = await gmailFetch(
           injectedSecret,
           `/threads/${encodeURIComponent(threadId)}?format=full`,
+          undefined,
+          account,
         );
         if (!res.ok) {
           throw new Error(`Gmail getThread failed (HTTP ${res.status})`);
@@ -336,12 +503,15 @@ export function createGmailConnectorTools(
       scope: "service",
       effect: "read",
       description: "Fetch a single Gmail message with headers and decoded plain-text body",
-      inputSchema: "{ messageId: string }",
+      inputSchema: "{ messageId: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const messageId = requireNonEmpty(args.messageId, "messageId");
         const res = await gmailFetch(
           injectedSecret,
           `/messages/${encodeURIComponent(messageId)}?format=full`,
+          undefined,
+          account,
         );
         if (!res.ok) {
           throw new Error(`Gmail getMessage failed (HTTP ${res.status})`);
@@ -367,9 +537,10 @@ export function createGmailConnectorTools(
       scope: "service",
       effect: "read",
       description: "List labels available in the connected Gmail mailbox",
-      inputSchema: "{}",
-      async handler({ injectedSecret }) {
-        const res = await gmailFetch(injectedSecret, "/labels");
+      inputSchema: "{ account?: string }",
+      async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
+        const res = await gmailFetch(injectedSecret, "/labels", undefined, account);
         if (!res.ok) {
           throw new Error(`Gmail listLabels failed (HTTP ${res.status})`);
         }
@@ -396,8 +567,9 @@ export function createGmailConnectorTools(
       effect: "write",
       description: "Create a Gmail draft (optionally attached to an existing thread for review)",
       inputSchema:
-        "{ to: string, subject: string, body: string, cc?: string, threadId?: string, inReplyTo?: string }",
+        "{ to: string, subject: string, body: string, cc?: string, threadId?: string, inReplyTo?: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const to = requireNonEmpty(args.to, "to");
         const subject = requireNonEmpty(args.subject, "subject");
         const body = requireNonEmpty(args.body, "body");
@@ -417,12 +589,17 @@ export function createGmailConnectorTools(
           ...(cc ? { cc } : {}),
           ...(inReplyTo ? { inReplyTo } : {}),
         });
-        const res = await gmailFetch(injectedSecret, "/drafts", {
-          method: "POST",
-          body: JSON.stringify({
-            message: { raw, ...(threadId ? { threadId } : {}) },
-          }),
-        });
+        const res = await gmailFetch(
+          injectedSecret,
+          "/drafts",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              message: { raw, ...(threadId ? { threadId } : {}) },
+            }),
+          },
+          account,
+        );
         if (!res.ok) {
           throw new Error(`Gmail createDraft failed (HTTP ${res.status})`);
         }
@@ -447,8 +624,9 @@ export function createGmailConnectorTools(
       effect: "write",
       description: "Send an email or reply to a thread via Gmail",
       inputSchema:
-        "{ to: string, subject: string, body: string, cc?: string, threadId?: string, inReplyTo?: string }",
+        "{ to: string, subject: string, body: string, cc?: string, threadId?: string, inReplyTo?: string, account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const to = requireNonEmpty(args.to, "to");
         const subject = requireNonEmpty(args.subject, "subject");
         const body = requireNonEmpty(args.body, "body");
@@ -468,10 +646,15 @@ export function createGmailConnectorTools(
           ...(cc ? { cc } : {}),
           ...(inReplyTo ? { inReplyTo } : {}),
         });
-        const res = await gmailFetch(injectedSecret, "/messages/send", {
-          method: "POST",
-          body: JSON.stringify({ raw, ...(threadId ? { threadId } : {}) }),
-        });
+        const res = await gmailFetch(
+          injectedSecret,
+          "/messages/send",
+          {
+            method: "POST",
+            body: JSON.stringify({ raw, ...(threadId ? { threadId } : {}) }),
+          },
+          account,
+        );
         if (!res.ok) {
           throw new Error(`Gmail sendMessage failed (HTTP ${res.status})`);
         }
@@ -491,8 +674,10 @@ export function createGmailConnectorTools(
       scope: "service",
       effect: "write",
       description: "Add or remove labels on a Gmail message (archive, mark read, triage)",
-      inputSchema: "{ messageId: string, addLabels?: string[], removeLabels?: string[] }",
+      inputSchema:
+        "{ messageId: string, addLabels?: string[], removeLabels?: string[], account?: string }",
       async handler({ injectedSecret, args }) {
+        const account = optAccount(args);
         const messageId = requireNonEmpty(args.messageId, "messageId");
         const addLabelIds = Array.isArray(args.addLabels)
           ? args.addLabels.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -509,6 +694,7 @@ export function createGmailConnectorTools(
             method: "POST",
             body: JSON.stringify({ addLabelIds, removeLabelIds }),
           },
+          account,
         );
         if (!res.ok) {
           throw new Error(`Gmail modifyLabels failed (HTTP ${res.status})`);

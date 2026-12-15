@@ -13,23 +13,40 @@ import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
 interface OAuthConnectorsBandProps {
   readonly api: ControlPlane;
   readonly offline: boolean;
+  readonly activeUserId?: string;
+  readonly activeUserName?: string;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }
 
-export function OAuthConnectorsBand({ api, offline, onConnected }: OAuthConnectorsBandProps) {
-  const [providers, setProviders] = useState<readonly OAuthProviderStatus[]>([]);
+export function OAuthConnectorsBand({
+  api,
+  offline,
+  activeUserId,
+  activeUserName,
+  onConnected,
+}: OAuthConnectorsBandProps) {
+  const [orgProviders, setOrgProviders] = useState<readonly OAuthProviderStatus[]>([]);
+  const [personalProviders, setPersonalProviders] = useState<readonly OAuthProviderStatus[]>([]);
   const [gmailPoller, setGmailPoller] = useState<GmailPollerStatus | null>(null);
 
   const refresh = useCallback(async () => {
     if (offline) {
       return;
     }
-    const res = await api.listOAuthProviders("service");
-    if (res.ok) {
-      setProviders(res.data.providers);
-      setGmailPoller(res.data.gmailPoller);
+    const [orgRes, personalRes] = await Promise.all([
+      api.listOAuthProviders("service"),
+      activeUserId ? api.listOAuthProviders("personal", activeUserId) : Promise.resolve(null),
+    ]);
+    if (orgRes.ok) {
+      setOrgProviders(orgRes.data.providers);
+      setGmailPoller(orgRes.data.gmailPoller);
     }
-  }, [api, offline]);
+    if (personalRes?.ok) {
+      setPersonalProviders(personalRes.data.providers);
+    } else if (!activeUserId) {
+      setPersonalProviders([]);
+    }
+  }, [api, offline, activeUserId]);
 
   useEffect(() => {
     void refresh();
@@ -48,19 +65,22 @@ export function OAuthConnectorsBand({ api, offline, onConnected }: OAuthConnecto
     return () => window.removeEventListener("message", onMessage);
   }, [refresh]);
 
-  if (providers.length === 0 && offline) {
+  if (orgProviders.length === 0 && offline) {
     return null;
   }
 
   return (
     <Band title="Email & calendar">
-      {providers.map((provider) => (
+      {orgProviders.map((orgProvider) => (
         <OAuthProviderRow
-          key={provider.id}
-          provider={provider}
-          gmailPoller={provider.id === "google" ? gmailPoller : null}
+          key={orgProvider.id}
+          orgProvider={orgProvider}
+          personalProvider={personalProviders.find((p) => p.id === orgProvider.id)}
+          gmailPoller={orgProvider.id === "google" ? gmailPoller : null}
           api={api}
           offline={offline}
+          activeUserId={activeUserId}
+          activeUserName={activeUserName}
           onRefresh={refresh}
           onConnected={onConnected}
         />
@@ -70,24 +90,35 @@ export function OAuthConnectorsBand({ api, offline, onConnected }: OAuthConnecto
 }
 
 function OAuthProviderRow({
-  provider,
+  orgProvider,
+  personalProvider,
   gmailPoller,
   api,
   offline,
+  activeUserId,
+  activeUserName,
   onRefresh,
   onConnected,
 }: {
-  readonly provider: OAuthProviderStatus;
+  readonly orgProvider: OAuthProviderStatus;
+  readonly personalProvider?: OAuthProviderStatus;
   readonly gmailPoller: GmailPollerStatus | null;
   readonly api: ControlPlane;
   readonly offline: boolean;
+  readonly activeUserId?: string;
+  readonly activeUserName?: string;
   readonly onRefresh: () => Promise<void>;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [selectedServices, setSelectedServices] = useState<readonly ConnectorId[]>(() =>
-    provider.services.map((s) => s.connectorId),
+  const [activeScope, setActiveScope] = useState<"service" | "personal">(
+    activeUserId ? "personal" : "service",
   );
+  const [showAppSetup, setShowAppSetup] = useState(!orgProvider.clientConfigured);
+  const [selectedServices, setSelectedServices] = useState<readonly ConnectorId[]>(() =>
+    orgProvider.services.map((s) => s.connectorId),
+  );
+  const [accountLabel, setAccountLabel] = useState("");
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [busy, setBusy] = useState(false);
@@ -96,18 +127,30 @@ function OAuthProviderRow({
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const activeServiceLabels = provider.services
-    .filter((s) => s.connected)
-    .map((s) => s.label)
-    .join(", ");
-  const detailText = provider.connected
-    ? [
-        provider.account ? `Connected as ${provider.account}` : "Connected",
-        activeServiceLabels || null,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : provider.description;
+  useEffect(() => {
+    if (!orgProvider.clientConfigured) {
+      setShowAppSetup(true);
+    }
+  }, [orgProvider.clientConfigured]);
+
+  const effectiveScope: "service" | "personal" =
+    activeScope === "personal" && activeUserId ? "personal" : "service";
+  const current = effectiveScope === "personal" ? (personalProvider ?? orgProvider) : orgProvider;
+  const currentAccounts =
+    effectiveScope === "personal" ? (personalProvider?.accounts ?? []) : orgProvider.accounts;
+  const totalConnected = orgProvider.accounts.length + (personalProvider?.accounts.length ?? 0);
+
+  const detailText =
+    totalConnected > 0
+      ? [
+          orgProvider.accounts.length > 0 ? `${orgProvider.accounts.length} org shared` : null,
+          personalProvider && personalProvider.accounts.length > 0
+            ? `${personalProvider.accounts.length} personal (${activeUserName ?? "you"})`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : orgProvider.description;
 
   function toggleService(id: ConnectorId) {
     setSelectedServices((prev) => {
@@ -123,19 +166,19 @@ function OAuthProviderRow({
     setNote(null);
     const idTrim = clientId.trim();
     const secTrim = clientSecret.trim();
-    if (!idTrim && provider.clientConfigured) {
+    if (!idTrim && orgProvider.clientConfigured) {
       return true;
     }
     if (!idTrim) {
       setError("Paste your OAuth Client ID first.");
       return false;
     }
-    if (!secTrim && !provider.clientConfigured) {
+    if (!secTrim && !orgProvider.clientConfigured) {
       setError("Paste your OAuth Client Secret first.");
       return false;
     }
     setBusy(true);
-    const res = await api.saveOAuthConfig(provider.id, idTrim, secTrim);
+    const res = await api.saveOAuthConfig(orgProvider.id, idTrim, secTrim);
     setBusy(false);
     if (!res.ok) {
       setError(res.message ?? "Could not save OAuth client credentials.");
@@ -143,55 +186,79 @@ function OAuthProviderRow({
     }
     setClientId("");
     setClientSecret("");
-    setNote("Client credentials saved in host vault.");
+    setShowAppSetup(false);
+    setNote("Google Cloud OAuth app credentials saved in host vault.");
     await onRefresh();
     return true;
   }
 
-  async function startSignIn() {
+  async function addAccount() {
     setError(null);
     setNote(null);
     setManualAuthUrl(null);
-    if (clientId.trim() || clientSecret.trim() || !provider.clientConfigured) {
+    if (clientId.trim() || clientSecret.trim() || !orgProvider.clientConfigured) {
       const saved = await saveClientOnly();
       if (!saved) {
         return;
       }
     }
     setBusy(true);
-    const res = await api.startOAuth(provider.id, {
+    const res = await api.startOAuth(orgProvider.id, {
       services: selectedServices,
-      scope: "service",
+      scope: effectiveScope,
+      ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
+      ...(accountLabel.trim() ? { label: accountLabel.trim() } : {}),
     });
     setBusy(false);
     if (!res.ok) {
       setError(res.message ?? "Could not start Google OAuth flow.");
       return;
     }
+    setAccountLabel("");
     const popup = window.open(
       res.data.authorizeUrl,
-      `horizon-oauth-${provider.id}`,
+      `horizon-oauth-${orgProvider.id}`,
       "width=540,height=700,noopener=no",
     );
     if (!popup) {
       setManualAuthUrl(res.data.authorizeUrl);
       setNote("Popup was blocked by your browser — open the sign-in link below.");
     } else {
-      setNote("Complete sign-in in the Google window; Horizon will update automatically.");
+      setNote("Choose the Google account to connect; Horizon will update automatically.");
     }
   }
 
-  async function disconnect() {
+  async function makeDefault(accountId: string) {
+    setBusy(true);
+    setError(null);
+    const res = await api.setDefaultOAuthAccount(orgProvider.id, {
+      accountId,
+      scope: effectiveScope,
+      ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
+    });
+    setBusy(false);
+    if (res.ok) {
+      await onRefresh();
+    } else {
+      setError(res.message ?? "Could not update default account.");
+    }
+  }
+
+  async function removeAccount(accountId: string) {
     setBusy(true);
     setError(null);
     setNote(null);
-    const res = await api.disconnectOAuth(provider.id, { scope: "service" });
+    const res = await api.disconnectOAuth(orgProvider.id, {
+      scope: effectiveScope,
+      ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
+      accountId,
+    });
     setBusy(false);
     if (res.ok) {
-      setNote("Disconnected.");
+      setNote("Account removed.");
       await onRefresh();
     } else {
-      setError(res.message ?? "Could not disconnect.");
+      setError(res.message ?? "Could not remove account.");
     }
   }
 
@@ -203,8 +270,8 @@ function OAuthProviderRow({
     if (res.ok) {
       setNote(
         res.data.newMessages > 0
-          ? `Synced ${res.data.newMessages} new Gmail thread(s) to the Event Bus.`
-          : "Inbox up to date (0 new inbound threads).",
+          ? `Synced ${res.data.newMessages} new thread(s) across ${res.data.polledAccounts.length} inbox(es).`
+          : `Checked ${res.data.polledAccounts.length} inbox(es) — all up to date.`,
       );
       await onRefresh();
     } else {
@@ -213,22 +280,22 @@ function OAuthProviderRow({
   }
 
   useEffect(() => {
-    if (provider.connected && onConnected) {
-      onConnected(provider.connectedConnectors, provider.account);
+    if (orgProvider.connected && onConnected) {
+      onConnected(orgProvider.connectedConnectors, orgProvider.account);
     }
-  }, [provider.connected, provider.connectedConnectors, provider.account, onConnected]);
+  }, [orgProvider.connected, orgProvider.connectedConnectors, orgProvider.account, onConnected]);
 
   return (
     <div>
       <Row
-        icon={<ProviderLogo id={provider.logoId} />}
-        name={provider.displayName}
+        icon={<ProviderLogo id={orgProvider.logoId} />}
+        name={orgProvider.displayName}
         detail={detailText}
         trailing={
           <div className="flex items-center gap-2">
-            {provider.connected ? <Ready /> : null}
+            {totalConnected > 0 ? <Ready /> : null}
             <RowButton aria-expanded={open} disabled={offline} onClick={() => setOpen((v) => !v)}>
-              {open ? "Close" : provider.connected ? "Manage" : "Set up"}
+              {open ? "Close" : totalConnected > 0 ? "Manage accounts" : "Set up"}
             </RowButton>
           </div>
         }
@@ -236,169 +303,284 @@ function OAuthProviderRow({
       {open ? (
         <Panel>
           <div className="space-y-4">
-            <div className="space-y-2">
-              <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                1. Choose services and enable their APIs in Google Cloud
+            {/* Scope switcher: Personal per-person multi-account vs Shared Org multi-account */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
+              <div className="inline-flex rounded-[7px] border border-[var(--border)] p-0.5 text-[12px]">
+                {activeUserId ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveScope("personal")}
+                    className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+                      effectiveScope === "personal"
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                        : "text-[var(--muted)] hover:text-[var(--ink)]"
+                    }`}
+                  >
+                    Personal · {activeUserName ?? "You"} ({personalProvider?.accounts.length ?? 0})
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setActiveScope("service")}
+                  className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+                    effectiveScope === "service"
+                      ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                      : "text-[var(--muted)] hover:text-[var(--ink)]"
+                  }`}
+                >
+                  Org shared ({orgProvider.accounts.length})
+                </button>
               </div>
-              <div className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
-                {provider.services.map((svc) => {
-                  const checked = selectedServices.includes(svc.connectorId);
-                  return (
-                    <div key={svc.connectorId} className="flex items-center gap-3 py-2">
-                      <input
-                        id={`oauth-svc-${svc.connectorId}`}
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleService(svc.connectorId)}
-                        className="h-3.5 w-3.5 accent-[var(--accent)]"
-                      />
-                      <ProviderLogo id={svc.connectorId} />
-                      <label
-                        htmlFor={`oauth-svc-${svc.connectorId}`}
-                        className="min-w-0 flex-1 cursor-pointer text-[12.5px]"
-                      >
-                        <span className="font-medium text-[var(--ink)]">{svc.label}</span>
-                        {svc.connected ? (
-                          <span className="ml-1.5 text-[12px] text-[var(--ink-secondary)]">
-                            · Connected
+              {orgProvider.clientConfigured ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAppSetup((v) => !v)}
+                  className="text-[12px] text-[var(--muted)] hover:text-[var(--ink)] hover:underline"
+                >
+                  {showAppSetup ? "Hide Google Cloud app setup" : "Google Cloud app settings"}
+                </button>
+              ) : null}
+            </div>
+
+            <p className="text-[12px] text-[var(--muted)]">
+              {effectiveScope === "personal"
+                ? `Private to ${activeUserName ?? "this user"}'s scoped sub-sessions. Add multiple work, personal, or side-project Google accounts here.`
+                : "Shared across org crews (e.g. support@, sales@, ops@). Crews can target any connected account by email or label."}
+            </p>
+
+            {/* Connected accounts list for active scope */}
+            {currentAccounts.length > 0 ? (
+              <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
+                {currentAccounts.map((acct) => (
+                  <li
+                    key={acct.id}
+                    className="flex flex-wrap items-center gap-3 py-2.5 text-[12.5px]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--ink)]">{acct.email}</span>
+                        {acct.label ? (
+                          <span className="rounded-[5px] border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)]">
+                            {acct.label}
                           </span>
                         ) : null}
-                        <span className="block text-[12px] text-[var(--muted)]">{svc.detail}</span>
-                      </label>
-                      {svc.enableApiUrl ? (
+                        {acct.isDefault ? (
+                          <span className="text-[11.5px] text-[var(--muted)]">· default</span>
+                        ) : null}
+                      </div>
+                      <div className="mt-0.5 text-[12px] text-[var(--muted)]">
+                        {acct.services
+                          .map((s) => current.services.find((x) => x.connectorId === s)?.label ?? s)
+                          .join(", ")}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {!acct.isDefault ? (
+                        <button
+                          type="button"
+                          disabled={offline || busy}
+                          onClick={() => void makeDefault(acct.id)}
+                          className="text-[12px] text-[var(--ink)] hover:underline disabled:text-[var(--muted)]"
+                        >
+                          Set default
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        disabled={offline || busy}
+                        onClick={() => void removeAccount(acct.id)}
+                        className="text-[12px] text-[var(--muted)] hover:text-[var(--danger)] hover:underline disabled:opacity-50"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+
+            {/* Guided Google Cloud OAuth App Setup (collapsed automatically once saved) */}
+            {showAppSetup ? (
+              <div className="space-y-4 border-b border-[var(--border)] pb-4">
+                <div className="space-y-2">
+                  <div className="text-[12.5px] font-medium text-[var(--ink)]">
+                    1. Enable Google APIs you want crews to use
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {orgProvider.services.map((svc) =>
+                      svc.enableApiUrl ? (
                         <a
+                          key={svc.connectorId}
                           href={svc.enableApiUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex shrink-0 items-center gap-1 text-[12px] text-[var(--ink)] hover:underline"
+                          className="inline-flex items-center gap-1 text-[12px] text-[var(--ink)] hover:underline"
                         >
-                          Enable API
+                          Enable {svc.label} API
                           <ExternalLink aria-hidden="true" className="h-3 w-3" />
                         </a>
-                      ) : null}
+                      ) : null,
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-medium text-[var(--ink)]">
+                      2. Paste these allowlist URLs into your Google Web OAuth client
+                    </span>
+                    <div className="flex flex-wrap items-center gap-3">
+                      {orgProvider.consoleLinks
+                        .filter((l) => !l.label.startsWith("Enable "))
+                        .map((link) => (
+                          <a
+                            key={link.url}
+                            href={link.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[12px] text-[var(--ink)] hover:underline"
+                          >
+                            {link.label}
+                            <ExternalLink aria-hidden="true" className="h-3 w-3" />
+                          </a>
+                        ))}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
+                  </div>
+                  <p className="text-[12px] leading-relaxed text-[var(--muted)]">
+                    {orgProvider.setupNote}
+                  </p>
+                  <div className="grid grid-cols-1 gap-2">
+                    <div>
+                      <div className="mb-1 text-[12px] text-[var(--muted)]">
+                        Authorized JavaScript origin
+                      </div>
+                      <CopyField
+                        value={orgProvider.javascriptOrigin}
+                        label="Authorized JavaScript origin"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 text-[12px] text-[var(--muted)]">
+                        Authorized redirect URI
+                      </div>
+                      <CopyField value={orgProvider.redirectUri} label="Authorized redirect URI" />
+                    </div>
+                  </div>
+                </div>
 
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[12.5px] font-medium text-[var(--ink)]">
-                  2. Add these allowlist URLs to your Google Web OAuth client
-                </span>
-                <div className="flex flex-wrap items-center gap-3">
-                  {provider.consoleLinks
-                    .filter((l) => !l.label.startsWith("Enable "))
-                    .map((link) => (
-                      <a
-                        key={link.url}
-                        href={link.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-[12px] text-[var(--ink)] hover:underline"
+                <div className="space-y-2">
+                  <div className="text-[12.5px] font-medium text-[var(--ink)]">
+                    3. Save your org Google OAuth Client ID and Client Secret (one time)
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor={`oauth-cid-${orgProvider.id}`}
+                        className="block text-[12px] text-[var(--muted)]"
                       >
-                        {link.label}
-                        <ExternalLink aria-hidden="true" className="h-3 w-3" />
-                      </a>
-                    ))}
+                        OAuth Client ID
+                      </label>
+                      <input
+                        id={`oauth-cid-${orgProvider.id}`}
+                        type="text"
+                        value={clientId}
+                        onChange={(e) => setClientId(e.target.value)}
+                        placeholder={
+                          orgProvider.clientIdPreview
+                            ? `Saved (${orgProvider.clientIdPreview})`
+                            : "123456-abc.apps.googleusercontent.com"
+                        }
+                        className={`${INPUT} mt-1 w-full`}
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`oauth-csec-${orgProvider.id}`}
+                        className="block text-[12px] text-[var(--muted)]"
+                      >
+                        OAuth Client Secret
+                      </label>
+                      <input
+                        id={`oauth-csec-${orgProvider.id}`}
+                        type="password"
+                        value={clientSecret}
+                        onChange={(e) => setClientSecret(e.target.value)}
+                        placeholder={
+                          orgProvider.clientConfigured
+                            ? "Saved in vault (blank to keep)"
+                            : "GOCSPX-..."
+                        }
+                        className={`${INPUT} mt-1 w-full`}
+                      />
+                    </div>
+                  </div>
+                  {clientId.trim() || clientSecret.trim() ? (
+                    <RowButton disabled={offline || busy} onClick={() => void saveClientOnly()}>
+                      Save app credentials
+                    </RowButton>
+                  ) : null}
                 </div>
               </div>
-              <p className="text-[12px] leading-relaxed text-[var(--muted)]">
-                {provider.setupNote}
-              </p>
-              <div className="grid grid-cols-1 gap-2">
-                <div>
-                  <div className="mb-1 text-[12px] text-[var(--muted)]">
-                    Authorized JavaScript origin
-                  </div>
-                  <CopyField
-                    value={provider.javascriptOrigin}
-                    label="Authorized JavaScript origin"
-                  />
-                </div>
-                <div>
-                  <div className="mb-1 text-[12px] text-[var(--muted)]">
-                    Authorized redirect URI
-                  </div>
-                  <CopyField value={provider.redirectUri} label="Authorized redirect URI" />
-                </div>
-              </div>
-            </div>
+            ) : null}
 
-            <div className="space-y-2">
+            {/* Add another Google account (reuses saved org OAuth app!) */}
+            <div className="space-y-2.5">
               <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                3. Paste Client ID and Client Secret, then sign in
+                {currentAccounts.length > 0
+                  ? `Add another ${effectiveScope === "personal" ? "personal" : "shared org"} Google account`
+                  : `Connect ${effectiveScope === "personal" ? "your first personal" : "a shared org"} Google account`}
               </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <div>
+              <div className="flex flex-wrap items-center gap-4">
+                {orgProvider.services.map((svc) => (
                   <label
-                    htmlFor={`oauth-cid-${provider.id}`}
-                    className="block text-[12px] text-[var(--muted)]"
+                    key={svc.connectorId}
+                    htmlFor={`oauth-svc-${svc.connectorId}`}
+                    className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--ink)]"
                   >
-                    OAuth Client ID
+                    <input
+                      id={`oauth-svc-${svc.connectorId}`}
+                      type="checkbox"
+                      checked={selectedServices.includes(svc.connectorId)}
+                      onChange={() => toggleService(svc.connectorId)}
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    <ProviderLogo id={svc.connectorId} />
+                    <span>{svc.label}</span>
                   </label>
-                  <input
-                    id={`oauth-cid-${provider.id}`}
-                    type="text"
-                    value={clientId}
-                    onChange={(e) => setClientId(e.target.value)}
-                    placeholder={
-                      provider.clientIdPreview
-                        ? `Saved (${provider.clientIdPreview})`
-                        : "123456-abc.apps.googleusercontent.com"
-                    }
-                    className={`${INPUT} mt-1 w-full`}
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor={`oauth-csec-${provider.id}`}
-                    className="block text-[12px] text-[var(--muted)]"
-                  >
-                    OAuth Client Secret
-                  </label>
-                  <input
-                    id={`oauth-csec-${provider.id}`}
-                    type="password"
-                    value={clientSecret}
-                    onChange={(e) => setClientSecret(e.target.value)}
-                    placeholder={
-                      provider.clientConfigured ? "Saved in vault (blank to keep)" : "GOCSPX-..."
-                    }
-                    className={`${INPUT} mt-1 w-full`}
-                  />
-                </div>
+                ))}
               </div>
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <RowButton disabled={offline || busy} onClick={() => void startSignIn()}>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={accountLabel}
+                  onChange={(e) => setAccountLabel(e.target.value)}
+                  aria-label="Account label"
+                  placeholder={
+                    effectiveScope === "personal"
+                      ? "Label (optional, e.g. work, personal)"
+                      : "Label (optional, e.g. support, sales)"
+                  }
+                  className={`${INPUT} w-64`}
+                />
+                <RowButton disabled={offline || busy} onClick={() => void addAccount()}>
                   {busy
                     ? "Opening…"
-                    : provider.connected
-                      ? "Re-authorize Google"
+                    : currentAccounts.length > 0
+                      ? "+ Add Google account"
                       : "Sign in with Google"}
                 </RowButton>
-                {clientId.trim() || clientSecret.trim() ? (
-                  <RowButton disabled={offline || busy} onClick={() => void saveClientOnly()}>
-                    Save credentials only
-                  </RowButton>
-                ) : null}
-                {provider.connected && provider.connectedConnectors.includes("gmail") ? (
+                {totalConnected > 0 ? (
                   <RowButton disabled={offline || polling} onClick={() => void pollGmail()}>
-                    {polling ? "Syncing…" : "Sync Gmail now"}
-                  </RowButton>
-                ) : null}
-                {provider.connected ? (
-                  <RowButton disabled={offline || busy} onClick={() => void disconnect()}>
-                    Disconnect
+                    {polling ? "Syncing…" : "Sync inboxes now"}
                   </RowButton>
                 ) : null}
               </div>
             </div>
 
-            {gmailPoller && provider.connected && provider.connectedConnectors.includes("gmail") ? (
+            {gmailPoller && gmailPoller.trackedAccounts.length > 0 ? (
               <p className="text-[12px] text-[var(--muted)]">
-                Inbound Gmail sync:{" "}
+                Inbound Gmail sync ({gmailPoller.trackedAccounts.length}{" "}
+                {gmailPoller.trackedAccounts.length === 1 ? "inbox" : "inboxes"}):{" "}
                 {gmailPoller.pushActive
                   ? "Live Pub/Sub push active (/api/webhooks/gmail)"
                   : `Automatic historyId poll every ${Math.round(gmailPoller.intervalMs / 1000)}s ($0 LLM)`}

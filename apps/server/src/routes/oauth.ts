@@ -177,10 +177,13 @@ export async function handleMutatingOAuthRoutes(
           (s): s is OrgConnectorId => typeof s === "string" && s.trim().length > 0,
         )
       : undefined;
+    const label =
+      typeof body.label === "string" && body.label.trim() ? body.label.trim() : undefined;
     try {
       const started = ctx.oauthManager.startAuthorization(providerId, {
         scope,
         ...(userId ? { userId } : {}),
+        ...(label ? { label } : {}),
         ...(services && services.length > 0 ? { services } : {}),
       });
       sendJson(res, 200, { ok: true, ...started });
@@ -193,6 +196,58 @@ export async function handleMutatingOAuthRoutes(
     return true;
   }
 
+  const defMatch = /^\/api\/oauth\/([^/]+)\/default$/.exec(path);
+  if (method === "POST" && defMatch?.[1]) {
+    const providerId = decodeURIComponent(defMatch[1]);
+    const body = await readJson(req);
+    const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+    const scope = body.scope === "personal" ? "personal" : "service";
+    const userId =
+      typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
+    const updated = Boolean(
+      accountId && ctx.oauthManager.setDefaultAccount(providerId, accountId, scope, userId),
+    );
+    if (!updated) {
+      sendJson(res, 404, { error: "account_not_found" });
+      return true;
+    }
+    if (scope !== "personal") {
+      const prov = ctx.oauthManager.listProviders("service").find((p) => p.id === providerId);
+      for (const svc of prov?.connectedConnectors ?? []) {
+        ctx.setConnectorAccount(svc, prov?.account);
+      }
+      ctx.persist();
+    }
+    sendJson(res, 200, {
+      ok: true,
+      provider: ctx.oauthManager.listProviders(scope, userId).find((p) => p.id === providerId),
+    });
+    return true;
+  }
+
+  const acctPatchMatch = /^\/api\/oauth\/([^/]+)\/account$/.exec(path);
+  if (method === "PATCH" && acctPatchMatch?.[1]) {
+    const providerId = decodeURIComponent(acctPatchMatch[1]);
+    const body = await readJson(req);
+    const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+    const label = typeof body.label === "string" ? body.label : "";
+    const scope = body.scope === "personal" ? "personal" : "service";
+    const userId =
+      typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
+    const updated = Boolean(
+      accountId && ctx.oauthManager.updateAccountLabel(providerId, accountId, label, scope, userId),
+    );
+    if (!updated) {
+      sendJson(res, 404, { error: "account_not_found" });
+      return true;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      provider: ctx.oauthManager.listProviders(scope, userId).find((p) => p.id === providerId),
+    });
+    return true;
+  }
+
   const discMatch = /^\/api\/oauth\/([^/]+)\/disconnect$/.exec(path);
   if (method === "POST" && discMatch?.[1]) {
     const providerId = decodeURIComponent(discMatch[1]);
@@ -200,14 +255,25 @@ export async function handleMutatingOAuthRoutes(
     const scope = body.scope === "personal" ? "personal" : "service";
     const userId =
       typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
-    const removed = ctx.oauthManager.disconnect(providerId, scope, userId);
+    const accountId =
+      typeof body.accountId === "string" && body.accountId.trim()
+        ? body.accountId.trim()
+        : undefined;
+    const removed = ctx.oauthManager.disconnect(providerId, scope, userId, accountId);
     if (scope !== "personal") {
+      const prov = ctx.oauthManager.listProviders("service").find((p) => p.id === providerId);
       for (const connectorId of removed) {
-        ctx.setConnectorAccount(connectorId, undefined);
+        const stillConnected = prov?.connectedConnectors.includes(connectorId);
+        ctx.setConnectorAccount(connectorId, stillConnected ? prov?.account : undefined);
       }
       ctx.persist();
     }
-    sendJson(res, 200, { ok: true, disconnected: removed.length > 0, removed });
+    sendJson(res, 200, {
+      ok: true,
+      disconnected: removed.length > 0,
+      removed,
+      provider: ctx.oauthManager.listProviders(scope, userId).find((p) => p.id === providerId),
+    });
     return true;
   }
 

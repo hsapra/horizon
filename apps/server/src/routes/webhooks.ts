@@ -410,8 +410,8 @@ export async function handleWebhookRoutes(
       historyId = String(payload.historyId);
     }
 
-    ctx.gmailPoller.markPushReceived(historyId);
-    const syncResult = await ctx.gmailPoller.pollOnce(historyId);
+    ctx.gmailPoller.markPushReceived(historyId, emailAddress);
+    const syncResult = await ctx.gmailPoller.pollOnce(historyId, emailAddress);
     sendJson(res, 200, {
       ok: true,
       ...(emailAddress ? { emailAddress } : {}),

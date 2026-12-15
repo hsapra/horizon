@@ -204,11 +204,24 @@ export type ConnectorId =
   | "stripe"
   | "resend";
 
+export interface OAuthConnectedAccount {
+  readonly id: string;
+  readonly email: string;
+  readonly label?: string;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
+  readonly services: readonly ConnectorId[];
+  readonly isDefault: boolean;
+  readonly hasRefreshToken: boolean;
+}
+
 export interface OAuthProviderStatus {
   readonly id: string;
   readonly displayName: string;
   readonly description: string;
   readonly logoId: ProviderLogoId;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
   readonly services: readonly {
     readonly connectorId: ConnectorId;
     readonly label: string;
@@ -217,6 +230,7 @@ export interface OAuthProviderStatus {
     readonly enableApiUrl?: string;
     readonly connected: boolean;
   }[];
+  readonly accounts: readonly OAuthConnectedAccount[];
   readonly redirectUri: string;
   readonly javascriptOrigin: string;
   readonly consoleLinks: readonly { readonly label: string; readonly url: string }[];
@@ -234,6 +248,7 @@ export interface GmailPollerStatus {
   readonly intervalMs: number;
   readonly lastPollAtMs: number | null;
   readonly lastHistoryId: string | null;
+  readonly trackedAccounts: readonly string[];
   readonly pushActive: boolean;
 }
 export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
@@ -566,6 +581,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly services?: readonly ConnectorId[];
         readonly scope?: "service" | "personal";
         readonly userId?: string;
+        readonly label?: string;
       },
     ) =>
       post<{
@@ -575,19 +591,50 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly state: string;
         readonly services: readonly ConnectorId[];
       }>("/api/oauth/start", { providerId, ...opts }),
+    setDefaultOAuthAccount: (
+      providerId: string,
+      input: {
+        readonly accountId: string;
+        readonly scope?: "service" | "personal";
+        readonly userId?: string;
+      },
+    ) =>
+      post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
+        `/api/oauth/${encodeURIComponent(providerId)}/default`,
+        input,
+      ),
+    updateOAuthAccountLabel: (
+      providerId: string,
+      input: {
+        readonly accountId: string;
+        readonly label: string;
+        readonly scope?: "service" | "personal";
+        readonly userId?: string;
+      },
+    ) =>
+      patch<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
+        `/api/oauth/${encodeURIComponent(providerId)}/account`,
+        input,
+      ),
     disconnectOAuth: (
       providerId: string,
-      opts?: { readonly scope?: "service" | "personal"; readonly userId?: string },
+      opts?: {
+        readonly scope?: "service" | "personal";
+        readonly userId?: string;
+        readonly accountId?: string;
+      },
     ) =>
       post<{
         readonly ok: true;
         readonly disconnected: boolean;
         readonly removed: readonly ConnectorId[];
+        readonly provider?: OAuthProviderStatus;
       }>(`/api/oauth/${encodeURIComponent(providerId)}/disconnect`, opts ?? {}),
     pollGmailNow: () =>
       post<{
         readonly ok: true;
         readonly connected: boolean;
+        readonly polledAccounts: readonly string[];
         readonly newMessages: number;
         readonly historyId: string | null;
         readonly poller: GmailPollerStatus;

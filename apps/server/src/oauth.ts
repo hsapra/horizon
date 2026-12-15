@@ -1,13 +1,16 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  type OAuthAccountEntry,
+  type OAuthAccountPool,
   type OAuthTokenBundle,
   type OrgConnectorId,
-  parseOAuthTokenBundle,
+  parseOAuthAccountPool,
   resolveOAuthAccessToken,
 } from "@horizon/proxy";
 import type { EncryptedHostVault } from "./vault.js";
 
 const PENDING_STATE_TTL_MS = 10 * 60 * 1_000;
+const PERSONAL_OWNERS_INDEX_KEY = "oauth:personal-owners";
 
 export interface OAuthConsoleLink {
   readonly label: string;
@@ -42,12 +45,26 @@ export interface OAuthProviderSpec {
   ) => Promise<string | undefined>;
 }
 
+export interface OAuthConnectedAccount {
+  readonly id: string;
+  readonly email: string;
+  readonly label?: string;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
+  readonly services: readonly OrgConnectorId[];
+  readonly isDefault: boolean;
+  readonly hasRefreshToken: boolean;
+}
+
 export interface OAuthProviderStatus {
   readonly id: string;
   readonly displayName: string;
   readonly description: string;
   readonly logoId: string;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
   readonly services: readonly (OAuthServiceOption & { readonly connected: boolean })[];
+  readonly accounts: readonly OAuthConnectedAccount[];
   readonly redirectUri: string;
   readonly javascriptOrigin: string;
   readonly consoleLinks: readonly OAuthConsoleLink[];
@@ -60,6 +77,14 @@ export interface OAuthProviderStatus {
   readonly hasRefreshToken: boolean;
 }
 
+export interface ConnectedConnectorAccountRef {
+  readonly id: string;
+  readonly email: string;
+  readonly label?: string;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
+}
+
 interface PendingOAuthFlow {
   readonly providerId: string;
   readonly connectorIds: readonly OrgConnectorId[];
@@ -67,6 +92,7 @@ interface PendingOAuthFlow {
   readonly redirectUri: string;
   readonly scope: "service" | "personal";
   readonly userId?: string;
+  readonly label?: string;
   readonly createdAtMs: number;
 }
 
@@ -84,7 +110,9 @@ export interface OAuthCallbackResult {
   readonly connectorIds?: readonly OrgConnectorId[];
   readonly scope?: "service" | "personal";
   readonly userId?: string;
+  readonly accountId?: string;
   readonly account?: string;
+  readonly label?: string;
   readonly error?: string;
 }
 
@@ -98,6 +126,7 @@ export interface OAuthManager {
       readonly services?: readonly OrgConnectorId[];
       readonly scope?: "service" | "personal";
       readonly userId?: string;
+      readonly label?: string;
     },
   ): {
     readonly authorizeUrl: string;
@@ -113,11 +142,27 @@ export interface OAuthManager {
     connectorId: OrgConnectorId,
     scope?: "service" | "personal",
     userId?: string,
+    requestedAccount?: string,
   ): Promise<string | null>;
+  listAllConnectedAccounts(connectorId: OrgConnectorId): readonly ConnectedConnectorAccountRef[];
+  setDefaultAccount(
+    providerId: string,
+    accountId: string,
+    scope?: "service" | "personal",
+    userId?: string,
+  ): boolean;
+  updateAccountLabel(
+    providerId: string,
+    accountId: string,
+    label: string,
+    scope?: "service" | "personal",
+    userId?: string,
+  ): boolean;
   disconnect(
     providerId: string,
     scope?: "service" | "personal",
     userId?: string,
+    accountId?: string,
   ): readonly OrgConnectorId[];
 }
 
@@ -126,7 +171,7 @@ const DEFAULT_OAUTH_PROVIDERS: readonly OAuthProviderSpec[] = [
     id: "google",
     displayName: "Google Workspace",
     description:
-      "One Google OAuth 2.0 connection for Gmail, Google Calendar, and Google Drive & Docs.",
+      "Connect one or many Google accounts (shared org inboxes or per-person personal accounts) for Gmail, Calendar, and Drive.",
     logoId: "google",
     authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
     tokenUrl: "https://oauth2.googleapis.com/token",
@@ -163,7 +208,7 @@ const DEFAULT_OAUTH_PROVIDERS: readonly OAuthProviderSpec[] = [
     ],
     extraAuthParams: {
       access_type: "offline",
-      prompt: "consent",
+      prompt: "select_account consent",
     },
     envClientIdKey: "HORIZON_GOOGLE_CLIENT_ID",
     envClientSecretKey: "HORIZON_GOOGLE_CLIENT_SECRET",
@@ -190,7 +235,7 @@ const DEFAULT_OAUTH_PROVIDERS: readonly OAuthProviderSpec[] = [
       },
     ],
     setupNote:
-      "In Google Cloud, select Application type → Web application, paste both allowlist URLs below verbatim, and add your own email under Audience → Test users if the app is in Testing mode.",
+      "Configure Google Cloud once for the whole org. Select Application type → Web application, paste both allowlist URLs below, and add each teammate's email under Audience → Test users if the app is in Testing mode. Everyone can then add multiple work & personal Google accounts in one click.",
     async resolveAccount(accessToken, fetchImpl) {
       const userRes = await fetchImpl("https://www.googleapis.com/oauth2/v2/userinfo", {
         headers: { authorization: `Bearer ${accessToken}` },
@@ -235,10 +280,14 @@ function vaultTokenKey(
   return connectorId;
 }
 
+function normalizeAccountId(emailOrFallback: string): string {
+  return emailOrFallback.trim().toLowerCase();
+}
+
 /**
- * Reusable BYOK OAuth 2.0 manager (PKCE S256 + CSRF state + encrypted host-vault storage +
- * transparent refresh-token rotation) supporting multi-service suites like Google Workspace
- * (Gmail + Calendar + Drive) and any future OAuth provider.
+ * Reusable BYOK OAuth 2.0 manager supporting multi-account pools across both:
+ * - Org shared accounts (`scope: "service"`, e.g. support@, sales@)
+ * - Per-person isolated personal accounts (`scope: "personal"` + `ownerUserId`, multiple accounts per person)
  */
 export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -258,6 +307,55 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
     if (envSecret && !options.secretVault.getNamed(`oauth:${spec.id}:client_secret`)) {
       options.secretVault.setNamed(`oauth:${spec.id}:client_secret`, envSecret);
     }
+  }
+
+  function readPersonalOwners(): string[] {
+    const raw = options.secretVault.getNamed(PERSONAL_OWNERS_INDEX_KEY);
+    if (!raw) {
+      return [];
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function registerPersonalOwner(userId: string): void {
+    const clean = userId.trim();
+    if (!clean) {
+      return;
+    }
+    const existing = readPersonalOwners();
+    if (!existing.includes(clean)) {
+      options.secretVault.setNamed(PERSONAL_OWNERS_INDEX_KEY, JSON.stringify([...existing, clean]));
+    }
+  }
+
+  function readPool(
+    connectorId: OrgConnectorId,
+    scope: "service" | "personal",
+    userId?: string,
+  ): OAuthAccountPool | null {
+    const raw = options.secretVault.getNamed(vaultTokenKey(connectorId, scope, userId));
+    return raw ? parseOAuthAccountPool(raw) : null;
+  }
+
+  function writePool(
+    connectorId: OrgConnectorId,
+    scope: "service" | "personal",
+    userId: string | undefined,
+    pool: OAuthAccountPool | null,
+  ): void {
+    const key = vaultTokenKey(connectorId, scope, userId);
+    if (!pool || pool.accounts.length === 0) {
+      options.secretVault.deleteNamed(key);
+      return;
+    }
+    options.secretVault.setNamed(key, JSON.stringify(pool));
   }
 
   function resolveClientCreds(spec: OAuthProviderSpec): {
@@ -311,41 +409,79 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       return [...providers.values()].map((spec) => {
         const { origin, redirectUri } = buildUrls(spec.id);
         const { clientId, clientSecret } = resolveClientCreds(spec);
-        let account: string | undefined;
-        let hasRefreshToken = false;
         const connectedConnectors: OrgConnectorId[] = [];
+        const accountMap = new Map<
+          string,
+          {
+            id: string;
+            email: string;
+            label?: string;
+            scope: "service" | "personal";
+            ownerUserId?: string;
+            services: OrgConnectorId[];
+            isDefault: boolean;
+            hasRefreshToken: boolean;
+          }
+        >();
+
         const serviceStatuses = spec.services.map((svc) => {
-          const rawStored = options.secretVault.getNamed(
-            vaultTokenKey(svc.connectorId, resolvedScope, userId),
-          );
-          const bundle = rawStored ? parseOAuthTokenBundle(rawStored) : null;
-          if (rawStored) {
+          const pool = readPool(svc.connectorId, resolvedScope, userId);
+          if (pool && pool.accounts.length > 0) {
             connectedConnectors.push(svc.connectorId);
-            if (!account && bundle?.account) {
-              account = bundle.account;
-            }
-            if (bundle?.refreshToken) {
-              hasRefreshToken = true;
+            for (const acct of pool.accounts) {
+              const existing = accountMap.get(acct.id);
+              const isDef = acct.id === pool.defaultAccountId;
+              if (existing) {
+                if (!existing.services.includes(svc.connectorId)) {
+                  existing.services.push(svc.connectorId);
+                }
+                existing.isDefault = existing.isDefault || isDef;
+                existing.hasRefreshToken =
+                  existing.hasRefreshToken || Boolean(acct.bundle.refreshToken);
+                if (!existing.label && acct.label) {
+                  existing.label = acct.label;
+                }
+              } else {
+                accountMap.set(acct.id, {
+                  id: acct.id,
+                  email: acct.email,
+                  ...(acct.label ? { label: acct.label } : {}),
+                  scope: resolvedScope,
+                  ...(resolvedScope === "personal" && userId ? { ownerUserId: userId } : {}),
+                  services: [svc.connectorId],
+                  isDefault: isDef,
+                  hasRefreshToken: Boolean(acct.bundle.refreshToken),
+                });
+              }
             }
           }
-          return { ...svc, connected: Boolean(rawStored) };
+          return { ...svc, connected: Boolean(pool && pool.accounts.length > 0) };
         });
+
+        const accounts: OAuthConnectedAccount[] = [...accountMap.values()].sort(
+          (a, b) => Number(b.isDefault) - Number(a.isDefault) || a.email.localeCompare(b.email),
+        );
+        const defaultAcct = accounts.find((a) => a.isDefault) ?? accounts[0];
+
         return {
           id: spec.id,
           displayName: spec.displayName,
           description: spec.description,
           logoId: spec.logoId,
+          scope: resolvedScope,
+          ...(resolvedScope === "personal" && userId ? { ownerUserId: userId } : {}),
           services: serviceStatuses,
+          accounts,
           redirectUri,
           javascriptOrigin: origin,
           consoleLinks: spec.consoleLinks,
           setupNote: spec.setupNote,
           clientConfigured: Boolean(clientId && clientSecret),
           ...(clientId ? { clientIdPreview: maskClientId(clientId) } : {}),
-          connected: connectedConnectors.length > 0,
+          connected: accounts.length > 0,
           connectedConnectors,
-          ...(account ? { account } : {}),
-          hasRefreshToken,
+          ...(defaultAcct?.email ? { account: defaultAcct.email } : {}),
+          hasRefreshToken: accounts.some((a) => a.hasRefreshToken),
         };
       });
     },
@@ -377,6 +513,11 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       if (!clientId || !clientSecret) {
         throw new Error(`Save ${spec.displayName} Client ID and Client Secret first.`);
       }
+      const scope = opts?.scope === "personal" ? "personal" : "service";
+      const userId = opts?.userId?.trim() || undefined;
+      if (scope === "personal" && !userId) {
+        throw new Error("Personal OAuth connections require a userId");
+      }
       const requested = opts?.services?.length
         ? spec.services.filter((s) => opts.services?.includes(s.connectorId))
         : spec.services;
@@ -394,13 +535,15 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       const codeVerifier = randomBytes(32).toString("base64url");
       const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
       const connectorIds = activeServices.map((s) => s.connectorId);
+      const label = opts?.label?.trim().slice(0, 32) || undefined;
       pendingFlows.set(state, {
         providerId: spec.id,
         connectorIds,
         codeVerifier,
         redirectUri,
-        scope: opts?.scope ?? "service",
-        ...(opts?.userId ? { userId: opts.userId } : {}),
+        scope,
+        ...(userId ? { userId } : {}),
+        ...(label ? { label } : {}),
         createdAtMs: nowMs(),
       });
       const qs = new URLSearchParams({
@@ -481,16 +624,21 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
         return { ok: false, providerId, error: "OAuth provider returned no access_token" };
       }
 
-      const account = await spec
-        .resolveAccount(tokenData.access_token, fetchImpl)
-        .catch(() => undefined);
+      const email =
+        (await spec.resolveAccount(tokenData.access_token, fetchImpl).catch(() => undefined)) ??
+        `account-${randomBytes(3).toString("hex")}`;
+      const accountId = normalizeAccountId(email);
       const expiresAtMs = nowMs() + Math.max(60, Number(tokenData.expires_in ?? 3600)) * 1000;
 
+      if (pending.scope === "personal" && pending.userId) {
+        registerPersonalOwner(pending.userId);
+      }
+
       for (const connectorId of pending.connectorIds) {
-        const key = vaultTokenKey(connectorId, pending.scope, pending.userId);
-        const existingRaw = options.secretVault.getNamed(key);
-        const existingBundle = existingRaw ? parseOAuthTokenBundle(existingRaw) : null;
-        const refreshToken = tokenData.refresh_token?.trim() || existingBundle?.refreshToken;
+        const existingPool = readPool(connectorId, pending.scope, pending.userId);
+        const existingEntry = existingPool?.accounts.find((a) => a.id === accountId);
+        const refreshToken = tokenData.refresh_token?.trim() || existingEntry?.bundle.refreshToken;
+        const label = pending.label || existingEntry?.label;
         const bundle: OAuthTokenBundle = {
           accessToken: tokenData.access_token,
           ...(refreshToken ? { refreshToken } : {}),
@@ -498,9 +646,29 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
           clientId,
           clientSecret,
           tokenUrl: spec.tokenUrl,
-          ...(account ? { account } : {}),
+          account: email,
         };
-        options.secretVault.setNamed(key, JSON.stringify(bundle));
+        const entry: OAuthAccountEntry = {
+          id: accountId,
+          email,
+          ...(label ? { label } : {}),
+          scope: pending.scope,
+          ...(pending.scope === "personal" && pending.userId
+            ? { ownerUserId: pending.userId }
+            : {}),
+          bundle,
+        };
+        const nextAccounts = existingPool
+          ? existingEntry
+            ? existingPool.accounts.map((a) => (a.id === accountId ? entry : a))
+            : [...existingPool.accounts, entry]
+          : [entry];
+        const nextPool: OAuthAccountPool = {
+          kind: "oauth_account_pool",
+          defaultAccountId: existingPool?.defaultAccountId ?? accountId,
+          accounts: nextAccounts,
+        };
+        writePool(connectorId, pending.scope, pending.userId, nextPool);
       }
 
       return {
@@ -509,31 +677,148 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
         connectorIds: pending.connectorIds,
         scope: pending.scope,
         ...(pending.userId ? { userId: pending.userId } : {}),
-        ...(account ? { account } : {}),
+        accountId,
+        account: email,
+        ...(pending.label ? { label: pending.label } : {}),
       };
     },
 
-    async getValidAccessToken(connectorId, scope, userId): Promise<string | null> {
-      const key = vaultTokenKey(connectorId, scope ?? "service", userId);
+    async getValidAccessToken(
+      connectorId,
+      scope,
+      userId,
+      requestedAccount,
+    ): Promise<string | null> {
+      const resolvedScope = scope ?? "service";
+      const key = vaultTokenKey(connectorId, resolvedScope, userId);
       const raw = options.secretVault.getNamed(key);
       if (!raw) {
         return null;
       }
-      return resolveOAuthAccessToken(raw, fetchImpl, (updated) => {
-        options.secretVault.setNamed(key, JSON.stringify(updated));
-      });
+      return resolveOAuthAccessToken(
+        raw,
+        fetchImpl,
+        (serializedNext) => {
+          options.secretVault.setNamed(key, serializedNext);
+        },
+        requestedAccount,
+      );
     },
 
-    disconnect(providerId, scope, userId): readonly OrgConnectorId[] {
+    listAllConnectedAccounts(connectorId): readonly ConnectedConnectorAccountRef[] {
+      const refs: ConnectedConnectorAccountRef[] = [];
+      const orgPool = readPool(connectorId, "service");
+      for (const acct of orgPool?.accounts ?? []) {
+        refs.push({
+          id: acct.id,
+          email: acct.email,
+          ...(acct.label ? { label: acct.label } : {}),
+          scope: "service",
+        });
+      }
+      for (const ownerUserId of readPersonalOwners()) {
+        const personalPool = readPool(connectorId, "personal", ownerUserId);
+        for (const acct of personalPool?.accounts ?? []) {
+          refs.push({
+            id: acct.id,
+            email: acct.email,
+            ...(acct.label ? { label: acct.label } : {}),
+            scope: "personal",
+            ownerUserId,
+          });
+        }
+      }
+      return refs;
+    },
+
+    setDefaultAccount(providerId, accountId, scope, userId): boolean {
+      const spec = providers.get(providerId);
+      if (!spec) {
+        return false;
+      }
+      const resolvedScope = scope ?? "service";
+      const norm = normalizeAccountId(accountId);
+      let updated = false;
+      for (const svc of spec.services) {
+        const pool = readPool(svc.connectorId, resolvedScope, userId);
+        if (pool?.accounts.some((a) => a.id === norm)) {
+          writePool(svc.connectorId, resolvedScope, userId, {
+            ...pool,
+            defaultAccountId: norm,
+          });
+          updated = true;
+        }
+      }
+      return updated;
+    },
+
+    updateAccountLabel(providerId, accountId, label, scope, userId): boolean {
+      const spec = providers.get(providerId);
+      if (!spec) {
+        return false;
+      }
+      const resolvedScope = scope ?? "service";
+      const norm = normalizeAccountId(accountId);
+      const cleanLabel = label.trim().slice(0, 32);
+      let updated = false;
+      for (const svc of spec.services) {
+        const pool = readPool(svc.connectorId, resolvedScope, userId);
+        if (pool?.accounts.some((a) => a.id === norm)) {
+          writePool(svc.connectorId, resolvedScope, userId, {
+            ...pool,
+            accounts: pool.accounts.map((a) => {
+              if (a.id !== norm) {
+                return a;
+              }
+              const next: OAuthAccountEntry = {
+                id: a.id,
+                email: a.email,
+                scope: a.scope,
+                ...(a.ownerUserId ? { ownerUserId: a.ownerUserId } : {}),
+                ...(cleanLabel ? { label: cleanLabel } : {}),
+                bundle: a.bundle,
+              };
+              return next;
+            }),
+          });
+          updated = true;
+        }
+      }
+      return updated;
+    },
+
+    disconnect(providerId, scope, userId, accountId): readonly OrgConnectorId[] {
       const spec = providers.get(providerId);
       if (!spec) {
         return [];
       }
       const resolvedScope = scope ?? "service";
+      const normTarget = accountId ? normalizeAccountId(accountId) : null;
       const removed: OrgConnectorId[] = [];
       for (const svc of spec.services) {
-        const key = vaultTokenKey(svc.connectorId, resolvedScope, userId);
-        if (options.secretVault.deleteNamed(key)) {
+        if (!normTarget) {
+          const key = vaultTokenKey(svc.connectorId, resolvedScope, userId);
+          if (options.secretVault.deleteNamed(key)) {
+            removed.push(svc.connectorId);
+          }
+          continue;
+        }
+        const pool = readPool(svc.connectorId, resolvedScope, userId);
+        if (!pool || !pool.accounts.some((a) => a.id === normTarget)) {
+          continue;
+        }
+        const remaining = pool.accounts.filter((a) => a.id !== normTarget);
+        if (remaining.length === 0) {
+          writePool(svc.connectorId, resolvedScope, userId, null);
+          removed.push(svc.connectorId);
+        } else {
+          const nextDefault =
+            pool.defaultAccountId === normTarget ? (remaining[0]?.id ?? "") : pool.defaultAccountId;
+          writePool(svc.connectorId, resolvedScope, userId, {
+            kind: "oauth_account_pool",
+            defaultAccountId: nextDefault,
+            accounts: remaining,
+          });
           removed.push(svc.connectorId);
         }
       }

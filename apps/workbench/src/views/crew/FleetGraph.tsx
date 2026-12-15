@@ -1,6 +1,6 @@
 import type { SessionRecord, TraceEvent } from "@horizon/core";
-import { GitBranch, ShieldCheck, Sparkles, Terminal, Wrench, X } from "lucide-react";
-import { useMemo } from "react";
+import { ChevronDown, ChevronRight, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 export interface AgentNode {
   readonly id: string; // "lead" or workerId
@@ -104,7 +104,6 @@ export function buildDelegationTree(session: SessionRecord): AgentNode {
   };
   nodes.set("lead", leadNode);
 
-  // 1. Build worker nodes from canonical worker_status lifecycle events
   for (const evt of session.events) {
     if (evt.kind !== "worker_status") {
       continue;
@@ -147,7 +146,7 @@ export function buildDelegationTree(session: SessionRecord): AgentNode {
     }
   }
 
-  // 2. Fallback for older recorded sessions without worker_status events
+  // Backwards-compatible fallback for recorded sessions created before worker_status events
   if (nodes.size === 1) {
     let legacyIdx = 0;
     for (const evt of session.events) {
@@ -192,7 +191,6 @@ export function buildDelegationTree(session: SessionRecord): AgentNode {
     }
   }
 
-  // 3. Tally live turns, tool calls, cost, and latest activity per node
   const roleLookup = new Map<string, MutableNode>();
   for (const n of nodes.values()) {
     if (n.id !== "lead") {
@@ -246,7 +244,6 @@ export function buildDelegationTree(session: SessionRecord): AgentNode {
     node.costUsd = Math.max(node.costUsd, liveCost.get(node.id) ?? 0);
   }
 
-  // 4. Attach parent -> child tree edges
   for (const node of nodes.values()) {
     if (node.id === "lead") {
       continue;
@@ -258,170 +255,186 @@ export function buildDelegationTree(session: SessionRecord): AgentNode {
   return leadNode;
 }
 
-const MODE_META: Record<
-  AgentNode["mode"],
-  { readonly label: string; readonly icon: typeof Sparkles }
-> = {
-  lead: { label: "orchestrator", icon: Sparkles },
-  manager: { label: "manager", icon: GitBranch },
-  read_only: { label: "read-only", icon: Terminal },
-  coder: { label: "coder", icon: Wrench },
-  verify: { label: "verifier", icon: ShieldCheck },
+interface PositionedNode {
+  readonly node: AgentNode;
+  readonly col: number;
+  readonly x: number; // left edge of pill in px
+  readonly y: number; // vertical center of pill in px
+  readonly pillW: number;
+  readonly hiddenChildren: number;
+}
+
+interface FlowEdge {
+  readonly id: string;
+  readonly fromId: string;
+  readonly toId: string;
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+  readonly status: AgentNode["status"];
+}
+
+type DensityMode = "comfortable" | "compact" | "dense";
+
+function countVisible(node: AgentNode, collapsed: ReadonlySet<string>): number {
+  if (collapsed.has(node.id) || node.children.length === 0) {
+    return 1;
+  }
+  return 1 + node.children.reduce((sum, c) => sum + countVisible(c, collapsed), 0);
+}
+
+function countAllWorkers(node: AgentNode): { total: number; running: number } {
+  let total = node.id === "lead" ? 0 : 1;
+  let running = node.id !== "lead" && node.status === "running" ? 1 : 0;
+  for (const child of node.children) {
+    const sub = countAllWorkers(child);
+    total += sub.total;
+    running += sub.running;
+  }
+  return { total, running };
+}
+
+function collectLineage(root: AgentNode, targetId: string | null): ReadonlySet<string> {
+  if (!targetId) {
+    return new Set();
+  }
+  const parents = new Map<string, string | null>();
+  const childrenMap = new Map<string, readonly AgentNode[]>();
+  const walk = (n: AgentNode, p: string | null) => {
+    parents.set(n.id, p);
+    childrenMap.set(n.id, n.children);
+    for (const c of n.children) {
+      walk(c, n.id);
+    }
+  };
+  walk(root, null);
+
+  const active = new Set<string>();
+  let cur: string | null | undefined = targetId;
+  while (cur) {
+    active.add(cur);
+    cur = parents.get(cur);
+  }
+  const addDesc = (id: string) => {
+    for (const c of childrenMap.get(id) ?? []) {
+      active.add(c.id);
+      addDesc(c.id);
+    }
+  };
+  addDesc(targetId);
+  return active;
+}
+
+function layoutHorizontalTree(
+  root: AgentNode,
+  collapsed: ReadonlySet<string>,
+  containerWidth: number,
+): {
+  readonly density: DensityMode;
+  readonly nodes: readonly PositionedNode[];
+  readonly edges: readonly FlowEdge[];
+  readonly colXs: readonly number[];
+  readonly width: number;
+  readonly height: number;
+  readonly maxDepth: number;
+} {
+  const totalVisible = countVisible(root, collapsed);
+  const density: DensityMode =
+    totalVisible <= 4 ? "comfortable" : totalVisible <= 8 ? "compact" : "dense";
+
+  const measureDepth = (node: AgentNode, depth: number): number => {
+    if (collapsed.has(node.id) || node.children.length === 0) {
+      return depth;
+    }
+    let deepest = depth;
+    for (const c of node.children) {
+      deepest = Math.max(deepest, measureDepth(c, depth + 1));
+    }
+    return deepest;
+  };
+  const maxCol = measureDepth(root, 0);
+  const cols = maxCol + 1;
+
+  const rowH = density === "comfortable" ? 54 : density === "compact" ? 40 : 34;
+  const colGap = density === "dense" ? 64 : 76;
+  const padX = 12;
+  const padY = 12;
+
+  const minPillW = density === "comfortable" ? 228 : density === "compact" ? 220 : 216;
+  const maxPillW = 290;
+  const available = containerWidth > 0 ? containerWidth - padX * 2 - maxCol * colGap : 0;
+  const pillW =
+    available > 0
+      ? Math.round(Math.max(minPillW, Math.min(maxPillW, available / cols)))
+      : Math.max(minPillW, 252);
+
+  const positioned: PositionedNode[] = [];
+  const edges: FlowEdge[] = [];
+  let nextLeafRow = 0;
+
+  function place(node: AgentNode, col: number): PositionedNode {
+    const isCollapsed = collapsed.has(node.id);
+    const visibleChildren = isCollapsed ? [] : node.children;
+    const x = padX + col * (pillW + colGap);
+
+    let y: number;
+    const placedChildren: PositionedNode[] = [];
+    if (visibleChildren.length === 0) {
+      y = padY + nextLeafRow * rowH + rowH / 2;
+      nextLeafRow += 1;
+    } else {
+      for (const child of visibleChildren) {
+        placedChildren.push(place(child, col + 1));
+      }
+      const firstY = placedChildren[0]?.y ?? padY;
+      const lastY = placedChildren.at(-1)?.y ?? firstY;
+      y = (firstY + lastY) / 2;
+    }
+
+    const item: PositionedNode = {
+      node,
+      col,
+      x,
+      y,
+      pillW,
+      hiddenChildren: isCollapsed ? node.children.length : 0,
+    };
+    positioned.push(item);
+
+    for (const child of placedChildren) {
+      edges.push({
+        id: `${node.id}->${child.node.id}`,
+        fromId: node.id,
+        toId: child.node.id,
+        x1: item.x + item.pillW,
+        y1: item.y,
+        x2: child.x,
+        y2: child.y,
+        status: child.node.status,
+      });
+    }
+    return item;
+  }
+
+  place(root, 0);
+
+  const colXs = Array.from({ length: cols }, (_, c) => padX + c * (pillW + colGap));
+  const width = padX * 2 + cols * pillW + maxCol * colGap;
+  const height = Math.max(rowH + padY * 2, nextLeafRow * rowH + padY * 2);
+
+  return { density, nodes: positioned, edges, colXs, width, height, maxDepth: maxCol };
+}
+
+const MODE_SHORT: Record<AgentNode["mode"], string> = {
+  lead: "lead",
+  manager: "mgr",
+  read_only: "read",
+  coder: "code",
+  verify: "verify",
 };
 
-function StatusIndicator({ status }: { readonly status: AgentNode["status"] }) {
-  if (status === "running") {
-    return (
-      <span
-        aria-label="Running"
-        className="pulse-running inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--accent)]"
-      />
-    );
-  }
-  if (status === "failed") {
-    return (
-      <span
-        aria-label="Failed"
-        className="inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--danger)]"
-      />
-    );
-  }
-  return (
-    <span
-      aria-label="Completed"
-      className="inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--live)]"
-    />
-  );
-}
-
-function NodeCard({
-  node,
-  selectedId,
-  onSelect,
-}: {
-  readonly node: AgentNode;
-  readonly selectedId: string | null;
-  readonly onSelect: (filter: AgentTraceFilter | null) => void;
-}) {
-  const isSelected = selectedId === node.id;
-  const meta = MODE_META[node.mode];
-  const Icon = meta.icon;
-  const statusText =
-    node.status === "running"
-      ? "Running"
-      : node.verdict === "pass"
-        ? "Pass"
-        : node.verdict === "fail"
-          ? "Fail"
-          : node.status === "failed"
-            ? "Failed"
-            : "Done";
-
-  return (
-    <button
-      type="button"
-      aria-pressed={isSelected}
-      onClick={() =>
-        onSelect(isSelected ? null : { id: node.id, role: node.role, mode: node.mode })
-      }
-      className={`pressable group flex w-[224px] shrink-0 flex-col rounded-[10px] border px-3 py-2.5 text-left transition-colors duration-150 ${
-        isSelected
-          ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-          : "border-[var(--border)] bg-[var(--bg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-subtle)]"
-      }`}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <StatusIndicator status={node.status} />
-          <span className="truncate text-[13px] font-medium text-[var(--ink)]">{node.role}</span>
-        </span>
-        <span
-          className={`shrink-0 text-[11px] font-medium ${
-            node.status === "running"
-              ? "text-[var(--accent-ink)]"
-              : node.status === "failed" || node.verdict === "fail"
-                ? "text-[var(--danger)]"
-                : "text-[var(--live)]"
-          }`}
-        >
-          {statusText}
-        </span>
-      </div>
-
-      <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[var(--muted)]">
-        <Icon className="h-3 w-3 shrink-0" />
-        <span>{meta.label}</span>
-        <span>·</span>
-        <span className="font-mono-code truncate text-[11px]">{node.model}</span>
-      </div>
-
-      <p className="mt-1.5 line-clamp-2 text-[12px] leading-snug text-[var(--ink-secondary)]">
-        {node.activity}
-      </p>
-
-      <div className="tabular-nums mt-2 flex items-center gap-2 border-t border-[var(--border)] pt-1.5 text-[11px] text-[var(--muted)]">
-        <span>
-          {node.turns} {node.turns === 1 ? "turn" : "turns"}
-        </span>
-        <span>·</span>
-        <span>
-          {node.toolCalls} {node.toolCalls === 1 ? "tool" : "tools"}
-        </span>
-        {node.costUsd > 0 ? (
-          <>
-            <span>·</span>
-            <span>${node.costUsd.toFixed(2)}</span>
-          </>
-        ) : null}
-      </div>
-    </button>
-  );
-}
-
-function SubtreeBranch({
-  node,
-  selectedId,
-  onSelect,
-}: {
-  readonly node: AgentNode;
-  readonly selectedId: string | null;
-  readonly onSelect: (filter: AgentTraceFilter | null) => void;
-}) {
-  const count = node.children.length;
-  return (
-    <div className="flex flex-col items-center">
-      <NodeCard node={node} selectedId={selectedId} onSelect={onSelect} />
-      {count > 0 ? (
-        <div className="flex flex-col items-center">
-          <div aria-hidden="true" className="h-5 w-px bg-[var(--border-strong)]" />
-          <div className="flex flex-nowrap items-start justify-center">
-            {node.children.map((child, idx) => (
-              <div key={child.id} className="relative flex flex-col items-center px-2 pt-4">
-                {count > 1 && idx > 0 ? (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute top-0 left-0 h-px w-1/2 bg-[var(--border-strong)]"
-                  />
-                ) : null}
-                {count > 1 && idx < count - 1 ? (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute top-0 right-0 h-px w-1/2 bg-[var(--border-strong)]"
-                  />
-                ) : null}
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-0 left-1/2 h-4 w-px -translate-x-1/2 bg-[var(--border-strong)]"
-                />
-                <SubtreeBranch node={child} selectedId={selectedId} onSelect={onSelect} />
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
+const DEPTH_LABELS = ["Orchestrator", "Depth 1 · Workers", "Depth 2 · Sub-workers"] as const;
 
 interface FleetGraphProps {
   readonly session: SessionRecord | null;
@@ -429,37 +442,82 @@ interface FleetGraphProps {
   readonly onSelectFilter: (filter: AgentTraceFilter | null) => void;
 }
 
-function countWorkers(node: AgentNode): { total: number; running: number } {
-  let total = node.id === "lead" ? 0 : 1;
-  let running = node.id !== "lead" && node.status === "running" ? 1 : 0;
-  for (const child of node.children) {
-    const sub = countWorkers(child);
-    total += sub.total;
-    running += sub.running;
-  }
-  return { total, running };
-}
-
 export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGraphProps) {
-  const tree = useMemo(() => (session ? buildDelegationTree(session) : null), [session]);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [containerWidth, setContainerWidth] = useState(0);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
 
-  if (!tree || !session) {
+  useEffect(() => {
+    const el = canvasHostRef.current;
+    if (!el) {
+      return;
+    }
+    const update = () => setContainerWidth(Math.floor(el.clientWidth));
+    update();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const tree = useMemo(() => (session ? buildDelegationTree(session) : null), [session]);
+  const layout = useMemo(
+    () => (tree ? layoutHorizontalTree(tree, collapsed, containerWidth) : null),
+    [tree, collapsed, containerWidth],
+  );
+  const focusId = hoveredId ?? selectedFilter?.id ?? null;
+  const activeLineage = useMemo(
+    () => (tree && focusId ? collectLineage(tree, focusId) : null),
+    [tree, focusId],
+  );
+
+  if (!tree || !layout || !session) {
     return null;
   }
 
-  const counts = countWorkers(tree);
+  const counts = countAllWorkers(tree);
+  const focusedNode =
+    (focusId ? layout.nodes.find((n) => n.node.id === focusId)?.node : null) ?? null;
+
+  function toggleCollapse(id: string) {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  const pillHeight = layout.density === "comfortable" ? 44 : layout.density === "compact" ? 32 : 28;
 
   return (
-    <div className="rounded-[10px] border border-[var(--border)] bg-[var(--sidebar)] px-5 py-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
-        <div>
-          <h3 className="text-[12.5px] font-semibold text-[var(--ink)]">Live delegation graph</h3>
-          <p className="mt-0.5 text-[12px] text-[var(--muted)]">
-            {counts.total === 0
-              ? "Only the Lead Orchestrator has run in this session. Spawned workers appear here automatically as it delegates."
-              : `${counts.total} spawned ${counts.total === 1 ? "worker" : "workers"}${counts.running > 0 ? ` · ${counts.running} running now` : " · all finished"}. Click any agent to inspect its traces.`}
+    <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5">
+      {/* Compact top header & legend */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[12.5px] font-semibold text-[var(--ink)]">Delegation flow</h3>
+            <span className="tabular-nums text-[12px] text-[var(--muted)]">
+              {counts.total === 0
+                ? "Lead only"
+                : `${counts.total} spawned${counts.running > 0 ? ` · ${counts.running} running` : ""}`}
+            </span>
+          </div>
+          <p className="mt-0.5 truncate text-[12px] text-[var(--muted)]">
+            {focusedNode
+              ? `${focusedNode.role} (${focusedNode.model}) — ${focusedNode.activity}`
+              : counts.total === 0
+                ? "Workers appear left-to-right here automatically as the Lead delegates."
+                : "Hover to trace lineage, click any agent to filter traces below."}
           </p>
         </div>
+
         <div className="flex items-center gap-3 text-[11.5px] text-[var(--muted)]">
           <span className="inline-flex items-center gap-1.5">
             <span className="inline-block h-2 w-2 rounded-full bg-[var(--accent)]" />
@@ -477,22 +535,184 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
             <button
               type="button"
               onClick={() => onSelectFilter(null)}
-              className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+              className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--sidebar)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
             >
-              <span>Filter: {selectedFilter.role}</span>
+              <span>{selectedFilter.role}</span>
               <X className="h-3 w-3" />
             </button>
           ) : null}
         </div>
       </div>
 
-      <div className="overflow-x-auto pt-4 pb-1">
-        <div className="flex min-w-fit justify-center">
-          <SubtreeBranch
-            node={tree}
-            selectedId={selectedFilter?.id ?? null}
-            onSelect={onSelectFilter}
-          />
+      {/* Horizontal flow canvas (smooth Bezier ribbons + adaptive-density interactive nodes) */}
+      <div ref={canvasHostRef} className="overflow-x-auto pt-2.5">
+        {/* Depth stage column headers */}
+        <div
+          className="relative mb-1 flex text-[11px] font-medium text-[var(--muted)]"
+          style={{ width: layout.width }}
+        >
+          {layout.colXs.map((x, col) => (
+            <span
+              key={DEPTH_LABELS[col] ?? `Depth ${col}`}
+              style={{ left: x }}
+              className="absolute top-0"
+            >
+              {DEPTH_LABELS[col] ?? `Depth ${col}`}
+            </span>
+          ))}
+          <span className="invisible">Stage</span>
+        </div>
+
+        <div className="relative" style={{ width: layout.width, height: layout.height }}>
+          {/* Smooth horizontal cubic Bezier flow curves */}
+          <svg
+            aria-hidden="true"
+            width={layout.width}
+            height={layout.height}
+            className="pointer-events-none absolute inset-0 overflow-visible"
+          >
+            {layout.edges.map((edge) => {
+              const midX = (edge.x1 + edge.x2) / 2;
+              const d = `M ${edge.x1} ${edge.y1} C ${midX} ${edge.y1}, ${midX} ${edge.y2}, ${edge.x2} ${edge.y2}`;
+              const isHighlighted =
+                !activeLineage || (activeLineage.has(edge.fromId) && activeLineage.has(edge.toId));
+              const isRunning = edge.status === "running";
+              const isFailed = edge.status === "failed";
+              const stroke = isRunning
+                ? "var(--accent)"
+                : isFailed
+                  ? "var(--danger)"
+                  : activeLineage && isHighlighted
+                    ? "var(--ink-secondary)"
+                    : "var(--border-strong)";
+              return (
+                <path
+                  key={edge.id}
+                  d={d}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={isHighlighted ? (isRunning ? 2.25 : 1.75) : 1.25}
+                  strokeOpacity={isHighlighted ? (isRunning ? 0.92 : 0.8) : 0.28}
+                  strokeLinecap="round"
+                  className="transition-[stroke-opacity,stroke-width] duration-150"
+                />
+              );
+            })}
+          </svg>
+
+          {/* Interactive horizontal agent pills */}
+          {layout.nodes.map(({ node, x, y, pillW, hiddenChildren }) => {
+            const isSelected = selectedFilter?.id === node.id;
+            const isInLineage = !activeLineage || activeLineage.has(node.id);
+            const hasChildren = node.children.length > 0;
+            const isCollapsed = collapsed.has(node.id);
+            const isRunning = node.status === "running";
+            const isFailed = node.status === "failed" || node.verdict === "fail";
+
+            return (
+              <div
+                key={node.id}
+                style={{
+                  left: x,
+                  top: y - pillHeight / 2,
+                  width: pillW,
+                  height: pillHeight,
+                }}
+                className={`absolute flex items-center transition-opacity duration-150 ${
+                  isInLineage ? "opacity-100" : "opacity-50"
+                }`}
+              >
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
+                  onMouseEnter={() => setHoveredId(node.id)}
+                  onMouseLeave={() => setHoveredId((cur) => (cur === node.id ? null : cur))}
+                  onFocus={() => setHoveredId(node.id)}
+                  onBlur={() => setHoveredId((cur) => (cur === node.id ? null : cur))}
+                  onClick={() =>
+                    onSelectFilter(
+                      isSelected ? null : { id: node.id, role: node.role, mode: node.mode },
+                    )
+                  }
+                  className={`pressable flex h-full min-w-0 flex-1 items-center gap-2 rounded-[8px] border px-2.5 text-left transition-colors duration-150 ${
+                    isSelected
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                      : isRunning
+                        ? "border-[var(--border-strong)] bg-[var(--bg)] hover:border-[var(--accent)]"
+                        : "border-[var(--border)] bg-[var(--sidebar)] hover:border-[var(--border-strong)] hover:bg-[var(--bg)]"
+                  }`}
+                >
+                  <span
+                    aria-label={isRunning ? "Running" : isFailed ? "Failed" : "Finished"}
+                    className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                      isRunning
+                        ? "pulse-running bg-[var(--accent)]"
+                        : isFailed
+                          ? "bg-[var(--danger)]"
+                          : "bg-[var(--live)]"
+                    }`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span
+                        className={`truncate font-medium text-[var(--ink)] ${
+                          layout.density === "dense" ? "text-[12px]" : "text-[12.5px]"
+                        }`}
+                      >
+                        {node.role}
+                      </span>
+                      {layout.density === "compact" ? (
+                        <span className="tabular-nums shrink-0 text-[10.5px] text-[var(--muted)]">
+                          {node.turns}t{node.costUsd > 0 ? ` · $${node.costUsd.toFixed(2)}` : ""}
+                        </span>
+                      ) : layout.density === "dense" ? (
+                        <span className="tabular-nums shrink-0 text-[10.5px] text-[var(--muted)]">
+                          {node.turns}t
+                        </span>
+                      ) : null}
+                    </div>
+                    {layout.density === "comfortable" ? (
+                      <div className="tabular-nums mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                        <span>{MODE_SHORT[node.mode]}</span>
+                        <span>·</span>
+                        <span>{node.model}</span>
+                        <span>·</span>
+                        <span>
+                          {node.turns}t/{node.toolCalls}c
+                        </span>
+                        {node.costUsd > 0 ? <span>· ${node.costUsd.toFixed(2)}</span> : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </button>
+
+                {hasChildren && node.id !== "lead" ? (
+                  <button
+                    type="button"
+                    aria-label={
+                      isCollapsed
+                        ? `Expand ${node.children.length} sub-workers`
+                        : "Collapse sub-workers"
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleCollapse(node.id);
+                    }}
+                    className="ml-1 inline-flex h-5 shrink-0 items-center gap-0.5 rounded-[5px] border border-[var(--border)] bg-[var(--bg)] px-1 text-[10.5px] font-medium text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]"
+                  >
+                    {isCollapsed ? (
+                      <>
+                        <ChevronRight className="h-3 w-3" />
+                        <span className="tabular-nums">{hiddenChildren}</span>
+                      </>
+                    ) : (
+                      <ChevronDown className="h-3 w-3" />
+                    )}
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>

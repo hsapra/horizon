@@ -3,6 +3,7 @@ export type CrewTab = "live" | "controls" | "runs";
 export type Route =
   | { readonly kind: "home" }
   | { readonly kind: "inbox" }
+  | { readonly kind: "knowledge" }
   | { readonly kind: "activity" }
   | { readonly kind: "settings" }
   | { readonly kind: "new-crew" }

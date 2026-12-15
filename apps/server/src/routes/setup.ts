@@ -148,6 +148,10 @@ export async function handlePublicSetupRoutes(
       targetScope: "org",
       payload: { orgName, teams, loadSamples },
     });
+    ctx.wiki.ensureSchema(orgName);
+    if (!loadSamples) {
+      void ctx.wikiLibrarian.bootstrap();
+    }
     sendJson(res, 200, { ok: true, orgName, sessionToken });
     return true;
   }

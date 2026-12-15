@@ -12,6 +12,7 @@ import type { OrgModelConfig } from "../llm-adapter.js";
 import type { OrgConnectorId, PersistedOrgMeta } from "../persistence.js";
 import type { SandboxManager } from "../sandbox-manager.js";
 import type { EncryptedHostVault } from "../vault.js";
+import type { WikiLibrarian } from "../wiki-librarian.js";
 
 const MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB cap
 
@@ -32,6 +33,7 @@ export interface RouteContext {
   readonly bus: GlobalEventBus;
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
+  readonly wikiLibrarian: WikiLibrarian;
   readonly proxy: HorizonProxyServer;
   readonly daemon: CrewDaemon;
   readonly secretVault: EncryptedHostVault;

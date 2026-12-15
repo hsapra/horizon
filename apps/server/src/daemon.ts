@@ -27,6 +27,7 @@ import {
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
+import type { WikiLibrarian } from "./wiki-librarian.js";
 
 export interface CrewDaemonStatus {
   readonly running: boolean;
@@ -56,6 +57,7 @@ export interface CrewDaemonOptions {
   readonly bus: GlobalEventBus;
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
+  readonly wikiLibrarian?: WikiLibrarian;
   readonly secretVault: EncryptedHostVault;
   readonly sandboxManager?: SandboxManager;
   readonly pendingWrites: Map<string, PendingToolWrite>;
@@ -336,6 +338,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           nowMs: options.nowMs,
           store: options.store,
           wiki: options.wiki,
+          ...(options.wikiLibrarian ? { wikiLibrarian: options.wikiLibrarian } : {}),
           secretVault: options.secretVault,
           ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
           mcpServers: options.getMcpServers(),
@@ -520,6 +523,28 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           summary: runOut.summary,
         },
       });
+      if (
+        options.wikiLibrarian &&
+        !isDryRun &&
+        runOut.session.outcome?.passed &&
+        runOut.summary.length > 25 &&
+        options.allowLiveCli
+      ) {
+        options.wikiLibrarian.enqueueIngest({
+          title: `${crew.name}: ${runOut.action}`,
+          source: `crew:${crew.id}/${runId}`,
+          ownerCrew: crew.name,
+          content: [
+            `Crew goal: ${crew.goal?.headline ?? crew.summary}`,
+            `Action: ${runOut.action}`,
+            `Summary: ${runOut.summary}`,
+            ...(runOut.overallProgress ? [`Overall progress: ${runOut.overallProgress}`] : []),
+            ...(runOut.authoredArtifacts.length > 0
+              ? [`Authored files: ${runOut.authoredArtifacts.map((a) => a.path).join(", ")}`]
+              : []),
+          ].join("\n"),
+        });
+      }
       // Non-blocking Inbox: pending `approval` items stay parked in the outbox while the
       // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
       // itself explicitly declared all remaining work blocked (`needs_human_input`).

@@ -15,6 +15,7 @@ import { type OrgModelConfig, boundJsonValue, invokeOrgModel } from "./llm-adapt
 import { listWorkspaceFiles, writeCrewMemory } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import { runWebFetch, runWebSearch } from "./web-research.js";
+import type { WikiLibrarian } from "./wiki-librarian.js";
 
 export interface BuiltInToolContext {
   readonly runId: string;
@@ -35,6 +36,7 @@ export interface BuiltInToolContext {
   };
   readonly wiki: OrgWiki;
   readonly wikiCaller: { readonly teamIds: string[] };
+  readonly wikiLibrarian?: WikiLibrarian;
   readonly sandboxManager?: SandboxManager;
   readonly orgModel: OrgModelConfig;
   readonly apiKey?: string;
@@ -433,6 +435,11 @@ export async function executeBuiltInTool(
                 title: page.title,
                 visibility: page.visibility,
                 updatedAt: page.updatedAt,
+                summary: page.summary,
+                tags: page.tags,
+                sources: page.sources,
+                links: page.links,
+                backlinks: page.backlinks,
                 body: page.body,
               },
               30,
@@ -491,6 +498,38 @@ export async function executeBuiltInTool(
         observation: { error: err instanceof Error ? err.message : String(err) },
       };
     }
+  }
+  if (tool === "wiki.ingest") {
+    const title = typeof args.title === "string" ? args.title.trim() : "";
+    const content = typeof args.content === "string" ? args.content.trim() : "";
+    const source =
+      typeof args.source === "string" && args.source.trim() ? args.source.trim() : ctx.crew.name;
+    const namespaceHint =
+      typeof args.namespaceHint === "string" && args.namespaceHint.trim()
+        ? args.namespaceHint.trim()
+        : undefined;
+    if (!title || !content) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { error: "wiki.ingest requires title and content" },
+      };
+    }
+    if (ctx.isReplay || !ctx.wikiLibrarian) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { queued: true, title, replaySimulated: ctx.isReplay },
+      };
+    }
+    const result = await ctx.wikiLibrarian.ingest({
+      title,
+      source,
+      content,
+      ownerCrew: ctx.crew.name,
+      ...(namespaceHint ? { namespaceHint } : {}),
+    });
+    return { handled: true, effect: "write", observation: boundJsonValue(result, 4_000) };
   }
 
   // --- Persistent workspace plan, memory, and harness files ---

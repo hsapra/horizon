@@ -101,4 +101,53 @@ describe("@horizon/wiki Markdown LLM Wiki & frontmatter RBAC", () => {
       }),
     ).toThrow(/Reserved/i);
   });
+
+  it("maintains SCHEMA.md, immutable raw/ archives, [[wikilink]] backlinks, hybrid search, and lint reports", () => {
+    const { dir, wiki } = tempWiki();
+    const schema = wiki.ensureSchema("Acme");
+    expect(schema).toContain("Acme — Company LLM Wiki Schema");
+
+    const rawPath = wiki.archiveRaw("onboarding/github.md", "# GitHub Snapshot\n- acme/core");
+    expect(rawPath).toBe("raw/onboarding/github.md");
+    expect(readFileSync(join(dir, rawPath), "utf8")).toContain("acme/core");
+
+    wiki.writePage("company/overview", {
+      title: "Acme Overview",
+      visibility: "org-shared",
+      ownerCrew: "Wiki Librarian",
+      summary: "Core architecture linking to [[repos/horizon]] and [[systems/missing]].",
+      tags: ["company", "architecture"],
+      sources: [rawPath],
+      body: "## Summary\nAcme builds autonomous crews in [[repos/horizon]] and talks to [[systems/missing]].\n\n## Key Facts\n- Uses TypeScript workspaces with strict typechecking and Vitest.",
+      op: "bootstrap",
+      reason: "Initial company overview",
+    });
+    wiki.writePage("repos/horizon", {
+      title: "Horizon Repository",
+      visibility: "org-shared",
+      ownerCrew: "Wiki Librarian",
+      tags: ["repo", "migrations"],
+      sources: [rawPath],
+      body: "## Summary\nPrimary monorepo.\n\n## Contradictions & Open Questions\n- Contradiction: README mentions port 3000 but server defaults to 4310.",
+      status: "needs_review",
+      op: "ingest",
+    });
+
+    // Backlinks computed automatically on readPage
+    const repoPage = wiki.readPage("repos/horizon", { teamIds: [] });
+    expect(repoPage?.backlinks).toEqual(["company/overview.md"]);
+
+    // Hybrid search matches morphological variants ("migration" -> "migrations") & excludes raw/
+    const hits = wiki.search("migration monorepo", { teamIds: [] });
+    expect(hits[0]?.path).toBe("repos/horizon.md");
+    expect(hits.every((h) => !h.path.startsWith("raw/"))).toBe(true);
+
+    // Lint flags broken [[systems/missing.md]], thin page, and contradiction
+    const report = wiki.lint({ teamIds: [] });
+    expect(report.totalPages).toBe(2);
+    expect(report.brokenLinks).toEqual([
+      { from: "company/overview.md", target: "systems/missing.md" },
+    ]);
+    expect(report.contradictions.map((c) => c.path)).toEqual(["repos/horizon.md"]);
+  });
 });

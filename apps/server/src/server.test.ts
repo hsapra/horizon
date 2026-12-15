@@ -1520,4 +1520,181 @@ describe("@horizon/server live control plane integration", () => {
     // Any open approval Inbox items for this crew must be injected as non-blocking context
     expect(seenUserPrompts.some((p) => p.includes("Open Inbox items already queued"))).toBe(true);
   });
+
+  it("bootstraps dense wiki from connectors, files ingests via hybrid matching, and auto-injects relevant pages on crew Turn 1", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-librarian-"));
+    const seenCrewUserPrompts: string[] = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://api.github.com/user/repos")) {
+        return new Response(
+          JSON.stringify([
+            {
+              full_name: "acme/core",
+              private: true,
+              description: "Core billing & schema engine",
+              open_issues_count: 3,
+              updated_at: "2026-12-14T00:00:00Z",
+              html_url: "https://github.com/acme/core",
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/contents/README.md")) {
+        return new Response(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from("# acme/core\nRun `npm run check` before opening PRs.").toString(
+              "base64",
+            ),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/pulls?")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/api/chat")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        const sys = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const usr = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+
+        if (sys.includes("Company Wiki Librarian bootstrapping")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  skip: false,
+                  reason: "Compiled foundational repo and company overview pages.",
+                  pages: [
+                    {
+                      path: "repos/acme-core.md",
+                      title: "acme/core Repository",
+                      summary: "Core billing & schema engine verified with npm run check.",
+                      tags: ["repo", "billing", "schema"],
+                      sources: ["raw/onboarding/github.md"],
+                      body: "## Summary\n`acme/core` is the billing & schema engine linked from [[company/overview]].\n\n## Key Facts\n- Verification command: `npm run check`\n- 3 open issues\n\n## Sources\n- `raw/onboarding/github.md`",
+                    },
+                  ],
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (sys.includes("Company Wiki Librarian filing")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  skip: false,
+                  reason: "Merged schema sprawl convention into repos/acme-core.md.",
+                  pages: [
+                    {
+                      path: "repos/acme-core.md",
+                      title: "acme/core Repository",
+                      summary:
+                        "Core billing & schema engine with canonical type consolidation rules.",
+                      tags: ["repo", "billing", "schema"],
+                      body: "## Summary\n`acme/core` is the billing & schema engine.\n\n## Key Facts\n- Verification: `npm run check`\n- Canonical types live strictly in `packages/schema`.\n\n## Sources\n- `raw/onboarding/github.md`",
+                    },
+                  ],
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+
+        seenCrewUserPrompts.push(usr);
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "Checked company wiki context",
+                summary: "Read auto-injected acme/core repository conventions.",
+                nextCheckSeconds: 60,
+              }),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+    cp.secretVault.setNamed("github", "ghp_mock");
+
+    // 1. Bootstrap dense wiki from connected GitHub repo
+    const bootRes = await fetch(`${baseUrl}/api/wiki/bootstrap`, { method: "POST" });
+    expect(bootRes.status).toBe(200);
+    const bootBody = (await bootRes.json()) as {
+      ok: boolean;
+      archivedSources: string[];
+      writtenPages: string[];
+    };
+    expect(bootBody.archivedSources).toContain("raw/onboarding/github.md");
+    expect(bootBody.writtenPages).toContain("repos/acme-core.md");
+
+    // 2. Ingest a new finding -> hybrid-matches & deepens repos/acme-core.md + emits wiki.page.updated
+    const ingestRes = await fetch(`${baseUrl}/api/wiki/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Schema sprawl rule for acme/core",
+        content: "All canonical billing types must live strictly in packages/schema.",
+      }),
+    });
+    expect(ingestRes.status).toBe(200);
+    const ingestBody = (await ingestRes.json()) as { updatedPages: string[] };
+    expect(ingestBody.updatedPages).toContain("repos/acme-core.md");
+    expect(cp.bus.replay(1).some((e) => e.topic === "wiki.page.updated")).toBe(true);
+
+    // 3. Verify GET /api/wiki/pages & GET /api/wiki/page
+    const listRes = await fetch(`${baseUrl}/api/wiki/pages`);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      pages: { path: string }[];
+      lint: { totalPages: number };
+    };
+    expect(listBody.pages.some((p) => p.path === "repos/acme-core.md")).toBe(true);
+    expect(listBody.lint.totalPages).toBeGreaterThanOrEqual(1);
+
+    const pageRes = await fetch(`${baseUrl}/api/wiki/page?path=repos/acme-core.md`);
+    expect(pageRes.status).toBe(200);
+    const pageBody = (await pageRes.json()) as { page: { body: string } };
+    expect(pageBody.page.body).toContain("packages/schema");
+
+    // 4. Crew tick automatically receives relevant compiled wiki excerpt on Turn 1
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    await cp.daemon.tickCrew(crewId);
+    expect(
+      seenCrewUserPrompts.some(
+        (p) => p.includes("Company LLM Wiki catalog") && p.includes("repos/acme-core.md"),
+      ),
+    ).toBe(true);
+  });
 });

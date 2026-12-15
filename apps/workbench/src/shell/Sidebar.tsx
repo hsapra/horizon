@@ -1,5 +1,5 @@
 import type { HorizonWorkbenchState } from "@horizon/core";
-import { Activity, Inbox, PanelLeft, Plus, Settings } from "lucide-react";
+import { Activity, BookOpen, Inbox, PanelLeft, Plus, Settings } from "lucide-react";
 import type { ReactNode } from "react";
 import { Count } from "../components/Count";
 import { CrewEmblem, crewStatusLabel } from "../components/CrewEmblem";
@@ -61,6 +61,13 @@ export function Sidebar(props: SidebarProps) {
           icon={<Inbox className="h-4 w-4" strokeWidth={1.75} />}
           onClick={() => props.onNavigate({ kind: "inbox" })}
           trailing={props.inboxCount > 0 ? <Count value={props.inboxCount} /> : null}
+        />
+        <NavRow
+          collapsed={collapsed}
+          active={route.kind === "knowledge"}
+          label="Knowledge"
+          icon={<BookOpen className="h-4 w-4" strokeWidth={1.75} />}
+          onClick={() => props.onNavigate({ kind: "knowledge" })}
         />
         <NavRow
           collapsed={collapsed}

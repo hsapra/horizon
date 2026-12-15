@@ -45,6 +45,7 @@ import {
 import { executeBuiltInTool } from "./runner-tools.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
+import type { WikiLibrarian } from "./wiki-librarian.js";
 
 export interface InboundCrewTrigger {
   readonly triggerKind: FleetTriggerKind;
@@ -79,6 +80,7 @@ export interface CrewRunInput {
   readonly nowMs: () => number;
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
+  readonly wikiLibrarian?: WikiLibrarian;
   readonly secretVault: EncryptedHostVault;
   readonly sandboxManager?: SandboxManager;
   readonly mcpServers: readonly ConnectedMcpServer[];
@@ -320,9 +322,10 @@ function buildSystemPrompt(params: {
     "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
     '- fleet.delegate (read) — Spawn 1-4 parallel specialist sub-agents (matching agents/*.md or ad-hoc roles) | args: { specialists: [{ role: string, tier?: "lead"|"specialist"|"fast", task: string }] }',
     "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
-    "- wiki.search (read) — Search Org LLM Wiki playbooks and knowledge | args: { query: string }",
-    "- wiki.read (read) — Read a Markdown page from Org LLM Wiki | args: { path: string }",
-    '- wiki.write (write) — Create/update a persistent Org LLM Wiki page | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
+    "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
+    "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
+    '- wiki.write (write) — Create/update a dense Markdown page directly in the Company LLM Wiki (include ## Summary, ## Key Facts, ## Invariants & Gotchas, ## Sources, and [[wikilinks]]) | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
+    '- wiki.ingest (write) — Archive a raw discovery and have the Wiki Librarian hybrid-match and merge it into the right namespace/pages | args: { title: string, content: string, source?: string, namespaceHint?: "company"|"repos"|"systems"|"customers"|"decisions"|"playbooks" }',
     "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
@@ -409,8 +412,28 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const wikiCaller = { teamIds: [...input.crew.access.sharedTeams] };
   const wikiIndex = input.wiki
     .listPages(wikiCaller)
-    .slice(0, 12)
-    .map((p) => `- ${p.path}: ${p.title}`);
+    .slice(0, 16)
+    .map((p) => `- ${p.path}: ${p.title}${p.summary ? ` — ${p.summary}` : ""}`);
+  const relevantWikiExcerpts = isReplay
+    ? []
+    : input.wiki
+        .search(
+          `${goalHeadline} ${currentPlan.slice(0, 260)} ${input.trigger?.feedbackText ?? ""}`,
+          wikiCaller,
+          4,
+        )
+        .map((hit) => {
+          const page = input.wiki.readPage(hit.path, wikiCaller);
+          if (!page) {
+            return null;
+          }
+          const bl =
+            page.backlinks.length > 0
+              ? ` | backlinks: ${page.backlinks.slice(0, 4).join(", ")}`
+              : "";
+          return `### [[${page.path}]] ${page.title}${bl}\n${page.body.slice(0, 650)}`;
+        })
+        .filter((x): x is string => Boolean(x));
   const harnessContext = (input.harnessFiles ?? [])
     .filter((f) => !f.path.startsWith("agents/"))
     .slice(0, 8)
@@ -486,9 +509,15 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         `Workspace files: ${workspaceFiles.join(", ") || "None yet"}`,
         ...(wikiIndex.length > 0
           ? [
-              `Org LLM Wiki pages (read via wiki.read / update via wiki.write):\n${wikiIndex.join("\n")}`,
+              `Company LLM Wiki catalog (hybrid-search via wiki.search / file discoveries via wiki.ingest):\n${wikiIndex.join("\n")}`,
             ]
-          : ["Org LLM Wiki pages: None yet — create playbooks & learnings with wiki.write"]),
+          : ["Company LLM Wiki: None yet — file dense findings with wiki.ingest or wiki.write"]),
+        ...(relevantWikiExcerpts.length > 0
+          ? [
+              "Relevant Company LLM Wiki excerpts (auto-retrieved for your goal):",
+              ...relevantWikiExcerpts,
+            ]
+          : []),
         ...(currentPlan ? [`Current PLAN.md:\n${currentPlan}`] : []),
         ...(currentMemory
           ? [`Current MEMORY.md (persistent workspace scratchpad):\n${currentMemory}`]
@@ -586,6 +615,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         fleetModels,
         wiki: input.wiki,
         wikiCaller,
+        ...(input.wikiLibrarian ? { wikiLibrarian: input.wikiLibrarian } : {}),
         ...(input.sandboxManager ? { sandboxManager: input.sandboxManager } : {}),
         orgModel: input.orgModel,
         ...(apiKey ? { apiKey } : {}),

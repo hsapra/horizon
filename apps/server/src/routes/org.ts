@@ -44,6 +44,59 @@ export async function handlePublicOrgRoutes(
     return true;
   }
 
+  if (method === "GET" && path === "/api/wiki/pages") {
+    const userId = req.headers["x-horizon-user"];
+    const teamsHeader = req.headers["x-horizon-teams"];
+    const teamIds =
+      typeof teamsHeader === "string"
+        ? teamsHeader
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : ctx.getOrgMeta().teams;
+    const caller = {
+      ...(typeof userId === "string" && userId ? { userId } : {}),
+      teamIds,
+    };
+    const pages = ctx.wiki.listPages(caller);
+    const lint = ctx.wiki.lint(caller);
+    const log = ctx.wiki.readLog(30);
+    const schema = ctx.wiki.readSchema();
+    sendJson(res, 200, { pages, lint, log, schema });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/wiki/page") {
+    const reqPath = url.searchParams.get("path") ?? "";
+    if (!reqPath) {
+      sendJson(res, 400, { error: "path_required" });
+      return true;
+    }
+    const userId = req.headers["x-horizon-user"];
+    const teamsHeader = req.headers["x-horizon-teams"];
+    const teamIds =
+      typeof teamsHeader === "string"
+        ? teamsHeader
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : ctx.getOrgMeta().teams;
+    try {
+      const page = ctx.wiki.readPage(reqPath, {
+        ...(typeof userId === "string" && userId ? { userId } : {}),
+        teamIds,
+      });
+      if (!page) {
+        sendJson(res, 404, { error: "not_found" });
+        return true;
+      }
+      sendJson(res, 200, { page });
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : "invalid_path" });
+    }
+    return true;
+  }
+
   if (method === "POST" && path === "/api/auth/join") {
     const body = await readJson(req);
     const token = typeof body.token === "string" ? body.token : "";
@@ -162,6 +215,13 @@ export async function handleMutatingOrgRoutes(
         body: resolutionNote,
         reason: `Crystallized from Inbox ${itemId}`,
       });
+      ctx.wikiLibrarian.enqueueIngest({
+        title: item?.title ?? `Inbox ruling ${itemId}`,
+        source: `inbox:${itemId}`,
+        ownerCrew: item?.crewName ?? "Human Inbox",
+        namespaceHint: "decisions",
+        content: `Decision: ${decision ?? "approved"}\nRule: ${resolutionNote}\nContext: ${item?.summary ?? ""}`,
+      });
     }
 
     await ctx.bus.publish({
@@ -189,6 +249,76 @@ export async function handleMutatingOrgRoutes(
       ok: true,
       ...(executedWrite ? { executedWrite } : {}),
     });
+    return true;
+  }
+
+  if (method === "PUT" && path === "/api/wiki/page") {
+    const body = await readJson(req);
+    const reqPath = typeof body.path === "string" ? body.path.trim() : "";
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    const content = typeof body.body === "string" ? body.body.trim() : "";
+    if (!reqPath || !title || !content) {
+      sendJson(res, 400, { error: "path_title_body_required" });
+      return true;
+    }
+    try {
+      const page = ctx.wiki.writePage(reqPath, {
+        title,
+        visibility: "org-shared",
+        ownerCrew: ctx.getOrgMeta().adminName ?? "Human",
+        body: content,
+        ...(typeof body.summary === "string" && body.summary.trim()
+          ? { summary: body.summary.trim() }
+          : {}),
+        ...(Array.isArray(body.tags)
+          ? { tags: body.tags.filter((t): t is string => typeof t === "string") }
+          : {}),
+        op: "write",
+        reason: "Edited in Workbench Knowledge view",
+      });
+      await ctx.bus.publish({
+        topic: "wiki.page.updated",
+        sourcePrincipal: "user/member",
+        targetScope: "org",
+        payload: { path: page.path, title: page.title, op: "write" },
+      });
+      sendJson(res, 200, { ok: true, page });
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : "invalid_wiki_write" });
+    }
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/wiki/bootstrap") {
+    const result = await ctx.wikiLibrarian.bootstrap();
+    sendJson(res, 200, { ok: true, ...result });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/wiki/ingest") {
+    const body = await readJson(req);
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    const content = typeof body.content === "string" ? body.content.trim() : "";
+    if (!title || !content) {
+      sendJson(res, 400, { error: "title_and_content_required" });
+      return true;
+    }
+    const result = await ctx.wikiLibrarian.ingest({
+      title,
+      source: typeof body.source === "string" && body.source.trim() ? body.source.trim() : "manual",
+      ownerCrew: ctx.getOrgMeta().adminName ?? "Human",
+      content,
+      ...(typeof body.namespaceHint === "string" && body.namespaceHint.trim()
+        ? { namespaceHint: body.namespaceHint.trim() }
+        : {}),
+    });
+    sendJson(res, 200, { ok: true, ...result });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/wiki/lint") {
+    const result = await ctx.wikiLibrarian.lint();
+    sendJson(res, 200, { ok: true, ...result });
     return true;
   }
 

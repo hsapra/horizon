@@ -1,15 +1,23 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { type HorizonProxyServer, createHorizonProxyServer } from "@horizon/proxy";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildContainerRunArgs, detectLocalSandboxDriver } from "./drivers.js";
+import { buildContainerRunArgs, containerLaunchEnv, detectLocalSandboxDriver } from "./drivers.js";
 import { writePythonSdk } from "./sdk.js";
 
 const execFileAsync = promisify(execFile);
 const cleanupFns: (() => Promise<void> | void)[] = [];
+
+// AF_UNIX socket paths are limited (~104 bytes on macOS, ~108 on Linux). A long
+// os.tmpdir() (e.g. sandboxed TMPDIR) would overflow it, so use a short base dir.
+function shortSocketPath(prefix: string): string {
+  const base = process.platform === "win32" ? tmpdir() : "/tmp";
+  return join(base, `${prefix}-${randomUUID().slice(0, 8)}.sock`);
+}
 
 afterEach(async () => {
   while (cleanupFns.length > 0) {
@@ -41,6 +49,14 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
     expect(ociArgs).toContain("/tmp/proxy.sock:/run/horizon/proxy.sock");
     // Only the 4 explicit capability env vars are passed (no host secret keys).
     expect(ociArgs.filter((a) => a === "-e")).toHaveLength(4);
+    // Token values must never appear in process argv; they are forwarded by name only.
+    expect(ociArgs.join(" ")).not.toContain("jwt_short");
+    expect(ociArgs.join(" ")).not.toContain("rt_short");
+    expect(ociArgs).toContain("HORIZON_ACCESS_TOKEN");
+    expect(ociArgs).toContain("HORIZON_REFRESH_TOKEN");
+    const launchEnv = containerLaunchEnv(opts);
+    expect(launchEnv.HORIZON_ACCESS_TOKEN).toBe("jwt_short");
+    expect(launchEnv.HORIZON_REFRESH_TOKEN).toBe("rt_short");
 
     const appleArgs = buildContainerRunArgs("apple-container", opts);
     expect(appleArgs).toContain("--read-only");
@@ -60,8 +76,7 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
 
   it("runs a real Python Code-Mode script with scrubbed env talking to @horizon/proxy over Unix socket", async () => {
     const sdkDir = mkdtempSync(join(tmpdir(), "horizon-sdk-"));
-    const sockDir = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "hrz-sb-"));
-    const socketPath = join(sockDir, "p.sock");
+    const socketPath = shortSocketPath("horizon-sb");
     writePythonSdk(sdkDir);
 
     const server: HorizonProxyServer = createHorizonProxyServer({
@@ -97,7 +112,7 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
     cleanupFns.push(async () => {
       await server.close();
       rmSync(sdkDir, { recursive: true, force: true });
-      rmSync(sockDir, { recursive: true, force: true });
+      rmSync(socketPath, { force: true });
     });
 
     const tokens = server.issueRunTokens({
@@ -168,8 +183,7 @@ print(json.dumps({
 
   it("coalesces concurrent Python 401 expirations into a single thread-safe refresh over Unix socket", async () => {
     const sdkDir = mkdtempSync(join(tmpdir(), "horizon-sdk-"));
-    const sockDir = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "hrz-rf-"));
-    const socketPath = join(sockDir, "p.sock");
+    const socketPath = shortSocketPath("horizon-sb-rf");
     writePythonSdk(sdkDir);
 
     let clock = 1_750_000_000;
@@ -199,7 +213,7 @@ print(json.dumps({
     cleanupFns.push(async () => {
       await server.close();
       rmSync(sdkDir, { recursive: true, force: true });
-      rmSync(sockDir, { recursive: true, force: true });
+      rmSync(socketPath, { force: true });
     });
 
     const tokens = server.issueRunTokens({

@@ -1,7 +1,7 @@
 # ADR 0007: Self-Hosted Multiplayer Access, Auth & Decoupled Desktop/Web Architecture
 
 - **Status:** Accepted
-- **Scope:** `@horizon/server`, `@horizon/desktop`, `@horizon/workbench`, `@horizon/auth`
+- **Scope:** `@horizon/server`, `@horizon/desktop`, `@horizon/workbench`, `@horizon/auth` (planned; package not yet created)
 
 ## Context
 Horizon runs primarily on a single self-hosted Mac mini (or Linux server) behind an office NAT/router with no static public IP and no dedicated DevOps team. Teammates working remotely or in-office need a dead-simple, secure way to log in, join teams, connect personal connectors, and collaborate from both desktop/browser and Slack/Teams.
@@ -18,9 +18,9 @@ Horizon runs primarily on a single self-hosted Mac mini (or Linux server) behind
    - **Role Model:** `Org Admin` (sets up appliance, sandboxes, LLM Proxy, teams) → `Crew Builder` (creates, bootstraps, refines, and shares crews) → `Member` (uses shared crews, clears Inbox items, optionally binds Per-User Personal Connectors strictly inside their own private sub-session).
 
 3. **Decoupled Local Server + Thin Client (Web & Native Desktop Share One UI):**
-   - All runtime execution, sandbox orchestration, proxy auth, and provider processes live inside a **headless local server (`apps/server`)** exposing strictly typed Zod HTTP/WebSocket contracts (`packages/contracts`).
+   - All runtime execution, sandbox orchestration, proxy auth, and provider processes live inside a **headless local server (`apps/server`)** exposing strictly typed Zod HTTP/WebSocket contracts (planned `packages/contracts`; not yet created).
    - **One UI Everywhere:** The exact same React Workbench (`apps/workbench`) runs both inside a **thin native macOS Desktop wrapper (`apps/desktop`)** for the Mac mini admin (powering the guided 5-step onboarding wizard and local hardware/container auto-detection) AND directly in any teammate's browser over HTTPS.
-   - **Isolated Provider Adapters:** Model providers and optional local CLI tool adapters live behind isolated `packages/provider-*` interfaces so neither the core orchestrator nor the UI ever hardcodes provider quirks.
+   - **Isolated Provider Adapters:** Model providers and optional local CLI tool adapters live behind isolated planned `packages/provider-*` interfaces (not yet created) so neither the core orchestrator nor the UI ever hardcodes provider quirks.
 
 ## Consequences
 - Non-technical teammates onboard in seconds via Slack or a single HTTPS invite link without touching routers, VPN configs, or local installs.

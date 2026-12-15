@@ -18,10 +18,11 @@ Horizon deploys out of the box as a single-machine organizational appliance (e.g
 Ideal for startups and mid-sized teams (5–200 people) wanting 24/7 org-wide crews on silent, low-power (4–7W) local hardware:
 
 ```bash
-# 1. Install & run interactive onboarding wizard (installs launchd/systemd daemon)
-npx @horizon/cli onboard --install-daemon
+# 1. Build and start Horizon (the interactive onboarding wizard with daemon install is planned, not yet implemented)
+npm install && npm run build
+npx horizon start
 
-# Wizard automatically:
+# Planned onboarding wizard will automatically:
 #   - Initializes embedded Postgres + pgvector (or connects existing Postgres)
 #   - Configures built-in Local Sandbox (Apple Container / Docker with dropped caps)
 #   - Connects LLM provider (Claude / Gemini / OpenAI / local Ollama Metal)
@@ -36,8 +37,9 @@ horizon doctor
 Keep the Control Plane and Intelligence of Record on your Mac mini (or private VPC), and attach external execution pools directly in the Workbench **Sandboxes** tab:
 
 - **Cloud MicroVMs:** Plug in **E2B**, **Modal**, or **Daytona** API credentials to burst heavy or untrusted code execution into ephemeral cloud microVMs.
-- **Remote Private Machines (`horizond`):** Run a lightweight outbound daemon on any Linux/macOS server or GPU workstation:
+- **Remote Private Machines (`horizond`, planned):** Run a lightweight outbound daemon on any Linux/macOS server or GPU workstation:
   ```bash
+  # Planned: the @horizon/horizond package and `connect` command do not exist yet
   npx @horizon/horizond connect --control-plane https://horizon.internal --pool vpc-analytics --token <pair-token>
   ```
   Because `horizond` dials *outward* over mTLS/WebSocket, **zero inbound firewall ports or SSH tunnels** are required. Builders drag-and-drop crews between the built-in Mac mini sandbox and external pools at any time.

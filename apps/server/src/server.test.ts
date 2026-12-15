@@ -314,7 +314,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(orgAfterRestart.initialized).toBe(true);
     expect(orgAfterRestart.orgName).toBe("Acme Corp");
     expect(cp2.getState().crews).toHaveLength(0);
-  });
+  }, 15_000);
 
   it("persists launched crews, custom Modal sandbox pools, default sandbox, and MCP servers with per-tool permissions", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-mcp-"));

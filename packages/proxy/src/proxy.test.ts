@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TraceEvent } from "@horizon/core";
 import { afterEach, describe, expect, it } from "vitest";
@@ -357,7 +356,7 @@ describe("@horizon/proxy adversarial security & concurrency guarantees", () => {
 
   it("streams blobs over a real Unix domain socket and enforces MIME and maxBytes caps", async () => {
     const { server } = createTestHarness();
-    const socketPath = join(tmpdir(), `horizon-proxy-${randomUUID().slice(0, 8)}.sock`);
+    const socketPath = join("/tmp", `horizon-proxy-${randomUUID().slice(0, 8)}.sock`);
     await server.listen({ unixSocket: socketPath });
 
     const tokens = server.issueRunTokens({

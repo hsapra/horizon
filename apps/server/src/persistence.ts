@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -102,8 +103,16 @@ export function serveStaticAsset(
     }
   }
 
-  const ext = extname(target).toLowerCase();
-  const content = readFileSync(target);
+  const realRoot = realpathSync(root);
+  const realTarget = realpathSync(target);
+  if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}/`)) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return true;
+  }
+
+  const ext = extname(realTarget).toLowerCase();
+  const content = readFileSync(realTarget);
   res.writeHead(200, {
     "content-type": MIME_TYPES[ext] ?? "application/octet-stream",
     "content-length": content.byteLength,

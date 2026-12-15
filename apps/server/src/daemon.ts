@@ -226,6 +226,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       store: options.store,
       wiki: options.wiki,
       secretVault: options.secretVault,
+      ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
       mcpServers: options.getMcpServers(),
       orgModel: options.getOrgModel(),
       nowMs: options.nowMs(),

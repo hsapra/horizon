@@ -48,6 +48,7 @@ import {
   verifyScriptSyntax,
 } from "./meta-forensics.js";
 import { extractFirstJsonObject } from "./runner-helpers.js";
+import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 const AGENT_LABELS: Record<MetaAgentKind, string> = {
@@ -84,6 +85,7 @@ export interface MetaLoopRunInput {
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
   readonly secretVault: EncryptedHostVault;
+  readonly sandboxManager?: SandboxManager;
   readonly mcpServers: readonly ConnectedMcpServer[];
   readonly orgModel: OrgModelConfig;
   readonly nowMs: number;
@@ -396,6 +398,48 @@ export async function runTraceReplayedMetaLoop(
     };
   }
 
+  // Sandbox smoke-check for newly synthesized scripts: catch runtime import/CLI crashes
+  // inside the crew's real scrubbed sandbox before running paired control-arm replay.
+  if (synth.targetKind === "script" && input.sandboxManager) {
+    const ext = synth.targetPath.split(".").pop()?.toLowerCase() ?? "";
+    if (ext === "py" || ext === "mjs" || ext === "js" || ext === "sh") {
+      const stagePath = `.meta-staging/verify_${input.nowMs}.${ext}`;
+      try {
+        await input.sandboxManager.fs(input.crew, {
+          op: "write",
+          path: stagePath,
+          content: synth.content,
+        });
+        const smoke = await input.sandboxManager.runCode(input.crew, {
+          path: stagePath,
+          args: ["--help"],
+          timeoutSec: 15,
+        });
+        await input.sandboxManager
+          .fs(input.crew, { op: "delete", path: stagePath })
+          .catch(() => undefined);
+        // POSIX/argparse --help exits 0 (help) or 2 (usage); exit 1 / timeout indicates a runtime crash.
+        if (smoke.timedOut || (smoke.exitCode !== 0 && smoke.exitCode !== 2)) {
+          const rawErr = typeof smoke.stderr === "string" ? smoke.stderr : "";
+          const rawOut = typeof smoke.stdout === "string" ? smoke.stdout : "";
+          const detail = (rawErr || rawOut).trim().slice(0, 220);
+          return {
+            nextState: input.getState(),
+            proposalId,
+            outcome: "revise",
+            reason: `Sandbox smoke-check failed for ${synth.targetPath} (exit=${smoke.exitCode}): ${detail || "runtime error"}`,
+            metaAgentKind: kind,
+            nextVersion: input.crew.harnessVersion,
+          };
+        }
+      } catch {
+        await input.sandboxManager
+          .fs(input.crew, { op: "delete", path: stagePath })
+          .catch(() => undefined);
+      }
+    }
+  }
+
   const mined = mineReplayCases({
     crewId: input.crew.id,
     sessions: input.sessions,
@@ -533,7 +577,7 @@ export async function runTraceReplayedMetaLoop(
       replayTransport: world.asToolTransport(),
       replayTools,
       harnessFiles: armFiles,
-      maxSteps: 4,
+      maxSteps: synth.targetKind === "agent" ? 6 : 4,
       trigger: {
         triggerKind: "event",
         actor: "replay-harness",

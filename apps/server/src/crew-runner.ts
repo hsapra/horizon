@@ -40,6 +40,7 @@ import {
   parseRunnerStep,
   readCrewMemory,
   readCrewPlan,
+  readEntityMemory,
   trimClean,
   writeCrewMemory,
 } from "./runner-helpers.js";
@@ -54,6 +55,7 @@ export interface InboundCrewTrigger {
   readonly topic: string;
   readonly payload: Record<string, unknown>;
   readonly feedbackText?: string;
+  readonly entityKey?: string;
 }
 
 export interface PendingToolWrite {
@@ -447,7 +449,7 @@ function buildSystemPrompt(params: {
     ...sandboxToolLines,
     "- web.search (read) — Search the public internet for docs, API references, and error fixes | args: { query: string, maxResults?: number }",
     "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
-    '- fleet.delegate (read) — Spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or agents/*.md spec). Modes: "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail), "manager" (depth-1 workstream lead that can delegate depth-2 leaf workers) | args: { specialists: [{ role: string, mode?: "read_only"|"coder"|"verify"|"manager", tier?: "lead"|"specialist"|"fast", task: string, maxSteps?: number }] }',
+    '- fleet.delegate (read) — PRIMARY EXECUTION ENGINE: spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or persistent agents/*.md spec, up to depth 3). Pass `entityKey` (e.g. "branch/fix-auth", "pr/12", "account/acme") so Horizon automatically loads & persists `entities/<key>.md` across cycles. Modes: "manager" (workstream lead that spawns child managers/specialists and can author agents/*.md roles), "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail) | args: { specialists: [{ role: string, mode?: "manager"|"read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }] }',
     "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
     "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
     "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
@@ -471,12 +473,14 @@ function buildSystemPrompt(params: {
       : []),
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
     `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
-    "FLEET ORCHESTRATION (domain-agnostic spawning policy — Orchestrator -> Tool-Using Workers -> Independent Verifier):",
-    "- SPAWN 2-5 parallel `read_only` workers via `fleet.delegate` whenever: (a) >= 2 independent questions, subsystems, repos, accounts, or data sources can be investigated in parallel, OR (b) answering a question requires reading > 5 files/logs/web pages (use workers as isolated context-compression engines so raw output never bloats your context).",
-    "- SPAWN a depth-1 `manager` worker when one broad workstream splits into >= 3 sub-investigations that benefit from parallel depth-2 leaf workers and one synthesized brief.",
-    "- SPAWN scoped `coder` workers for clean minimal edits on disjoint files/branches (keep concurrent edits strictly disjoint; never let two coders edit the same file).",
-    "- SPAWN a fresh-context `verify` worker before any PR, external write, or major deliverable to independently check diffs, tests, facts, and guardrails; proceed only on verdict `pass`.",
-    "- STAY single-threaded (do NOT delegate) for trivial 1-2 step lookups or tightly coupled sequential edits where step B depends directly on step A.",
+    "DELEGATE-FIRST ORCHESTRATION (Director -> Managers -> Specialists -> Independent Verifier, up to depth 3):",
+    "- YOU ARE THE ORCHESTRATOR, NOT A SOLO GRIND WORKER: spend 1-2 turns orienting (PLAN.md, MEMORY.md, git status, or incoming trigger), then delegate execution via `fleet.delegate` instead of running long chains of raw `sandbox.exec` / `sandbox.fs` loops in your own context.",
+    "- SPAWN `manager` workers for compound workstreams (they decompose further, spawn depth-2/3 `read_only`, `coder`, and `verify` specialists, and can persist recurring role blueprints under `agents/<role>.md`).",
+    "- SPAWN 2-6 parallel `read_only` / `coder` / `verify` workers whenever multiple subsystems, branches, PRs, issues, or accounts can progress concurrently (keep concurrent `coder` edits on disjoint files/branches).",
+    "- ALWAYS attach `entityKey` (e.g. `branch/<name>`, `pr/<num>`, `issue/<num>`, `account/<id>`) when delegating work on a specific entity so workers inherit persistent `entities/<key>.md` state across runs without context rot.",
+    "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) whenever a recurring role emerges so future runs inherit it automatically.",
+    "- ALWAYS spawn a fresh-context `verify` worker before any PR or external write; proceed only on verdict `pass`.",
+    "- STAY single-threaded ONLY for trivial 1-2 step checks, plan/memory/wiki synthesis, and final external connector writes.",
     ...(params.specialistSpecs.length > 0
       ? [
           "Active evolved specialist agents in your fleet (invoke via fleet.delegate with their exact role name):",
@@ -659,6 +663,16 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         ...(currentMemory
           ? [`Current MEMORY.md (persistent workspace scratchpad):\n${currentMemory}`]
           : []),
+        ...(input.trigger?.entityKey && !isReplay
+          ? [
+              `Active trigger entityKey: ${input.trigger.entityKey} (pass this entityKey when delegating work on this entity).`,
+              ...(readEntityMemory(crewDir, input.trigger.entityKey)
+                ? [
+                    `Persistent entity state (${input.trigger.entityKey}):\n${readEntityMemory(crewDir, input.trigger.entityKey)}`,
+                  ]
+                : []),
+            ]
+          : []),
         ...(input.trigger?.feedbackText
           ? [
               `External feedback (${input.trigger.topic} from ${input.trigger.actor}): ${input.trigger.feedbackText}`,
@@ -767,6 +781,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         wikiCaller,
         ...(input.wikiLibrarian ? { wikiLibrarian: input.wikiLibrarian } : {}),
         ...(input.sandboxManager ? { sandboxManager: input.sandboxManager } : {}),
+        ...(input.replayTransport ? { replayTransport: input.replayTransport } : {}),
         orgModel: input.orgModel,
         ...(apiKey ? { apiKey } : {}),
         fetchImpl: input.fetchImpl,
@@ -984,8 +999,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       !isReplay &&
       remainingSteps > 3 &&
       sequentialDirectReads > 0 &&
-      sequentialDirectReads % 6 === 0
-        ? " [Context hint: 6 sequential reads/commands in your own context — if multiple independent areas remain, fan out parallel read_only workers via fleet.delegate to compress context.]"
+      sequentialDirectReads % 3 === 0
+        ? " [Orchestrator nudge: 3+ direct tool calls in your own context — delegate remaining investigation, coding, or verification to parallel manager/specialist workers via fleet.delegate (with entityKey) to keep Lead context focused.]"
         : "";
     const stepHint =
       remainingSteps === 0

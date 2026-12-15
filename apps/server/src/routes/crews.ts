@@ -65,25 +65,49 @@ function extractFeedbackFromRecord(obj: Record<string, unknown>): string | undef
   return undefined;
 }
 
+function extractGitHubEntityKey(
+  payload: Record<string, unknown>,
+  repo?: string,
+): string | undefined {
+  const prefix = repo ? `${repo}/` : "";
+  const pr = payload.pull_request as Record<string, unknown> | undefined;
+  if (typeof pr?.number === "number") {
+    return `pr/${prefix}${pr.number}`;
+  }
+  const issue = payload.issue as Record<string, unknown> | undefined;
+  if (typeof issue?.number === "number") {
+    return `issue/${prefix}${issue.number}`;
+  }
+  if (typeof payload.ref === "string" && payload.ref.startsWith("refs/heads/")) {
+    return `branch/${prefix}${payload.ref.slice("refs/heads/".length)}`;
+  }
+  return repo ? `repo/${repo}` : undefined;
+}
+
 function matchWebhookCrews(
   state: HorizonWorkbenchState,
-  source: "github" | "slack",
+  source: string,
+  explicitCrewId?: string,
 ): readonly Crew[] {
   const active = state.crews.filter((c) => crewStatus(c) !== "paused");
+  if (explicitCrewId) {
+    return active.filter((c) => c.id === explicitCrewId);
+  }
+  const norm = source.trim().toLowerCase();
   return active.filter((crew) => {
     const connectors = crew.access.serviceConnectors.map((s) => s.toLowerCase());
-    if (connectors.some((c) => c.includes(source))) {
+    if (connectors.some((c) => c.includes(norm))) {
       return true;
     }
-    if (source === "slack" && crew.access.surfaces.includes("Slack")) {
+    if (norm === "slack" && crew.access.surfaces.includes("Slack")) {
       return true;
     }
     const triggers = crew.fleet?.triggers ?? [];
     if (
       triggers.some(
         (t) =>
-          t.kind === (source === "slack" ? "slack" : "webhook") ||
-          t.label.toLowerCase().includes(source),
+          t.kind === (norm === "slack" ? "slack" : "webhook") ||
+          t.label.toLowerCase().includes(norm),
       )
     ) {
       return true;
@@ -137,15 +161,17 @@ export async function handleWebhookRoutes(
         : "github";
     const action = typeof payload.action === "string" ? payload.action : undefined;
     const feedbackText = extractFeedbackFromRecord(payload);
+    const entityKey = extractGitHubEntityKey(payload, repo);
 
     await ctx.bus.publish({
       topic: "webhook.github",
       sourcePrincipal: `webhook/github/${actor}`,
-      targetScope: "org",
+      targetScope: entityKey ?? "org",
       payload: {
         event,
         ...(repo ? { repository: repo } : {}),
         ...(action ? { action } : {}),
+        ...(entityKey ? { entityKey } : {}),
         ...(feedbackText ? { feedbackText } : {}),
       },
     });
@@ -156,6 +182,7 @@ export async function handleWebhookRoutes(
       actor,
       topic: `webhook.github.${event}`,
       payload: { event, ...(repo ? { repository: repo } : {}), ...(action ? { action } : {}) },
+      ...(entityKey ? { entityKey } : {}),
       ...(feedbackText ? { feedbackText } : {}),
     };
     if (ctx.allowLiveCli) {
@@ -218,16 +245,28 @@ export async function handleWebhookRoutes(
           ? payload.type
           : "event";
     const channel = typeof eventObj.channel === "string" ? eventObj.channel : undefined;
+    const threadTs =
+      typeof eventObj.thread_ts === "string"
+        ? eventObj.thread_ts
+        : typeof eventObj.ts === "string"
+          ? eventObj.ts
+          : undefined;
+    const entityKey = channel
+      ? threadTs
+        ? `slack/${channel}/${threadTs}`
+        : `slack/${channel}`
+      : undefined;
     const actor = typeof eventObj.user === "string" ? eventObj.user : "slack";
     const feedbackText = extractFeedbackFromRecord(payload);
 
     await ctx.bus.publish({
       topic: "webhook.slack",
       sourcePrincipal: `webhook/slack/${actor}`,
-      targetScope: "org",
+      targetScope: entityKey ?? "org",
       payload: {
         eventType,
         ...(channel ? { channel } : {}),
+        ...(entityKey ? { entityKey } : {}),
         ...(feedbackText ? { feedbackText } : {}),
       },
     });
@@ -238,6 +277,7 @@ export async function handleWebhookRoutes(
       actor,
       topic: `webhook.slack.${eventType}`,
       payload: { eventType, ...(channel ? { channel } : {}) },
+      ...(entityKey ? { entityKey } : {}),
       ...(feedbackText ? { feedbackText } : {}),
     };
     if (ctx.allowLiveCli) {
@@ -250,6 +290,93 @@ export async function handleWebhookRoutes(
     sendJson(res, 200, {
       ok: true,
       eventType,
+      ...(entityKey ? { entityKey } : {}),
+      wokenCrews: matched.map((c) => c.id),
+    });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/webhooks/event") {
+    const rawBody = await readRawBody(req);
+    let payload: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = rawBody.trim() ? JSON.parse(rawBody) : {};
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      sendJson(res, 400, { error: "invalid_json" });
+      return true;
+    }
+    const source =
+      typeof payload.source === "string" && payload.source.trim()
+        ? payload.source.trim().toLowerCase()
+        : "webhook";
+    const secret = ctx.secretVault.getNamed(`webhook:${source}`);
+    if (secret) {
+      const sig =
+        typeof req.headers["x-horizon-signature-256"] === "string"
+          ? req.headers["x-horizon-signature-256"].trim()
+          : "";
+      const expected = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+      if (!sig || !verifyHmac(expected, sig)) {
+        sendJson(res, 401, { error: "invalid_signature" });
+        return true;
+      }
+    }
+    const event =
+      typeof payload.event === "string" && payload.event.trim() ? payload.event.trim() : "event";
+    const actor =
+      typeof payload.actor === "string" && payload.actor.trim() ? payload.actor.trim() : source;
+    const entityKey =
+      typeof payload.entityKey === "string" && payload.entityKey.trim()
+        ? payload.entityKey.trim().slice(0, 96)
+        : undefined;
+    const crewId =
+      typeof payload.crewId === "string" && payload.crewId.trim()
+        ? payload.crewId.trim()
+        : undefined;
+    const feedbackText =
+      typeof payload.summary === "string" && payload.summary.trim()
+        ? payload.summary.trim()
+        : extractFeedbackFromRecord(payload);
+
+    await ctx.bus.publish({
+      topic: `webhook.${source}.${event}`,
+      sourcePrincipal: `webhook/${source}/${actor}`,
+      targetScope: entityKey ?? "org",
+      payload: {
+        source,
+        event,
+        ...(entityKey ? { entityKey } : {}),
+        ...(feedbackText ? { feedbackText } : {}),
+      },
+    });
+
+    const matched = matchWebhookCrews(ctx.getState(), source, crewId);
+    const trigger: InboundCrewTrigger = {
+      triggerKind: "webhook",
+      actor,
+      topic: `webhook.${source}.${event}`,
+      payload:
+        payload.payload && typeof payload.payload === "object" && !Array.isArray(payload.payload)
+          ? (payload.payload as Record<string, unknown>)
+          : { source, event },
+      ...(entityKey ? { entityKey } : {}),
+      ...(feedbackText ? { feedbackText } : {}),
+    };
+    if (ctx.allowLiveCli) {
+      for (const crew of matched) {
+        void ctx.daemon.tickCrew(crew.id, trigger);
+      }
+    } else {
+      await Promise.all(matched.map((crew) => ctx.daemon.tickCrew(crew.id, trigger)));
+    }
+    sendJson(res, 200, {
+      ok: true,
+      source,
+      event,
+      ...(entityKey ? { entityKey } : {}),
       wokenCrews: matched.map((c) => c.id),
     });
     return true;

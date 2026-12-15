@@ -5,9 +5,10 @@ import type {
   ArtifactKind,
   Crew,
   HarnessArtifact,
+  ToolTransport,
   TraceEvent,
 } from "@horizon/core";
-import { canonicalHarnessPath } from "@horizon/core";
+import { canonicalHarnessPath, parseAgentHarnessSpec } from "@horizon/core";
 import type { SandboxBrowserRequest, SandboxFsRequest } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
@@ -45,6 +46,7 @@ export interface BuiltInToolContext {
   readonly wikiCaller: { readonly teamIds: string[] };
   readonly wikiLibrarian?: WikiLibrarian;
   readonly sandboxManager?: SandboxManager;
+  readonly replayTransport?: ToolTransport;
   readonly orgModel: OrgModelConfig;
   readonly apiKey?: string;
   readonly fetchImpl: typeof fetch;
@@ -343,7 +345,21 @@ export async function executeBuiltInTool(
         const rec = entry as Record<string, unknown>;
         const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "";
         const task = typeof rec.task === "string" && rec.task.trim() ? rec.task.trim() : "";
-        const matchedSpec = role ? findSpecialistSpec(ctx.specialistSpecs, role) : undefined;
+        const entityKey =
+          typeof rec.entityKey === "string" && rec.entityKey.trim()
+            ? rec.entityKey.trim().slice(0, 96)
+            : undefined;
+        const roleSlug = role
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+        const diskAgentPath =
+          !ctx.isReplay && roleSlug ? join(ctx.crewDir, "agents", `${roleSlug}.md`) : "";
+        const matchedSpec =
+          (role ? findSpecialistSpec(ctx.specialistSpecs, role) : undefined) ??
+          (diskAgentPath && existsSync(diskAgentPath)
+            ? parseAgentHarnessSpec(`agents/${roleSlug}.md`, readFileSync(diskAgentPath, "utf8"))
+            : undefined);
         const tier: "lead" | "specialist" | "fast" =
           rec.tier === "lead" || rec.tier === "fast" || rec.tier === "specialist"
             ? rec.tier
@@ -363,6 +379,7 @@ export async function executeBuiltInTool(
                 tier,
                 task: task.slice(0, 2_000),
                 maxSteps,
+                ...(entityKey ? { entityKey } : {}),
                 ...(matchedSpec ? { agentSpec: matchedSpec } : {}),
               },
             ]

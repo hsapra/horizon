@@ -1,11 +1,11 @@
 import type { AgentHarnessSpec } from "@horizon/core";
 import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
-import { extractFirstJsonObject } from "./runner-helpers.js";
+import { appendEntityMemory, extractFirstJsonObject, readEntityMemory } from "./runner-helpers.js";
 import type { BuiltInToolContext, BuiltInToolOutcome } from "./runner-tools.js";
 
 export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
 
-export const MAX_DELEGATION_DEPTH = 2;
+export const MAX_DELEGATION_DEPTH = 3;
 export const MAX_PARALLEL_WORKERS = 6;
 const DEFAULT_WORKER_STEPS = 6;
 const MAX_WORKER_STEPS = 12;
@@ -16,6 +16,7 @@ export interface DelegatedWorkerSpec {
   readonly tier: "lead" | "specialist" | "fast";
   readonly task: string;
   readonly maxSteps: number;
+  readonly entityKey?: string;
   readonly agentSpec?: AgentHarnessSpec;
 }
 
@@ -28,6 +29,7 @@ export interface DelegatedWorkerResult {
   readonly stepsUsed: number;
   readonly toolCalls: number;
   readonly costUsd: number;
+  readonly entityKey?: string;
   readonly verdict?: "pass" | "fail";
   readonly output: string;
 }
@@ -90,7 +92,11 @@ export function isToolAllowedForWorker(
     return mode === "verify" || mode === "coder";
   }
   if (tool === "workspace.writeFile") {
-    return mode === "coder";
+    if (mode === "coder") {
+      return true;
+    }
+    const targetPath = typeof args.path === "string" ? args.path.trim().replace(/^\/+/, "") : "";
+    return mode === "manager" && targetPath.startsWith("agents/");
   }
   if (tool === "fleet.delegate") {
     return mode === "manager" && depth < MAX_DELEGATION_DEPTH;
@@ -127,7 +133,8 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
   }
   if (mode === "manager" && depth < MAX_DELEGATION_DEPTH) {
     lines.push(
-      '- fleet.delegate — Spawn 1-4 parallel leaf workers (read_only, coder, or verify) and synthesize their results | args: { specialists: [{ role: string, mode?: "read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", task: string, maxSteps?: number }] }',
+      "- workspace.writeFile (agents/* only) — Persist a reusable specialist blueprint under agents/<role>.md | args: { path: string, content: string }",
+      `- fleet.delegate — Spawn 1-4 parallel child workers (${depth + 1 < MAX_DELEGATION_DEPTH ? "manager, " : ""}read_only, coder, or verify) with optional entityKey continuity | args: { specialists: [{ role: string, mode?: "${depth + 1 < MAX_DELEGATION_DEPTH ? 'manager"|"read_only' : "read_only"}"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }] }`,
     );
   }
   return lines;
@@ -209,8 +216,7 @@ export async function runDelegatedWorker(
       "You are a scoped IMPLEMENTATION worker. Read target files, apply clean minimal edits, run relevant tests/linters via sandbox.exec, and return exact modified paths, diff summary, and test output. Do not open PRs directly.",
     verify:
       'You are an INDEPENDENT VERIFIER in a fresh context window. You did NOT author the changes. Inspect git diff, run real tests/checks (e.g. make check), verify guardrails and zero bloat, and return strictly verdict "pass" or "fail" with concrete evidence. Never edit code.',
-    manager:
-      "You are a WORKSTREAM MANAGER (depth 1). Scope this subsystem, fan out parallel leaf workers via fleet.delegate for independent checks, synthesize their verified outputs, and return one high-signal report to the Orchestrator.",
+    manager: `You are a WORKSTREAM MANAGER (depth ${depth}). Decompose this workstream, fan out parallel child workers via fleet.delegate (pass entityKey for continuity on specific branches/PRs/issues/accounts), optionally persist recurring specialist specs under agents/<role>.md, synthesize verified results, and return one high-signal report.`,
   };
 
   const systemPrompt = [
@@ -230,6 +236,9 @@ export async function runDelegatedWorker(
       : '- Final deliverable: {"type":"final","summary":"compressed high-signal deliverable","findings":["exact file:line, diff, or verified fact"]}',
   ].join("\n");
 
+  const entityHistory =
+    !ctx.isReplay && spec.entityKey ? readEntityMemory(ctx.crewDir, spec.entityKey) : "";
+
   const messages: { role: string; content: string }[] = [
     { role: "system", content: systemPrompt },
     {
@@ -240,7 +249,10 @@ export async function runDelegatedWorker(
         `Guardrails: ${(ctx.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
         ...(ctx.currentPlan ? [`PLAN.md excerpt:\n${ctx.currentPlan.slice(0, 900)}`] : []),
         ...(ctx.currentMemory ? [`MEMORY.md excerpt:\n${ctx.currentMemory.slice(0, 700)}`] : []),
-        `Your role: ${spec.role} (${spec.mode}, depth ${depth})`,
+        ...(entityHistory
+          ? [`Persistent entity state (${spec.entityKey}):\n${entityHistory}`]
+          : []),
+        `Your role: ${spec.role} (${spec.mode}, depth ${depth}${spec.entityKey ? `, entity=${spec.entityKey}` : ""})`,
         `Assigned task:\n${spec.task}`,
       ].join("\n\n"),
     },
@@ -353,6 +365,14 @@ export async function runDelegatedWorker(
       if (outcome.handled) {
         effect = outcome.effect;
         observation = outcome.observation;
+      } else if (ctx.replayTransport) {
+        const res = await ctx.replayTransport.invoke({
+          tool: action.tool,
+          effect: "read",
+          scope: "service",
+          args: action.args,
+        });
+        observation = boundJsonValue(res.value);
       } else {
         observation = { error: "tool_unavailable_in_worker", tool: action.tool };
       }
@@ -386,6 +406,15 @@ export async function runDelegatedWorker(
 
   if (!finalOutput) {
     finalOutput = `Completed ${stepsUsed} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
+  }
+
+  if (!ctx.isReplay && spec.entityKey) {
+    const stamp = new Date(ctx.nowMs()).toISOString().slice(0, 19);
+    appendEntityMemory(
+      ctx.crewDir,
+      spec.entityKey,
+      `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 900)}`,
+    );
   }
 
   ctx.recordEvent({
@@ -427,6 +456,7 @@ export async function runDelegatedWorker(
     stepsUsed,
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
+    ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
     output: finalOutput.slice(0, 2_200),
   };

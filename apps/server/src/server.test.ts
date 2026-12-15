@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { collectRecentVerificationEvidence, hydratePrFilesFromSandbox } from "./crew-runner.js";
 import { isToolAllowedForWorker, parseWorkerMode } from "./fleet-worker.js";
 import { buildForensicDigest } from "./meta-forensics.js";
-import { parseRunnerStep } from "./runner-helpers.js";
+import { appendEntityMemory, parseRunnerStep, readEntityMemory } from "./runner-helpers.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -1866,10 +1866,18 @@ describe("@horizon/server live control plane integration", () => {
     expect(isToolAllowedForWorker("sandbox.browser", {}, "verify", 1)).toBe(true);
     expect(isToolAllowedForWorker("sandbox.fs", { op: "write" }, "coder", 1)).toBe(true);
     expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 1)).toBe(true);
-    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 2)).toBe(false);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 2)).toBe(true);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 3)).toBe(false);
+    expect(
+      isToolAllowedForWorker("workspace.writeFile", { path: "agents/auditor.md" }, "manager", 1),
+    ).toBe(true);
+    expect(
+      isToolAllowedForWorker("workspace.writeFile", { path: "scripts/x.py" }, "manager", 1),
+    ).toBe(false);
     expect(isToolAllowedForWorker("fleet.delegate", {}, "read_only", 1)).toBe(false);
     expect(parseWorkerMode("manager", 1)).toBe("manager");
-    expect(parseWorkerMode("manager", 2)).toBe("read_only");
+    expect(parseWorkerMode("manager", 2)).toBe("manager");
+    expect(parseWorkerMode("manager", 3)).toBe("read_only");
 
     // 2. End-to-end Orchestrator -> Depth-1 Manager -> Depth-2 Tool-Using Worker + Independent Verifier
     const dir = mkdtempSync(join(tmpdir(), "horizon-fleet-hier-"));
@@ -2332,5 +2340,93 @@ describe("@horizon/server live control plane integration", () => {
     if (xmlFleet.type === "final") {
       expect(xmlFleet.parseFailed).toBe(true);
     }
+
+    // Per-entity continuity round-trips cleanly under entities/<slug>.md
+    const crewWorkspace = join(dir, "crews", "crew-oss");
+    const savedRel = appendEntityMemory(
+      crewWorkspace,
+      "pr/hsapra/horizon/42",
+      "### 2026-12-15 · Verifier (verify · pass)\nAll 118 tests passed.",
+    );
+    expect(savedRel).toBe("entities/pr__hsapra__horizon__42.md");
+    expect(readEntityMemory(crewWorkspace, "pr/hsapra/horizon/42")).toContain(
+      "All 118 tests passed",
+    );
+  });
+
+  it("wakes matching crews immediately on POST /api/webhooks/event with entityKey continuity", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-webhook-entity-"));
+    const seenPrompts: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      if (String(input).includes("/api/chat")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        seenPrompts.push(body.messages?.find((m) => m.role === "user")?.content ?? "");
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "triaged_alert",
+                summary: "Triaged Sentry alert with entity context.",
+                nextCheckSeconds: 120,
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    const slug = crew.id.replace(/[^a-zA-Z0-9_-]+/g, "-");
+    appendEntityMemory(
+      join(dir, "crews", slug),
+      "sentry/issue-99",
+      "### Prior triage\nRoot cause traced to connection pool timeout.",
+    );
+
+    const res = await fetch(`${baseUrl}/api/webhooks/event`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: "sentry",
+        event: "issue.regression",
+        entityKey: "sentry/issue-99",
+        crewId: crew.id,
+        actor: "sentry-bot",
+        summary: "Regression spike on /api/checkout",
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { ok: boolean; entityKey?: string; wokenCrews: string[] };
+    expect(json.ok).toBe(true);
+    expect(json.entityKey).toBe("sentry/issue-99");
+    expect(json.wokenCrews).toContain(crew.id);
+    expect(seenPrompts[0]).toContain("sentry/issue-99");
+    expect(seenPrompts[0]).toContain("connection pool timeout");
   });
 });

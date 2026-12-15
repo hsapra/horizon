@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 export const DEFAULT_CHECKPOINT_STEPS = 50;
 const COMPACT_RECENT_MESSAGES = 14;
 const MAX_MEMORY_CHARS = 12_000;
+const MAX_ENTITY_MEMORY_CHARS = 6_000;
 const IGNORED_WORKSPACE_DIRS = new Set([
   "node_modules",
   ".git",
@@ -111,6 +112,50 @@ export function writeCrewMemory(
   }
   writeFileSync(file, nextText, "utf8");
   return nextText.length;
+}
+
+export function sanitizeEntityKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._/-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/\/+/g, "__")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, 96);
+}
+
+export function readEntityMemory(crewDir: string, entityKey: string): string {
+  const slug = sanitizeEntityKey(entityKey);
+  if (!slug) {
+    return "";
+  }
+  const file = join(crewDir, "entities", `${slug}.md`);
+  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 2_400) : "";
+}
+
+export function appendEntityMemory(
+  crewDir: string,
+  entityKey: string,
+  entry: string,
+): string | null {
+  const slug = sanitizeEntityKey(entityKey);
+  const trimmed = entry.trim();
+  if (!slug || !trimmed) {
+    return null;
+  }
+  const dir = join(crewDir, "entities");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${slug}.md`);
+  let nextText = existsSync(file)
+    ? `${readFileSync(file, "utf8").trim()}\n\n${trimmed}`
+    : `# Entity: ${entityKey.trim()}\n\n${trimmed}`;
+  if (nextText.length > MAX_ENTITY_MEMORY_CHARS) {
+    const header = `# Entity: ${entityKey.trim()}\n<!-- Earlier entity handoffs trimmed -->\n\n`;
+    nextText = `${header}${nextText.slice(-(MAX_ENTITY_MEMORY_CHARS - header.length))}`;
+  }
+  writeFileSync(file, nextText, "utf8");
+  return `entities/${slug}.md`;
 }
 
 export function extractNextStepFromPlan(planText: string): string | undefined {

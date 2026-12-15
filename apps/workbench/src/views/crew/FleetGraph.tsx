@@ -434,7 +434,12 @@ const MODE_SHORT: Record<AgentNode["mode"], string> = {
   verify: "verify",
 };
 
-const DEPTH_LABELS = ["Orchestrator", "Depth 1 · Workers", "Depth 2 · Sub-workers"] as const;
+const DEPTH_LABELS = [
+  "Orchestrator",
+  "Depth 1 · Leads",
+  "Depth 2 · Specialists",
+  "Depth 3 · Leaf workers",
+] as const;
 
 interface FleetGraphProps {
   readonly session: SessionRecord | null;

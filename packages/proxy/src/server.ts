@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { chmodSync, rmSync } from "node:fs";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { TraceEvent } from "@horizon/core";
@@ -138,6 +138,8 @@ export function createHorizonProxyServer(options: HorizonProxyServerOptions): Ho
           server?.once("error", reject);
           server?.listen(target.unixSocket, () => resolve());
         });
+        // Restrict the socket to the owning user; auth tokens are defense in depth.
+        chmodSync(target.unixSocket, 0o600);
         return target.unixSocket;
       }
       const host = target.host ?? "127.0.0.1";

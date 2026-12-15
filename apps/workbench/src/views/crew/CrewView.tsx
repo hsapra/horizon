@@ -38,9 +38,18 @@ interface CrewViewProps {
   readonly threads: readonly SessionThread[];
   readonly onTabChange: (tab: CrewTab) => void;
   readonly actions: CrewActions;
+  readonly traceRevision?: number;
 }
 
-export function CrewView({ state, crew, tab, threads, onTabChange, actions }: CrewViewProps) {
+export function CrewView({
+  state,
+  crew,
+  tab,
+  threads,
+  onTabChange,
+  actions,
+  traceRevision = 0,
+}: CrewViewProps) {
   const [focusSessionId, setFocusSessionId] = useState<string | null>(null);
   const status = crewStatus(crew);
   const waiting = state.inbox.filter(
@@ -132,6 +141,7 @@ export function CrewView({ state, crew, tab, threads, onTabChange, actions }: Cr
             onRunMetaLoop={actions.onRunMetaLoop}
             {...(focusSessionId ? { initialSessionId: focusSessionId } : {})}
             {...(actions.onLoadSessions ? { onLoadSessions: actions.onLoadSessions } : {})}
+            traceRevision={traceRevision}
           />
         ) : null}
       </div>

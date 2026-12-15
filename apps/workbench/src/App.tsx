@@ -92,6 +92,8 @@ export function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [connection, setConnection] = useState<Connection>("probing");
+  const [wikiRevision, setWikiRevision] = useState(0);
+  const [traceRevision, setTraceRevision] = useState(0);
   const api = useMemo(() => {
     const client = createControlPlane();
     client.setToken(readSession());
@@ -121,6 +123,15 @@ export function App() {
         setState(hydrated.data);
         stop = api.subscribe((evt) => {
           setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
+          if (evt.topic === "wiki.page.updated") {
+            setWikiRevision((n) => n + 1);
+          } else if (
+            evt.topic === "crew.run.progress" ||
+            evt.topic === "crew.kpi.updated" ||
+            evt.topic === "meta.loop.completed"
+          ) {
+            setTraceRevision((n) => n + 1);
+          }
           void api
             .getState()
             .then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
@@ -692,7 +703,12 @@ export function App() {
             />
           ) : null}
           {route.kind === "knowledge" ? (
-            <KnowledgeView api={api} offline={!live} onNotify={notify} />
+            <KnowledgeView
+              api={api}
+              offline={!live}
+              onNotify={notify}
+              wikiRevision={wikiRevision}
+            />
           ) : null}
           {route.kind === "activity" ? (
             <ActivityView
@@ -761,6 +777,7 @@ export function App() {
               threads={threads.filter((t) => t.crewId === crew.id)}
               onTabChange={(tab) => setRoute({ kind: "crew", crewId: crew.id, tab })}
               actions={crewActions(crew.id)}
+              traceRevision={traceRevision}
             />
           ) : null}
           {route.kind === "thread" && thread ? (

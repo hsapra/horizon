@@ -42,8 +42,10 @@ export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      const target = event.target as HTMLElement;
-      if (target.closest("input, textarea, select") || event.metaKey || event.ctrlKey) {
+      const target = event.target;
+      const inField =
+        target instanceof Element && target.closest("input, textarea, select") !== null;
+      if (inField || event.metaKey || event.ctrlKey) {
         return;
       }
       const down = event.key === "j" || event.key === "ArrowDown";

@@ -3,6 +3,8 @@ export * from "./business-connectors.js";
 export * from "./client.js";
 export * from "./connector-registry.js";
 export * from "./connectors.js";
+export * from "./gmail-connector.js";
+export * from "./google-workspace-connectors.js";
 export * from "./mcp.js";
 export * from "./server.js";
 export * from "./telemetry-connectors.js";

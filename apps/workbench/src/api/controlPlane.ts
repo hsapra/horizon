@@ -191,6 +191,9 @@ export interface SandboxProviderManifest {
 export type ConnectorId =
   | "slack"
   | "github"
+  | "gmail"
+  | "gcal"
+  | "gdrive"
   | "teams"
   | "sentry"
   | "datadog"
@@ -200,6 +203,54 @@ export type ConnectorId =
   | "hubspot"
   | "stripe"
   | "resend";
+
+export interface OAuthConnectedAccount {
+  readonly id: string;
+  readonly email: string;
+  readonly label?: string;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
+  readonly services: readonly ConnectorId[];
+  readonly isDefault: boolean;
+  readonly hasRefreshToken: boolean;
+}
+
+export interface OAuthProviderStatus {
+  readonly id: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly logoId: ProviderLogoId;
+  readonly scope: "service" | "personal";
+  readonly ownerUserId?: string;
+  readonly services: readonly {
+    readonly connectorId: ConnectorId;
+    readonly label: string;
+    readonly detail: string;
+    readonly scopes: readonly string[];
+    readonly enableApiUrl?: string;
+    readonly connected: boolean;
+  }[];
+  readonly accounts: readonly OAuthConnectedAccount[];
+  readonly redirectUri: string;
+  readonly javascriptOrigin: string;
+  readonly consoleLinks: readonly { readonly label: string; readonly url: string }[];
+  readonly setupNote: string;
+  readonly clientConfigured: boolean;
+  readonly clientIdPreview?: string;
+  readonly connected: boolean;
+  readonly connectedConnectors: readonly ConnectorId[];
+  readonly account?: string;
+  readonly hasRefreshToken: boolean;
+}
+
+export interface GmailPollerStatus {
+  readonly running: boolean;
+  readonly intervalMs: number;
+  readonly lastPollAtMs: number | null;
+  readonly lastHistoryId: string | null;
+  readonly trackedAccounts: readonly string[];
+  readonly pushActive: boolean;
+}
 export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
 
 export interface ConnectorStatusEntry {
@@ -511,6 +562,83 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       post<CheckResult>("/api/connectors/test", { connector: "github", mode: "cli" }),
     testConnector: (connector: ConnectorId, secret: string) =>
       post<CheckResult>("/api/connectors/test", { connector, token: secret }),
+    listOAuthProviders: (scope: "service" | "personal" = "service", userId?: string) => {
+      const qs = new URLSearchParams({ scope, ...(userId ? { userId } : {}) });
+      return call<{
+        readonly providers: readonly OAuthProviderStatus[];
+        readonly gmailPoller: GmailPollerStatus;
+      }>(`/api/oauth/providers?${qs.toString()}`);
+    },
+    saveOAuthConfig: (providerId: string, clientId: string, clientSecret: string) =>
+      post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>("/api/oauth/config", {
+        providerId,
+        clientId,
+        clientSecret,
+      }),
+    startOAuth: (
+      providerId: string,
+      opts?: {
+        readonly services?: readonly ConnectorId[];
+        readonly scope?: "service" | "personal";
+        readonly userId?: string;
+        readonly label?: string;
+      },
+    ) =>
+      post<{
+        readonly ok: true;
+        readonly authorizeUrl: string;
+        readonly redirectUri: string;
+        readonly state: string;
+        readonly services: readonly ConnectorId[];
+      }>("/api/oauth/start", { providerId, ...opts }),
+    setDefaultOAuthAccount: (
+      providerId: string,
+      input: {
+        readonly accountId: string;
+        readonly scope?: "service" | "personal";
+        readonly userId?: string;
+      },
+    ) =>
+      post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
+        `/api/oauth/${encodeURIComponent(providerId)}/default`,
+        input,
+      ),
+    updateOAuthAccountLabel: (
+      providerId: string,
+      input: {
+        readonly accountId: string;
+        readonly label: string;
+        readonly scope?: "service" | "personal";
+        readonly userId?: string;
+      },
+    ) =>
+      patch<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
+        `/api/oauth/${encodeURIComponent(providerId)}/account`,
+        input,
+      ),
+    disconnectOAuth: (
+      providerId: string,
+      opts?: {
+        readonly scope?: "service" | "personal";
+        readonly userId?: string;
+        readonly accountId?: string;
+      },
+    ) =>
+      post<{
+        readonly ok: true;
+        readonly disconnected: boolean;
+        readonly removed: readonly ConnectorId[];
+        readonly provider?: OAuthProviderStatus;
+      }>(`/api/oauth/${encodeURIComponent(providerId)}/disconnect`, opts ?? {}),
+    pollGmailNow: () =>
+      post<{
+        readonly ok: true;
+        readonly connected: boolean;
+        readonly polledAccounts: readonly string[];
+        readonly newMessages: number;
+        readonly historyId: string | null;
+        readonly poller: GmailPollerStatus;
+      }>("/api/oauth/gmail/poll", {}),
     listWikiPages: () =>
       call<{
         readonly pages: readonly WikiPageSummary[];

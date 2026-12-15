@@ -18,6 +18,7 @@ interface WorkspaceSettingsViewProps {
   readonly defaultPoolId: string;
   readonly routes: readonly ModelRoute[];
   readonly members: readonly OrgMember[];
+  readonly activeUserId?: string;
   readonly controlPlaneUrl: string;
   readonly onAssign: (crewId: string, poolId: string) => void;
   readonly onSetDefault: (poolId: string) => void;
@@ -117,6 +118,7 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
           <AccessPanel
             crews={props.crews}
             members={props.members}
+            activeUserId={props.activeUserId}
             api={props.api}
             offline={offline}
             doctor={host.doctor}

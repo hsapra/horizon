@@ -681,4 +681,234 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
       await server.close();
     }
   });
+
+  it("refreshes expired OAuth tokens and executes Gmail, Google Calendar, and Google Drive tools", async () => {
+    let refreshed = false;
+    let lastSendRaw = "";
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url === "https://oauth2.googleapis.com/token") {
+        refreshed = true;
+        return new Response(JSON.stringify({ access_token: "ya29_fresh", expires_in: 3600 }), {
+          status: 200,
+        });
+      }
+      if (auth !== "Bearer ya29_fresh") {
+        return new Response("unauthorized", { status: 401 });
+      }
+      if (url.includes("/gmail/v1/users/me/profile")) {
+        return new Response(JSON.stringify({ emailAddress: "ops@acme.dev" }), { status: 200 });
+      }
+      if (url.includes("/gmail/v1/users/me/messages?maxResults=")) {
+        return new Response(JSON.stringify({ messages: [{ id: "m_1", threadId: "th_9" }] }), {
+          status: 200,
+        });
+      }
+      if (url.includes("/gmail/v1/users/me/messages/m_1?")) {
+        return new Response(
+          JSON.stringify({
+            id: "m_1",
+            threadId: "th_9",
+            snippet: "Can we move tomorrow's demo?",
+            labelIds: ["INBOX", "UNREAD"],
+            payload: {
+              headers: [
+                { name: "From", value: "vip@customer.io" },
+                { name: "Subject", value: "Demo reschedule" },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/gmail/v1/users/me/messages/send")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { raw?: string };
+        lastSendRaw = Buffer.from(body.raw ?? "", "base64url").toString("utf8");
+        return new Response(JSON.stringify({ id: "m_sent_1", threadId: "th_9" }), { status: 200 });
+      }
+      if (url.includes("/calendar/v3/calendars/primary/events") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "ev_1", htmlLink: "https://calendar.google.com/ev_1" }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/drive/v3/files/doc_1?fields=")) {
+        return new Response(
+          JSON.stringify({
+            id: "doc_1",
+            name: "Q4 Playbook",
+            mimeType: "application/vnd.google-apps.document",
+            webViewLink: "https://docs.google.com/doc_1",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/drive/v3/files/doc_1/export?mimeType=text/plain")) {
+        return new Response("Q4 Launch Checklist\n- Ship Horizon", { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const expiredBundle = JSON.stringify({
+      accessToken: "ya29_expired",
+      refreshToken: "1//refresh_tok",
+      expiresAtMs: Date.now() - 10_000,
+      clientId: "cid_1",
+      clientSecret: "csec_1",
+      tokenUrl: "https://oauth2.googleapis.com/token",
+      account: "ops@acme.dev",
+    });
+
+    const verified = await DEFAULT_CONNECTOR_REGISTRY.get("gmail")?.verify(
+      expiredBundle,
+      fakeFetch,
+    );
+    expect(verified?.healthy).toBe(true);
+    expect(verified?.account).toBe("ops@acme.dev");
+    expect(refreshed).toBe(true);
+
+    const server = createHorizonProxyServer({
+      credentials: {
+        getServiceSecret: (c) =>
+          c === "gmail" || c === "gcal" || c === "gdrive" ? expiredBundle : undefined,
+        getPersonalSecret: () => undefined,
+      },
+      tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((p) =>
+        p.createTools({ fetchImpl: fakeFetch }),
+      ),
+      llmHandler: async () => ({ content: "", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 }),
+    });
+    const baseUrl = await server.listen({ port: 0 });
+    try {
+      const tokens = server.issueRunTokens({
+        runId: "run_gws",
+        crewId: "crew/ops",
+        responsibilityId: "resp-gws",
+        goalId: "goal-gws",
+        authMode: "service-only",
+        allowedTools: ["gmail.search", "gmail.sendMessage", "gcal.createEvent", "gdrive.readFile"],
+        budgetCapUsd: 1,
+      });
+      const client = new HorizonProxyClient({
+        transport: { baseUrl },
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      });
+
+      const found = await client.callTool<{ messages: { id: string; subject: string }[] }>(
+        "gmail.search",
+        { query: "is:unread" },
+      );
+      expect(found.result.messages[0]?.subject).toBe("Demo reschedule");
+
+      const sent = await client.callTool<{ ok: boolean; threadId: string }>("gmail.sendMessage", {
+        to: "vip@customer.io",
+        subject: "Re: Demo reschedule\r\nBcc: evil@attacker.test",
+        body: "Moved to 2pm tomorrow.",
+        threadId: "th_9",
+      });
+      expect(sent.result.ok).toBe(true);
+      // Verify CR/LF header injection was stripped into a single Subject line
+      expect(lastSendRaw).not.toContain("\r\nBcc:");
+
+      const evt = await client.callTool<{ eventId: string }>("gcal.createEvent", {
+        summary: "Customer Demo",
+        startIso: "2026-12-16T14:00:00Z",
+        endIso: "2026-12-16T14:30:00Z",
+        attendees: ["vip@customer.io"],
+      });
+      expect(evt.result.eventId).toBe("ev_1");
+
+      const doc = await client.callTool<{ content: string }>("gdrive.readFile", {
+        fileId: "doc_1",
+      });
+      expect(doc.result.content).toContain("Ship Horizon");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("routes gmail/gcal/gdrive calls across multiple connected accounts by label or email", async () => {
+    const seenTokens: string[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      seenTokens.push(auth);
+      if (url.includes("/gmail/v1/users/me/messages?maxResults=")) {
+        return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+      }
+      if (url.includes("/calendar/v3/users/me/calendarList")) {
+        return new Response(JSON.stringify({ items: [{ id: "primary", summary: auth }] }), {
+          status: 200,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const multiPool = JSON.stringify({
+      kind: "oauth_account_pool",
+      defaultAccountId: "hritik@company.com",
+      accounts: [
+        {
+          id: "hritik@company.com",
+          email: "hritik@company.com",
+          label: "work",
+          scope: "personal",
+          ownerUserId: "usr_hritik",
+          bundle: { accessToken: "tok_work" },
+        },
+        {
+          id: "hritik@gmail.com",
+          email: "hritik@gmail.com",
+          label: "personal",
+          scope: "personal",
+          ownerUserId: "usr_hritik",
+          bundle: { accessToken: "tok_personal" },
+        },
+      ],
+    });
+
+    const server = createHorizonProxyServer({
+      credentials: {
+        getServiceSecret: (c) => (c === "gmail" || c === "gcal" ? multiPool : undefined),
+        getPersonalSecret: () => undefined,
+      },
+      tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((p) =>
+        p.createTools({ fetchImpl: fakeFetch }),
+      ),
+      llmHandler: async () => ({ content: "", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 }),
+    });
+    const baseUrl = await server.listen({ port: 0 });
+    try {
+      const tokens = server.issueRunTokens({
+        runId: "run_multi_acct",
+        crewId: "crew/ops",
+        responsibilityId: "resp-1",
+        goalId: "goal-1",
+        authMode: "service-only",
+        allowedTools: ["gmail.listAccounts", "gmail.search", "gcal.listCalendars"],
+        budgetCapUsd: 1,
+      });
+      const client = new HorizonProxyClient({
+        transport: { baseUrl },
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      });
+
+      const listed = await client.callTool<{
+        accounts: { email: string; label?: string; isDefault: boolean }[];
+      }>("gmail.listAccounts", {});
+      expect(listed.result.accounts).toHaveLength(2);
+      expect(listed.result.accounts[0]?.isDefault).toBe(true);
+
+      await client.callTool("gmail.search", { query: "is:unread" });
+      await client.callTool("gmail.search", { query: "is:unread", account: "personal" });
+      await client.callTool("gcal.listCalendars", { account: "hritik@gmail.com" });
+
+      expect(seenTokens).toEqual(["Bearer tok_work", "Bearer tok_personal", "Bearer tok_personal"]);
+    } finally {
+      await server.close();
+    }
+  });
 });

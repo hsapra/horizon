@@ -10,6 +10,11 @@ import {
   createGitHubConnectorTools,
   createSlackConnectorTools,
 } from "./connectors.js";
+import { createGmailConnectorTools, resolveOAuthAccessToken } from "./gmail-connector.js";
+import {
+  createGoogleCalendarConnectorTools,
+  createGoogleDriveConnectorTools,
+} from "./google-workspace-connectors.js";
 import {
   createDatadogConnectorTools,
   createPostHogConnectorTools,
@@ -22,6 +27,9 @@ import type { RpcToolDefinition } from "./types.js";
 export type OrgConnectorId =
   | "github"
   | "slack"
+  | "gmail"
+  | "gcal"
+  | "gdrive"
   | "teams"
   | "sentry"
   | "datadog"
@@ -441,6 +449,111 @@ export const DEFAULT_CONNECTOR_REGISTRY = new ConnectorPluginRegistry()
         return {
           healthy: false,
           detail: err instanceof Error ? err.message : "Could not reach Resend API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "gmail",
+    displayName: "Gmail",
+    category: "surface",
+    createTools: createGmailConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "Gmail OAuth credentials are required." };
+      }
+      try {
+        const accessToken = await resolveOAuthAccessToken(secret, fetchImpl);
+        const res = await fetchImpl("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
+          headers: { authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          return { healthy: false, detail: `Gmail auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as { emailAddress?: string };
+        const account = data.emailAddress?.trim();
+        return {
+          healthy: true,
+          detail: `Connected to Gmail${account ? ` (${account})` : ""}.`,
+          ...(account ? { account } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach Gmail API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "gcal",
+    displayName: "Google Calendar",
+    category: "surface",
+    createTools: createGoogleCalendarConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "Google Calendar OAuth credentials are required." };
+      }
+      try {
+        const accessToken = await resolveOAuthAccessToken(secret, fetchImpl);
+        const res = await fetchImpl("https://www.googleapis.com/calendar/v3/calendars/primary", {
+          headers: { authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          return { healthy: false, detail: `Google Calendar auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as { id?: string; summary?: string };
+        const account = data.summary?.trim() || data.id?.trim();
+        return {
+          healthy: true,
+          detail: `Connected to Google Calendar${account ? ` (${account})` : ""}.`,
+          ...(account ? { account } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach Google Calendar API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "gdrive",
+    displayName: "Google Drive",
+    category: "business",
+    createTools: createGoogleDriveConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "Google Drive OAuth credentials are required." };
+      }
+      try {
+        const accessToken = await resolveOAuthAccessToken(secret, fetchImpl);
+        const res = await fetchImpl(
+          "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
+          {
+            headers: { authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(5_000),
+          },
+        );
+        if (!res.ok) {
+          return { healthy: false, detail: `Google Drive auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as { user?: { emailAddress?: string } };
+        const account = data.user?.emailAddress?.trim();
+        return {
+          healthy: true,
+          detail: `Connected to Google Drive${account ? ` (${account})` : ""}.`,
+          ...(account ? { account } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach Google Drive API",
         };
       }
     },

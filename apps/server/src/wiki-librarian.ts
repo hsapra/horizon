@@ -106,6 +106,9 @@ const SIMPLE_CONNECTOR_SNAPSHOTS: readonly {
     namespaceHint: "customers",
   },
   { connector: "airtable", tool: "airtable.listBases", args: {}, namespaceHint: "systems" },
+  { connector: "gmail", tool: "gmail.listLabels", args: {}, namespaceHint: "company" },
+  { connector: "gcal", tool: "gcal.listCalendars", args: {}, namespaceHint: "company" },
+  { connector: "gdrive", tool: "gdrive.search", args: { pageSize: 15 }, namespaceHint: "company" },
 ];
 
 interface ConnectorSnapshot {

@@ -17,7 +17,9 @@ import type { PendingToolWrite } from "./crew-runner.js";
 import { type CrewDaemon, createCrewDaemon } from "./daemon.js";
 import { readGitHubCliToken } from "./doctor.js";
 import { type ConnectorEventPoller, createConnectorEventPoller } from "./event-poller.js";
+import { type GmailEventPoller, createGmailEventPoller } from "./gmail-poller.js";
 import { DEFAULT_ORG_MODEL, type OrgModelConfig, invokeOrgModel } from "./llm-adapter.js";
+import { type OAuthManager, createOAuthManager } from "./oauth.js";
 import {
   type OrgConnectorId,
   type PersistedOrgMeta,
@@ -38,6 +40,7 @@ import {
   handlePublicCrewRoutes,
   handleWebhookRoutes,
 } from "./routes/crews.js";
+import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oauth.js";
 import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
@@ -73,6 +76,8 @@ export interface HorizonControlPlane {
   readonly proxy: HorizonProxyServer;
   readonly daemon: CrewDaemon;
   readonly eventPoller: ConnectorEventPoller;
+  readonly oauthManager: OAuthManager;
+  readonly gmailPoller: GmailEventPoller;
   readonly secretVault: EncryptedHostVault;
   readonly adminToken: string;
   getState(): HorizonWorkbenchState;
@@ -181,7 +186,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const proxy = createHorizonProxyServer({
     credentials: {
       getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
-      getPersonalSecret: () => undefined,
+      getPersonalSecret: (userId, c) => secretVault.getNamed(`personal:${userId}:${c}`),
     },
     tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((plugin) => plugin.createTools({ fetchImpl })),
     llmHandler: (req) =>
@@ -230,6 +235,23 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       : {}),
   });
 
+  const oauthManager = createOAuthManager({
+    secretVault,
+    getBaseUrl: () => publicUrlOverride || state.hostAppliance.tailscaleUrl || controlPlaneUrl,
+    fetchImpl,
+    nowMs,
+  });
+
+  const gmailPoller = createGmailEventPoller({
+    oauthManager,
+    bus,
+    daemon,
+    getState: () => state,
+    fetchImpl,
+    nowMs,
+    allowLiveCli: options.allowLiveCli ?? false,
+  });
+
   const activeRunsByCrew = new Map<string, Set<string>>();
   const sseClients = new Set<ServerResponse>();
   const inviteSigner = createInviteSigner(randomBytes(32));
@@ -275,6 +297,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     proxy,
     daemon,
     eventPoller,
+    oauthManager,
+    gmailPoller,
     secretVault,
     sandboxRegistry,
     sandboxManager,
@@ -363,12 +387,21 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         return;
       }
 
+      if (
+        method === "GET" &&
+        /^\/api\/oauth\/[^/]+\/callback$/.test(path) &&
+        (await handlePublicOAuthRoutes(ctx, req, res, method, path, url))
+      ) {
+        return;
+      }
+
       const isBootstrapPublic =
         path === "/api/org" ||
         path === "/api/org/setup" ||
         path === "/api/auth/join" ||
         path === "/api/doctor" ||
-        path === "/api/sandboxes/providers";
+        path === "/api/sandboxes/providers" ||
+        path === "/api/oauth/providers";
       if (
         options.requireAuth &&
         !isBootstrapPublic &&
@@ -403,6 +436,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       if (
         (await handleWebhookAdminRoutes(ctx, req, res, method, path)) ||
+        (await handlePublicOAuthRoutes(ctx, req, res, method, path, url)) ||
         (await handlePublicSetupRoutes(ctx, req, res, method, path)) ||
         (await handlePublicCrewRoutes(ctx, req, res, method, path)) ||
         (await handlePublicOrgRoutes(ctx, req, res, method, path, url))
@@ -411,6 +445,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       }
 
       if (
+        (await handleMutatingOAuthRoutes(ctx, req, res, method, path)) ||
         (await handleMutatingSetupRoutes(ctx, req, res, method, path)) ||
         (await handleMutatingCrewRoutes(ctx, req, res, method, path)) ||
         (await handleMutatingOrgRoutes(ctx, req, res, method, path))
@@ -439,6 +474,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     proxy,
     daemon,
     eventPoller,
+    oauthManager,
+    gmailPoller,
     secretVault,
     adminToken,
     getState: () => state,
@@ -469,6 +506,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         daemon.start();
         if (options.enableEventPoller !== false) {
           eventPoller.start();
+          gmailPoller.start();
         }
       }
       if (orgMeta.initialized) {
@@ -477,6 +515,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       return controlPlaneUrl;
     },
     async close() {
+      gmailPoller.stop();
       eventPoller.stop();
       daemon.stop();
       await sandboxManager.disposeAll();

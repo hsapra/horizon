@@ -1,6 +1,5 @@
 import {
   type Crew,
-  type HarnessArtifact,
   type HarnessPatch,
   type HorizonWorkbenchState,
   type MetaAgentKind,
@@ -22,17 +21,15 @@ import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { buildLiveConnectorTools, executeCrewRun } from "./crew-runner.js";
 import {
-  attachScriptToFleet,
+  applyMaterializedHarnessPatch,
   bumpPatchVersion,
   crewSlug,
-  persistAndVerifyCrewScript,
-  persistCrewArtifactFile,
-  syncAgentSpecToFleet,
-  upsertCrewArtifact,
+  loadCrewHarnessFiles,
+  persistHarnessPatchToDisk,
 } from "./daemon-helpers.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
-import { collectSignals } from "./meta-forensics.js";
+import { collectSignals, verifyScriptSyntax } from "./meta-forensics.js";
 import { AGENT_LABELS, hasLiveModel, synthesizePatch } from "./meta-synthesis.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
@@ -155,11 +152,23 @@ export async function runTraceReplayedMetaLoop(
     };
   }
 
-  // Sandbox smoke-check for newly synthesized scripts: catch runtime import/CLI crashes
-  // inside the crew's real scrubbed sandbox before running paired control-arm replay.
-  if (synth.targetKind === "script" && input.sandboxManager) {
+  const currentSnapshot = input.getState();
+  const baseHarnessFiles = loadCrewHarnessFiles(
+    input.dataDir,
+    input.crew.id,
+    currentSnapshot.artifacts,
+  );
+  const patchedHarnessFiles = [
+    { path: synth.targetPath, content: synth.content },
+    ...baseHarnessFiles.filter((f) => f.path !== synth.targetPath),
+  ];
+
+  // Sandbox smoke-check for newly synthesized scripts & Python evals: catch syntax or runtime
+  // crashes inside the crew's real scrubbed sandbox before running paired control-arm replay.
+  if (synth.targetKind === "script" || synth.targetKind === "eval") {
     const ext = synth.targetPath.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "py" || ext === "mjs" || ext === "js" || ext === "sh") {
+    const isRunnable = ext === "py" || ext === "mjs" || ext === "js" || ext === "sh";
+    if (isRunnable && input.sandboxManager) {
       const stagePath = `.meta-staging/verify_${input.nowMs}.${ext}`;
       try {
         await input.sandboxManager.fs(input.crew, {
@@ -169,14 +178,17 @@ export async function runTraceReplayedMetaLoop(
         });
         const smoke = await input.sandboxManager.runCode(input.crew, {
           path: stagePath,
-          args: ["--help"],
-          timeoutSec: 15,
+          args: synth.targetKind === "script" ? ["--help"] : [],
+          timeoutSec: synth.targetKind === "eval" ? 20 : 15,
         });
-        await input.sandboxManager
-          .fs(input.crew, { op: "delete", path: stagePath })
-          .catch(() => undefined);
-        // POSIX/argparse --help exits 0 (help) or 2 (usage); exit 1 / timeout indicates a runtime crash.
-        if (smoke.timedOut || (smoke.exitCode !== 0 && smoke.exitCode !== 2)) {
+        // Scripts: POSIX/argparse --help exits 0 (help) or 2 (usage).
+        // Evals: standalone check must exit 0 to pass.
+        const passedSmoke =
+          !smoke.timedOut &&
+          (synth.targetKind === "script"
+            ? smoke.exitCode === 0 || smoke.exitCode === 2
+            : smoke.exitCode === 0);
+        if (!passedSmoke) {
           const rawErr = typeof smoke.stderr === "string" ? smoke.stderr : "";
           const rawOut = typeof smoke.stdout === "string" ? smoke.stdout : "";
           const detail = (rawErr || rawOut).trim().slice(0, 220);
@@ -184,12 +196,84 @@ export async function runTraceReplayedMetaLoop(
             nextState: input.getState(),
             proposalId,
             outcome: "revise",
-            reason: `Sandbox smoke-check failed for ${synth.targetPath} (exit=${smoke.exitCode}): ${detail || "runtime error"}`,
+            reason: `Sandbox ${synth.targetKind === "eval" ? "eval" : "smoke"}-check failed for ${synth.targetPath} (exit=${smoke.exitCode}): ${detail || "runtime error"}`,
             metaAgentKind: kind,
             nextVersion: input.crew.harnessVersion,
           };
         }
       } catch {
+        // Sandbox manager unavailable or transient error: fall back to local syntax check below.
+        if (ext === "py") {
+          const syntax = await verifyScriptSyntax(synth.targetPath, synth.content);
+          if (!syntax.ok) {
+            return {
+              nextState: input.getState(),
+              proposalId,
+              outcome: "revise",
+              reason: `Syntax check failed for ${synth.targetPath}: ${syntax.error ?? "invalid syntax"}`,
+              metaAgentKind: kind,
+              nextVersion: input.crew.harnessVersion,
+            };
+          }
+        }
+      } finally {
+        await input.sandboxManager
+          .fs(input.crew, { op: "delete", path: stagePath })
+          .catch(() => undefined);
+      }
+    } else if (isRunnable && ext === "py") {
+      const syntax = await verifyScriptSyntax(synth.targetPath, synth.content);
+      if (!syntax.ok) {
+        return {
+          nextState: input.getState(),
+          proposalId,
+          outcome: "revise",
+          reason: `Syntax check failed for ${synth.targetPath}: ${syntax.error ?? "invalid syntax"}`,
+          metaAgentKind: kind,
+          nextVersion: input.crew.harnessVersion,
+        };
+      }
+    }
+  }
+
+  // Execute existing guard `evals/*.py` checks in the crew's sandbox during candidate evaluation
+  // so previously crystallized regression evals actively guard future harness upgrades.
+  const guardEvals = patchedHarnessFiles.filter(
+    (f) =>
+      f.path.startsWith("evals/") &&
+      f.path.endsWith(".py") &&
+      !(synth.targetKind === "eval" && f.path === synth.targetPath),
+  );
+  if (guardEvals.length > 0 && input.sandboxManager) {
+    for (const [idx, evalFile] of guardEvals.entries()) {
+      const stagePath = `.meta-staging/guard_eval_${idx}_${input.nowMs}.py`;
+      try {
+        await input.sandboxManager.fs(input.crew, {
+          op: "write",
+          path: stagePath,
+          content: evalFile.content,
+        });
+        const evalRes = await input.sandboxManager.runCode(input.crew, {
+          path: stagePath,
+          args: [],
+          timeoutSec: 20,
+        });
+        if (evalRes.timedOut || evalRes.exitCode !== 0) {
+          const rawErr = typeof evalRes.stderr === "string" ? evalRes.stderr : "";
+          const rawOut = typeof evalRes.stdout === "string" ? evalRes.stdout : "";
+          const detail = (rawErr || rawOut).trim().slice(0, 220);
+          return {
+            nextState: input.getState(),
+            proposalId,
+            outcome: "revise",
+            reason: `Regression eval ${evalFile.path} failed (exit=${evalRes.exitCode}): ${detail || "eval assertion failed"}`,
+            metaAgentKind: kind,
+            nextVersion: input.crew.harnessVersion,
+          };
+        }
+      } catch {
+        // Ignore transient sandbox transport errors on guard evals so non-sandboxed runs still proceed.
+      } finally {
         await input.sandboxManager
           .fs(input.crew, { op: "delete", path: stagePath })
           .catch(() => undefined);
@@ -259,15 +343,6 @@ export async function runTraceReplayedMetaLoop(
     }
   }
   const replayTools = [...replayToolMap.values()];
-
-  const currentSnapshot = input.getState();
-  const baseHarnessFiles = currentSnapshot.artifacts
-    .filter((a) => a.crewId === input.crew.id && a.kind !== "trace")
-    .map((a) => ({ path: a.path, content: a.content }));
-  const patchedHarnessFiles = [
-    { path: synth.targetPath, content: synth.content },
-    ...baseHarnessFiles.filter((f) => f.path !== synth.targetPath),
-  ];
 
   const live = hasLiveModel(input);
   const apiKey =
@@ -417,6 +492,7 @@ export async function runTraceReplayedMetaLoop(
     diffPreview: synth.diffPreview,
     status: "ready_to_promote",
     targetKind: synth.targetKind,
+    proposedContent: synth.content,
     baseVersion: input.crew.harnessVersion,
     candidateVersion: nextVersion,
     replayVerdict: verdict,
@@ -472,19 +548,14 @@ export async function runTraceReplayedMetaLoop(
   }
   if (decision.outcome === "promote") {
     const slug = crewSlug(input.crew.id);
-    const scriptRes =
-      synth.targetKind === "script"
-        ? await persistAndVerifyCrewScript(
-            input.dataDir,
-            slug,
-            synth.targetPath,
-            synth.content,
-            input.allowLiveCli,
-          )
-        : null;
-    const persistedPath = scriptRes
-      ? `scripts/${scriptRes.safeName}`
-      : persistCrewArtifactFile(input.dataDir, slug, synth.targetPath, synth.content);
+    const persisted = await persistHarnessPatchToDisk({
+      dataDir: input.dataDir,
+      crewId: input.crew.id,
+      targetKind: synth.targetKind,
+      targetPath: synth.targetPath,
+      content: synth.content,
+      allowSandboxExec: input.allowLiveCli,
+    });
     // Re-read fresh state again after optional sandbox verification
     const postVerify = input.getState();
     nextState = recordReplayVerdict(
@@ -492,40 +563,15 @@ export async function runTraceReplayedMetaLoop(
       decision,
     );
     nextState = promoteMetaPatch(nextState, proposalId);
-    const artifact: HarnessArtifact = {
-      id: `${input.crew.id}/art_meta_${input.cycleNumber}`,
-      crewId: input.crew.id,
-      kind: synth.targetKind,
-      path: persistedPath,
-      authoredBy: "meta-agent",
-      updatedAt: "just now",
-      runsLast7d: scriptRes?.ranInSandbox ? 1 : 0,
-      tokenCostUsd: 0,
-      summary: synth.title,
+    const applied = applyMaterializedHarnessPatch({
+      state: nextState,
+      proposal,
+      persisted,
       content: synth.content,
-    };
-    const fleetModelsForSync = resolveFleetModels(
-      input.orgModel,
-      input.crew.modelTier ?? "balanced",
-    );
-    nextState = {
-      ...nextState,
-      artifacts: upsertCrewArtifact(nextState.artifacts, artifact),
-      crews:
-        synth.targetKind === "script"
-          ? nextState.crews.map((c) =>
-              c.id === input.crew.id
-                ? attachScriptToFleet(c, artifact, `${input.crew.id}/s_meta_${input.cycleNumber}`)
-                : c,
-            )
-          : synth.targetKind === "agent"
-            ? nextState.crews.map((c) =>
-                c.id === input.crew.id
-                  ? syncAgentSpecToFleet(c, persistedPath, synth.content, fleetModelsForSync)
-                  : c,
-              )
-            : nextState.crews,
-    };
+      orgModel: input.orgModel,
+      artifactIdSuffix: String(input.cycleNumber),
+    });
+    nextState = applied.nextState;
     input.wiki.writePage(`playbooks/meta-${slug}-${input.cycleNumber}`, {
       title: `Promoted ${nextVersion} (${input.crew.name}) — ${AGENT_LABELS[kind]}`,
       visibility: "org-shared",

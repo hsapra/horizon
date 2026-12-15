@@ -16,6 +16,7 @@ import {
   applyEmpiricalCrewMetrics,
   attachScriptToFleet,
   crewSlug,
+  loadCrewHarnessFiles,
   recordModelRouteSpend,
   syncAgentSpecToFleet,
   upsertCrewArtifact,
@@ -39,17 +40,20 @@ export interface CrewDaemonStatus {
   readonly totalMetaCycles: number;
 }
 
+export interface MetaLoopCycleSummary {
+  readonly proposalId: string;
+  readonly outcome: "promote" | "revise" | "route_to_inbox";
+  readonly reason: string;
+}
+
 export interface CrewDaemon {
   start(): void;
   stop(): void;
   wake(crewId?: string): void;
   status(): CrewDaemonStatus;
   tickCrew(crewId: string, trigger?: InboundCrewTrigger): Promise<SessionRecord | null>;
-  runMetaLoop(crewId: string): Promise<{
-    readonly proposalId: string;
-    readonly outcome: "promote" | "revise" | "route_to_inbox";
-    readonly reason: string;
-  } | null>;
+  runMetaLoop(crewId: string): Promise<MetaLoopCycleSummary | null>;
+  waitForIdleMetaLoops(): Promise<void>;
   listSessions(crewId: string): readonly SessionRecord[];
 }
 
@@ -93,7 +97,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
   let totalTicks = 0;
   let totalSessionsRecorded = 0;
   let totalMetaCycles = 0;
-  const sessionsSinceMeta = new Map<string, number>();
+  const activeMetaLoops = new Map<string, Promise<MetaLoopCycleSummary | null>>();
   const consecutiveModelFailures = new Map<string, number>();
   const crewSpendDate = new Map<string, string>();
   const crewTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -201,58 +205,130 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     ];
   }
 
-  async function runMetaLoopInner(crewId: string): Promise<{
-    readonly proposalId: string;
-    readonly outcome: "promote" | "revise" | "route_to_inbox";
-    readonly reason: string;
-  } | null> {
-    const state = options.getState();
-    const crew = state.crews.find((c) => c.id === crewId);
-    if (!crew) {
-      return null;
+  function readLastMetaSessionCount(crewId: string, currentSessionCount: number): number {
+    const saved = options.store.getStep("meta-cadence", crewId);
+    if (!saved.found || !saved.value || typeof saved.value !== "object") {
+      return 0;
     }
-    const sessions = listPersistedSessions(crewId);
-    if (sessions.length === 0) {
-      return null;
+    const raw = (saved.value as { lastEvaluatedSessionCount?: unknown }).lastEvaluatedSessionCount;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      return 0;
+    }
+    // If session logs were pruned/reset below the persisted cursor, reset cursor cleanly.
+    return raw > currentSessionCount ? 0 : raw;
+  }
+
+  function persistLastMetaSessionCount(crewId: string, sessionCount: number): void {
+    options.store.saveStep("meta-cadence", crewId, {
+      lastEvaluatedSessionCount: sessionCount,
+      updatedAtMs: options.nowMs(),
+    });
+  }
+
+  function launchMetaLoop(crewId: string): Promise<MetaLoopCycleSummary | null> {
+    const existing = activeMetaLoops.get(crewId);
+    if (existing) {
+      return existing;
     }
 
-    totalMetaCycles += 1;
-    const result = await runTraceReplayedMetaLoop({
-      getState: options.getState,
-      crew,
-      sessions,
-      cycleNumber: totalMetaCycles,
-      dataDir: options.dataDir,
-      store: options.store,
-      wiki: options.wiki,
-      secretVault: options.secretVault,
-      ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
-      mcpServers: options.getMcpServers(),
-      orgModel: options.getOrgModel(),
-      nowMs: options.nowMs(),
-      fetchImpl,
-      allowLiveCli: options.allowLiveCli ?? false,
-    });
-    options.setState(result.nextState);
+    const promise = (async (): Promise<MetaLoopCycleSummary | null> => {
+      const state = options.getState();
+      const crew = state.crews.find((c) => c.id === crewId);
+      if (!crew) {
+        return null;
+      }
+      const sessions = listPersistedSessions(crewId);
+      if (sessions.length === 0) {
+        return null;
+      }
 
-    await options.bus.publish({
-      topic:
-        result.outcome === "promote"
-          ? "meta.patch.promoted"
-          : result.outcome === "route_to_inbox"
-            ? "meta.patch.inbox"
-            : "meta.patch.revised",
-      sourcePrincipal: `meta/${result.metaAgentKind}`,
-      targetScope: crewId,
-      payload: {
-        proposalId: result.proposalId,
-        outcome: result.outcome,
-        version: result.nextVersion,
-        metaAgentKind: result.metaAgentKind,
-      },
-    });
+      totalMetaCycles += 1;
+      const cycleNumber = totalMetaCycles;
+      persistLastMetaSessionCount(crewId, sessions.length);
 
-    return { proposalId: result.proposalId, outcome: result.outcome, reason: result.reason };
+      const metaWorkId = `${crewId}/wn_meta_${cycleNumber}`;
+      const startedAt = options.nowMs();
+      const preState = options.getState();
+      options.setState({
+        ...preState,
+        workingNow: [
+          {
+            id: metaWorkId,
+            crewId,
+            kind: "meta-agent",
+            label: "Meta-Loop: testing harness improvements",
+            startedSecondsAgo: 0,
+            startedAtMs: startedAt,
+            plane: "agent",
+          },
+          ...preState.workingNow.filter((w) => w.id !== metaWorkId),
+        ],
+      });
+
+      await options.bus.publish({
+        topic: "meta.loop.started",
+        sourcePrincipal: "meta/loop",
+        targetScope: crewId,
+        payload: {
+          cycleNumber,
+          sessionsAnalyzed: sessions.length,
+        },
+      });
+
+      try {
+        const result = await runTraceReplayedMetaLoop({
+          getState: options.getState,
+          crew,
+          sessions,
+          cycleNumber,
+          dataDir: options.dataDir,
+          store: options.store,
+          wiki: options.wiki,
+          secretVault: options.secretVault,
+          ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
+          mcpServers: options.getMcpServers(),
+          orgModel: options.getOrgModel(),
+          nowMs: options.nowMs(),
+          fetchImpl,
+          allowLiveCli: options.allowLiveCli ?? false,
+        });
+        options.setState({
+          ...result.nextState,
+          workingNow: result.nextState.workingNow.filter((w) => w.id !== metaWorkId),
+        });
+
+        await options.bus.publish({
+          topic:
+            result.outcome === "promote"
+              ? "meta.patch.promoted"
+              : result.outcome === "route_to_inbox"
+                ? "meta.patch.inbox"
+                : "meta.patch.revised",
+          sourcePrincipal: `meta/${result.metaAgentKind}`,
+          targetScope: crewId,
+          payload: {
+            proposalId: result.proposalId,
+            outcome: result.outcome,
+            version: result.nextVersion,
+            metaAgentKind: result.metaAgentKind,
+          },
+        });
+
+        return { proposalId: result.proposalId, outcome: result.outcome, reason: result.reason };
+      } finally {
+        const cur = options.getState();
+        if (cur.workingNow.some((w) => w.id === metaWorkId)) {
+          options.setState({
+            ...cur,
+            workingNow: cur.workingNow.filter((w) => w.id !== metaWorkId),
+          });
+        }
+        activeMetaLoops.delete(crewId);
+      }
+    })();
+
+    activeMetaLoops.set(crewId, promise);
+    return promise;
   }
 
   async function tickCrew(
@@ -344,9 +420,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         );
       });
       const assigneeMember = taggedMember ?? state.orgMembers[0];
-      const harnessFiles = state.artifacts
-        .filter((a) => a.crewId === crewId && a.kind !== "trace")
-        .map((a) => ({ path: a.path, content: a.content }));
+      const harnessFiles = loadCrewHarnessFiles(options.dataDir, crewId, state.artifacts);
       const pendingInboxItems = state.inbox
         .filter((i) => i.crewId === crewId && i.status === "open")
         .map((i) => ({
@@ -615,11 +689,10 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         await options.sandboxManager?.pauseIdle(crewId);
       }
 
-      const count = (sessionsSinceMeta.get(crewId) ?? 0) + 1;
-      sessionsSinceMeta.set(crewId, count);
-      if (count >= metaEvery) {
-        sessionsSinceMeta.set(crewId, 0);
-        await runMetaLoopInner(crewId);
+      const lastMetaSessionCount = readLastMetaSessionCount(crewId, allSessions.length);
+      if (allSessions.length - lastMetaSessionCount >= metaEvery && !activeMetaLoops.has(crewId)) {
+        // Launch Meta-Loop asynchronously outside the crew mailbox so normal crew ticks never stall.
+        void launchMetaLoop(crewId).catch(() => undefined);
       }
 
       if (running && crewStatus(crew) !== "paused" && !blockedOnAllWork) {
@@ -690,7 +763,13 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     tickCrew,
 
     runMetaLoop(crewId) {
-      return mailbox.enqueue(crewId, () => runMetaLoopInner(crewId));
+      return launchMetaLoop(crewId);
+    },
+
+    async waitForIdleMetaLoops() {
+      while (activeMetaLoops.size > 0) {
+        await Promise.allSettled([...activeMetaLoops.values()]);
+      }
     },
 
     listSessions,

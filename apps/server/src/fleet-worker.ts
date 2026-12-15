@@ -327,12 +327,36 @@ export async function runDelegatedWorker(
     manager: `You are a WORKSTREAM MANAGER (depth ${depth}). Decompose this workstream, fan out parallel child workers via fleet.delegate (pass entityKey for continuity on specific branches/PRs/issues/accounts), optionally persist recurring specialist specs under agents/<role>.md, synthesize verified results, and return one high-signal report.`,
   };
 
+  const evalHarnessPaths = ctx.harnessFiles
+    .filter((f) => f.path.startsWith("evals/"))
+    .map((f) => f.path);
+  const playbookPaths = ctx.harnessFiles
+    .filter((f) => f.path.startsWith("skills/") || f.path.startsWith("routines/"))
+    .map((f) => f.path);
+
   const systemPrompt = [
     spec.agentSpec?.prompt
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
     modeInstructions[spec.mode],
+    ...(spec.mode === "verify" && ctx.verifierAgentSpec?.prompt
+      ? [
+          "",
+          "Evolved Independent Verifier Gate Criteria (agents/verifier.md):",
+          ctx.verifierAgentSpec.prompt.slice(0, 2_200),
+        ]
+      : []),
+    ...(spec.mode === "verify" && evalHarnessPaths.length > 0
+      ? [
+          `Automated crew regression evals to execute via sandbox.runCode: ${evalHarnessPaths.join(", ")}`,
+        ]
+      : []),
+    ...(playbookPaths.length > 0
+      ? [
+          `Available crew skills & routines (inspect via workspace.readFile when relevant): ${playbookPaths.slice(0, 8).join(", ")}`,
+        ]
+      : []),
     "",
     `Available tools (max ${maxSteps} steps):`,
     ...workerToolCatalog(spec.mode, depth, hasSandbox),

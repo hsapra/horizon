@@ -460,11 +460,12 @@ describe("@horizon/server live control plane integration", () => {
 
     const beforeVersion = cp.getState().crews.find((c) => c.id === "crew/revenue")?.harnessVersion;
 
-    // 3 live ticks record 3 JSONL SessionRecords, update KPI progress, and automatically fire the Meta-Loop!
+    // 3 live ticks record 3 JSONL SessionRecords, update KPI progress, and automatically fire the Meta-Loop asynchronously!
     for (let i = 0; i < 3; i += 1) {
       const tickRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/tick`, { method: "POST" });
       expect(tickRes.status).toBe(200);
     }
+    await cp.daemon.waitForIdleMetaLoops();
 
     const sessRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/sessions`);
     const { sessions } = (await sessRes.json()) as { sessions: { sessionId: string }[] };

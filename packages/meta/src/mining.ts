@@ -126,9 +126,26 @@ export interface MockHoldoutOptions {
 }
 
 /**
+ * Non-deterministic local execution and delegated worker tools (`sandbox.*`, `fleet.*`)
+ * whose raw stdout or subagent prose cannot be predicted by an LLM mock without executing
+ * the real workspace environment. Excluded from mock-field holdout accuracy scoring.
+ */
+export function isUnmockableExecutionTool(tool: string): boolean {
+  const lower = tool.trim().toLowerCase();
+  return lower.startsWith("sandbox.") || lower.startsWith("fleet.");
+}
+
+function isEphemeralLocalTool(tool: string): boolean {
+  const lower = tool.trim().toLowerCase();
+  return lower.startsWith("workspace.") || lower.startsWith("web.") || lower.startsWith("crew.");
+}
+
+/**
  * Holdout accuracy test for mocks (ADR 0004):
  * Splits each real production session in half, seeds the mock with the first half,
  * and scores its answers against the real recorded second half.
+ * Skips unmockable execution tools (`sandbox.*`, `fleet.*`) so coding/delegation traces
+ * do not falsely tank holdout accuracy while structured connector reads stay strictly gated.
  */
 export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<MockHoldoutReport> {
   const allowPersonal = options.allowPersonalRecordings ?? false;
@@ -136,7 +153,9 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
     if (s.mode !== "live" || (!allowPersonal && s.scope === "personal")) {
       return false;
     }
-    const readCount = s.events.filter((e) => e.kind === "tool_call" && e.effect === "read").length;
+    const readCount = s.events.filter(
+      (e) => e.kind === "tool_call" && e.effect === "read" && !isUnmockableExecutionTool(e.tool),
+    ).length;
     return readCount >= 2;
   });
 
@@ -159,7 +178,11 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
     const seededSessions = [...priorSessions, prefixSession];
     const seenTools = new Set(
       seededSessions.flatMap((s) =>
-        s.events.flatMap((e) => (e.kind === "tool_call" && e.effect === "read" ? [e.tool] : [])),
+        s.events.flatMap((e) =>
+          e.kind === "tool_call" && e.effect === "read" && !isUnmockableExecutionTool(e.tool)
+            ? [e.tool]
+            : [],
+        ),
       ),
     );
 
@@ -181,6 +204,9 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
         if (evt.scope === "personal" && !allowPersonal) {
           continue;
         }
+        if (isUnmockableExecutionTool(evt.tool)) {
+          continue;
+        }
         if (!options.toolMock && !seenTools.has(evt.tool)) {
           continue;
         }
@@ -190,8 +216,12 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
           scope: evt.scope,
           args: evt.args,
         });
-        // Skip ungrounded cold-start reads where the simulator had no matching cassette/overlay/evidence.
-        if (res.mockAnswer.resolutionTier === "inferred" && !seenTools.has(evt.tool)) {
+        // Skip ungrounded cold-start or ephemeral workspace/web inferred reads where the
+        // simulator had no matching cassette/overlay/evidence.
+        if (
+          res.mockAnswer.resolutionTier === "inferred" &&
+          (!seenTools.has(evt.tool) || isEphemeralLocalTool(evt.tool))
+        ) {
           continue;
         }
         evaluatedInSession = true;

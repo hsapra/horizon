@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -2106,5 +2106,52 @@ describe("@horizon/server live control plane integration", () => {
     expect(digest).toContain("Proxy Auth Auditor [read_only, ad-hoc]");
     expect(digest).toContain("Independent PR Verifier [verify, ad-hoc]");
     expect(digest).toContain("verdicts=1pass/0fail");
+  });
+
+  it("clears stale workingNow rows from disk on control-plane restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-stale-wn-"));
+    const cp1 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+    });
+    const base1 = await cp1.listen(0);
+    await fetch(`${base1}/api/org/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ orgName: "Acme", adminName: "Hritik", loadSamples: false }),
+    });
+    await cp1.close();
+
+    // Simulate a crashed daemon that left a frozen workingNow entry in workbench-state.json
+    const stateFile = join(dir, "workbench-state.json");
+    const saved = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      state: { workingNow: unknown[] };
+    };
+    saved.state.workingNow = [
+      {
+        id: "stale_wn_1",
+        crewId: "crew/test",
+        kind: "crew-task",
+        label: "Step 5/50 · frozen from prior crash",
+        startedSecondsAgo: 0,
+        plane: "agent",
+      },
+    ];
+    writeFileSync(stateFile, JSON.stringify(saved, null, 2), "utf8");
+
+    const cp2 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+    });
+    cleanups.push(async () => {
+      await cp2.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const base2 = await cp2.listen(0);
+    const res = await fetch(`${base2}/api/state`);
+    const body = (await res.json()) as { workingNow: unknown[] };
+    expect(body.workingNow).toEqual([]);
   });
 });

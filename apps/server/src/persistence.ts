@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import type { ServerResponse } from "node:http";
 import { extname, join, resolve } from "node:path";
 import type { HorizonWorkbenchState } from "@horizon/core";
@@ -53,8 +61,17 @@ export function savePersistedData(dataDir: string, data: PersistedControlPlaneDa
   mkdirSync(dataDir, { recursive: true });
   const filePath = join(dataDir, "workbench-state.json");
   const tmpPath = `${filePath}.${process.pid}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
-  renameSync(tmpPath, filePath);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup failure when disk is full.
+    }
+    throw err;
+  }
 }
 
 /**

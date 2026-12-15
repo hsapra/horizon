@@ -91,6 +91,13 @@ async function main(): Promise<void> {
         process.exit(0);
       }
     };
+    process.on("unhandledRejection", (reason) => {
+      const detail = reason instanceof Error ? reason.stack || reason.message : String(reason);
+      process.stderr.write(`[horizon-daemon] Unhandled rejection: ${detail}\n`);
+    });
+    process.on("uncaughtException", (err) => {
+      process.stderr.write(`[horizon-daemon] Uncaught exception: ${err.stack || err.message}\n`);
+    });
     process.once("SIGINT", () => void shutdown());
     process.once("SIGTERM", () => void shutdown());
     return;

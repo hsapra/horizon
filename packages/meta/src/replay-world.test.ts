@@ -266,5 +266,45 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
     });
     expect(holdout.sessionsTested).toBe(1);
     expect(holdout.fieldAccuracy).toBe(1);
+
+    // Local sandbox/shell tools must not tank external-world holdout calibration on dynamic stdout/durationMs.
+    const sandboxOnlySession: SessionRecord = {
+      sessionId: "sess_sandbox_only",
+      crewId: "crew/eng",
+      configVersion: "v0.1.0",
+      startedAtMs: T0,
+      mode: "live",
+      scope: "service",
+      events: [
+        {
+          seq: 1,
+          atMs: T0,
+          kind: "tool_call",
+          tool: "sandbox.exec",
+          effect: "read",
+          scope: "service",
+          args: { command: "git status" },
+          result: { exitCode: 0, stdout: "clean", durationMs: 42 },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 2,
+          atMs: T0 + 1000,
+          kind: "tool_call",
+          tool: "sandbox.exec",
+          effect: "read",
+          scope: "service",
+          args: { command: "make check" },
+          result: { exitCode: 0, stdout: "118 passed in 3.9s", durationMs: 3910 },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+      ],
+    };
+    const sandboxHoldout = await runMockHoldoutTest({
+      sessions: [sandboxOnlySession],
+      measuredAtMs: T0 + 10_000,
+    });
+    expect(sandboxHoldout.sessionsTested).toBe(0);
+    expect(sandboxHoldout.fieldAccuracy).toBe(1);
   });
 });

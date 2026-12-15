@@ -236,6 +236,23 @@ export function parseRunnerStep(raw: string): RunnerStep {
               : `Invoke ${parsed.tool.trim()}`,
         };
       }
+      const looksLikeXmlTool = raw.includes("<invoke") || raw.includes("</invoke>");
+      const hasFinalFields =
+        parsed.type === "final" ||
+        (!looksLikeXmlTool &&
+          (typeof parsed.summary === "string" ||
+            typeof parsed.action === "string" ||
+            typeof parsed.status === "string"));
+      if (!hasFinalFields) {
+        return {
+          type: "final",
+          status: "progressed",
+          action: "advance_goal",
+          summary: "Completed crew cycle.",
+          nextCheckSeconds: 120,
+          parseFailed: true,
+        };
+      }
       const status = parsed.status === "needs_human_input" ? "needs_human_input" : "progressed";
       const rawNext =
         typeof parsed.nextCheckSeconds === "number" && Number.isFinite(parsed.nextCheckSeconds)

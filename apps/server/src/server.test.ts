@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { collectRecentVerificationEvidence, hydratePrFilesFromSandbox } from "./crew-runner.js";
 import { isToolAllowedForWorker, parseWorkerMode } from "./fleet-worker.js";
 import { buildForensicDigest } from "./meta-forensics.js";
+import { parseRunnerStep } from "./runner-helpers.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -2323,5 +2324,13 @@ describe("@horizon/server live control plane integration", () => {
     expect(evidence[0]).toContain("make check");
     expect(evidence[0]).toContain("exit=0");
     expect(evidence[1]).toContain("verdict=pass");
+
+    const xmlFleet = parseRunnerStep(
+      '<invoke name="fleet.delegate">\n<arg name="specialists">[{"role":"verifier","mode":"verify","task":"check diff"}]</arg>\n</invoke>',
+    );
+    expect(xmlFleet.type).toBe("final");
+    if (xmlFleet.type === "final") {
+      expect(xmlFleet.parseFailed).toBe(true);
+    }
   });
 });

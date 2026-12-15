@@ -181,6 +181,10 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
         if (evt.scope === "personal" && !allowPersonal) {
           continue;
         }
+        // Holdout calibrates external connector mocks, not nondeterministic local shell/workspace outputs.
+        if (isLocalRuntimeTool(evt.tool)) {
+          continue;
+        }
         if (!options.toolMock && !seenTools.has(evt.tool)) {
           continue;
         }
@@ -216,6 +220,20 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
   };
 }
 
+const LOCAL_RUNTIME_TOOL_PREFIXES = ["sandbox.", "workspace.", "fleet.", "wiki.", "crew."] as const;
+const VOLATILE_TELEMETRY_KEYS = new Set([
+  "durationMs",
+  "latencyMs",
+  "atMs",
+  "timestampMs",
+  "startedAtMs",
+  "endedAtMs",
+]);
+
+function isLocalRuntimeTool(tool: string): boolean {
+  return LOCAL_RUNTIME_TOOL_PREFIXES.some((prefix) => tool.startsWith(prefix));
+}
+
 function firstActionSeq(session: SessionRecord): number {
   const firstTool = session.events.find((e) => e.kind === "tool_call");
   return firstTool?.seq ?? session.events[0]?.seq ?? 0;
@@ -244,7 +262,7 @@ function compareLeafFields(
     actual && typeof actual === "object" && !Array.isArray(actual)
       ? (actual as Record<string, unknown>)
       : {};
-  const keys = Object.keys(expRec);
+  const keys = Object.keys(expRec).filter((k) => !VOLATILE_TELEMETRY_KEYS.has(k));
   if (keys.length === 0) {
     return { total: 1, matched: Object.keys(actRec).length === 0 ? 1 : 0 };
   }

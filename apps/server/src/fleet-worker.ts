@@ -157,6 +157,10 @@ function parseWorkerAction(raw: string): WorkerAction {
         reason: typeof obj.reason === "string" ? obj.reason.trim() : obj.tool.trim(),
       };
     }
+    const looksLikeXmlTool = raw.includes("<invoke") || raw.includes("</invoke>");
+    if (looksLikeXmlTool && obj.type !== "final") {
+      return { type: "final", output: raw.trim(), parseFailed: true };
+    }
     const verdict = obj.verdict === "pass" || obj.verdict === "fail" ? obj.verdict : undefined;
     const summary =
       typeof obj.summary === "string" && obj.summary.trim()

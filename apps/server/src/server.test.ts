@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { afterEach, describe, expect, it } from "vitest";
 import { collectRecentVerificationEvidence, hydratePrFilesFromSandbox } from "./crew-runner.js";
-import { isToolAllowedForWorker, parseWorkerMode } from "./fleet-worker.js";
+import {
+  createBackgroundWorkerPool,
+  isToolAllowedForWorker,
+  parseWorkerMode,
+} from "./fleet-worker.js";
 import { buildForensicDigest } from "./meta-forensics.js";
 import { appendEntityMemory, parseRunnerStep, readEntityMemory } from "./runner-helpers.js";
 import { createSandboxManager } from "./sandbox-manager.js";
@@ -2509,5 +2513,60 @@ describe("@horizon/server live control plane integration", () => {
       name: "pillar-quality",
     });
     expect(removed.ok).toBe(true);
+  });
+
+  it("returns early from BackgroundWorkerPool awaitWorkers(any) while slower workers stay active", async () => {
+    const pool = createBackgroundWorkerPool();
+    let resolveSlow!: (val: {
+      role: string;
+      mode: "read_only";
+      depth: number;
+      tier: "specialist";
+      model: string;
+      stepsUsed: number;
+      toolCalls: number;
+      costUsd: number;
+      output: string;
+    }) => void;
+    const slowPromise = new Promise<Parameters<typeof resolveSlow>[0]>((res) => {
+      resolveSlow = res;
+    });
+    pool.register(
+      { workerId: "w_fast", role: "fast-auditor", mode: "read_only", depth: 1 },
+      Promise.resolve({
+        role: "fast-auditor",
+        mode: "read_only",
+        depth: 1,
+        tier: "fast",
+        model: "haiku",
+        stepsUsed: 2,
+        toolCalls: 2,
+        costUsd: 0.01,
+        output: "Fast audit finished",
+      }),
+    );
+    pool.register(
+      { workerId: "w_slow", role: "slow-auditor", mode: "read_only", depth: 1 },
+      slowPromise,
+    );
+
+    const first = await pool.awaitWorkers({ mode: "any" });
+    expect(first.completed.map((w) => w.workerId)).toEqual(["w_fast"]);
+    expect(first.active.map((w) => w.workerId)).toEqual(["w_slow"]);
+
+    resolveSlow({
+      role: "slow-auditor",
+      mode: "read_only",
+      depth: 1,
+      tier: "specialist",
+      model: "sonnet",
+      stepsUsed: 4,
+      toolCalls: 3,
+      costUsd: 0.04,
+      output: "Slow audit finished",
+    });
+    const rest = await pool.awaitWorkers({ mode: "all" });
+    expect(rest.completed.map((w) => w.workerId)).toEqual(["w_slow"]);
+    expect(rest.active).toHaveLength(0);
   });
 });

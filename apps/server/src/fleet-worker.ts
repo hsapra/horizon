@@ -21,6 +21,7 @@ export interface DelegatedWorkerSpec {
 }
 
 export interface DelegatedWorkerResult {
+  readonly workerId?: string;
   readonly role: string;
   readonly mode: WorkerMode;
   readonly depth: number;
@@ -32,6 +33,104 @@ export interface DelegatedWorkerResult {
   readonly entityKey?: string;
   readonly verdict?: "pass" | "fail";
   readonly output: string;
+}
+
+export interface BackgroundWorkerHandle {
+  readonly workerId: string;
+  readonly role: string;
+  readonly mode: WorkerMode;
+  readonly depth: number;
+  readonly entityKey?: string;
+}
+
+export interface BackgroundWorkerPool {
+  register(handle: BackgroundWorkerHandle, promise: Promise<DelegatedWorkerResult>): void;
+  drainCompleted(): readonly DelegatedWorkerResult[];
+  activeHandles(): readonly BackgroundWorkerHandle[];
+  awaitWorkers(options?: {
+    readonly mode?: "any" | "all";
+    readonly workerIds?: readonly string[];
+  }): Promise<{
+    readonly completed: readonly DelegatedWorkerResult[];
+    readonly active: readonly BackgroundWorkerHandle[];
+  }>;
+}
+
+export function createBackgroundWorkerPool(): BackgroundWorkerPool {
+  const active = new Map<
+    string,
+    { readonly handle: BackgroundWorkerHandle; readonly promise: Promise<DelegatedWorkerResult> }
+  >();
+  const completedQueue: DelegatedWorkerResult[] = [];
+
+  const drainCompleted = (): readonly DelegatedWorkerResult[] => {
+    if (completedQueue.length === 0) {
+      return [];
+    }
+    return completedQueue.splice(0, completedQueue.length);
+  };
+
+  const activeHandles = (): readonly BackgroundWorkerHandle[] =>
+    [...active.values()].map((entry) => entry.handle);
+
+  return {
+    register(handle, promise) {
+      const tracked = promise
+        .then((res) => {
+          const tagged = { ...res, workerId: handle.workerId };
+          active.delete(handle.workerId);
+          completedQueue.push(tagged);
+          return tagged;
+        })
+        .catch((err) => {
+          const fallback: DelegatedWorkerResult = {
+            workerId: handle.workerId,
+            role: handle.role,
+            mode: handle.mode,
+            depth: handle.depth,
+            tier: "specialist",
+            model: "worker",
+            stepsUsed: 0,
+            toolCalls: 0,
+            costUsd: 0,
+            ...(handle.entityKey ? { entityKey: handle.entityKey } : {}),
+            verdict: "fail",
+            output: `Worker error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+          active.delete(handle.workerId);
+          completedQueue.push(fallback);
+          return fallback;
+        });
+      active.set(handle.workerId, { handle, promise: tracked });
+    },
+    drainCompleted,
+    activeHandles,
+    async awaitWorkers(options) {
+      const mode = options?.mode === "all" ? "all" : "any";
+      const filterSet =
+        options?.workerIds && options.workerIds.length > 0 ? new Set(options.workerIds) : null;
+      const targets = () =>
+        [...active.values()].filter((e) => !filterSet || filterSet.has(e.handle.workerId));
+
+      if (mode === "any") {
+        const already = drainCompleted();
+        if (already.length > 0) {
+          return { completed: already, active: activeHandles() };
+        }
+        const pending = targets();
+        if (pending.length > 0) {
+          await Promise.race(pending.map((p) => p.promise));
+        }
+        return { completed: drainCompleted(), active: activeHandles() };
+      }
+
+      const pending = targets();
+      if (pending.length > 0) {
+        await Promise.all(pending.map((p) => p.promise));
+      }
+      return { completed: drainCompleted(), active: activeHandles() };
+    },
+  };
 }
 
 type WorkerAction =
@@ -104,7 +203,7 @@ export function isToolAllowedForWorker(
     const targetPath = typeof args.path === "string" ? args.path.trim().replace(/^\/+/, "") : "";
     return mode === "manager" && targetPath.startsWith("agents/");
   }
-  if (tool === "fleet.delegate") {
+  if (tool === "fleet.delegate" || tool === "fleet.await") {
     return mode === "manager" && depth < MAX_DELEGATION_DEPTH;
   }
   return false;
@@ -141,7 +240,8 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
   if (mode === "manager" && depth < MAX_DELEGATION_DEPTH) {
     lines.push(
       "- workspace.writeFile (agents/* only) — Persist a reusable specialist blueprint under agents/<role>.md | args: { path: string, content: string }",
-      `- fleet.delegate — Spawn 1-4 parallel child workers (${depth + 1 < MAX_DELEGATION_DEPTH ? "manager, " : ""}read_only, coder, or verify) with optional entityKey continuity | args: { specialists: [{ role: string, mode?: "${depth + 1 < MAX_DELEGATION_DEPTH ? 'manager"|"read_only' : "read_only"}"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }] }`,
+      `- fleet.delegate — Spawn 1-4 parallel child workers (${depth + 1 < MAX_DELEGATION_DEPTH ? "manager, " : ""}read_only, coder, or verify; set async: true to run non-blocking) with optional entityKey continuity | args: { specialists: [{ role: string, mode?: "${depth + 1 < MAX_DELEGATION_DEPTH ? 'manager"|"read_only' : "read_only"}"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }`,
+      '- fleet.await — Collect completed async background workers (mode: "any" returns as soon as the next finishes; "all" waits for all) | args: { mode?: "any"|"all", workerIds?: string[] }',
     );
   }
   return lines;
@@ -207,11 +307,12 @@ export async function runDelegatedWorker(
       readonly reason: string;
     },
   ) => Promise<BuiltInToolOutcome>,
+  preallocated?: { readonly workerId: string; readonly spawnSeq: number },
 ): Promise<DelegatedWorkerResult> {
   const model = ctx.fleetModels[spec.tier];
   const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
-  const spawnSeq = ctx.nextSeq();
-  const workerId = `w_${depth}_${spawnSeq}`;
+  const spawnSeq = preallocated?.spawnSeq ?? ctx.nextSeq();
+  const workerId = preallocated?.workerId ?? `w_${depth}_${spawnSeq}`;
   const parentId = ctx.parentWorkerId ?? "lead";
   const maxSteps = ctx.isReplay
     ? Math.min(2, spec.maxSteps)
@@ -463,6 +564,7 @@ export async function runDelegatedWorker(
   });
 
   return {
+    workerId,
     role: spec.role,
     mode: spec.mode,
     depth,

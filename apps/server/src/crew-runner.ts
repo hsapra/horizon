@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   AgentHarnessSpec,
@@ -12,16 +11,11 @@ import type {
   TraceEvent,
 } from "@horizon/core";
 import { crewMode, parseAgentHarnessSpec } from "@horizon/core";
-import {
-  type CapabilityClaims,
-  type ConnectedMcpServer,
-  DEFAULT_CONNECTOR_REGISTRY,
-  type RpcToolDefinition,
-  createMcpProxyTools,
-} from "@horizon/proxy";
+import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { crewSlug } from "./daemon-helpers.js";
+import { createBackgroundWorkerPool } from "./fleet-worker.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import {
@@ -30,6 +24,25 @@ import {
   invokeOrgModel,
   resolveFleetModels,
 } from "./llm-adapter.js";
+import {
+  type ExecutedWriteOutcome,
+  type PendingToolWrite,
+  type ResolvedToolEntry,
+  buildLiveConnectorTools,
+  collectRecentVerificationEvidence,
+  executeApprovedWrite,
+  hydratePrFilesFromSandbox,
+  invokeLiveTool,
+} from "./runner-connectors.js";
+
+export {
+  buildLiveConnectorTools,
+  collectRecentVerificationEvidence,
+  executeApprovedWrite,
+  hydratePrFilesFromSandbox,
+  type ExecutedWriteOutcome,
+  type PendingToolWrite,
+};
 import {
   DEFAULT_CHECKPOINT_STEPS,
   type RunnerStep,
@@ -56,22 +69,6 @@ export interface InboundCrewTrigger {
   readonly payload: Record<string, unknown>;
   readonly feedbackText?: string;
   readonly entityKey?: string;
-}
-
-export interface PendingToolWrite {
-  readonly itemId: string;
-  readonly idempotencyKey: string;
-  readonly runId: string;
-  readonly crewId: string;
-  readonly tool: string;
-  readonly args: Record<string, unknown>;
-  readonly createdAtMs: number;
-}
-
-export interface ExecutedWriteOutcome {
-  readonly tool: string;
-  readonly result: unknown;
-  readonly alreadyExecuted: boolean;
 }
 
 export interface CrewRunInput {
@@ -137,297 +134,6 @@ export interface CrewRunOutput {
   }[];
 }
 
-interface ResolvedToolEntry {
-  readonly def: RpcToolDefinition;
-  readonly requireInboxApproval: boolean;
-}
-
-export function buildLiveConnectorTools(params: {
-  readonly secretVault: EncryptedHostVault;
-  readonly mcpServers: readonly ConnectedMcpServer[];
-  readonly fetchImpl: typeof fetch;
-  readonly allowAskInbox?: boolean;
-}): Map<string, ResolvedToolEntry> {
-  const map = new Map<string, ResolvedToolEntry>();
-  for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
-    if (!params.secretVault.getNamed(plugin.id)) {
-      continue;
-    }
-    for (const def of plugin.createTools({ fetchImpl: params.fetchImpl })) {
-      map.set(def.name, { def, requireInboxApproval: false });
-    }
-  }
-  for (const server of params.mcpServers) {
-    if (server.status !== "connected") {
-      continue;
-    }
-    const effectiveServer: ConnectedMcpServer = params.allowAskInbox
-      ? {
-          ...server,
-          tools: server.tools.map((t) =>
-            t.permission === "ask_inbox" ? { ...t, permission: "allow" } : t,
-          ),
-        }
-      : server;
-    const askSet = new Set(
-      server.tools.filter((t) => t.permission === "ask_inbox").map((t) => t.name),
-    );
-    for (const def of createMcpProxyTools(effectiveServer, params.fetchImpl)) {
-      const rawName = def.name.split(".").slice(2).join(".");
-      map.set(def.name, {
-        def,
-        requireInboxApproval: !params.allowAskInbox && askSet.has(rawName),
-      });
-    }
-  }
-  return map;
-}
-
-function makeClaims(
-  runId: string,
-  crew: Crew | undefined,
-  crewId: string,
-  allowedTools: readonly string[],
-  nowSec: number,
-): CapabilityClaims {
-  return {
-    runId,
-    crewId: crew?.id ?? crewId,
-    responsibilityId: crew?.responsibilities[0]?.id ?? `${crewId}/resp-1`,
-    goalId: crew?.goal?.kpiLabel ?? crewId,
-    authMode: "service-only",
-    allowedTools,
-    budgetCapUsd: crew?.dailyBudgetUsd ?? 25,
-    iat: nowSec,
-    exp: nowSec + 300,
-  };
-}
-
-async function invokeLiveTool(params: {
-  readonly def: RpcToolDefinition;
-  readonly runId: string;
-  readonly crew: Crew | undefined;
-  readonly crewId: string;
-  readonly args: Record<string, unknown>;
-  readonly secretVault: EncryptedHostVault;
-  readonly nowSec: number;
-}): Promise<
-  { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly error: string }
-> {
-  const secret =
-    params.secretVault.getNamed(params.def.connector) ??
-    params.secretVault.getById(params.def.connector) ??
-    (params.def.name.startsWith("mcp.") ? "mcp_public" : undefined);
-  if (!secret) {
-    return { ok: false, error: `missing_credential:${params.def.connector}` };
-  }
-  const claims = makeClaims(
-    params.runId,
-    params.crew,
-    params.crewId,
-    [params.def.name],
-    params.nowSec,
-  );
-  try {
-    const result = await params.def.handler({ claims, injectedSecret: secret, args: params.args });
-    return { ok: true, result };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-const MAX_HYDRATED_PR_FILES = 25;
-const MAX_HYDRATED_FILE_BYTES = 256_000;
-
-/**
- * When a crew commits verified edits to a local branch in `repos/<repo>` and calls
- * `github.createPullRequest` without inlining `files`, read the committed A/M files
- * host-side from git so the proxy can push the branch via GitHub API without ever
- * putting credentials inside the sandbox.
- */
-export function hydratePrFilesFromSandbox(
-  dataDir: string,
-  crewId: string,
-  args: Record<string, unknown>,
-): Record<string, unknown> {
-  const hasInlineFiles =
-    (Array.isArray(args.files) && args.files.length > 0) ||
-    (typeof args.path === "string" && typeof args.content === "string");
-  if (hasInlineFiles) {
-    return args;
-  }
-  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
-  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
-  const base = typeof args.base === "string" && args.base.trim() ? args.base.trim() : "main";
-  const repoName = repo.split("/")[1]?.trim();
-  if (!repoName || !branch || branch === "main" || branch === "master") {
-    return args;
-  }
-  const repoDir = join(dataDir, "crews", crewSlug(crewId), "repos", repoName);
-  if (!existsSync(join(repoDir, ".git"))) {
-    return args;
-  }
-  const runGit = (gitArgs: readonly string[], maxBuffer = 2_000_000): string | null => {
-    try {
-      return execFileSync("git", [...gitArgs], {
-        cwd: repoDir,
-        encoding: "utf8",
-        timeout: 10_000,
-        maxBuffer,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-    } catch {
-      return null;
-    }
-  };
-  const diffList =
-    runGit(["diff", "--name-only", "--diff-filter=AM", `${base}..${branch}`]) ??
-    runGit(["diff", "--name-only", "--diff-filter=AM", `origin/${base}..${branch}`]);
-  if (!diffList) {
-    return args;
-  }
-  const paths = diffList
-    .split(/\r?\n/)
-    .map((p) => p.trim())
-    .filter((p) => p && !p.includes(".."))
-    .slice(0, MAX_HYDRATED_PR_FILES);
-  if (paths.length === 0) {
-    return args;
-  }
-  const files: { readonly path: string; readonly content: string }[] = [];
-  for (const filePath of paths) {
-    const content = runGit(["show", `${branch}:${filePath}`], MAX_HYDRATED_FILE_BYTES + 1024);
-    if (content === null || Buffer.byteLength(content, "utf8") > MAX_HYDRATED_FILE_BYTES) {
-      continue;
-    }
-    if (content.includes("\u0000")) {
-      continue;
-    }
-    files.push({ path: filePath, content });
-  }
-  return files.length > 0 ? { ...args, files } : args;
-}
-
-/**
- * Summarizes recent recorded verification evidence (shell test/build exits and independent
- * verify-worker verdicts) so the Action Firewall evaluates precondition guardrails against
- * actual observed tool results rather than self-reports alone.
- */
-export function collectRecentVerificationEvidence(
-  events: readonly TraceEvent[],
-): readonly string[] {
-  const verifyLines: string[] = [];
-  const execLines: string[] = [];
-  for (const evt of events) {
-    if (evt.kind !== "tool_call") {
-      continue;
-    }
-    if (evt.tool === "fleet.delegate" && evt.result && typeof evt.result === "object") {
-      const res = evt.result as { results?: unknown };
-      if (!Array.isArray(res.results)) {
-        continue;
-      }
-      for (const item of res.results) {
-        if (!item || typeof item !== "object" || Array.isArray(item)) {
-          continue;
-        }
-        const w = item as Record<string, unknown>;
-        if (w.mode === "verify" || w.verdict === "pass" || w.verdict === "fail") {
-          const role = typeof w.role === "string" ? w.role : "verifier";
-          const verdict = typeof w.verdict === "string" ? w.verdict : "completed";
-          const entity = typeof w.entityKey === "string" ? ` [${w.entityKey}]` : "";
-          const out =
-            typeof w.output === "string" ? w.output.replace(/\s+/g, " ").slice(0, 320) : "";
-          verifyLines.push(
-            `- independent verify worker (${role}${entity}) -> verdict=${verdict}: ${out}`,
-          );
-        }
-      }
-    } else if (
-      evt.tool === "sandbox.exec" &&
-      !evt.args._workerId &&
-      evt.result &&
-      typeof evt.result === "object"
-    ) {
-      const cmd = typeof evt.args.command === "string" ? evt.args.command.slice(0, 120) : "";
-      const res = evt.result as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown };
-      const exitCode = typeof res.exitCode === "number" ? res.exitCode : "?";
-      const snippet =
-        typeof res.stdout === "string"
-          ? res.stdout.trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 180)
-          : "";
-      execLines.push(
-        `- sandbox.exec \`${cmd}\` -> exit=${exitCode}${res.timedOut ? " (timedOut)" : ""}${snippet ? ` | ${snippet}` : ""}`,
-      );
-    }
-  }
-  return [...verifyLines.slice(-12), ...execLines.slice(-6)];
-}
-
-/**
- * Executes a queued guarded write tool ONCE (idempotently backed by `RuntimeStore` outbox)
- * after human Inbox approval.
- */
-export async function executeApprovedWrite(params: {
-  readonly itemId: string;
-  readonly crew: Crew | undefined;
-  readonly dataDir?: string;
-  readonly pendingWrites: Map<string, PendingToolWrite>;
-  readonly store: RuntimeStore;
-  readonly secretVault: EncryptedHostVault;
-  readonly mcpServers: readonly ConnectedMcpServer[];
-  readonly fetchImpl: typeof fetch;
-  readonly nowMs: () => number;
-}): Promise<ExecutedWriteOutcome | null> {
-  const pending = params.pendingWrites.get(params.itemId);
-  if (!pending) {
-    return null;
-  }
-  const existing = params.store.getOutbox(pending.idempotencyKey);
-  if (existing?.status === "sent") {
-    params.pendingWrites.delete(params.itemId);
-    return { tool: pending.tool, result: existing.result, alreadyExecuted: true };
-  }
-  const tools = buildLiveConnectorTools({
-    secretVault: params.secretVault,
-    mcpServers: params.mcpServers,
-    fetchImpl: params.fetchImpl,
-    allowAskInbox: true,
-  });
-  const entry = tools.get(pending.tool);
-  if (!entry) {
-    throw new Error(`Approved write tool "${pending.tool}" is not connected`);
-  }
-  const resolvedArgs =
-    pending.tool === "github.createPullRequest" && params.dataDir
-      ? hydratePrFilesFromSandbox(params.dataDir, pending.crewId, pending.args)
-      : pending.args;
-  const invoked = await invokeLiveTool({
-    def: entry.def,
-    runId: pending.runId,
-    crew: params.crew,
-    crewId: pending.crewId,
-    args: resolvedArgs,
-    secretVault: params.secretVault,
-    nowSec: Math.floor(params.nowMs() / 1000),
-  });
-  if (!invoked.ok) {
-    throw new Error(invoked.error);
-  }
-  params.store.saveOutbox({
-    idempotencyKey: pending.idempotencyKey,
-    runId: pending.runId,
-    stepKey: pending.itemId,
-    actionType: pending.tool,
-    idempotent: true,
-    status: "sent",
-    result: invoked.result,
-    updatedAt: params.nowMs(),
-  });
-  params.pendingWrites.delete(params.itemId);
-  return { tool: pending.tool, result: invoked.result, alreadyExecuted: false };
-}
-
 function buildSystemPrompt(params: {
   readonly crew: Crew;
   readonly leadModel: string;
@@ -459,7 +165,8 @@ function buildSystemPrompt(params: {
     ...sandboxToolLines,
     "- web.search (read) — Search the public internet for docs, API references, and error fixes | args: { query: string, maxResults?: number }",
     "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
-    '- fleet.delegate (read) — PRIMARY EXECUTION ENGINE: spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or persistent agents/*.md spec, up to depth 3). Pass `entityKey` (e.g. "branch/fix-auth", "pr/12", "account/acme") so Horizon automatically loads & persists `entities/<key>.md` across cycles. Modes: "manager" (workstream lead that spawns child managers/specialists and can author agents/*.md roles), "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail) | args: { specialists: [{ role: string, mode?: "manager"|"read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }] }',
+    '- fleet.delegate (read) — PRIMARY EXECUTION ENGINE: spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or persistent agents/*.md spec, up to depth 3). Set `async: true` to launch workers in the background without blocking so you can act as soon as the first ones finish while slower workers keep running. Pass `entityKey` (e.g. "branch/fix-auth", "pr/12", "account/acme") so Horizon automatically loads & persists `entities/<key>.md` across cycles. Modes: "manager" (workstream lead that spawns child managers/specialists and can author agents/*.md roles), "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail) | args: { specialists: [{ role: string, mode?: "manager"|"read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }',
+    '- fleet.await (read) — Collect background workers launched with `async: true`. `mode: "any"` (default) returns immediately as soon as the next worker finishes so you can act on it while others keep running; `mode: "all"` waits for all active workers | args: { mode?: "any"|"all", workerIds?: string[] }',
     "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
     "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
     "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
@@ -714,6 +421,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let memorySavedThisRun = false;
   const toolAuditLog: string[] = [];
   const dailyCap = input.crew.dailyBudgetUsd ?? 25;
+  const workerPool = createBackgroundWorkerPool();
   const readOnlyEntries = new Map(
     [...liveTools.entries()].filter(([, entry]) => entry.def.effect === "read"),
   );
@@ -833,6 +541,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         nowMs: input.nowMs,
         nextSeq,
         delegationDepth: 0,
+        workerPool,
         isBudgetExhausted: () =>
           !isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap,
         ...(input.onProgress ? { onProgress: input.onProgress } : {}),
@@ -1055,10 +764,25 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         : remainingSteps <= 2
           ? ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write or return final JSON.]`
           : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]${delegationHint}`;
+    const drainedBg = workerPool.drainCompleted();
+    const activeBg = workerPool.activeHandles();
+    const bgNotice =
+      drainedBg.length > 0
+        ? `\n[Background workers just completed (${drainedBg.length})]: ${JSON.stringify(boundJsonValue(drainedBg, 20, 4_000))}`
+        : "";
+    const activeBgTag =
+      activeBg.length > 0
+        ? ` · ${activeBg.length} background worker(s) running (${activeBg.map((w) => w.role).join(", ")})`
+        : "";
     messages.push({
       role: "user",
-      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}\nRespond with strictly ONE tool_call JSON or final JSON.`,
+      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}${activeBgTag}${bgNotice}\nRespond with strictly ONE tool_call JSON or final JSON.`,
     });
+  }
+
+  // Ensure any still-running async background workers settle cleanly before ending the segment.
+  if (workerPool.activeHandles().length > 0) {
+    await workerPool.awaitWorkers({ mode: "all" });
   }
 
   const hitCheckpointLimit = !finalStep && !hitDailyBudgetMidRun;

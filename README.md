@@ -2,7 +2,9 @@
 
 **An open-source, multiplayer harness for persistent, self-improving crews built on an Intelligence of Record.**
 
-Horizon turns a single Mac mini (or Linux server) into a 24/7 organizational AI appliance — combining a **3-minute single-host local setup** with a **separated control plane and pluggable sandbox pools**. Crews write and run their own deterministic code (`scripts/`, `skills/`, `routines/`, `evals/`), share a typed **Global Event Bus**, coordinate safely across people and other crews, and continuously optimize themselves via replay-gated **Meta-Loops**.
+Horizon turns a single Mac mini (or Linux server) into a 24/7 organizational AI appliance — combining a **3-minute single-host local setup** with a **separated control plane and pluggable sandbox pools**. Crews orchestrate delegate-first multi-depth agent fleets (`Lead → Managers → Specialists → Verifiers`), write and run their own deterministic code (`scripts/`, `skills/`, `routines/`, `evals/`), share a typed **Global Event Bus** and git-versioned **Org LLM Wiki**, coordinate safely through a human Inbox, and continuously optimize themselves via replay-gated **Meta-Loops**.
+
+![Horizon Workbench — Live Horizontal Delegation Flow & Filtered Execution Traces](./docs/assets/workbench-delegation-flow.png)
 
 ---
 
@@ -15,6 +17,9 @@ make build    # Build all packages and the Workbench UI
 
 # Single-command local appliance (API + Workbench UI on http://127.0.0.1:4310)
 node packages/cli/dist/cli.js start --port 4310
+
+# Or launch the native Electron desktop app (auto-manages the local daemon)
+make desktop
 
 # Or run frontend hot-reload dev server on http://localhost:5173
 make dev

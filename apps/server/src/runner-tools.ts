@@ -13,6 +13,7 @@ import type { SandboxBrowserRequest, SandboxFsRequest } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
 import {
+  type BackgroundWorkerPool,
   MAX_DELEGATION_DEPTH,
   MAX_PARALLEL_WORKERS,
   type WorkerMode,
@@ -61,6 +62,7 @@ export interface BuiltInToolContext {
   readonly addCostUsd: (usd: number) => void;
   readonly delegationDepth?: number;
   readonly parentWorkerId?: string;
+  readonly workerPool?: BackgroundWorkerPool;
   readonly isBudgetExhausted?: () => boolean;
   readonly onProgress?: (label: string) => void;
   readonly recordEvent: (evt: TraceEvent) => void;
@@ -431,6 +433,37 @@ export async function executeBuiltInTool(
     if (specs.length === 0) {
       return { handled: true, effect: "read", observation: { error: "specialists_required" } };
     }
+    const isAsync = args.async === true && !ctx.isReplay && Boolean(ctx.workerPool);
+    if (isAsync && ctx.workerPool) {
+      const launched = specs.map((spec) => {
+        const spawnSeq = ctx.nextSeq();
+        const workerId = `w_${childDepth}_${spawnSeq}`;
+        const handle = {
+          workerId,
+          role: spec.role,
+          mode: spec.mode,
+          depth: childDepth,
+          ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
+        };
+        const promise = runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool, {
+          workerId,
+          spawnSeq,
+        });
+        ctx.workerPool?.register(handle, promise);
+        return handle;
+      });
+      return {
+        handled: true,
+        effect: "read",
+        observation: boundJsonValue({
+          delegatedCount: launched.length,
+          depth: childDepth,
+          async: true,
+          launched,
+          activeCount: ctx.workerPool.activeHandles().length,
+        }),
+      };
+    }
     const results = await Promise.all(
       specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
     );
@@ -442,6 +475,25 @@ export async function executeBuiltInTool(
         depth: childDepth,
         results,
       }),
+    };
+  }
+
+  if (tool === "fleet.await") {
+    if (!ctx.workerPool) {
+      return { handled: true, effect: "read", observation: { completed: [], active: [] } };
+    }
+    const mode = args.mode === "all" ? "all" : "any";
+    const workerIds = Array.isArray(args.workerIds)
+      ? args.workerIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : undefined;
+    const awaited = await ctx.workerPool.awaitWorkers({
+      mode,
+      ...(workerIds && workerIds.length > 0 ? { workerIds } : {}),
+    });
+    return {
+      handled: true,
+      effect: "read",
+      observation: boundJsonValue(awaited, 30, 8_000),
     };
   }
 

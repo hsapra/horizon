@@ -53,6 +53,7 @@ export interface BuiltInToolContext {
   readonly nextSeq: () => number;
   readonly addCostUsd: (usd: number) => void;
   readonly delegationDepth?: number;
+  readonly parentWorkerId?: string;
   readonly isBudgetExhausted?: () => boolean;
   readonly onProgress?: (label: string) => void;
   readonly recordEvent: (evt: TraceEvent) => void;

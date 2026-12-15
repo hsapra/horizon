@@ -193,6 +193,9 @@ export async function runDelegatedWorker(
 ): Promise<DelegatedWorkerResult> {
   const model = ctx.fleetModels[spec.tier];
   const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
+  const spawnSeq = ctx.nextSeq();
+  const workerId = `w_${depth}_${spawnSeq}`;
+  const parentId = ctx.parentWorkerId ?? "lead";
   const maxSteps = ctx.isReplay
     ? Math.min(2, spec.maxSteps)
     : Math.max(1, Math.min(MAX_WORKER_STEPS, spec.maxSteps || DEFAULT_WORKER_STEPS));
@@ -247,6 +250,21 @@ export async function runDelegatedWorker(
   let finalVerdict: "pass" | "fail" | undefined;
   let finalOutput = "";
   const modelLabel = `${model} · ${spec.role} [${spec.mode}${depth > 1 ? ` d${depth}` : ""}]`;
+
+  ctx.recordEvent({
+    seq: spawnSeq,
+    atMs: ctx.nowMs(),
+    kind: "worker_status",
+    workerId,
+    parentId,
+    role: spec.role,
+    mode: spec.mode,
+    depth,
+    model,
+    status: "running",
+    taskPreview: spec.task.slice(0, 180),
+  });
+  ctx.onProgress?.(`Spawned ${spec.role} (${spec.mode})`);
 
   for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
     if (ctx.isBudgetExhausted?.()) {
@@ -322,6 +340,7 @@ export async function runDelegatedWorker(
       const childCtx: BuiltInToolContext = {
         ...ctx,
         delegationDepth: depth,
+        parentWorkerId: workerId,
       };
       const outcome = await dispatchBuiltIn(childCtx, {
         tool: action.tool,
@@ -345,7 +364,7 @@ export async function runDelegatedWorker(
       tool: action.tool,
       effect,
       scope: "service",
-      args: { ...action.args, _worker: `${spec.role} (${spec.mode})` },
+      args: { ...action.args, _worker: `${spec.role} (${spec.mode})`, _workerId: workerId },
       result: boundJsonValue(observation),
       durationMs: Math.max(0, toolEndMs - toolStartMs),
       provenance: [{ path: "/", kind: "recorded" }],
@@ -365,6 +384,25 @@ export async function runDelegatedWorker(
   if (!finalOutput) {
     finalOutput = `Completed ${stepsUsed} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
+
+  ctx.recordEvent({
+    seq: ctx.nextSeq(),
+    atMs: ctx.nowMs(),
+    kind: "worker_status",
+    workerId,
+    parentId,
+    role: spec.role,
+    mode: spec.mode,
+    depth,
+    model,
+    status: finalVerdict === "fail" ? "failed" : "completed",
+    ...(finalVerdict ? { verdict: finalVerdict } : {}),
+    stepsUsed,
+    toolCalls,
+    costUsd: Number(workerCostUsd.toFixed(4)),
+    summary: finalOutput.slice(0, 220),
+  });
+  ctx.onProgress?.(`Finished ${spec.role} (${spec.mode})`);
 
   ctx.recordSpecialist({
     role: spec.role,

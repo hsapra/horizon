@@ -2073,10 +2073,28 @@ describe("@horizon/server live control plane integration", () => {
     if (!latest) {
       throw new Error("expected session");
     }
-    // Nested worker turns & tool calls are recorded in TraceEvents
+    // Nested worker turns, tool calls, and parent->child worker_status lifecycle events are recorded
     expect(
       latest.events.some(
         (e) => e.kind === "llm_turn" && e.model.includes("Proxy Auth Auditor [read_only d2]"),
+      ),
+    ).toBe(true);
+    const managerSpawn = latest.events.find(
+      (e) =>
+        e.kind === "worker_status" &&
+        e.role === "Security Workstream Lead" &&
+        e.status === "running",
+    );
+    expect(managerSpawn).toBeDefined();
+    expect(
+      latest.events.some(
+        (e) =>
+          e.kind === "worker_status" &&
+          e.role === "Proxy Auth Auditor" &&
+          e.depth === 2 &&
+          managerSpawn?.kind === "worker_status" &&
+          e.parentId === managerSpawn.workerId &&
+          e.status === "completed",
       ),
     ).toBe(true);
     expect(

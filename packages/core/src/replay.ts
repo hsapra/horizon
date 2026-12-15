@@ -103,6 +103,24 @@ export type TraceEvent =
       readonly plane: ExecutionPlane;
       readonly summary: string;
       readonly outcome?: string;
+    }
+  | {
+      readonly seq: number;
+      readonly atMs: number;
+      readonly kind: "worker_status";
+      readonly workerId: string;
+      readonly parentId: string;
+      readonly role: string;
+      readonly mode: "read_only" | "coder" | "verify" | "manager";
+      readonly depth: number;
+      readonly model: string;
+      readonly status: "running" | "completed" | "failed";
+      readonly taskPreview?: string;
+      readonly summary?: string;
+      readonly verdict?: "pass" | "fail";
+      readonly stepsUsed?: number;
+      readonly toolCalls?: number;
+      readonly costUsd?: number;
     };
 
 export interface ReplayForkMetadata {

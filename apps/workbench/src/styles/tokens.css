@@ -115,6 +115,10 @@
   animation: spin 1.6s linear infinite;
 }
 
+.pulse-running {
+  animation: pulse-ring 1.8s ease-out infinite;
+}
+
 @keyframes fade-in {
   from {
     opacity: 0;
@@ -132,10 +136,23 @@
   }
 }
 
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 oklch(0.615 0.168 48 / 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 6px oklch(0.615 0.168 48 / 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 oklch(0.615 0.168 48 / 0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .pressable,
   .fade-in,
-  .spin-slow {
+  .spin-slow,
+  .pulse-running {
     transition: none;
     animation: none;
   }

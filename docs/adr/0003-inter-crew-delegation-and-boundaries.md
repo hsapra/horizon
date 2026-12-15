@@ -1,7 +1,7 @@
 # ADR 0003: Open-Ended Inter-Crew Delegation with Boundary Monitor & Least-Privilege Caps
 
 - **Status:** Accepted
-- **Scope:** `@horizon/bus`, `@horizon/policy`, `@horizon/runtime`
+- **Scope:** `@horizon/bus`, `@horizon/policy` (planned; not yet created), `@horizon/runtime`
 
 ## Context
 Strict static schemas between crews limit adaptability when handling novel, cross-functional company tasks. Allowing crews to delegate open-ended natural-language tasks to peer crews dramatically increases intelligence and scalability — but introduces **confused-deputy** and **context-extraction** risks if an attacker injects malicious instructions into an untrusted input (e.g., an inbound web form).

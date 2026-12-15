@@ -4,6 +4,7 @@ export interface GuardrailCheckInput {
   readonly crewName: string;
   readonly crewGoal: string;
   readonly guardrails: readonly string[];
+  readonly learnedRules?: readonly string[];
   readonly tool: string;
   readonly args: Record<string, unknown>;
   readonly reason: string;
@@ -100,6 +101,13 @@ export async function evaluateWriteGuardrails(
     `Goal: ${input.crewGoal}`,
     "Active guardrails:",
     ...activeGuardrails.map((g, i) => `${i + 1}. ${g}`),
+    ...(input.learnedRules && input.learnedRules.length > 0
+      ? [
+          "",
+          "Standing human rulings already approved in Inbox (honor these; do NOT re-ask for approvals they already granted):",
+          ...input.learnedRules.slice(0, 10).map((r, i) => `${i + 1}. ${r}`),
+        ]
+      : []),
     "",
     `Proposed tool: ${input.tool}`,
     `Crew reason: ${input.reason}`,

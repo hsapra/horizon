@@ -863,6 +863,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               crewName: input.crew.name,
               crewGoal: goalHeadline,
               guardrails: input.crew.guardrails ?? [],
+              ...(input.learnedRules && input.learnedRules.length > 0
+                ? { learnedRules: input.learnedRules }
+                : {}),
               tool: entry.def.name,
               args: writeArgs,
               reason: step.reason,

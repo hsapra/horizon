@@ -9,6 +9,7 @@ import type {
 import { ProviderLogo } from "../../components/ProviderLogo";
 import { CheckLine, useCheck } from "./CheckLine";
 import { McpPanel } from "./McpPanel";
+import { OAuthConnectorsBand } from "./OAuthConnectorsBand";
 import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
 
 const SURFACES: readonly {
@@ -245,6 +246,19 @@ export function ConnectorsAndMcpPanel({
 
   return (
     <>
+      <OAuthConnectorsBand
+        api={api}
+        offline={offline}
+        onConnected={(ids, account) =>
+          setStatus((prev) => {
+            const next = { ...prev };
+            for (const id of ids) {
+              next[id] = account ? { connected: true, account } : { connected: true };
+            }
+            return next;
+          })
+        }
+      />
       <Band title="Surfaces">
         {SURFACES.map((s) => (
           <SurfaceRow

@@ -10,6 +10,7 @@ interface VaultPayload {
 export interface EncryptedHostVault {
   setNamed(name: string, secret: string): string;
   getNamed(name: string): string | undefined;
+  deleteNamed(name: string): boolean;
   getById(secretId: string): string | undefined;
   listSecretIds(): readonly string[];
 }
@@ -100,6 +101,16 @@ export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
       return secretId;
     },
     getNamed: (name) => payload.byName[name],
+    deleteNamed(name) {
+      if (!(name in payload.byName)) {
+        return false;
+      }
+      const nextByName = { ...payload.byName };
+      delete nextByName[name];
+      payload = { ...payload, byName: nextByName };
+      flush();
+      return true;
+    },
     getById: (id) => payload.byId[id],
     listSecretIds: () => Object.keys(payload.byId),
   };

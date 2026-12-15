@@ -8,6 +8,10 @@ import {
   siAnthropic,
   siDatadog,
   siGithub,
+  siGmail,
+  siGoogle,
+  siGooglecalendar,
+  siGoogledrive,
   siHubspot,
   siLinear,
   siModelcontextprotocol,
@@ -37,6 +41,10 @@ export type ProviderLogoId =
   | "openrouter"
   | "slack"
   | "github"
+  | "google"
+  | "gmail"
+  | "gcal"
+  | "gdrive"
   | "teams"
   | "linear"
   | "notion"
@@ -73,6 +81,10 @@ const BRAND_ICONS: Partial<Record<ProviderLogoId, SimpleIcon>> = {
   anthropic: siAnthropic,
   ollama: siOllama,
   github: siGithub,
+  google: siGoogle,
+  gmail: siGmail,
+  gcal: siGooglecalendar,
+  gdrive: siGoogledrive,
   linear: siLinear,
   notion: siNotion,
   airtable: siAirtable,

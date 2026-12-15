@@ -8,7 +8,9 @@ import type { SandboxProviderRegistry } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import type { PendingToolWrite } from "../crew-runner.js";
 import type { CrewDaemon } from "../daemon.js";
+import type { GmailEventPoller } from "../gmail-poller.js";
 import type { OrgModelConfig } from "../llm-adapter.js";
+import type { OAuthManager } from "../oauth.js";
 import type { OrgConnectorId, PersistedOrgMeta } from "../persistence.js";
 import type { SandboxManager } from "../sandbox-manager.js";
 import type { EncryptedHostVault } from "../vault.js";
@@ -36,6 +38,8 @@ export interface RouteContext {
   readonly wikiLibrarian: WikiLibrarian;
   readonly proxy: HorizonProxyServer;
   readonly daemon: CrewDaemon;
+  readonly oauthManager: OAuthManager;
+  readonly gmailPoller: GmailEventPoller;
   readonly secretVault: EncryptedHostVault;
   readonly sandboxRegistry: SandboxProviderRegistry;
   readonly sandboxManager: SandboxManager;

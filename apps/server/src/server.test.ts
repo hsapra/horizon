@@ -2569,4 +2569,176 @@ describe("@horizon/server live control plane integration", () => {
     expect(rest.completed.map((w) => w.workerId)).toEqual(["w_slow"]);
     expect(rest.active).toHaveLength(0);
   });
+
+  it("runs guided Google Workspace OAuth 2.0 PKCE flow (Gmail, Calendar, Drive) and streams inbound Gmail threads via historyId poller & Pub/Sub push", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-oauth-gmail-"));
+    let exchangedCodeVerifier = "";
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://oauth2.googleapis.com/token") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        exchangedCodeVerifier = params.get("code_verifier") ?? "";
+        return new Response(
+          JSON.stringify({
+            access_token: "ya29_live_oauth",
+            refresh_token: "1//refresh_live",
+            expires_in: 3600,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://www.googleapis.com/oauth2/v2/userinfo") {
+        return new Response(JSON.stringify({ email: "alex@northstar.dev" }), { status: 200 });
+      }
+      if (url.endsWith("/gmail/v1/users/me/profile")) {
+        return new Response(
+          JSON.stringify({ emailAddress: "alex@northstar.dev", historyId: "500" }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/gmail/v1/users/me/history?startHistoryId=500")) {
+        return new Response(
+          JSON.stringify({
+            historyId: "505",
+            history: [
+              {
+                messagesAdded: [
+                  { message: { id: "msg_sent", threadId: "th_1", labelIds: ["SENT"] } },
+                  { message: { id: "msg_in_1", threadId: "th_77", labelIds: ["INBOX", "UNREAD"] } },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/gmail/v1/users/me/messages/msg_in_1?")) {
+        return new Response(
+          JSON.stringify({
+            id: "msg_in_1",
+            threadId: "th_77",
+            labelIds: ["INBOX", "UNREAD"],
+            snippet: "Can we upgrade our annual seat count?",
+            payload: {
+              headers: [
+                { name: "From", value: "buyer@enterprise.co" },
+                { name: "Subject", value: "Enterprise seat expansion" },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/gmail/v1/users/me/history?startHistoryId=505")) {
+        return new Response(JSON.stringify({ historyId: "505" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // 1. Discover guided OAuth provider & allowlist URLs
+    const listBefore = (await (await fetch(`${baseUrl}/api/oauth/providers`)).json()) as {
+      providers: {
+        id: string;
+        redirectUri: string;
+        javascriptOrigin: string;
+        services: { connectorId: string }[];
+      }[];
+    };
+    const google = listBefore.providers.find((p) => p.id === "google");
+    expect(google?.redirectUri).toBe(`${baseUrl}/api/oauth/google/callback`);
+    expect(google?.javascriptOrigin).toBe(new URL(baseUrl).origin);
+    expect(google?.services.map((s) => s.connectorId)).toEqual(["gmail", "gcal", "gdrive"]);
+
+    // 2. Save BYOK client credentials & start PKCE OAuth flow
+    const cfgRes = await fetch(`${baseUrl}/api/oauth/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        providerId: "google",
+        clientId: "123456.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-test-secret",
+      }),
+    });
+    expect(cfgRes.status).toBe(200);
+
+    const startRes = await fetch(`${baseUrl}/api/oauth/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ providerId: "google", services: ["gmail", "gcal", "gdrive"] }),
+    });
+    expect(startRes.status).toBe(200);
+    const { authorizeUrl, state } = (await startRes.json()) as {
+      authorizeUrl: string;
+      state: string;
+    };
+    expect(authorizeUrl).toContain("code_challenge_method=S256");
+    expect(authorizeUrl).toContain("calendar");
+    expect(authorizeUrl).toContain("drive");
+
+    // 3. Complete OAuth callback -> verifies PKCE, stores encrypted bundles for gmail/gcal/gdrive
+    const cbRes = await fetch(
+      `${baseUrl}/api/oauth/google/callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
+    );
+    expect(cbRes.status).toBe(200);
+    expect(await cbRes.text()).toContain("alex@northstar.dev");
+    expect(exchangedCodeVerifier.length).toBeGreaterThan(20);
+    expect(cp.secretVault.getNamed("gmail")).toBeDefined();
+    expect(cp.secretVault.getNamed("gcal")).toBeDefined();
+    expect(cp.secretVault.getNamed("gdrive")).toBeDefined();
+
+    // Reusing the same OAuth state must fail closed
+    const replayCb = await fetch(
+      `${baseUrl}/api/oauth/google/callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
+    );
+    expect(replayCb.status).toBe(400);
+
+    // 4. Gmail historyId poller: baseline -> inbound message (skipping SENT) -> Pub/Sub push
+    const p1 = await cp.gmailPoller.pollOnce();
+    expect(p1.connected).toBe(true);
+    expect(p1.historyId).toBe("500");
+    expect(p1.newMessages).toBe(0);
+
+    const p2 = await cp.gmailPoller.pollOnce();
+    expect(p2.newMessages).toBe(1);
+    expect(p2.historyId).toBe("505");
+    const gmailEvents = cp.bus.replay(1).filter((e) => e.topic === "webhook.gmail");
+    expect(gmailEvents).toHaveLength(1);
+    expect(gmailEvents[0]?.targetScope).toBe("email/thread/th_77");
+
+    // Pub/Sub push webhook marks push active
+    const pubsubData = Buffer.from(
+      JSON.stringify({ emailAddress: "alex@northstar.dev", historyId: "505" }),
+      "utf8",
+    ).toString("base64");
+    const pushRes = await fetch(`${baseUrl}/api/webhooks/gmail`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: { data: pubsubData } }),
+    });
+    expect(pushRes.status).toBe(200);
+    expect(cp.gmailPoller.status().pushActive).toBe(true);
+
+    // 5. Disconnect removes all 3 stored Google Workspace tokens
+    const discRes = await fetch(`${baseUrl}/api/oauth/google/disconnect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(discRes.status).toBe(200);
+    expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
+    expect(cp.secretVault.getNamed("gcal")).toBeUndefined();
+    expect(cp.secretVault.getNamed("gdrive")).toBeUndefined();
+  }, 15_000);
 });

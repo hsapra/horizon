@@ -343,5 +343,62 @@ export async function handleWebhookRoutes(
     return true;
   }
 
+  if (method === "POST" && path === "/api/webhooks/gmail") {
+    const rawBody = await readRawBody(req);
+    const secret = ctx.secretVault.getNamed("webhook:gmail");
+    if (secret) {
+      const auth =
+        typeof req.headers.authorization === "string"
+          ? req.headers.authorization.replace(/^Bearer\s+/i, "").trim()
+          : "";
+      if (!auth || !verifyHmac(secret, auth)) {
+        sendJson(res, 401, { error: "invalid_signature" });
+        return true;
+      }
+    }
+    let payload: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = rawBody.trim() ? JSON.parse(rawBody) : {};
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      sendJson(res, 400, { error: "invalid_json" });
+      return true;
+    }
+
+    // Google Cloud Pub/Sub wraps Gmail notifications in `{ message: { data: base64(json) } }`.
+    let historyId: string | undefined;
+    let emailAddress: string | undefined;
+    const msg = payload.message as Record<string, unknown> | undefined;
+    if (typeof msg?.data === "string") {
+      try {
+        const decoded = JSON.parse(Buffer.from(msg.data, "base64").toString("utf8")) as {
+          emailAddress?: string;
+          historyId?: string | number;
+        };
+        if (decoded.historyId !== undefined) {
+          historyId = String(decoded.historyId);
+        }
+        if (typeof decoded.emailAddress === "string") {
+          emailAddress = decoded.emailAddress;
+        }
+      } catch {
+        // Ignore malformed Pub/Sub inner payload; fall back to current cursor.
+      }
+    } else if (payload.historyId !== undefined) {
+      historyId = String(payload.historyId);
+    }
+
+    ctx.gmailPoller.markPushReceived(historyId);
+    const syncResult = await ctx.gmailPoller.pollOnce(historyId);
+    sendJson(res, 200, {
+      ok: true,
+      ...(emailAddress ? { emailAddress } : {}),
+      ...syncResult,
+    });
+    return true;
+  }
+
   return false;
 }

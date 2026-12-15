@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,57 @@ import type { CrewModelTier } from "@horizon/core";
 import type { LlmChatRequest, LlmChatResponse } from "@horizon/proxy";
 
 const execFileAsync = promisify(execFile);
+
+function runCliWithStdin(
+  bin: string,
+  args: readonly string[],
+  stdinText: string,
+  timeoutMs: number,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let totalOut = 0;
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      }
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      done(() => reject(new Error(`CLI timed out after ${Math.round(timeoutMs / 1000)}s`)));
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      totalOut += chunk.length;
+      if (totalOut <= maxBytes) {
+        outChunks.push(chunk);
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (errChunks.length < 32) {
+        errChunks.push(chunk);
+      }
+    });
+    child.on("error", (err) => done(() => reject(err)));
+    child.on("close", (code) => {
+      const stdout = Buffer.concat(outChunks).toString("utf8");
+      const stderr = Buffer.concat(errChunks).toString("utf8").trim();
+      if (code === 0) {
+        done(() => resolve(stdout));
+      } else {
+        done(() => reject(new Error(stderr || `CLI exited with code ${code ?? "unknown"}`)));
+      }
+    });
+    child.stdin.end(stdinText, "utf8");
+  });
+}
 
 function resolveCliBin(binary: string): string {
   const home = homedir();
@@ -453,7 +504,6 @@ export async function invokeOrgModel(
     const effort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
     const args = [
       "-p",
-      prompt,
       "--output-format",
       "json",
       "--no-session-persistence",
@@ -468,10 +518,7 @@ export async function invokeOrgModel(
       ...(effort ? ["--effort", effort] : []),
     ];
     try {
-      const { stdout } = await execFileAsync(resolveCliBin("claude"), args, {
-        timeout: 60_000,
-        maxBuffer: 2 * 1024 * 1024,
-      });
+      const stdout = await runCliWithStdin(resolveCliBin("claude"), args, prompt, 120_000);
       const parsed = JSON.parse(stdout) as ClaudeCliJson;
       return {
         content: (parsed.result ?? "").trim(),

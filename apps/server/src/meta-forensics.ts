@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { promisify } from "node:util";
@@ -362,8 +362,7 @@ export async function verifyScriptSyntax(
   content: string,
 ): Promise<{ readonly ok: boolean; readonly error?: string }> {
   const ext = extname(targetPath).toLowerCase();
-  const dir = join(tmpdir(), `horizon-meta-syntax-${Date.now()}`);
-  mkdirSync(dir, { recursive: true });
+  const dir = mkdtempSync(join(tmpdir(), "horizon-meta-syntax-"));
   const file = join(dir, `check${ext || ".py"}`);
   try {
     writeFileSync(file, content, "utf8");

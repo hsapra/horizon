@@ -110,6 +110,8 @@ export interface CrewRunInput {
   }[];
   /** Optional live step progress callback so the UI displays current step/tool in real time. */
   readonly onProgress?: (label: string) => void;
+  /** Optional live trace event stream so Execution Traces updates mid-run instead of waiting for cycle end. */
+  readonly onTraceEvent?: (evt: TraceEvent) => void;
   readonly maxSteps?: number;
 }
 
@@ -459,24 +461,27 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     return seq;
   };
 
-  const events: TraceEvent[] = [
-    {
-      seq: nextSeq(),
-      atMs: startedAt,
-      kind: "inbound_trigger",
-      triggerKind: input.trigger?.triggerKind ?? "schedule",
-      actor: input.trigger?.actor ?? "goal-reconciler",
-      topic: input.trigger?.topic ?? "crew.goal.tick",
-      payload: {
-        goal: goalHeadline,
-        mode,
-        ...(input.trigger?.payload ?? {}),
-        ...(input.trigger?.feedbackText ? { feedbackText: input.trigger.feedbackText } : {}),
-      },
-      scope: "service",
-      provenance: "recorded",
+  const events: TraceEvent[] = [];
+  const pushEvent = (evt: TraceEvent): void => {
+    events.push(evt);
+    input.onTraceEvent?.(evt);
+  };
+  pushEvent({
+    seq: nextSeq(),
+    atMs: startedAt,
+    kind: "inbound_trigger",
+    triggerKind: input.trigger?.triggerKind ?? "schedule",
+    actor: input.trigger?.actor ?? "goal-reconciler",
+    topic: input.trigger?.topic ?? "crew.goal.tick",
+    payload: {
+      goal: goalHeadline,
+      mode,
+      ...(input.trigger?.payload ?? {}),
+      ...(input.trigger?.feedbackText ? { feedbackText: input.trigger.feedbackText } : {}),
     },
-  ];
+    scope: "service",
+    provenance: "recorded",
+  });
 
   const messages: { role: string; content: string }[] = [
     { role: "system", content: systemPrompt },
@@ -573,7 +578,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     );
     const llmFinishedAt = input.nowMs();
     totalCostUsd += llmRes.actualCostUsd;
-    events.push({
+    pushEvent({
       seq: nextSeq(),
       atMs: llmStartedAt,
       kind: "llm_turn",
@@ -631,7 +636,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         addCostUsd: (usd) => {
           totalCostUsd += usd;
         },
-        recordEvent: (evt) => events.push(evt),
+        recordEvent: pushEvent,
         recordArtifact: (art) => authoredArtifacts.push(art),
         recordSpecialist: (entry) => spawnedSpecialists.push(entry),
       },
@@ -804,7 +809,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
     const toolFinishedAt = input.nowMs();
     toolAuditLog.push(`${step.tool}: ${trimClean(step.reason, 90)}`);
-    events.push({
+    pushEvent({
       seq: nextSeq(),
       atMs: stepAtMs,
       kind: "tool_call",
@@ -855,7 +860,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     );
     const wrapEnd = input.nowMs();
     totalCostUsd += wrapRes.actualCostUsd;
-    events.push({
+    pushEvent({
       seq: nextSeq(),
       atMs: wrapStart,
       kind: "llm_turn",
@@ -953,7 +958,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       "error" in (e.result as Record<string, unknown>),
   );
 
-  events.push({
+  pushEvent({
     seq: nextSeq(),
     atMs: finishedAt,
     kind: "decision",

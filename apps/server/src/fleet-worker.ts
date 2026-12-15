@@ -205,6 +205,7 @@ export async function runDelegatedWorker(
     spec.agentSpec?.prompt
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
+    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox or tool access — invoke ONE listed tool per message by replying with strictly ONE JSON object in the tool_call format below; Horizon runs it in /workspace (cloned repos live under repos/<repo>) and returns the JSON observation on the next turn.",
     modeInstructions[spec.mode],
     "",
     `Available tools (max ${maxSteps} steps):`,

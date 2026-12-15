@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -108,7 +108,9 @@ export async function runEngineeringCrewDemo(options: DemoOptions): Promise<void
     },
   });
 
-  const socketPath = join(tmpdir(), `horizon-${runId}.sock`);
+  const sockBase = process.platform === "win32" ? tmpdir() : "/tmp";
+  const sockDir = mkdtempSync(join(sockBase, "hrz-"));
+  const socketPath = join(sockDir, "p.sock");
   const proxyTarget = options.useDocker
     ? await proxy.listen({ port: 0, host: "0.0.0.0" })
     : await proxy.listen({ unixSocket: socketPath });
@@ -409,7 +411,7 @@ export async function runEngineeringCrewDemo(options: DemoOptions): Promise<void
       await dockerDriver.stop(containerHandle);
     }
     await proxy.close();
-    rmSync(socketPath, { force: true });
+    rmSync(sockDir, { recursive: true, force: true });
   }
 }
 

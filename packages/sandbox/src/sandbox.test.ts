@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,7 +60,8 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
 
   it("runs a real Python Code-Mode script with scrubbed env talking to @horizon/proxy over Unix socket", async () => {
     const sdkDir = mkdtempSync(join(tmpdir(), "horizon-sdk-"));
-    const socketPath = join(tmpdir(), `horizon-sb-${randomUUID().slice(0, 8)}.sock`);
+    const sockDir = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "hrz-sb-"));
+    const socketPath = join(sockDir, "p.sock");
     writePythonSdk(sdkDir);
 
     const server: HorizonProxyServer = createHorizonProxyServer({
@@ -97,6 +97,7 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
     cleanupFns.push(async () => {
       await server.close();
       rmSync(sdkDir, { recursive: true, force: true });
+      rmSync(sockDir, { recursive: true, force: true });
     });
 
     const tokens = server.issueRunTokens({
@@ -167,7 +168,8 @@ print(json.dumps({
 
   it("coalesces concurrent Python 401 expirations into a single thread-safe refresh over Unix socket", async () => {
     const sdkDir = mkdtempSync(join(tmpdir(), "horizon-sdk-"));
-    const socketPath = join(tmpdir(), `horizon-sb-rf-${randomUUID().slice(0, 8)}.sock`);
+    const sockDir = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "hrz-rf-"));
+    const socketPath = join(sockDir, "p.sock");
     writePythonSdk(sdkDir);
 
     let clock = 1_750_000_000;
@@ -197,6 +199,7 @@ print(json.dumps({
     cleanupFns.push(async () => {
       await server.close();
       rmSync(sdkDir, { recursive: true, force: true });
+      rmSync(sockDir, { recursive: true, force: true });
     });
 
     const tokens = server.issueRunTokens({

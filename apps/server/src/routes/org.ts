@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { promoteMetaPatch, resolveInboxItem } from "@horizon/core";
 import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
+import { crewSlug, materializePromotedHarnessPatch } from "../daemon-helpers.js";
 import { type InvitePayload, type RouteContext, readJson, sendJson } from "./context.js";
 
 function formatExternalResult(result: unknown): string {
@@ -188,6 +189,36 @@ export async function handleMutatingOrgRoutes(
 
     if (decision === "approve" && item?.category === "meta_proposal" && item.proposalId) {
       state = promoteMetaPatch(state, item.proposalId);
+      const promotedProposal = state.metaProposals.find((p) => p.id === item.proposalId);
+      if (promotedProposal) {
+        const materialized = await materializePromotedHarnessPatch({
+          state,
+          proposal: promotedProposal,
+          dataDir: ctx.dataDir,
+          orgModel: ctx.getOrgModel(),
+          allowSandboxExec: ctx.allowLiveCli,
+        });
+        state = materialized.nextState;
+        if (materialized.artifact) {
+          const slug = crewSlug(promotedProposal.crewId);
+          ctx.wiki.writePage(`playbooks/meta-${slug}-${promotedProposal.id}`, {
+            title: `Approved ${promotedProposal.candidateVersion ?? ""} (${item.crewName}) — ${promotedProposal.metaAgentName}`,
+            visibility: "org-shared",
+            ownerCrew: promotedProposal.crewId,
+            body: `${promotedProposal.title}\n\n${promotedProposal.rationale}\n\nApproved via Human Inbox: ${resolutionNote}`,
+            reason: "Approved meta-proposal in Human Inbox",
+          });
+        }
+      }
+    } else if (decision === "reject" && item?.category === "meta_proposal" && item.proposalId) {
+      state = {
+        ...state,
+        metaProposals: state.metaProposals.map((p) =>
+          p.id === item.proposalId && p.status !== "promoted"
+            ? { ...p, status: "dismissed" as const }
+            : p,
+        ),
+      };
     }
 
     state = resolveInboxItem(state, {

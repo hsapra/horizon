@@ -1,16 +1,20 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
+  type ArtifactKind,
   type Crew,
   type HarnessArtifact,
+  type HorizonWorkbenchState,
+  type MetaProposal,
   type ModelRoute,
+  type PatchTargetKind,
   type ResponsibilityMetric,
   type SessionRecord,
   parseAgentHarnessSpec,
 } from "@horizon/core";
-import type { OrgModelConfig } from "./llm-adapter.js";
+import { type OrgModelConfig, resolveFleetModels } from "./llm-adapter.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,7 +60,7 @@ export function syncAgentSpecToFleet(
     return crew;
   }
   const spec = parseAgentHarnessSpec(path, content);
-  if (spec.isLead) {
+  if (spec.isLead || spec.isVerifier) {
     return crew;
   }
   const agentId = `${crew.id}/agent_${spec.slug}`;
@@ -434,4 +438,240 @@ export async function persistAndVerifyCrewScript(
     }
   }
   return { safeName, ranInSandbox: false, stdout: "" };
+}
+
+const HARNESS_DIRS = ["agents", "skills", "routines", "scripts", "evals"] as const;
+
+/**
+ * Loads the complete harness inventory for a crew by combining non-trace `state.artifacts`
+ * with any persisted harness files on disk under `crews/<slug>/{agents,skills,routines,scripts,evals}`.
+ * State artifacts take precedence when the same path exists in both places.
+ */
+export function loadCrewHarnessFiles(
+  dataDir: string,
+  crewId: string,
+  artifacts: readonly HarnessArtifact[],
+): readonly { readonly path: string; readonly content: string }[] {
+  const byPath = new Map<string, string>();
+  for (const a of artifacts) {
+    if (a.crewId === crewId && a.kind !== "trace") {
+      byPath.set(a.path, a.content);
+    }
+  }
+  const crewRoot = join(dataDir, "crews", crewSlug(crewId));
+  for (const dirName of HARNESS_DIRS) {
+    const absDir = join(crewRoot, dirName);
+    if (!existsSync(absDir)) {
+      continue;
+    }
+    let entries: readonly string[];
+    try {
+      entries = readdirSync(absDir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.startsWith(".")) {
+        continue;
+      }
+      const relPath = `${dirName}/${entry}`;
+      if (byPath.has(relPath)) {
+        continue;
+      }
+      const fullPath = join(absDir, entry);
+      try {
+        const content = readFileSync(fullPath, "utf8");
+        byPath.set(relPath, content);
+      } catch {
+        // Skip subdirectories or unreadable files.
+      }
+    }
+  }
+  return [...byPath.entries()].map(([path, content]) => ({ path, content }));
+}
+
+export function inferTargetKindFromPath(targetPath: string): PatchTargetKind {
+  const norm = targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (norm.startsWith("agents/")) {
+    return "agent";
+  }
+  if (norm.startsWith("scripts/") || norm.startsWith("software/")) {
+    return "script";
+  }
+  if (norm.startsWith("routines/")) {
+    return "routine";
+  }
+  if (norm.startsWith("evals/")) {
+    return "eval";
+  }
+  if (norm.startsWith("policies/")) {
+    return "hard_policy";
+  }
+  return "skill";
+}
+
+function targetKindToArtifactKind(kind: PatchTargetKind): Exclude<ArtifactKind, "trace"> {
+  if (kind === "agent" || kind === "strategy_arm") {
+    return "agent";
+  }
+  if (kind === "script") {
+    return "script";
+  }
+  if (kind === "routine") {
+    return "routine";
+  }
+  if (kind === "eval") {
+    return "eval";
+  }
+  return "skill";
+}
+
+export interface PersistedHarnessPatch {
+  readonly persistedPath: string;
+  readonly targetKind: PatchTargetKind;
+  readonly ranInSandbox: boolean;
+}
+
+/**
+ * Persists a promoted Meta-Proposal file to `crews/<slug>/<targetPath>`, running optional
+ * sandbox script verification for `scripts/*.py` patches.
+ */
+export async function persistHarnessPatchToDisk(options: {
+  readonly dataDir: string;
+  readonly crewId: string;
+  readonly targetKind: PatchTargetKind;
+  readonly targetPath: string;
+  readonly content: string;
+  readonly allowSandboxExec: boolean;
+}): Promise<PersistedHarnessPatch> {
+  const slug = crewSlug(options.crewId);
+  const normPath = options.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (options.targetKind === "script" && !normPath.startsWith("software/")) {
+    const scriptRes = await persistAndVerifyCrewScript(
+      options.dataDir,
+      slug,
+      normPath,
+      options.content,
+      options.allowSandboxExec,
+    );
+    return {
+      persistedPath: `scripts/${scriptRes.safeName}`,
+      targetKind: options.targetKind,
+      ranInSandbox: scriptRes.ranInSandbox,
+    };
+  }
+  const persistedPath = persistCrewArtifactFile(options.dataDir, slug, normPath, options.content);
+  return {
+    persistedPath,
+    targetKind: options.targetKind,
+    ranInSandbox: false,
+  };
+}
+
+/**
+ * Pure state materializer: upserts a promoted Meta-Proposal artifact into `state.artifacts`
+ * and syncs `crew.fleet` (`scripts` for scripts, `agents` for specialists excluding `lead.md`
+ * and `verifier.md`).
+ */
+export function applyMaterializedHarnessPatch(options: {
+  readonly state: HorizonWorkbenchState;
+  readonly proposal: MetaProposal;
+  readonly persisted: PersistedHarnessPatch;
+  readonly content: string;
+  readonly orgModel: OrgModelConfig;
+  readonly artifactIdSuffix?: string;
+}): {
+  readonly nextState: HorizonWorkbenchState;
+  readonly artifact: HarnessArtifact;
+} {
+  const { state, proposal, persisted, content, orgModel } = options;
+  const crew = state.crews.find((c) => c.id === proposal.crewId);
+  const suffix = options.artifactIdSuffix ?? proposal.id.replace(/[^a-z0-9]+/gi, "_");
+  const artifact: HarnessArtifact = {
+    id: `${proposal.crewId}/art_meta_${suffix}`,
+    crewId: proposal.crewId,
+    kind: targetKindToArtifactKind(persisted.targetKind),
+    path: persisted.persistedPath,
+    authoredBy: "meta-agent",
+    updatedAt: "just now",
+    runsLast7d: persisted.ranInSandbox ? 1 : 0,
+    tokenCostUsd: 0,
+    summary: proposal.title,
+    content,
+  };
+  const fleetModels = resolveFleetModels(orgModel, crew?.modelTier ?? "balanced");
+  const nextCrews =
+    persisted.targetKind === "script"
+      ? state.crews.map((c) =>
+          c.id === proposal.crewId
+            ? attachScriptToFleet(c, artifact, `${proposal.crewId}/s_meta_${suffix}`)
+            : c,
+        )
+      : persisted.targetKind === "agent" || persisted.targetKind === "strategy_arm"
+        ? state.crews.map((c) =>
+            c.id === proposal.crewId
+              ? syncAgentSpecToFleet(c, persisted.persistedPath, content, fleetModels)
+              : c,
+          )
+        : state.crews;
+
+  return {
+    artifact,
+    nextState: {
+      ...state,
+      artifacts: upsertCrewArtifact(state.artifacts, artifact),
+      crews: nextCrews,
+    },
+  };
+}
+
+/**
+ * Shared promotion materializer used by BOTH automatic Meta-Loop promotion and
+ * Human Inbox approval (`POST /api/inbox/:id/resolve`): writes the promoted file to disk,
+ * upserts `state.artifacts`, and syncs `crew.fleet`.
+ */
+export async function materializePromotedHarnessPatch(options: {
+  readonly state: HorizonWorkbenchState;
+  readonly proposal: MetaProposal;
+  readonly dataDir: string;
+  readonly orgModel: OrgModelConfig;
+  readonly allowSandboxExec: boolean;
+  readonly content?: string;
+  readonly artifactIdSuffix?: string;
+}): Promise<{
+  readonly nextState: HorizonWorkbenchState;
+  readonly persistedPath: string;
+  readonly artifact: HarnessArtifact | null;
+}> {
+  const content = options.content ?? options.proposal.proposedContent;
+  if (!content || !content.trim()) {
+    return {
+      nextState: options.state,
+      persistedPath: options.proposal.targetPath,
+      artifact: null,
+    };
+  }
+  const targetKind =
+    options.proposal.targetKind ?? inferTargetKindFromPath(options.proposal.targetPath);
+  const persisted = await persistHarnessPatchToDisk({
+    dataDir: options.dataDir,
+    crewId: options.proposal.crewId,
+    targetKind,
+    targetPath: options.proposal.targetPath,
+    content,
+    allowSandboxExec: options.allowSandboxExec,
+  });
+  const applied = applyMaterializedHarnessPatch({
+    state: options.state,
+    proposal: options.proposal,
+    persisted,
+    content,
+    orgModel: options.orgModel,
+    ...(options.artifactIdSuffix ? { artifactIdSuffix: options.artifactIdSuffix } : {}),
+  });
+  return {
+    nextState: applied.nextState,
+    persistedPath: persisted.persistedPath,
+    artifact: applied.artifact,
+  };
 }

@@ -1,6 +1,6 @@
 import type { SessionRecord } from "@horizon/core";
 import { describe, expect, it } from "vitest";
-import { mineReplayCases, runMockHoldoutTest } from "./mining.js";
+import { isUnmockableExecutionTool, mineReplayCases, runMockHoldoutTest } from "./mining.js";
 import { createCounterfactualWorld } from "./world.js";
 
 const T0 = 1_750_000_000_000;
@@ -312,5 +312,165 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
     });
     expect(textHoldout.sessionsTested).toBe(1);
     expect(textHoldout.fieldAccuracy).toBeGreaterThan(0.8);
+  });
+
+  it("skips unmockable sandbox.* and fleet.* execution reads in holdout while strictly scoring structured connector reads", async () => {
+    expect(isUnmockableExecutionTool("sandbox.exec")).toBe(true);
+    expect(isUnmockableExecutionTool("sandbox.fs")).toBe(true);
+    expect(isUnmockableExecutionTool("sandbox.runCode")).toBe(true);
+    expect(isUnmockableExecutionTool("fleet.delegate")).toBe(true);
+    expect(isUnmockableExecutionTool("fleet.await")).toBe(true);
+    expect(isUnmockableExecutionTool("github.getIssue")).toBe(false);
+    expect(isUnmockableExecutionTool("slack.listMessages")).toBe(false);
+
+    // Coding crew session dominated by sandbox.exec / sandbox.fs / fleet.delegate must NOT tank holdout accuracy
+    let mockCalls = 0;
+    const codingOnlySession: SessionRecord = {
+      sessionId: "sess_coding_only",
+      crewId: "crew/eng",
+      configVersion: "v1.0.0",
+      startedAtMs: T0,
+      mode: "live",
+      scope: "service",
+      events: [
+        {
+          seq: 1,
+          atMs: T0,
+          kind: "tool_call",
+          tool: "sandbox.exec",
+          effect: "read",
+          scope: "service",
+          args: { command: "git status" },
+          result: { exitCode: 0, stdout: "On branch main\nnothing to commit" },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 2,
+          atMs: T0 + 1_000,
+          kind: "tool_call",
+          tool: "sandbox.fs",
+          effect: "read",
+          scope: "service",
+          args: { op: "read", path: "src/app.ts" },
+          result: { content: "export const version = 1;" },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 3,
+          atMs: T0 + 2_000,
+          kind: "tool_call",
+          tool: "sandbox.exec",
+          effect: "read",
+          scope: "service",
+          args: { command: "npm test -- auth.test.ts" },
+          result: { exitCode: 0, stdout: "PASS src/auth.test.ts (14 tests in 812ms)" },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 4,
+          atMs: T0 + 3_000,
+          kind: "tool_call",
+          tool: "fleet.delegate",
+          effect: "read",
+          scope: "service",
+          args: { specialists: [{ role: "Verifier", mode: "verify", task: "Run checks" }] },
+          result: { delegatedCount: 1, results: [{ role: "Verifier", verdict: "pass" }] },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+      ],
+    };
+
+    const codingHoldout = await runMockHoldoutTest({
+      sessions: [codingOnlySession],
+      measuredAtMs: T0 + 5_000,
+      toolMock: {
+        async inferRead() {
+          mockCalls += 1;
+          return { value: { stdout: "hallucinated garbage" }, confidence: 0.2 };
+        },
+        async handleWrite() {
+          return { receipt: { ok: true } };
+        },
+      },
+    });
+    expect(codingHoldout.sessionsTested).toBe(0);
+    expect(codingHoldout.fieldAccuracy).toBe(1);
+    expect(mockCalls).toBe(0);
+
+    // Mixed session with sandbox.* + structured connector reads (`github.getIssue`):
+    // skips sandbox.exec, strictly evaluates github.getIssue and catches a drifting mock (< 0.7)!
+    const mixedSession: SessionRecord = {
+      sessionId: "sess_mixed_connectors",
+      crewId: "crew/eng",
+      configVersion: "v1.0.0",
+      startedAtMs: T0,
+      mode: "live",
+      scope: "service",
+      events: [
+        {
+          seq: 1,
+          atMs: T0,
+          kind: "tool_call",
+          tool: "github.getIssue",
+          effect: "read",
+          scope: "service",
+          args: { repo: "acme/app", number: 10 },
+          result: { number: 10, state: "open", author: "alice", priority: "P0" },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 2,
+          atMs: T0 + 500,
+          kind: "tool_call",
+          tool: "sandbox.exec",
+          effect: "read",
+          scope: "service",
+          args: { command: "git diff" },
+          result: { exitCode: 0, stdout: "+console.log('hi')" },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 3,
+          atMs: T0 + 1_000,
+          kind: "tool_call",
+          tool: "sandbox.exec",
+          effect: "read",
+          scope: "service",
+          args: { command: "make check" },
+          result: { exitCode: 0, stdout: "all checks green" },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+        {
+          seq: 4,
+          atMs: T0 + 1_500,
+          kind: "tool_call",
+          tool: "github.getIssue",
+          effect: "read",
+          scope: "service",
+          args: { repo: "acme/app", number: 11 },
+          result: { number: 11, state: "closed", author: "bob", priority: "P2" },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+      ],
+    };
+
+    const driftedConnectorHoldout = await runMockHoldoutTest({
+      sessions: [mixedSession],
+      measuredAtMs: T0 + 5_000,
+      toolMock: {
+        async inferRead({ tool }) {
+          expect(tool).toBe("github.getIssue");
+          return {
+            value: { number: 999, state: "invalid", author: "wrong", priority: "P9" },
+            confidence: 0.4,
+          };
+        },
+        async handleWrite() {
+          return { receipt: { ok: true } };
+        },
+      },
+    });
+    expect(driftedConnectorHoldout.sessionsTested).toBe(1);
+    expect(driftedConnectorHoldout.fieldAccuracy).toBeLessThan(0.7);
   });
 });

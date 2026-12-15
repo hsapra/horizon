@@ -7,7 +7,7 @@ import type { Crew, HorizonWorkbenchState, MetaAgentKind, SessionRecord } from "
 import type { FeedbackMatchInput } from "@horizon/meta";
 import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import type { OrgWiki } from "@horizon/wiki";
-import { crewSlug } from "./daemon-helpers.js";
+import { crewSlug, loadCrewHarnessFiles } from "./daemon-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 const execFileAsync = promisify(execFile);
@@ -162,9 +162,15 @@ export function buildForensicDigest(
     .filter((s) => s.status === "connected")
     .map((s) => `${s.name} (${s.tools.length} tools)`);
 
-  const existingArtifacts = state.artifacts
-    .filter((a) => a.crewId === input.crew.id && a.kind !== "trace")
-    .slice(0, 12);
+  const artifactMetaByPath = new Map(
+    state.artifacts
+      .filter((a) => a.crewId === input.crew.id && a.kind !== "trace")
+      .map((a) => [a.path, a]),
+  );
+  const allHarnessFiles = loadCrewHarnessFiles(input.dataDir, input.crew.id, state.artifacts).slice(
+    0,
+    16,
+  );
   const fleetAgentLines = (input.crew.fleet?.agents ?? []).map(
     (a) => `- ${a.name} (${a.model}): ${a.role}`,
   );
@@ -179,16 +185,24 @@ export function buildForensicDigest(
     .slice(0, 10);
   const priorProposals = state.metaProposals
     .filter((p) => p.crewId === input.crew.id)
-    .slice(0, 6)
+    .slice(0, 10)
     .map(
       (p) =>
-        `- [${p.status}] ${p.targetPath}: ${p.title} (${p.gateDecision?.reason ?? p.metricImpact})`,
+        `- [${p.status}] (${p.targetKind ?? "harness"}) ${p.targetPath}: ${p.title} (${p.gateDecision?.reason ?? p.metricImpact})`,
+    );
+  const activeNudges = (input.crew.nudges ?? []).filter((n) => n.trim().length > 0).slice(0, 6);
+  const resolvedInboxLines = state.inbox
+    .filter((i) => i.crewId === input.crew.id && i.status === "resolved")
+    .slice(0, 8)
+    .map(
+      (i) =>
+        `- [${i.category}] ${i.title}${i.pausedBy ? ` (pausedBy: ${i.pausedBy})` : ""} => ${i.resolutionNote ?? "resolved"}`,
     );
 
   const toolCounts = new Map<string, number>();
   const execCmdCounts = new Map<string, number>();
   const persistedAgentNames = new Set(
-    existingArtifacts
+    allHarnessFiles
       .filter((a) => a.path.startsWith("agents/") && a.path.endsWith(".md"))
       .map((a) => a.path.slice("agents/".length, -".md".length).toLowerCase()),
   );
@@ -205,7 +219,53 @@ export function buildForensicDigest(
       failCount: number;
     }
   >();
+  const recordWorkerObservation = (obs: {
+    readonly role: string;
+    readonly mode: string;
+    readonly stepsUsed: number;
+    readonly toolCalls: number;
+    readonly costUsd: number;
+    readonly verdict?: "pass" | "fail";
+    readonly failed?: boolean;
+  }): void => {
+    const key = `${obs.role.toLowerCase()}::${obs.mode}`;
+    const prev = workerStats.get(key) ?? {
+      role: obs.role,
+      mode: obs.mode,
+      runs: 0,
+      totalSteps: 0,
+      totalTools: 0,
+      totalCost: 0,
+      passCount: 0,
+      failCount: 0,
+    };
+    prev.runs += 1;
+    prev.totalSteps += obs.stepsUsed;
+    prev.totalTools += obs.toolCalls;
+    prev.totalCost += obs.costUsd;
+    if (obs.verdict === "pass") {
+      prev.passCount += 1;
+    } else if (obs.verdict === "fail" || obs.failed) {
+      prev.failCount += 1;
+    }
+    workerStats.set(key, prev);
+  };
   for (const s of input.sessions) {
+    const countedWorkerIds = new Set<string>();
+    for (const evt of s.events) {
+      if (evt.kind === "worker_status" && evt.status !== "running") {
+        countedWorkerIds.add(evt.workerId);
+        recordWorkerObservation({
+          role: evt.role,
+          mode: evt.mode,
+          stepsUsed: evt.stepsUsed ?? 1,
+          toolCalls: evt.toolCalls ?? 0,
+          costUsd: evt.costUsd ?? 0,
+          ...(evt.verdict ? { verdict: evt.verdict } : {}),
+          failed: evt.status === "failed",
+        });
+      }
+    }
     for (const evt of s.events) {
       if (evt.kind !== "tool_call") {
         continue;
@@ -228,32 +288,23 @@ export function buildForensicDigest(
             continue;
           }
           const w = item as Record<string, unknown>;
+          if (typeof w.workerId === "string" && countedWorkerIds.has(w.workerId)) {
+            continue;
+          }
           const role = typeof w.role === "string" ? w.role.trim() : "";
           if (!role) {
             continue;
           }
           const mode = typeof w.mode === "string" ? w.mode : "read_only";
-          const key = `${role.toLowerCase()}::${mode}`;
-          const prev = workerStats.get(key) ?? {
+          const verdict = w.verdict === "pass" || w.verdict === "fail" ? w.verdict : undefined;
+          recordWorkerObservation({
             role,
             mode,
-            runs: 0,
-            totalSteps: 0,
-            totalTools: 0,
-            totalCost: 0,
-            passCount: 0,
-            failCount: 0,
-          };
-          prev.runs += 1;
-          prev.totalSteps += typeof w.stepsUsed === "number" ? w.stepsUsed : 1;
-          prev.totalTools += typeof w.toolCalls === "number" ? w.toolCalls : 0;
-          prev.totalCost += typeof w.costUsd === "number" ? w.costUsd : 0;
-          if (w.verdict === "pass") {
-            prev.passCount += 1;
-          } else if (w.verdict === "fail") {
-            prev.failCount += 1;
-          }
-          workerStats.set(key, prev);
+            stepsUsed: typeof w.stepsUsed === "number" ? w.stepsUsed : 1,
+            toolCalls: typeof w.toolCalls === "number" ? w.toolCalls : 0,
+            costUsd: typeof w.costUsd === "number" ? w.costUsd : 0,
+            ...(verdict ? { verdict } : {}),
+          });
         }
       }
     }
@@ -325,13 +376,19 @@ export function buildForensicDigest(
       ? [`Repeated shell commands:\n${repeatedCmds.map((c) => `  - ${c}`).join("\n")}`]
       : []),
     "",
-    "Existing harness files:",
-    ...(existingArtifacts.length > 0
-      ? existingArtifacts.map(
-          (a) =>
-            `- ${a.path} (${a.runsLast7d} runs): ${a.summary}\n\`\`\`\n${a.content.slice(0, 500)}\n\`\`\``,
-        )
+    "Existing harness files (agents/lead.md, agents/verifier.md, agents/*.md, skills/*.md, routines/*.md, scripts/*.py, evals/*.py):",
+    ...(allHarnessFiles.length > 0
+      ? allHarnessFiles.map((f) => {
+          const meta = artifactMetaByPath.get(f.path);
+          const header = meta
+            ? `- ${f.path} (${meta.runsLast7d} runs): ${meta.summary}`
+            : `- ${f.path}`;
+          return `${header}\n\`\`\`\n${f.content.slice(0, 500)}\n\`\`\``;
+        })
       : ["- None yet"]),
+    ...(activeNudges.length > 0
+      ? ["", "Active live steering nudges:", ...activeNudges.map((n) => `- ${n}`)]
+      : []),
     ...(planExcerpt ? ["", `Current PLAN.md:\n${planExcerpt}`] : []),
     ...(memoryExcerpt ? ["", `Current MEMORY.md:\n${memoryExcerpt}`] : []),
     ...(wikiPages.length > 0
@@ -340,9 +397,12 @@ export function buildForensicDigest(
     ...(priorProposals.length > 0
       ? [
           "",
-          "Prior Meta-Proposals (do NOT duplicate rejected or open proposals):",
+          "Prior Meta-Proposals (learn from prior outcomes; do NOT duplicate promoted, rejected, or open proposals):",
           ...priorProposals,
         ]
+      : []),
+    ...(resolvedInboxLines.length > 0
+      ? ["", "Recent Inbox approvals & rejections:", ...resolvedInboxLines]
       : []),
     ...(feedback.length > 0
       ? [

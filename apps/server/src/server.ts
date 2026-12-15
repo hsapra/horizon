@@ -518,6 +518,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       gmailPoller.stop();
       eventPoller.stop();
       daemon.stop();
+      await daemon.waitForIdleMetaLoops();
       await sandboxManager.disposeAll();
       for (const client of sseClients) {
         client.end();

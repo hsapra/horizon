@@ -189,6 +189,7 @@ export interface MetaProposal {
   readonly diffPreview: string;
   readonly status: "ready_to_promote" | "needs_review" | "promoted" | "dismissed" | "rolled_back";
   readonly targetKind?: PatchTargetKind;
+  readonly proposedContent?: string;
   readonly baseVersion?: string;
   readonly candidateVersion?: string;
   readonly replayVerdict?: ReplayVerdict;

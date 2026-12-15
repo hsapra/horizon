@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   AgentHarnessSpec,
@@ -144,6 +144,7 @@ function buildSystemPrompt(params: {
     readonly fast: string;
   };
   readonly leadAgentSpec?: AgentHarnessSpec;
+  readonly verifierAgentSpec?: AgentHarnessSpec;
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly hasSandbox: boolean;
   readonly externalToolLines: readonly string[];
@@ -199,6 +200,11 @@ function buildSystemPrompt(params: {
     "- ALWAYS attach `entityKey` (e.g. `branch/<name>`, `pr/<num>`, `issue/<num>`, `account/<id>`) when delegating work on a specific entity so workers inherit persistent `entities/<key>.md` state across runs without context rot.",
     "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) whenever a recurring role emerges so future runs inherit it automatically.",
     "- ALWAYS spawn a fresh-context `verify` worker before any PR or external write; proceed only on verdict `pass`.",
+    ...(params.verifierAgentSpec?.prompt
+      ? [
+          `- Active Independent Verifier policy (agents/verifier.md) is enforced automatically on every \`mode: "verify"\` worker: ${params.verifierAgentSpec.role}.`,
+        ]
+      : []),
     "- END-TO-END OWNERSHIP OF IN-FLIGHT DELIVERABLES: Never fire-and-forget external deliverables (PRs, tickets, incidents, customer threads). Delegate a workstream `manager` or specialist tagged with that deliverable's `entityKey` to monitor status/checks/feedback via read-only connectors, spawn sub-specialists/verifiers if anything fails or changes, and return verified updates for you to push idempotently until resolved.",
     "- STAY single-threaded ONLY for trivial 1-2 step checks, plan/memory/wiki synthesis, and final external connector writes.",
     ...(params.specialistSpecs.length > 0
@@ -260,8 +266,23 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const allAgentSpecs = (input.harnessFiles ?? [])
     .filter((f) => f.path.startsWith("agents/") && f.path.endsWith(".md"))
     .map((f) => parseAgentHarnessSpec(f.path, f.content));
+  if (!isReplay) {
+    for (const coreAgent of ["lead", "verifier"] as const) {
+      if (!allAgentSpecs.some((a) => a.slug === coreAgent)) {
+        const diskPath = join(crewDir, "agents", `${coreAgent}.md`);
+        if (existsSync(diskPath)) {
+          allAgentSpecs.push(
+            parseAgentHarnessSpec(`agents/${coreAgent}.md`, readFileSync(diskPath, "utf8")),
+          );
+        }
+      }
+    }
+  }
   const leadAgentSpec = allAgentSpecs.find((a) => a.isLead && a.status === "active");
-  const specialistSpecs = allAgentSpecs.filter((a) => !a.isLead && a.status === "active");
+  const verifierAgentSpec = allAgentSpecs.find((a) => a.isVerifier && a.status === "active");
+  const specialistSpecs = allAgentSpecs.filter(
+    (a) => !a.isLead && !a.isVerifier && a.status === "active",
+  );
   const leadModel = leadAgentSpec ? fleetModels[leadAgentSpec.tier] : fleetModels.lead;
 
   const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
@@ -292,17 +313,57 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           return `### [[${page.path}]] ${page.title}${bl}\n${page.body.slice(0, 650)}`;
         })
         .filter((x): x is string => Boolean(x));
-  const harnessContext = (input.harnessFiles ?? [])
-    .filter((f) => !f.path.startsWith("agents/"))
-    .slice(0, 8)
-    .map((f) => `### ${f.path}\n${f.content.slice(0, 1_200)}`)
-    .join("\n\n");
+  const nonAgentFiles = (input.harnessFiles ?? []).filter((f) => !f.path.startsWith("agents/"));
+  const skillFiles = nonAgentFiles.filter((f) => f.path.startsWith("skills/")).slice(0, 6);
+  const routineFiles = nonAgentFiles.filter((f) => f.path.startsWith("routines/")).slice(0, 4);
+  const scriptFiles = nonAgentFiles
+    .filter((f) => f.path.startsWith("scripts/") || f.path.startsWith("software/"))
+    .slice(0, 6);
+  const evalFiles = nonAgentFiles.filter((f) => f.path.startsWith("evals/")).slice(0, 4);
+  const otherHarnessFiles = nonAgentFiles
+    .filter(
+      (f) =>
+        !f.path.startsWith("skills/") &&
+        !f.path.startsWith("routines/") &&
+        !f.path.startsWith("scripts/") &&
+        !f.path.startsWith("software/") &&
+        !f.path.startsWith("evals/"),
+    )
+    .slice(0, 3);
+  const harnessSections: string[] = [];
+  if (skillFiles.length > 0) {
+    harnessSections.push(
+      `## Skills (follow these domain playbooks)\n${skillFiles.map((f) => `### ${f.path}\n${f.content.slice(0, 1_200)}`).join("\n\n")}`,
+    );
+  }
+  if (routineFiles.length > 0) {
+    harnessSections.push(
+      `## Routines (follow these repeatable multi-step pipelines)\n${routineFiles.map((f) => `### ${f.path}\n${f.content.slice(0, 1_200)}`).join("\n\n")}`,
+    );
+  }
+  if (scriptFiles.length > 0) {
+    harnessSections.push(
+      `## Deterministic Scripts (prefer running via sandbox.runCode instead of repeating manual steps)\n${scriptFiles.map((f) => `### ${f.path}\n${f.content.slice(0, 800)}`).join("\n\n")}`,
+    );
+  }
+  if (evalFiles.length > 0) {
+    harnessSections.push(
+      `## Automated Regression Evals (run via sandbox.runCode during verification)\n${evalFiles.map((f) => `### ${f.path}\n${f.content.slice(0, 800)}`).join("\n\n")}`,
+    );
+  }
+  if (otherHarnessFiles.length > 0) {
+    harnessSections.push(
+      otherHarnessFiles.map((f) => `### ${f.path}\n${f.content.slice(0, 800)}`).join("\n\n"),
+    );
+  }
+  const harnessContext = harnessSections.join("\n\n");
 
   const systemPrompt = buildSystemPrompt({
     crew: input.crew,
     leadModel,
     fleetModels,
     ...(leadAgentSpec ? { leadAgentSpec } : {}),
+    ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
     specialistSpecs,
     hasSandbox: !isReplay && Boolean(input.sandboxManager),
     externalToolLines,
@@ -528,6 +589,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         currentMemory,
         harnessFiles: input.harnessFiles ?? [],
         specialistSpecs,
+        ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
         fleetModels,
         wiki: input.wiki,
         wikiCaller,

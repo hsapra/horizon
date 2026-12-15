@@ -554,6 +554,7 @@ export interface AgentHarnessSpec {
   readonly tier: AgentTier;
   readonly status: "active" | "retired";
   readonly isLead: boolean;
+  readonly isVerifier: boolean;
   readonly prompt: string;
 }
 
@@ -572,16 +573,23 @@ export function parseAgentHarnessSpec(path: string, content: string): AgentHarne
   const fileName = normalized.split("/").at(-1) ?? "agent.md";
   const slug = fileName.replace(/\.[^.]+$/, "").toLowerCase() || "agent";
   const isLead = slug === "lead";
+  const isVerifier = slug === "verifier";
   const defaultName = isLead
     ? "Crew Lead"
-    : slug
-        .split(/[-_]+/)
-        .filter(Boolean)
-        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-        .join(" ");
+    : isVerifier
+      ? "Independent Verifier"
+      : slug
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(" ");
 
   let name = defaultName;
-  let role = isLead ? "Lead orchestrator" : `${defaultName} specialist`;
+  let role = isLead
+    ? "Lead orchestrator"
+    : isVerifier
+      ? "Independent verifier gate"
+      : `${defaultName} specialist`;
   let tier: AgentTier = isLead ? "lead" : "specialist";
   let status: "active" | "retired" = "active";
   let prompt = content.trim();
@@ -633,6 +641,7 @@ export function parseAgentHarnessSpec(path: string, content: string): AgentHarne
     tier,
     status,
     isLead,
+    isVerifier,
     prompt,
   };
 }

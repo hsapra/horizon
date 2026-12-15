@@ -376,6 +376,12 @@ export async function runDelegatedWorker(
   let finalVerdict: "pass" | "fail" | undefined;
   let finalOutput = "";
   const modelLabel = `${model} · ${spec.role} [${spec.mode}${depth > 1 ? ` d${depth}` : ""}]`;
+  // Each manager owns its own scoped BackgroundWorkerPool (structured concurrency):
+  // child completions never leak to the parent pool, and all children settle before this manager exits.
+  const scopedPool =
+    spec.mode === "manager" && depth < MAX_DELEGATION_DEPTH
+      ? createBackgroundWorkerPool()
+      : undefined;
 
   ctx.recordEvent({
     seq: spawnSeq,
@@ -472,6 +478,7 @@ export async function runDelegatedWorker(
         ...ctx,
         delegationDepth: depth,
         parentWorkerId: workerId,
+        ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
       };
       const outcome = await dispatchBuiltIn(childCtx, {
         tool: action.tool,
@@ -511,13 +518,27 @@ export async function runDelegatedWorker(
 
     const remaining = maxSteps - stepIdx - 1;
     const obsText = JSON.stringify(boundJsonValue(observation)).slice(0, 4_500);
+    const drainedChildren = scopedPool ? scopedPool.drainCompleted() : [];
+    const activeChildren = scopedPool ? scopedPool.activeHandles() : [];
+    const childNotice =
+      drainedChildren.length > 0
+        ? `\n[Background child workers completed (${drainedChildren.length})]: ${JSON.stringify(boundJsonValue(drainedChildren, 16, 3_000))}`
+        : "";
+    const activeTag =
+      activeChildren.length > 0
+        ? ` (${activeChildren.length} child worker(s) still running: ${activeChildren.map((w) => w.role).join(", ")})`
+        : "";
     messages.push({
       role: "user",
       content:
         remaining <= 1
-          ? `Tool result for ${action.tool}:\n${obsText}\n\nFinal turn: return {"type":"final",...} now with your compressed deliverable.`
-          : `Tool result for ${action.tool}:\n${obsText}\n\n${remaining} step(s) left. Call the next tool or return {"type":"final",...}.`,
+          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.`
+          : `Tool result for ${action.tool}:\n${obsText}${childNotice}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
     });
+  }
+
+  if (scopedPool && scopedPool.activeHandles().length > 0) {
+    await scopedPool.awaitWorkers({ mode: "all" });
   }
 
   if (!finalOutput) {

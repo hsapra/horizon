@@ -22,12 +22,20 @@ import {
   writePythonSdk,
 } from "@horizon/sandbox";
 import { crewSlug } from "./daemon-helpers.js";
+import {
+  runRemoteCode,
+  runRemoteFs,
+  runRemoteRepoSync,
+  runRemoteStatus,
+  runRemoteWorktree,
+} from "./sandbox-remote-ops.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 const execFileAsync = promisify(execFile);
 
 interface SandboxLease {
   readonly crewId: string;
+  readonly poolId: string;
   readonly workspaceDir: string;
   readonly driver: SandboxDriver;
   readonly handle: SandboxHandle;
@@ -41,6 +49,7 @@ export interface SandboxManagerOptions {
   readonly secretVault: EncryptedHostVault;
   readonly sandboxRegistry: SandboxProviderRegistry;
   readonly getPools: () => readonly SandboxPool[];
+  readonly getPoolConfig?: (poolId: string, providerId: string) => Record<string, string>;
   readonly getControlPlaneUrl: () => string;
   /** Disables container daemon probing in unit tests for deterministic fast execution. */
   readonly skipContainerProbes?: boolean;
@@ -137,21 +146,71 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     return dir;
   }
 
+  function resolveProviderId(pool?: SandboxPool): string | null {
+    if (!pool) {
+      return null;
+    }
+    if (pool.providerId?.trim()) {
+      return pool.providerId.trim();
+    }
+    if (pool.provider === "mac-mini-local" || pool.provider === "horizond-remote") {
+      return null;
+    }
+    return pool.provider;
+  }
+
+  function buildFullProviderConfig(pool: SandboxPool, providerId: string): Record<string, string> {
+    const merged: Record<string, string> = {
+      ...(options.getPoolConfig?.(pool.id, providerId) ?? {}),
+    };
+    const plugin = options.sandboxRegistry.get(providerId);
+    for (const field of plugin?.manifest.configFields ?? []) {
+      if (field.type === "secret") {
+        const secretVal =
+          options.secretVault.getNamed(`sandbox:${pool.id}:${field.key}`) ??
+          options.secretVault.getNamed(`sandbox:${providerId}:${field.key}`) ??
+          (field.key === "apiKey" || field.key === "tokenSecret"
+            ? options.secretVault.getNamed(`sandbox:${providerId}`)
+            : undefined);
+        if (secretVal && !merged[field.key]) {
+          merged[field.key] = secretVal;
+        }
+      }
+    }
+    const legacyApiKey = options.secretVault.getNamed(`sandbox:${providerId}`);
+    if (legacyApiKey && !merged.apiKey && !merged.tokenSecret) {
+      merged.apiKey = legacyApiKey;
+    }
+    // Environment variable fallbacks for 12-factor / AWS / Docker deployments (BYOK).
+    if (providerId === "modal") {
+      if (!merged.tokenId && process.env.MODAL_TOKEN_ID?.trim()) {
+        merged.tokenId = process.env.MODAL_TOKEN_ID.trim();
+      }
+      if (!merged.tokenSecret && process.env.MODAL_TOKEN_SECRET?.trim()) {
+        merged.tokenSecret = process.env.MODAL_TOKEN_SECRET.trim();
+      }
+    } else if (providerId === "e2b" && !merged.apiKey && process.env.E2B_API_KEY?.trim()) {
+      merged.apiKey = process.env.E2B_API_KEY.trim();
+    } else if (providerId === "daytona" && !merged.apiKey && process.env.DAYTONA_API_KEY?.trim()) {
+      merged.apiKey = process.env.DAYTONA_API_KEY.trim();
+    }
+    return merged;
+  }
+
   async function createLease(crew: Crew): Promise<SandboxLease> {
     const workspaceDir = workspaceDirFor(crew.id);
     const pools = options.getPools();
     const pool = pools.find((p) => p.id === crew.sandboxPoolId) ?? pools[0];
-    const providerId =
-      pool?.provider === "e2b" || pool?.provider === "modal" || pool?.provider === "daytona"
-        ? pool.provider
-        : null;
+    const poolId = pool?.id ?? "local";
+    const providerId = resolveProviderId(pool);
 
-    // 1. Configured cloud MicroVM provider (E2B / Modal / Daytona)
-    if (providerId && !options.skipContainerProbes) {
-      const apiKey = options.secretVault.getNamed(`sandbox:${providerId}`);
-      if (apiKey) {
+    // 1. Configured cloud / custom sandbox provider (Modal / E2B / Daytona / HTTP MicroVM / custom plugin)
+    if (pool && providerId && providerId !== "local-container" && providerId !== "remote-runner") {
+      const plugin = options.sandboxRegistry.get(providerId);
+      const fullConfig = buildFullProviderConfig(pool, providerId);
+      if (plugin && plugin.validateConfig(fullConfig).length === 0) {
         try {
-          const driver = await options.sandboxRegistry.createDriver(providerId, { apiKey });
+          const driver = await options.sandboxRegistry.createDriver(providerId, fullConfig);
           const handle = await driver.start({
             sandboxId: `${crewSlug(crew.id)}-${Date.now().toString(36)}`,
             workspaceDir,
@@ -159,10 +218,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             proxyUrl: options.getControlPlaneUrl(),
             accessToken: "",
             refreshToken: "",
+            ...(fullConfig.image || fullConfig.template
+              ? { image: fullConfig.image || fullConfig.template }
+              : {}),
           });
           const capabilities = await probeSandboxCapabilities(driver, handle, "cloud-microvm");
           return {
             crewId: crew.id,
+            poolId,
             workspaceDir,
             driver,
             handle,
@@ -180,7 +243,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     if (!options.skipContainerProbes) {
       const localDriver = await detectLocalSandboxDriver();
       if (localDriver) {
-        const image = await resolveLocalImage(localDriver.binary);
+        const localCfg = pool ? options.getPoolConfig?.(pool.id, "local-container") : undefined;
+        const image = localCfg?.image?.trim() || (await resolveLocalImage(localDriver.binary));
         if (image) {
           try {
             const handle = await localDriver.start({
@@ -195,6 +259,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             const capabilities = await probeSandboxCapabilities(localDriver, handle, "container");
             return {
               crewId: crew.id,
+              poolId,
               workspaceDir,
               driver: localDriver,
               handle,
@@ -221,6 +286,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     const capabilities = await probeSandboxCapabilities(scopedDriver, handle, "scoped-host");
     return {
       crewId: crew.id,
+      poolId,
       workspaceDir,
       driver: scopedDriver,
       handle,
@@ -232,7 +298,17 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
   async function acquire(crew: Crew): Promise<SandboxLease> {
     const existing = leases.get(crew.id);
+    const pools = options.getPools();
+    const targetPoolId =
+      (pools.find((p) => p.id === crew.sandboxPoolId) ?? pools[0])?.id ?? "local";
     if (existing) {
+      if (existing.poolId !== targetPoolId) {
+        leases.delete(crew.id);
+        await existing.driver.stop(existing.handle).catch(() => undefined);
+        const fresh = await createLease(crew);
+        leases.set(crew.id, fresh);
+        return fresh;
+      }
       if (existing.paused && existing.driver.resume) {
         try {
           await existing.driver.resume(existing.handle);
@@ -259,7 +335,10 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const timeoutMs = Math.min(180_000, Math.max(5_000, (input.timeoutSec ?? 60) * 1000));
       const root = safeWorkspacePath(lease.workspaceDir, ".");
       const relCwd = input.cwd ? relative(root, safeWorkspacePath(root, input.cwd)) : ".";
-      const baseDir = lease.isolation === "container" ? "/workspace" : root;
+      const baseDir =
+        lease.isolation === "container" || lease.isolation === "cloud-microvm"
+          ? "/workspace"
+          : root;
       const targetCwd = relCwd && relCwd !== "." ? join(baseDir, relCwd) : baseDir;
       const wrapped = `cd ${shellQuote(targetCwd)} && ${input.command}`;
 
@@ -276,11 +355,23 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
     },
 
     async fs(crew, req): Promise<Record<string, unknown>> {
-      const workspaceDir = workspaceDirFor(crew.id);
-      return executeFsOperation(workspaceDir, req);
+      const lease = await acquire(crew);
+      if (lease.isolation === "cloud-microvm") {
+        return runRemoteFs(lease.driver, lease.handle, req);
+      }
+      return executeFsOperation(lease.workspaceDir, req);
     },
 
     async repoSync(crew, input): Promise<Record<string, unknown>> {
+      const lease = await acquire(crew);
+      if (lease.isolation === "cloud-microvm") {
+        return runRemoteRepoSync(
+          lease.driver,
+          lease.handle,
+          input,
+          options.secretVault.getNamed("github"),
+        );
+      }
       const owner = input.owner.trim();
       const repo = input.repo.trim();
       if (!owner || !repo || /[^a-zA-Z0-9._-]/.test(owner) || /[^a-zA-Z0-9._-]/.test(repo)) {
@@ -409,6 +500,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
     async runCode(crew, input): Promise<Record<string, unknown>> {
       const lease = await acquire(crew);
+      if (lease.isolation === "cloud-microvm") {
+        return runRemoteCode(lease.driver, lease.handle, input);
+      }
       const root = safeWorkspacePath(lease.workspaceDir, ".");
       const hostTarget = safeWorkspacePath(root, input.path);
       if (!existsSync(hostTarget)) {
@@ -467,6 +561,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
     async worktree(crew, input): Promise<Record<string, unknown>> {
       const lease = await acquire(crew);
+      if (lease.isolation === "cloud-microvm") {
+        return runRemoteWorktree(lease.driver, lease.handle, input);
+      }
       const root = safeWorkspacePath(lease.workspaceDir, ".");
       const repoHost = safeWorkspacePath(root, input.repoDir);
       if (!existsSync(join(repoHost, ".git"))) {
@@ -562,6 +659,15 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
     async status(crew): Promise<Record<string, unknown>> {
       const lease = await acquire(crew);
+      if (lease.isolation === "cloud-microvm") {
+        const remote = await runRemoteStatus(lease.driver, lease.handle);
+        return {
+          isolation: lease.isolation,
+          capabilities: lease.capabilities,
+          repos: remote.repos,
+          screenshots: remote.screenshots,
+        };
+      }
       const reposDir = join(lease.workspaceDir, "repos");
       const screenshotsDir = join(lease.workspaceDir, ".artifacts", "screenshots");
       return {

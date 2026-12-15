@@ -201,6 +201,64 @@ export function hydratePrFilesFromSandbox(
 }
 
 /**
+ * Fallback PR file hydration for remote cloud sandboxes (Modal / E2B / Daytona / HTTP MicroVM)
+ * where `repos/<repo>` lives inside the remote container rather than on Control Plane host disk.
+ */
+export async function hydratePrFilesFromRemoteSandbox(
+  crew: Crew,
+  args: Record<string, unknown>,
+  execInSandbox: (
+    crew: Crew,
+    input: { readonly command: string; readonly cwd?: string; readonly timeoutSec?: number },
+  ) => Promise<{ readonly exitCode: number; readonly stdout: string }>,
+): Promise<Record<string, unknown>> {
+  const hasInlineFiles =
+    (Array.isArray(args.files) && args.files.length > 0) ||
+    (typeof args.path === "string" && typeof args.content === "string");
+  if (hasInlineFiles) {
+    return args;
+  }
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
+  const base = typeof args.base === "string" && args.base.trim() ? args.base.trim() : "main";
+  const repoName = repo.split("/")[1]?.trim();
+  if (!repoName || !branch || branch === "main" || branch === "master") {
+    return args;
+  }
+  const q = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+  const diffRes = await execInSandbox(crew, {
+    command: `git diff --name-only --diff-filter=AM ${q(`${base}..${branch}`)} 2>/dev/null || git diff --name-only --diff-filter=AM ${q(`origin/${base}..${branch}`)} 2>/dev/null || true`,
+    cwd: `repos/${repoName}`,
+    timeoutSec: 15,
+  }).catch(() => ({ exitCode: 1, stdout: "" }));
+  const paths = diffRes.stdout
+    .split(/\r?\n/)
+    .map((p) => p.trim())
+    .filter((p) => p && !p.includes(".."))
+    .slice(0, MAX_HYDRATED_PR_FILES);
+  if (paths.length === 0) {
+    return args;
+  }
+  const files: { readonly path: string; readonly content: string }[] = [];
+  for (const filePath of paths) {
+    const showRes = await execInSandbox(crew, {
+      command: `git show ${q(`${branch}:${filePath}`)}`,
+      cwd: `repos/${repoName}`,
+      timeoutSec: 15,
+    }).catch(() => ({ exitCode: 1, stdout: "" }));
+    if (
+      showRes.exitCode !== 0 ||
+      Buffer.byteLength(showRes.stdout, "utf8") > MAX_HYDRATED_FILE_BYTES ||
+      showRes.stdout.includes("\u0000")
+    ) {
+      continue;
+    }
+    files.push({ path: filePath, content: showRes.stdout });
+  }
+  return files.length > 0 ? { ...args, files } : args;
+}
+
+/**
  * Summarizes recorded verification evidence (all independent verify-worker verdicts from the
  * session plus recent top-level shell exits) so the Action Firewall evaluates precondition
  * guardrails against actual observed tool results without earlier verify passes getting

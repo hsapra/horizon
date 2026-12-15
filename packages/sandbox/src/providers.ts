@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createContainerDriver, detectLocalSandboxDriver } from "./drivers.js";
+import { createModalProvider } from "./modal-provider.js";
 import {
   DEFAULT_SANDBOX_IMAGE,
   DEFAULT_SANDBOX_LIMITS,
@@ -214,17 +215,30 @@ function createRestSandboxProvider(
         binary: spec.manifest.id,
 
         async start(options: SandboxStartOptions): Promise<SandboxHandle> {
+          const parsedCpu = config.cpu ? Number(config.cpu) : Number.NaN;
+          const parsedMem = config.memoryMb ? Number(config.memoryMb) : Number.NaN;
+          const limits = {
+            ...DEFAULT_SANDBOX_LIMITS,
+            ...options.limits,
+            ...(Number.isFinite(parsedCpu) && parsedCpu > 0 ? { cpus: parsedCpu } : {}),
+            ...(Number.isFinite(parsedMem) && parsedMem > 0 ? { memoryMb: parsedMem } : {}),
+          };
           const res = await fetchImpl(`${base}${spec.createPath}`, {
             method: "POST",
             headers,
             body: JSON.stringify({
               sandboxId: options.sandboxId,
-              template: options.image ?? config.template ?? DEFAULT_SANDBOX_IMAGE,
-              limits: { ...DEFAULT_SANDBOX_LIMITS, ...options.limits },
+              template: options.image ?? config.template ?? config.image ?? DEFAULT_SANDBOX_IMAGE,
+              ...(config.region?.trim() ? { region: config.region.trim() } : {}),
+              limits,
               proxyUrl: options.proxyUrl,
               env: {
                 HORIZON_ACCESS_TOKEN: options.accessToken,
                 HORIZON_REFRESH_TOKEN: options.refreshToken,
+                CI: "true",
+                GIT_TERMINAL_PROMPT: "0",
+                GCM_INTERACTIVE: "never",
+                GIT_CONFIG_NOSYSTEM: "1",
               },
             }),
           });
@@ -318,58 +332,25 @@ export function createE2bProvider(fetchImpl: typeof fetch = fetch): SandboxProvi
             required: false,
             placeholder: "base",
           },
+          {
+            key: "baseUrl",
+            label: "API URL (optional)",
+            type: "url",
+            required: false,
+            placeholder: "https://api.e2b.dev",
+          },
+          {
+            key: "region",
+            label: "Region (optional)",
+            type: "string",
+            required: false,
+            placeholder: "us-east-1",
+          },
         ],
       },
       defaultBaseUrl: "https://api.e2b.dev",
       authHeader: (k) => ({ "x-api-key": k }),
       healthPath: "/sandboxes",
-      createPath: "/sandboxes",
-      execPath: (id) => `/sandboxes/${id}/exec`,
-      pausePath: (id) => `/sandboxes/${id}/pause`,
-      resumePath: (id) => `/sandboxes/${id}/resume`,
-      deletePath: (id) => `/sandboxes/${id}`,
-    },
-    fetchImpl,
-  );
-}
-
-export function createModalProvider(fetchImpl: typeof fetch = fetch): SandboxProviderPlugin {
-  return createRestSandboxProvider(
-    {
-      manifest: {
-        id: "modal",
-        displayName: "Modal",
-        description: "Fast Python & GPU burst containers with autoscaling.",
-        logoId: "modal",
-        isolation: "oci-container",
-        outboundOnly: false,
-        supportsPauseResume: true,
-        configFields: [
-          {
-            key: "apiKey",
-            label: "Modal Token Secret",
-            type: "secret",
-            required: true,
-            placeholder: "as-...",
-          },
-          {
-            key: "baseUrl",
-            label: "Sandbox Endpoint URL",
-            type: "url",
-            required: true,
-            placeholder: "https://api.modal.com/v1",
-          },
-          {
-            key: "template",
-            label: "Image / GPU Profile (optional)",
-            type: "string",
-            required: false,
-            placeholder: "python:3.12-slim",
-          },
-        ],
-      },
-      authHeader: (k) => ({ authorization: `Bearer ${k}` }),
-      healthPath: "/health",
       createPath: "/sandboxes",
       execPath: (id) => `/sandboxes/${id}/exec`,
       pausePath: (id) => `/sandboxes/${id}/pause`,
@@ -405,6 +386,20 @@ export function createDaytonaProvider(fetchImpl: typeof fetch = fetch): SandboxP
             type: "url",
             required: false,
             placeholder: "https://app.daytona.io/api",
+          },
+          {
+            key: "template",
+            label: "Container image / snapshot (optional)",
+            type: "string",
+            required: false,
+            placeholder: "node:22-bookworm-slim",
+          },
+          {
+            key: "region",
+            label: "Target region (optional)",
+            type: "string",
+            required: false,
+            placeholder: "us",
           },
         ],
       },
@@ -449,10 +444,31 @@ export function createHttpMicroVmProvider(fetchImpl: typeof fetch = fetch): Sand
           },
           {
             key: "template",
-            label: "Template / Image ID",
+            label: "Template / Image ID (optional)",
             type: "string",
             required: false,
             placeholder: DEFAULT_SANDBOX_IMAGE,
+          },
+          {
+            key: "region",
+            label: "Region (optional)",
+            type: "string",
+            required: false,
+            placeholder: "us-east-1",
+          },
+          {
+            key: "cpu",
+            label: "vCPUs (optional)",
+            type: "number",
+            required: false,
+            placeholder: "2",
+          },
+          {
+            key: "memoryMb",
+            label: "Memory MiB (optional)",
+            type: "number",
+            required: false,
+            placeholder: "2048",
           },
         ],
       },

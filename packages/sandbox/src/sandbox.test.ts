@@ -12,6 +12,13 @@ import { writePythonSdk } from "./sdk.js";
 const execFileAsync = promisify(execFile);
 const cleanupFns: (() => Promise<void> | void)[] = [];
 
+// AF_UNIX socket paths are limited (~104 bytes on macOS, ~108 on Linux). A long
+// os.tmpdir() (e.g. sandboxed TMPDIR) would overflow it, so use a short base dir.
+function shortSocketPath(prefix: string): string {
+  const base = process.platform === "win32" ? tmpdir() : "/tmp";
+  return join(base, `${prefix}-${randomUUID().slice(0, 8)}.sock`);
+}
+
 afterEach(async () => {
   while (cleanupFns.length > 0) {
     const fn = cleanupFns.pop();
@@ -61,7 +68,7 @@ describe("@horizon/sandbox isolation invariants & Python Code-Mode integration",
 
   it("runs a real Python Code-Mode script with scrubbed env talking to @horizon/proxy over Unix socket", async () => {
     const sdkDir = mkdtempSync(join(tmpdir(), "horizon-sdk-"));
-    const socketPath = join(tmpdir(), `horizon-sb-${randomUUID().slice(0, 8)}.sock`);
+    const socketPath = shortSocketPath("horizon-sb");
     writePythonSdk(sdkDir);
 
     const server: HorizonProxyServer = createHorizonProxyServer({
@@ -167,7 +174,7 @@ print(json.dumps({
 
   it("coalesces concurrent Python 401 expirations into a single thread-safe refresh over Unix socket", async () => {
     const sdkDir = mkdtempSync(join(tmpdir(), "horizon-sdk-"));
-    const socketPath = join(tmpdir(), `horizon-sb-rf-${randomUUID().slice(0, 8)}.sock`);
+    const socketPath = shortSocketPath("horizon-sb-rf");
     writePythonSdk(sdkDir);
 
     let clock = 1_750_000_000;

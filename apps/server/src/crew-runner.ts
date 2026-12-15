@@ -316,23 +316,13 @@ export function hydratePrFilesFromSandbox(
 export function collectRecentVerificationEvidence(
   events: readonly TraceEvent[],
 ): readonly string[] {
-  const lines: string[] = [];
+  const verifyLines: string[] = [];
+  const execLines: string[] = [];
   for (const evt of events) {
     if (evt.kind !== "tool_call") {
       continue;
     }
-    if (evt.tool === "sandbox.exec" && evt.result && typeof evt.result === "object") {
-      const cmd = typeof evt.args.command === "string" ? evt.args.command.slice(0, 120) : "";
-      const res = evt.result as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown };
-      const exitCode = typeof res.exitCode === "number" ? res.exitCode : "?";
-      const snippet =
-        typeof res.stdout === "string"
-          ? res.stdout.trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 180)
-          : "";
-      lines.push(
-        `- sandbox.exec \`${cmd}\` -> exit=${exitCode}${res.timedOut ? " (timedOut)" : ""}${snippet ? ` | ${snippet}` : ""}`,
-      );
-    } else if (evt.tool === "fleet.delegate" && evt.result && typeof evt.result === "object") {
+    if (evt.tool === "fleet.delegate" && evt.result && typeof evt.result === "object") {
       const res = evt.result as { results?: unknown };
       if (!Array.isArray(res.results)) {
         continue;
@@ -345,14 +335,33 @@ export function collectRecentVerificationEvidence(
         if (w.mode === "verify" || w.verdict === "pass" || w.verdict === "fail") {
           const role = typeof w.role === "string" ? w.role : "verifier";
           const verdict = typeof w.verdict === "string" ? w.verdict : "completed";
+          const entity = typeof w.entityKey === "string" ? ` [${w.entityKey}]` : "";
           const out =
-            typeof w.output === "string" ? w.output.replace(/\s+/g, " ").slice(0, 240) : "";
-          lines.push(`- independent verify worker (${role}) -> verdict=${verdict}: ${out}`);
+            typeof w.output === "string" ? w.output.replace(/\s+/g, " ").slice(0, 320) : "";
+          verifyLines.push(
+            `- independent verify worker (${role}${entity}) -> verdict=${verdict}: ${out}`,
+          );
         }
       }
+    } else if (
+      evt.tool === "sandbox.exec" &&
+      !evt.args._workerId &&
+      evt.result &&
+      typeof evt.result === "object"
+    ) {
+      const cmd = typeof evt.args.command === "string" ? evt.args.command.slice(0, 120) : "";
+      const res = evt.result as { exitCode?: unknown; timedOut?: unknown; stdout?: unknown };
+      const exitCode = typeof res.exitCode === "number" ? res.exitCode : "?";
+      const snippet =
+        typeof res.stdout === "string"
+          ? res.stdout.trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 180)
+          : "";
+      execLines.push(
+        `- sandbox.exec \`${cmd}\` -> exit=${exitCode}${res.timedOut ? " (timedOut)" : ""}${snippet ? ` | ${snippet}` : ""}`,
+      );
     }
   }
-  return lines.slice(-6);
+  return [...verifyLines.slice(-12), ...execLines.slice(-6)];
 }
 
 /**

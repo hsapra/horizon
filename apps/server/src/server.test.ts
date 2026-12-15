@@ -2329,9 +2329,10 @@ describe("@horizon/server live control plane integration", () => {
       },
     ]);
     expect(evidence).toHaveLength(2);
-    expect(evidence[0]).toContain("make check");
-    expect(evidence[0]).toContain("exit=0");
-    expect(evidence[1]).toContain("verdict=pass");
+    expect(evidence.some((line) => line.includes("make check") && line.includes("exit=0"))).toBe(
+      true,
+    );
+    expect(evidence.some((line) => line.includes("verdict=pass"))).toBe(true);
 
     const xmlFleet = parseRunnerStep(
       '<invoke name="fleet.delegate">\n<arg name="specialists">[{"role":"verifier","mode":"verify","task":"check diff"}]</arg>\n</invoke>',

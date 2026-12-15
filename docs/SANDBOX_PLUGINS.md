@@ -61,3 +61,9 @@ Every sandbox provider plugin MUST preserve Horizon's zero-secret execution boun
 1. Pass **only** short-lived capability tokens (`HORIZON_ACCESS_TOKEN`, `HORIZON_REFRESH_TOKEN`) and the proxy endpoint (`HORIZON_PROXY_SOCKET` or `HORIZON_PROXY_URL`) into the sandbox.
 2. Never pass host environment variables or raw connector credentials into the sandbox.
 3. Enforce memory, CPU, PID, and execution timeout ceilings from `SandboxStartOptions.limits`.
+
+## 4. Built-in Provider: Modal
+
+Horizon ships a native Modal provider (`createModalProvider()` in `packages/sandbox/src/modal-provider.ts`, exported from `packages/sandbox/src/index.ts`) with manifest id `modal`. It runs sandboxes as Modal cloud containers (`isolation: oci-container`, `outboundOnly: false`, `supportsPauseResume: false`) using `/workspace` as the working directory.
+
+Config fields: `tokenId` (falls back to `MODAL_TOKEN_ID`), `tokenSecret` (falls back to `MODAL_TOKEN_SECRET`), and optional `appName` (default `horizon-sandboxes`) and `image` (default `node:22-bookworm-slim`). Optional `baseUrl` points the provider at a custom REST bridge instead of the native Modal SDK. It must be a valid URL using `http` or `https`; any other protocol fails `validateConfig`. As with every provider, host secrets are never forwarded into the sandbox (see section 3).

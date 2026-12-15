@@ -295,7 +295,15 @@ export function App() {
   }
 
   function handlePoolAdded(pool: SandboxPool) {
-    setState((prev) => ({ ...prev, sandboxPools: [...prev.sandboxPools, pool] }));
+    setState((prev) => {
+      const exists = prev.sandboxPools.some((p) => p.id === pool.id);
+      return {
+        ...prev,
+        sandboxPools: exists
+          ? prev.sandboxPools.map((p) => (p.id === pool.id ? pool : p))
+          : [...prev.sandboxPools, pool],
+      };
+    });
     notify(`${pool.name} is ready for crews.`);
   }
 

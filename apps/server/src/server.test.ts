@@ -2741,4 +2741,226 @@ describe("@horizon/server live control plane integration", () => {
     expect(cp.secretVault.getNamed("gcal")).toBeUndefined();
     expect(cp.secretVault.getNamed("gdrive")).toBeUndefined();
   }, 15_000);
+
+  it("enforces read/write auth, persists adminToken & pool configs, enforces signed webhooks, and polls GitHub with ETags", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-aws-poller-"));
+    let pollCall = 0;
+    const seenIfNoneMatch: (string | null)[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/repos/acme/app/events")) {
+        pollCall += 1;
+        const headers = new Headers(init?.headers);
+        seenIfNoneMatch.push(headers.get("if-none-match"));
+        if (pollCall === 1) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "evt_100",
+                type: "PushEvent",
+                actor: { login: "alice" },
+                payload: { ref: "refs/heads/main", head: "aaaaaaa" },
+              },
+            ]),
+            { status: 200, headers: { etag: 'W/"etag-v1"' } },
+          );
+        }
+        if (pollCall === 2) {
+          return new Response(null, { status: 304 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              id: "evt_102",
+              type: "PullRequestEvent",
+              actor: { login: "bob" },
+              payload: {
+                action: "closed",
+                pull_request: { number: 42, merged: true, title: "Fix auth" },
+              },
+            },
+            {
+              id: "evt_101",
+              type: "PullRequestReviewEvent",
+              actor: { login: "carol" },
+              payload: {
+                review: { state: "approved", body: "Looks great" },
+                pull_request: { number: 42 },
+              },
+            },
+            {
+              id: "evt_100",
+              type: "PushEvent",
+              actor: { login: "alice" },
+              payload: { ref: "refs/heads/main", head: "aaaaaaa" },
+            },
+          ]),
+          { status: 200, headers: { etag: 'W/"etag-v2"' } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp1 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: true,
+      requireSignedWebhooks: true,
+      publicUrl: "https://horizon.acme.test",
+      fetchImpl: mockFetch,
+      skipCliProbes: true,
+    });
+    const url1 = await cp1.listen(0);
+    cleanups.push(async () => {
+      await cp1.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // 1. Sensitive reads require Bearer auth when requireAuth=true
+    expect((await fetch(`${url1}/api/state`)).status).toBe(401);
+    expect((await fetch(`${url1}/api/webhooks/config`)).status).toBe(401);
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${cp1.adminToken}`,
+    };
+    expect((await fetch(`${url1}/api/state`, { headers: authHeaders })).status).toBe(200);
+
+    // 2. Fail-closed signed webhook enforcement until secret is configured
+    const unsignedRes = await fetch(`${url1}/api/webhooks/github`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-github-event": "push" },
+      body: JSON.stringify({ repository: { full_name: "acme/app" }, ref: "refs/heads/main" }),
+    });
+    expect(unsignedRes.status).toBe(401);
+
+    const saveWh = await fetch(`${url1}/api/webhooks/config`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ githubSecret: "whsec_live_123" }),
+    });
+    expect(saveWh.status).toBe(200);
+    const whCfg = (await (
+      await fetch(`${url1}/api/webhooks/config`, { headers: authHeaders })
+    ).json()) as {
+      urls: { github: string };
+      secrets: { github: boolean };
+      requireSignedWebhooks: boolean;
+    };
+    expect(whCfg.urls.github).toBe("https://horizon.acme.test/api/webhooks/github");
+    expect(whCfg.secrets.github).toBe(true);
+    expect(whCfg.requireSignedWebhooks).toBe(true);
+
+    // 3. Configurable native Modal pool: save non-secret config + secret in vault, then PATCH without re-sending secret
+    const addModal = await fetch(`${url1}/api/sandboxes/pools`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        providerId: "modal",
+        name: "Modal AWS Burst",
+        config: {
+          tokenId: "ak-aws-1",
+          tokenSecret: "as-aws-secret",
+          appName: "acme-prod",
+          gpu: "T4",
+          region: "us-east-1",
+        },
+      }),
+    });
+    expect(addModal.status).toBe(201);
+    const { pool: modalPool } = (await addModal.json()) as {
+      pool: { id: string; providerId?: string };
+    };
+    expect(modalPool.providerId).toBe("modal");
+
+    const cfgBefore = (await (
+      await fetch(`${url1}/api/sandboxes/pools/${modalPool.id}/config`, { headers: authHeaders })
+    ).json()) as {
+      config: Record<string, string>;
+      savedSecrets: Record<string, boolean>;
+    };
+    expect(cfgBefore.config.tokenId).toBe("ak-aws-1");
+    expect(cfgBefore.config.gpu).toBe("T4");
+    expect(cfgBefore.config.tokenSecret).toBeUndefined();
+    expect(cfgBefore.savedSecrets.tokenSecret).toBe(true);
+
+    const patchPool = await fetch(`${url1}/api/sandboxes/pools/${modalPool.id}`, {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({ name: "Modal A10G Burst", config: { gpu: "A10G" } }),
+    });
+    expect(patchPool.status).toBe(200);
+
+    // 4. Local GitHub ETag poller: baseline -> 304 -> new events -> suppressed after live webhook
+    cp1.secretVault.setNamed("github", "ghp_poller_test");
+    const baseCrew = cp1.getState().crews[0];
+    if (baseCrew) {
+      await fetch(`${url1}/api/crews`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          crew: {
+            ...baseCrew,
+            id: "crew/acme-repo",
+            name: "Acme Repo Crew",
+            summary: "Maintains acme/app repository",
+            access: { ...baseCrew.access, serviceConnectors: ["github"] },
+          },
+        }),
+      });
+    }
+
+    const p1 = await cp1.eventPoller.pollOnce();
+    expect(p1.polledRepos).toContain("acme/app");
+    expect(p1.newEvents).toBe(0);
+
+    const p2 = await cp1.eventPoller.pollOnce();
+    expect(p2.notModified).toBe(1);
+    expect(seenIfNoneMatch[1]).toBe('W/"etag-v1"');
+
+    const p3 = await cp1.eventPoller.pollOnce();
+    expect(p3.newEvents).toBe(2);
+    const busEvents = cp1.bus.replay(1).filter((e) => e.topic === "webhook.github");
+    expect(busEvents.some((e) => e.targetScope === "pr/acme/app/42")).toBe(true);
+
+    // Live signed webhook suppresses redundant polling for acme/app
+    const livePayload = JSON.stringify({
+      repository: { full_name: "acme/app" },
+      pull_request: { number: 43 },
+      action: "opened",
+    });
+    const sig = `sha256=${createHmac("sha256", "whsec_live_123").update(livePayload).digest("hex")}`;
+    const liveRes = await fetch(`${url1}/api/webhooks/github`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "pull_request",
+        "x-hub-signature-256": sig,
+      },
+      body: livePayload,
+    });
+    expect(liveRes.status).toBe(200);
+    const p4 = await cp1.eventPoller.pollOnce();
+    expect(p4.polledRepos).not.toContain("acme/app");
+
+    // 5. Restart control plane -> adminToken & Modal pool config persist cleanly
+    const savedAdminToken = cp1.adminToken;
+    await cp1.close();
+    const cp2 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: true,
+      fetchImpl: mockFetch,
+      skipCliProbes: true,
+    });
+    const url2 = await cp2.listen(0);
+    cleanups.push(async () => {
+      await cp2.close();
+    });
+    expect(cp2.adminToken).toBe(savedAdminToken);
+    const cfgAfterRestart = (await (
+      await fetch(`${url2}/api/sandboxes/pools/${modalPool.id}/config`, {
+        headers: { authorization: `Bearer ${savedAdminToken}` },
+      })
+    ).json()) as { config: Record<string, string>; savedSecrets: Record<string, boolean> };
+    expect(cfgAfterRestart.config.gpu).toBe("A10G");
+    expect(cfgAfterRestart.savedSecrets.tokenSecret).toBe(true);
+  }, 15_000);
 });

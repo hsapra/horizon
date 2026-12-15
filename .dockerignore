@@ -1,0 +1,9 @@
+.git
+.github
+.horizon
+node_modules
+**/dist
+**/*.log
+.DS_Store
+docs/Horizon-System-Design.pdf
+docs/design-references

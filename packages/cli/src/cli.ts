@@ -46,20 +46,32 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "start") {
-    const portIdx = rest.indexOf("--port");
-    const port = portIdx >= 0 ? Number(rest[portIdx + 1]) : 4310;
-    const dirIdx = rest.indexOf("--data-dir");
+    const readFlag = (name: string): string | undefined => {
+      const idx = rest.indexOf(name);
+      return idx >= 0 && rest[idx + 1] ? rest[idx + 1] : undefined;
+    };
+    const host = readFlag("--host") ?? process.env.HORIZON_HOST ?? "127.0.0.1";
+    const port = Number(readFlag("--port") ?? process.env.HORIZON_PORT ?? "4310");
     const dataDir =
-      (dirIdx >= 0 && rest[dirIdx + 1] ? rest[dirIdx + 1] : join(homedir(), ".horizon")) ??
-      join(homedir(), ".horizon");
-    const requireAuth = rest.includes("--require-auth");
+      readFlag("--data-dir") ?? process.env.HORIZON_DATA_DIR ?? join(homedir(), ".horizon");
+    const requireAuth =
+      rest.includes("--require-auth") ||
+      process.env.HORIZON_REQUIRE_AUTH === "true" ||
+      process.env.HORIZON_REQUIRE_AUTH === "1";
+    const publicUrl = readFlag("--public-url") ?? process.env.HORIZON_PUBLIC_URL;
+    const rawOrigins = readFlag("--allowed-origins") ?? process.env.HORIZON_ALLOWED_ORIGINS;
+    const allowedOrigins = rawOrigins
+      ? rawOrigins
+          .split(",")
+          .map((o) => o.trim())
+          .filter(Boolean)
+      : undefined;
 
     const cliDir = dirname(fileURLToPath(import.meta.url));
     const candidateStatic = resolve(cliDir, "../../../apps/workbench/dist");
     const staticDir = existsSync(join(candidateStatic, "index.html")) ? candidateStatic : undefined;
 
-    const tickIdx = rest.indexOf("--tick-ms");
-    const tickMs = tickIdx >= 0 ? Number(rest[tickIdx + 1]) : 120_000;
+    const tickMs = Number(readFlag("--tick-ms") ?? process.env.HORIZON_TICK_MS ?? "120000");
     const daemonTickIntervalMs = Number.isFinite(tickMs) && tickMs >= 1_000 ? tickMs : 120_000;
 
     const cp = createHorizonControlPlane({
@@ -68,13 +80,18 @@ async function main(): Promise<void> {
       autoStartDaemon: true,
       daemonTickIntervalMs,
       allowLiveCli: true,
+      ...(publicUrl ? { publicUrl } : {}),
+      ...(allowedOrigins && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
       ...(staticDir ? { staticDir } : {}),
     });
-    const url = await cp.listen(Number.isFinite(port) ? port : 4310);
-    process.stdout.write(`Horizon listening at ${url} (data: ${dataDir})\n`);
+    const url = await cp.listen(Number.isFinite(port) ? port : 4310, host);
+    process.stdout.write(`Horizon listening at ${url} (bind: ${host}, data: ${dataDir})\n`);
     process.stdout.write(
-      `Always-on CrewDaemon + background Meta-Loops active (${Math.round(daemonTickIntervalMs / 1000)}s cadence)\n`,
+      `Always-on CrewDaemon + background Meta-Loops + GitHub ETag poller active (${Math.round(daemonTickIntervalMs / 1000)}s cadence)\n`,
     );
+    if (publicUrl) {
+      process.stdout.write(`Public webhook base URL: ${publicUrl.replace(/\/$/, "")}\n`);
+    }
     if (staticDir) {
       process.stdout.write(`Workbench UI served at ${url}\n`);
     }

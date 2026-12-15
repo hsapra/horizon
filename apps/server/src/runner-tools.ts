@@ -14,8 +14,10 @@ import type { OrgWiki } from "@horizon/wiki";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
 import {
   type BackgroundWorkerPool,
+  DEFAULT_WORKER_STEPS,
   MAX_DELEGATION_DEPTH,
   MAX_PARALLEL_WORKERS,
+  MAX_WORKER_STEPS,
   type WorkerMode,
   parseWorkerMode,
   runDelegatedWorker,
@@ -410,10 +412,8 @@ export async function executeBuiltInTool(
         const mode = parseWorkerMode(rec.mode, childDepth);
         const maxSteps =
           typeof rec.maxSteps === "number" && Number.isFinite(rec.maxSteps)
-            ? Math.max(1, Math.min(12, Math.floor(rec.maxSteps)))
-            : mode === "manager"
-              ? 6
-              : 6;
+            ? Math.max(1, Math.min(MAX_WORKER_STEPS, Math.floor(rec.maxSteps)))
+            : DEFAULT_WORKER_STEPS;
         return role && task
           ? [
               {

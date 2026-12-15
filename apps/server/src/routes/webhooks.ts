@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
 import type { InboundCrewTrigger } from "../crew-runner.js";
-import { type RouteContext, readRawBody, sendJson } from "./context.js";
+import { type RouteContext, readJson, readRawBody, sendJson } from "./context.js";
 
 function verifyHmac(expected: string, actual: string): boolean {
   const a = Buffer.from(actual);
@@ -87,6 +87,10 @@ export async function handleWebhookRoutes(
   if (method === "POST" && path === "/api/webhooks/github") {
     const rawBody = await readRawBody(req);
     const secret = ctx.secretVault.getNamed("webhook:github");
+    if (!secret && ctx.getRequireSignedWebhooks()) {
+      sendJson(res, 401, { error: "webhook_secret_not_configured" });
+      return true;
+    }
     if (secret) {
       const sig =
         typeof req.headers["x-hub-signature-256"] === "string"
@@ -123,6 +127,9 @@ export async function handleWebhookRoutes(
     const action = typeof payload.action === "string" ? payload.action : undefined;
     const feedbackText = extractFeedbackFromRecord(payload);
     const entityKey = extractGitHubEntityKey(payload, repo);
+    if (repo) {
+      ctx.eventPoller.markWebhookReceived(repo);
+    }
 
     await ctx.bus.publish({
       topic: "webhook.github",
@@ -164,6 +171,10 @@ export async function handleWebhookRoutes(
   if (method === "POST" && path === "/api/webhooks/slack") {
     const rawBody = await readRawBody(req);
     const secret = ctx.secretVault.getNamed("webhook:slack");
+    if (!secret && ctx.getRequireSignedWebhooks()) {
+      sendJson(res, 401, { error: "webhook_secret_not_configured" });
+      return true;
+    }
     if (secret) {
       const sig =
         typeof req.headers["x-slack-signature"] === "string"
@@ -273,7 +284,12 @@ export async function handleWebhookRoutes(
       typeof payload.source === "string" && payload.source.trim()
         ? payload.source.trim().toLowerCase()
         : "webhook";
-    const secret = ctx.secretVault.getNamed(`webhook:${source}`);
+    const secret =
+      ctx.secretVault.getNamed(`webhook:${source}`) ?? ctx.secretVault.getNamed("webhook:generic");
+    if (!secret && ctx.getRequireSignedWebhooks()) {
+      sendJson(res, 401, { error: "webhook_secret_not_configured" });
+      return true;
+    }
     if (secret) {
       const sig =
         typeof req.headers["x-horizon-signature-256"] === "string"
@@ -346,6 +362,10 @@ export async function handleWebhookRoutes(
   if (method === "POST" && path === "/api/webhooks/gmail") {
     const rawBody = await readRawBody(req);
     const secret = ctx.secretVault.getNamed("webhook:gmail");
+    if (!secret && ctx.getRequireSignedWebhooks()) {
+      sendJson(res, 401, { error: "webhook_secret_not_configured" });
+      return true;
+    }
     if (secret) {
       const auth =
         typeof req.headers.authorization === "string"
@@ -397,6 +417,94 @@ export async function handleWebhookRoutes(
       ...(emailAddress ? { emailAddress } : {}),
       ...syncResult,
     });
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Authenticated webhook configuration & local ETag poller control routes.
+ * Mounted behind Bearer auth when `--require-auth` is enabled.
+ */
+export async function handleWebhookAdminRoutes(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  if (method === "GET" && path === "/api/webhooks/config") {
+    const base = ctx.getPublicUrl().replace(/\/$/, "");
+    sendJson(res, 200, {
+      publicUrl: base,
+      urls: {
+        github: `${base}/api/webhooks/github`,
+        slack: `${base}/api/webhooks/slack`,
+        event: `${base}/api/webhooks/event`,
+      },
+      secrets: {
+        github: Boolean(ctx.secretVault.getNamed("webhook:github")),
+        slack: Boolean(ctx.secretVault.getNamed("webhook:slack")),
+        generic: Boolean(ctx.secretVault.getNamed("webhook:generic")),
+      },
+      requireSignedWebhooks: ctx.getRequireSignedWebhooks(),
+      poller: ctx.eventPoller.status(),
+    });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/webhooks/config") {
+    const body = await readJson(req);
+    if (typeof body.publicUrl === "string" && body.publicUrl.trim()) {
+      try {
+        const parsed = new URL(body.publicUrl.trim());
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          ctx.setPublicUrl(parsed.toString().replace(/\/$/, ""));
+        } else {
+          sendJson(res, 400, { error: "invalid_public_url" });
+          return true;
+        }
+      } catch {
+        sendJson(res, 400, { error: "invalid_public_url" });
+        return true;
+      }
+    }
+    if (typeof body.requireSignedWebhooks === "boolean") {
+      ctx.setRequireSignedWebhooks(body.requireSignedWebhooks);
+    }
+    if (typeof body.githubSecret === "string" && body.githubSecret.trim()) {
+      ctx.secretVault.setNamed("webhook:github", body.githubSecret.trim());
+    }
+    if (typeof body.slackSecret === "string" && body.slackSecret.trim()) {
+      ctx.secretVault.setNamed("webhook:slack", body.slackSecret.trim());
+    }
+    if (typeof body.genericSecret === "string" && body.genericSecret.trim()) {
+      ctx.secretVault.setNamed("webhook:generic", body.genericSecret.trim());
+    }
+    ctx.persist();
+    const base = ctx.getPublicUrl().replace(/\/$/, "");
+    sendJson(res, 200, {
+      ok: true,
+      publicUrl: base,
+      urls: {
+        github: `${base}/api/webhooks/github`,
+        slack: `${base}/api/webhooks/slack`,
+        event: `${base}/api/webhooks/event`,
+      },
+      secrets: {
+        github: Boolean(ctx.secretVault.getNamed("webhook:github")),
+        slack: Boolean(ctx.secretVault.getNamed("webhook:slack")),
+        generic: Boolean(ctx.secretVault.getNamed("webhook:generic")),
+      },
+      requireSignedWebhooks: ctx.getRequireSignedWebhooks(),
+    });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/webhooks/poll") {
+    const result = await ctx.eventPoller.pollOnce();
+    sendJson(res, 200, { ok: true, ...result, poller: ctx.eventPoller.status() });
     return true;
   }
 

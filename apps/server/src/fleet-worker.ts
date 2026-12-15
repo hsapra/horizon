@@ -7,8 +7,8 @@ export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
 
 export const MAX_DELEGATION_DEPTH = 3;
 export const MAX_PARALLEL_WORKERS = 6;
-const DEFAULT_WORKER_STEPS = 6;
-const MAX_WORKER_STEPS = 12;
+export const DEFAULT_WORKER_STEPS = 10;
+export const MAX_WORKER_STEPS = 20;
 
 export interface DelegatedWorkerSpec {
   readonly role: string;
@@ -331,7 +331,7 @@ export async function runDelegatedWorker(
     spec.agentSpec?.prompt
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
-    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it in /workspace (cloned repos live under repos/<repo>) and returns the JSON observation on the next turn.",
+    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
     modeInstructions[spec.mode],
     "",
     `Available tools (max ${maxSteps} steps):`,

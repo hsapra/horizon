@@ -11,7 +11,14 @@ import { canonicalHarnessPath } from "@horizon/core";
 import type { SandboxBrowserRequest, SandboxFsRequest } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
-import { type OrgModelConfig, boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
+import {
+  MAX_DELEGATION_DEPTH,
+  MAX_PARALLEL_WORKERS,
+  type WorkerMode,
+  parseWorkerMode,
+  runDelegatedWorker,
+} from "./fleet-worker.js";
+import { type OrgModelConfig, boundJsonValue } from "./llm-adapter.js";
 import { listWorkspaceFiles, writeCrewMemory } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import { runWebFetch, runWebSearch } from "./web-research.js";
@@ -45,11 +52,19 @@ export interface BuiltInToolContext {
   readonly nowMs: () => number;
   readonly nextSeq: () => number;
   readonly addCostUsd: (usd: number) => void;
+  readonly delegationDepth?: number;
+  readonly isBudgetExhausted?: () => boolean;
+  readonly onProgress?: (label: string) => void;
   readonly recordEvent: (evt: TraceEvent) => void;
   readonly recordArtifact: (art: HarnessArtifact) => void;
   readonly recordSpecialist: (entry: {
     readonly role: string;
+    readonly mode?: WorkerMode;
+    readonly depth?: number;
     readonly model: string;
+    readonly stepsUsed?: number;
+    readonly toolCalls?: number;
+    readonly verdict?: "pass" | "fail";
     readonly costUsd: number;
   }) => void;
 }
@@ -307,8 +322,17 @@ export async function executeBuiltInTool(
     };
   }
 
-  // --- Parallel specialist fleet delegation ---
+  // --- Parallel tool-using worker fleet delegation (max depth 2) ---
   if (tool === "fleet.delegate") {
+    const parentDepth = ctx.delegationDepth ?? 0;
+    const childDepth = parentDepth + 1;
+    if (childDepth > MAX_DELEGATION_DEPTH) {
+      return {
+        handled: true,
+        effect: "read",
+        observation: { error: "max_delegation_depth_exceeded", maxDepth: MAX_DELEGATION_DEPTH },
+      };
+    }
     const rawList = Array.isArray(args.specialists) ? args.specialists : [];
     const specs = rawList
       .flatMap((entry) => {
@@ -323,81 +347,42 @@ export async function executeBuiltInTool(
           rec.tier === "lead" || rec.tier === "fast" || rec.tier === "specialist"
             ? rec.tier
             : (matchedSpec?.tier ?? "specialist");
+        const mode = parseWorkerMode(rec.mode, childDepth);
+        const maxSteps =
+          typeof rec.maxSteps === "number" && Number.isFinite(rec.maxSteps)
+            ? Math.max(1, Math.min(12, Math.floor(rec.maxSteps)))
+            : mode === "manager"
+              ? 6
+              : 6;
         return role && task
           ? [
               {
                 role: (matchedSpec?.name ?? role).slice(0, 48),
+                mode,
                 tier,
-                task: task.slice(0, 1_800),
+                task: task.slice(0, 2_000),
+                maxSteps,
                 ...(matchedSpec ? { agentSpec: matchedSpec } : {}),
               },
             ]
           : [];
       })
-      .slice(0, 4);
+      .slice(0, MAX_PARALLEL_WORKERS);
 
     if (specs.length === 0) {
       return { handled: true, effect: "read", observation: { error: "specialists_required" } };
     }
     const results = await Promise.all(
-      specs.map(async (spec) => {
-        const specModel = ctx.fleetModels[spec.tier];
-        const specStart = ctx.nowMs();
-        const specSystemPrompt = spec.agentSpec?.prompt
-          ? [
-              `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized agent inside a Horizon crew fleet.`,
-              spec.agentSpec.prompt.slice(0, 2_400),
-              "Return concrete, high-signal deliverables (exact code, diffs, findings, or action items) — no filler.",
-            ].join("\n\n")
-          : "You are a specialist sub-agent inside a Horizon crew fleet. Return concrete, high-signal engineering/domain deliverables (exact code, diffs, findings, or action items) in plain text or JSON — no filler.";
-        const specPrompt = [
-          `Crew: ${ctx.crew.name}`,
-          `Overall goal: ${ctx.goalHeadline}`,
-          `Guardrails: ${(ctx.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
-          ...(ctx.currentPlan ? [`Current PLAN.md:\n${ctx.currentPlan.slice(0, 900)}`] : []),
-          ...(ctx.currentMemory ? [`Current MEMORY.md:\n${ctx.currentMemory.slice(0, 900)}`] : []),
-          `Your specialist role: ${spec.role}`,
-          `Assigned task:\n${spec.task}`,
-        ].join("\n\n");
-        const res = await invokeOrgModel(
-          ctx.orgModel,
-          {
-            model: specModel,
-            estimatedMaxCostUsd: 0.06,
-            messages: [
-              { role: "system", content: specSystemPrompt },
-              { role: "user", content: specPrompt },
-            ],
-          },
-          {
-            fetchImpl: ctx.fetchImpl,
-            allowLiveCli: ctx.allowLiveCli,
-            ...(ctx.apiKey ? { apiKey: ctx.apiKey } : {}),
-            modelOverride: specModel,
-          },
-        );
-        const specEnd = ctx.nowMs();
-        ctx.addCostUsd(res.actualCostUsd);
-        ctx.recordSpecialist({ role: spec.role, model: specModel, costUsd: res.actualCostUsd });
-        ctx.recordEvent({
-          seq: ctx.nextSeq(),
-          atMs: specStart,
-          kind: "llm_turn",
-          model: `${specModel} · ${spec.role}`,
-          durationMs: Math.max(0, specEnd - specStart),
-          inputTokens: res.inputTokens,
-          outputTokens: res.outputTokens,
-          costUsd: res.actualCostUsd,
-          promptPreview: spec.task.slice(0, 1_000),
-          responsePreview: res.content.slice(0, 1_800),
-        });
-        return { role: spec.role, model: specModel, output: res.content.slice(0, 1_600) };
-      }),
+      specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
     );
     return {
       handled: true,
       effect: "read",
-      observation: boundJsonValue({ delegatedCount: results.length, results }),
+      observation: boundJsonValue({
+        delegatedCount: results.length,
+        depth: childDepth,
+        results,
+      }),
     };
   }
 

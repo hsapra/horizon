@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { isToolAllowedForWorker, parseWorkerMode } from "./fleet-worker.js";
+import { buildForensicDigest } from "./meta-forensics.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -1851,5 +1853,258 @@ describe("@horizon/server live control plane integration", () => {
     expect(cp2.wiki.hasRaw("onboarding/slack.md")).toBe(true);
     expect(seenConnectorReads).toContain("slack:channels");
     expect(seenConnectorReads).not.toContain("github:repos");
+  });
+
+  it("runs tool-using workers (read_only, manager depth-2, verify) and surfaces worker telemetry to Meta-Loop forensics", async () => {
+    // 1. Verify worker tool scoping & max depth-2 guard
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "read" }, "read_only", 1)).toBe(true);
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "write" }, "read_only", 1)).toBe(false);
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "write" }, "verify", 1)).toBe(false);
+    expect(isToolAllowedForWorker("sandbox.browser", {}, "verify", 1)).toBe(true);
+    expect(isToolAllowedForWorker("sandbox.fs", { op: "write" }, "coder", 1)).toBe(true);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 1)).toBe(true);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "manager", 2)).toBe(false);
+    expect(isToolAllowedForWorker("fleet.delegate", {}, "read_only", 1)).toBe(false);
+    expect(parseWorkerMode("manager", 1)).toBe("manager");
+    expect(parseWorkerMode("manager", 2)).toBe("read_only");
+
+    // 2. End-to-end Orchestrator -> Depth-1 Manager -> Depth-2 Tool-Using Worker + Independent Verifier
+    const dir = mkdtempSync(join(tmpdir(), "horizon-fleet-hier-"));
+    let leadTurn = 0;
+    let managerTurn = 0;
+    let auditorTurn = 0;
+    let verifierTurn = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!url.includes("11434/api/chat")) {
+        return new Response(JSON.stringify({}), { status: 404 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: { role: string; content: string }[];
+      };
+      const sys = body.messages?.[0]?.content ?? "";
+
+      // Depth-2 leaf worker: Proxy Auth Auditor (read_only, actually runs wiki.list + blocked write check)
+      if (sys.includes('You are "Proxy Auth Auditor"')) {
+        auditorTurn += 1;
+        if (auditorTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "wiki.list",
+                  args: {},
+                  reason: "Inspect org wiki playbooks",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                summary: "Audited proxy auth invariants and wiki playbooks.",
+                findings: ["packages/proxy/src/proxy.ts: JWT expiry enforced on real wall clock"],
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Depth-1 manager: Security Workstream Lead (fans out Proxy Auth Auditor at depth 2)
+      if (sys.includes('You are "Security Workstream Lead"')) {
+        managerTurn += 1;
+        if (managerTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "fleet.delegate",
+                  args: {
+                    specialists: [
+                      {
+                        role: "Proxy Auth Auditor",
+                        mode: "read_only",
+                        tier: "fast",
+                        task: "Verify JWT expiry and wiki invariants.",
+                      },
+                    ],
+                  },
+                  reason: "Delegate focused proxy audit to depth-2 leaf worker",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                summary: "Security workstream complete: Proxy Auth Auditor verified JWT expiry.",
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Depth-1 Independent Verifier (fresh context, returns verdict: "pass")
+      if (sys.includes('You are "Independent PR Verifier"')) {
+        verifierTurn += 1;
+        if (verifierTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "workspace.listFiles",
+                  args: {},
+                  reason: "Verify workspace cleanliness before pass",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                verdict: "pass",
+                summary: "Verified diff & checks pass with zero regressions.",
+                findings: ["make check clean"],
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Lead Orchestrator
+      leadTurn += 1;
+      if (leadTurn === 1) {
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "tool_call",
+                tool: "fleet.delegate",
+                args: {
+                  specialists: [
+                    {
+                      role: "Security Workstream Lead",
+                      mode: "manager",
+                      tier: "specialist",
+                      task: "Coordinate security checks on proxy auth.",
+                    },
+                    {
+                      role: "Independent PR Verifier",
+                      mode: "verify",
+                      tier: "fast",
+                      task: "Independently verify workspace state before PR.",
+                    },
+                  ],
+                },
+                reason: "Run workstream manager and independent verifier in parallel",
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          message: {
+            content: JSON.stringify({
+              type: "final",
+              status: "progressed",
+              action: "Completed hierarchical security & verifier pass",
+              summary:
+                "Security Workstream Lead coordinated Proxy Auth Auditor (depth 2) and Independent PR Verifier returned pass.",
+              nextCheckSeconds: 60,
+            }),
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crew = cp.getState().crews[0];
+    if (!crew) {
+      throw new Error("expected crew");
+    }
+    await cp.daemon.tickCrew(crew.id);
+
+    expect(managerTurn).toBe(2);
+    expect(auditorTurn).toBe(2);
+    expect(verifierTurn).toBe(2);
+
+    const sessions = cp.daemon.listSessions(crew.id);
+    expect(sessions.length).toBeGreaterThanOrEqual(1);
+    const latest = sessions.at(-1);
+    if (!latest) {
+      throw new Error("expected session");
+    }
+    // Nested worker turns & tool calls are recorded in TraceEvents
+    expect(
+      latest.events.some(
+        (e) => e.kind === "llm_turn" && e.model.includes("Proxy Auth Auditor [read_only d2]"),
+      ),
+    ).toBe(true);
+    expect(
+      latest.events.some(
+        (e) =>
+          e.kind === "tool_call" &&
+          e.tool === "wiki.list" &&
+          e.args._worker === "Proxy Auth Auditor (read_only)",
+      ),
+    ).toBe(true);
+
+    // Meta-Loop forensic digest aggregates ad-hoc worker performance & verifier verdicts
+    const digest = buildForensicDigest(
+      {
+        getState: () => cp.getState(),
+        crew,
+        sessions,
+        dataDir: dir,
+        wiki: cp.wiki,
+        secretVault: cp.secretVault,
+        mcpServers: [],
+      },
+      [],
+    );
+    expect(digest).toContain("Delegated worker performance");
+    expect(digest).toContain("Security Workstream Lead [manager, ad-hoc]");
+    expect(digest).toContain("Proxy Auth Auditor [read_only, ad-hoc]");
+    expect(digest).toContain("Independent PR Verifier [verify, ad-hoc]");
+    expect(digest).toContain("verdicts=1pass/0fail");
   });
 });

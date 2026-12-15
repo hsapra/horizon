@@ -1,0 +1,371 @@
+import type { AgentHarnessSpec } from "@horizon/core";
+import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
+import { extractFirstJsonObject } from "./runner-helpers.js";
+import type { BuiltInToolContext, BuiltInToolOutcome } from "./runner-tools.js";
+
+export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
+
+export const MAX_DELEGATION_DEPTH = 2;
+export const MAX_PARALLEL_WORKERS = 6;
+const DEFAULT_WORKER_STEPS = 6;
+const MAX_WORKER_STEPS = 12;
+
+export interface DelegatedWorkerSpec {
+  readonly role: string;
+  readonly mode: WorkerMode;
+  readonly tier: "lead" | "specialist" | "fast";
+  readonly task: string;
+  readonly maxSteps: number;
+  readonly agentSpec?: AgentHarnessSpec;
+}
+
+export interface DelegatedWorkerResult {
+  readonly role: string;
+  readonly mode: WorkerMode;
+  readonly depth: number;
+  readonly tier: "lead" | "specialist" | "fast";
+  readonly model: string;
+  readonly stepsUsed: number;
+  readonly toolCalls: number;
+  readonly costUsd: number;
+  readonly verdict?: "pass" | "fail";
+  readonly output: string;
+}
+
+type WorkerAction =
+  | {
+      readonly type: "tool_call";
+      readonly tool: string;
+      readonly args: Record<string, unknown>;
+      readonly reason: string;
+    }
+  | {
+      readonly type: "final";
+      readonly verdict?: "pass" | "fail";
+      readonly output: string;
+    };
+
+const READ_ONLY_SANDBOX_FS_OPS = new Set(["list", "read", "search"]);
+
+export function parseWorkerMode(raw: unknown, depth: number): WorkerMode {
+  const mode: WorkerMode =
+    raw === "coder" || raw === "verify" || raw === "manager" || raw === "read_only"
+      ? raw
+      : "read_only";
+  // Cap recursion cleanly at MAX_DELEGATION_DEPTH: depth-2 workers cannot spawn further managers
+  if (mode === "manager" && depth >= MAX_DELEGATION_DEPTH) {
+    return "read_only";
+  }
+  return mode;
+}
+
+export function isToolAllowedForWorker(
+  tool: string,
+  args: Record<string, unknown>,
+  mode: WorkerMode,
+  depth: number,
+): boolean {
+  if (
+    tool === "sandbox.status" ||
+    tool === "sandbox.exec" ||
+    tool === "sandbox.runCode" ||
+    tool === "wiki.list" ||
+    tool === "wiki.search" ||
+    tool === "wiki.read" ||
+    tool === "web.search" ||
+    tool === "web.fetch" ||
+    tool === "workspace.listFiles" ||
+    tool === "workspace.readFile"
+  ) {
+    return true;
+  }
+  if (tool === "sandbox.fs") {
+    if (mode === "coder") {
+      return true;
+    }
+    return typeof args.op === "string" && READ_ONLY_SANDBOX_FS_OPS.has(args.op);
+  }
+  if (tool === "sandbox.browser") {
+    return mode === "verify" || mode === "coder";
+  }
+  if (tool === "workspace.writeFile") {
+    return mode === "coder";
+  }
+  if (tool === "fleet.delegate") {
+    return mode === "manager" && depth < MAX_DELEGATION_DEPTH;
+  }
+  return false;
+}
+
+function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean): string[] {
+  const lines: string[] = [];
+  if (hasSandbox) {
+    lines.push(
+      "- sandbox.status — Inspect sandbox runtimes & cloned repos | args: {}",
+      mode === "coder"
+        ? '- sandbox.fs — list, read, write, patch, search, delete inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, query?: string }'
+        : '- sandbox.fs (read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
+      "- sandbox.exec — Run commands/tests/git diff inside /workspace | args: { command: string, cwd?: string, timeoutSec?: number }",
+      "- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[] }",
+    );
+    if (mode === "verify" || mode === "coder") {
+      lines.push(
+        "- sandbox.browser — Headless Chromium UI check | args: { url: string, startCommand?: string, cwd?: string, port?: number }",
+      );
+    }
+  }
+  lines.push(
+    "- wiki.search / wiki.read / wiki.list — Query Company LLM Wiki | args: { query?: string, path?: string }",
+    "- web.search / web.fetch — Public web docs & references | args: { query?: string, url?: string }",
+    "- workspace.listFiles / workspace.readFile — Read crew workspace files | args: { path?: string }",
+  );
+  if (mode === "coder") {
+    lines.push(
+      "- workspace.writeFile — Write reusable code under software/ or scripts/ | args: { path: string, content: string }",
+    );
+  }
+  if (mode === "manager" && depth < MAX_DELEGATION_DEPTH) {
+    lines.push(
+      '- fleet.delegate — Spawn 1-4 parallel leaf workers (read_only, coder, or verify) and synthesize their results | args: { specialists: [{ role: string, mode?: "read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", task: string, maxSteps?: number }] }',
+    );
+  }
+  return lines;
+}
+
+function parseWorkerAction(raw: string): WorkerAction {
+  const jsonText = extractFirstJsonObject(raw);
+  if (!jsonText) {
+    return { type: "final", output: raw.trim() };
+  }
+  try {
+    const obj = JSON.parse(jsonText) as Record<string, unknown>;
+    if (obj.type === "tool_call" && typeof obj.tool === "string" && obj.tool.trim()) {
+      const args =
+        obj.args && typeof obj.args === "object" && !Array.isArray(obj.args)
+          ? (obj.args as Record<string, unknown>)
+          : {};
+      return {
+        type: "tool_call",
+        tool: obj.tool.trim(),
+        args,
+        reason: typeof obj.reason === "string" ? obj.reason.trim() : obj.tool.trim(),
+      };
+    }
+    const verdict = obj.verdict === "pass" || obj.verdict === "fail" ? obj.verdict : undefined;
+    const summary =
+      typeof obj.summary === "string" && obj.summary.trim()
+        ? obj.summary.trim()
+        : typeof obj.output === "string" && obj.output.trim()
+          ? obj.output.trim()
+          : jsonText;
+    const findings = Array.isArray(obj.findings)
+      ? obj.findings.map((f) => (typeof f === "string" ? `- ${f}` : `- ${JSON.stringify(f)}`))
+      : [];
+    const output = findings.length > 0 ? `${summary}\n${findings.join("\n")}` : summary;
+    return {
+      type: "final",
+      ...(verdict ? { verdict } : {}),
+      output,
+    };
+  } catch {
+    return { type: "final", output: raw.trim() };
+  }
+}
+
+export async function runDelegatedWorker(
+  ctx: BuiltInToolContext,
+  spec: DelegatedWorkerSpec,
+  depth: number,
+  dispatchBuiltIn: (
+    childCtx: BuiltInToolContext,
+    step: {
+      readonly tool: string;
+      readonly args: Record<string, unknown>;
+      readonly reason: string;
+    },
+  ) => Promise<BuiltInToolOutcome>,
+): Promise<DelegatedWorkerResult> {
+  const model = ctx.fleetModels[spec.tier];
+  const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
+  const maxSteps = ctx.isReplay
+    ? Math.min(2, spec.maxSteps)
+    : Math.max(1, Math.min(MAX_WORKER_STEPS, spec.maxSteps || DEFAULT_WORKER_STEPS));
+  const modeInstructions: Record<WorkerMode, string> = {
+    read_only:
+      "You are a READ-ONLY investigator. Inspect real files, tests, wiki pages, or docs directly with your tools, then return a compressed, exact report (file:line citations, concrete findings, zero filler). Never mutate files.",
+    coder:
+      "You are a scoped IMPLEMENTATION worker. Read target files, apply clean minimal edits, run relevant tests/linters via sandbox.exec, and return exact modified paths, diff summary, and test output. Do not open PRs directly.",
+    verify:
+      'You are an INDEPENDENT VERIFIER in a fresh context window. You did NOT author the changes. Inspect git diff, run real tests/checks (e.g. make check), verify guardrails and zero bloat, and return strictly verdict "pass" or "fail" with concrete evidence. Never edit code.',
+    manager:
+      "You are a WORKSTREAM MANAGER (depth 1). Scope this subsystem, fan out parallel leaf workers via fleet.delegate for independent checks, synthesize their verified outputs, and return one high-signal report to the Orchestrator.",
+  };
+
+  const systemPrompt = [
+    spec.agentSpec?.prompt
+      ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
+      : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
+    modeInstructions[spec.mode],
+    "",
+    `Available tools (max ${maxSteps} steps):`,
+    ...workerToolCatalog(spec.mode, depth, hasSandbox),
+    "",
+    "Respond with strictly ONE JSON object per turn:",
+    '- Tool call: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"}',
+    spec.mode === "verify"
+      ? '- Final verdict: {"type":"final","verdict":"pass"|"fail","summary":"concise evidence","findings":["exact file:line or test result"]}'
+      : '- Final deliverable: {"type":"final","summary":"compressed high-signal deliverable","findings":["exact file:line, diff, or verified fact"]}',
+  ].join("\n");
+
+  const messages: { role: string; content: string }[] = [
+    { role: "system", content: systemPrompt },
+    {
+      role: "user",
+      content: [
+        `Crew: ${ctx.crew.name}`,
+        `Overall goal: ${ctx.goalHeadline}`,
+        `Guardrails: ${(ctx.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
+        ...(ctx.currentPlan ? [`PLAN.md excerpt:\n${ctx.currentPlan.slice(0, 900)}`] : []),
+        ...(ctx.currentMemory ? [`MEMORY.md excerpt:\n${ctx.currentMemory.slice(0, 700)}`] : []),
+        `Your role: ${spec.role} (${spec.mode}, depth ${depth})`,
+        `Assigned task:\n${spec.task}`,
+      ].join("\n\n"),
+    },
+  ];
+
+  let stepsUsed = 0;
+  let toolCalls = 0;
+  let workerCostUsd = 0;
+  let finalVerdict: "pass" | "fail" | undefined;
+  let finalOutput = "";
+  const modelLabel = `${model} · ${spec.role} [${spec.mode}${depth > 1 ? ` d${depth}` : ""}]`;
+
+  for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+    if (ctx.isBudgetExhausted?.()) {
+      finalOutput = finalOutput || "Stopped early: crew daily budget cap reached.";
+      break;
+    }
+    stepsUsed += 1;
+    const turnStart = ctx.nowMs();
+    const res = await invokeOrgModel(
+      ctx.orgModel,
+      {
+        model,
+        estimatedMaxCostUsd: 0.06,
+        messages,
+      },
+      {
+        fetchImpl: ctx.fetchImpl,
+        allowLiveCli: ctx.allowLiveCli,
+        ...(ctx.apiKey ? { apiKey: ctx.apiKey } : {}),
+        modelOverride: model,
+      },
+    );
+    const turnEnd = ctx.nowMs();
+    workerCostUsd += res.actualCostUsd;
+    ctx.addCostUsd(res.actualCostUsd);
+    ctx.recordEvent({
+      seq: ctx.nextSeq(),
+      atMs: turnStart,
+      kind: "llm_turn",
+      model: modelLabel,
+      durationMs: Math.max(0, turnEnd - turnStart),
+      inputTokens: res.inputTokens,
+      outputTokens: res.outputTokens,
+      costUsd: res.actualCostUsd,
+      promptPreview: (messages.at(-1)?.content ?? spec.task).slice(0, 1_000),
+      responsePreview: res.content.slice(0, 1_800),
+    });
+
+    const action = parseWorkerAction(res.content);
+    if (action.type === "final") {
+      finalVerdict = action.verdict;
+      finalOutput = action.output;
+      break;
+    }
+
+    messages.push({ role: "assistant", content: res.content });
+    ctx.onProgress?.(`${spec.role} (${spec.mode}) · ${action.tool}`);
+
+    const toolStartMs = ctx.nowMs();
+    let observation: unknown;
+    let effect: "read" | "write" = "read";
+    if (!isToolAllowedForWorker(action.tool, action.args, spec.mode, depth)) {
+      observation = {
+        error: "tool_disallowed_for_worker_mode",
+        tool: action.tool,
+        mode: spec.mode,
+        depth,
+      };
+    } else {
+      const childCtx: BuiltInToolContext = {
+        ...ctx,
+        delegationDepth: depth,
+      };
+      const outcome = await dispatchBuiltIn(childCtx, {
+        tool: action.tool,
+        args: action.args,
+        reason: action.reason,
+      });
+      if (outcome.handled) {
+        effect = outcome.effect;
+        observation = outcome.observation;
+      } else {
+        observation = { error: "tool_unavailable_in_worker", tool: action.tool };
+      }
+    }
+
+    toolCalls += 1;
+    const toolEndMs = ctx.nowMs();
+    ctx.recordEvent({
+      seq: ctx.nextSeq(),
+      atMs: toolStartMs,
+      kind: "tool_call",
+      tool: action.tool,
+      effect,
+      scope: "service",
+      args: { ...action.args, _worker: `${spec.role} (${spec.mode})` },
+      result: boundJsonValue(observation),
+      durationMs: Math.max(0, toolEndMs - toolStartMs),
+      provenance: [{ path: "/", kind: "recorded" }],
+    });
+
+    const remaining = maxSteps - stepIdx - 1;
+    const obsText = JSON.stringify(boundJsonValue(observation)).slice(0, 4_500);
+    messages.push({
+      role: "user",
+      content:
+        remaining <= 1
+          ? `Tool result for ${action.tool}:\n${obsText}\n\nFinal turn: return {"type":"final",...} now with your compressed deliverable.`
+          : `Tool result for ${action.tool}:\n${obsText}\n\n${remaining} step(s) left. Call the next tool or return {"type":"final",...}.`,
+    });
+  }
+
+  if (!finalOutput) {
+    finalOutput = `Completed ${stepsUsed} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
+  }
+
+  ctx.recordSpecialist({
+    role: spec.role,
+    mode: spec.mode,
+    depth,
+    model,
+    stepsUsed,
+    toolCalls,
+    ...(finalVerdict ? { verdict: finalVerdict } : {}),
+    costUsd: workerCostUsd,
+  });
+
+  return {
+    role: spec.role,
+    mode: spec.mode,
+    depth,
+    tier: spec.tier,
+    model,
+    stepsUsed,
+    toolCalls,
+    costUsd: Number(workerCostUsd.toFixed(4)),
+    ...(finalVerdict ? { verdict: finalVerdict } : {}),
+    output: finalOutput.slice(0, 2_200),
+  };
+}

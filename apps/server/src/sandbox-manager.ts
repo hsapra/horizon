@@ -370,6 +370,14 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        if (
+          !ghToken &&
+          /could not read Username|Authentication failed|Repository not found/i.test(msg)
+        ) {
+          return {
+            error: `GitHub authentication required to clone ${owner}/${repo}. Connect GitHub in Workspace settings → Connectors.`,
+          };
+        }
         return {
           error: `Failed to sync ${owner}/${repo}: ${boundOutput(msg, 600)}`,
         };

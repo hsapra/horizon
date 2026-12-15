@@ -319,86 +319,104 @@ export function createGitHubConnectorTools(
       scope: "service",
       effect: "write",
       description:
-        "Create a feature branch from the default branch, commit a file update, and open a GitHub Pull Request",
+        "Open a GitHub Pull Request from an already-pushed feature branch, or create/update a feature branch with one or more files and open a PR",
       inputSchema:
-        '{ repo: "owner/name", branch: string, title: string, body: string, path: string, content: string, commitMessage?: string, draft?: boolean }',
+        '{ repo: "owner/name", branch: string, base?: string, title: string, body: string, files?: [{ path: string, content: string }], path?: string, content?: string, commitMessage?: string, draft?: boolean }',
       async handler({ injectedSecret, args }) {
         const repo = requireRepo(args.repo);
         const branch =
           typeof args.branch === "string"
-            ? args.branch.trim().replace(/[^a-zA-Z0-9/_-]/g, "-")
+            ? args.branch.trim().replace(/[^a-zA-Z0-9/_.-]/g, "-")
             : "";
         const title = typeof args.title === "string" ? args.title.trim() : "";
         const body = typeof args.body === "string" ? args.body.trim() : "";
-        const filePath = typeof args.path === "string" ? args.path.replace(/^\/+/, "").trim() : "";
-        const content = typeof args.content === "string" ? args.content : "";
-        if (
-          !branch ||
-          branch === "main" ||
-          branch === "master" ||
-          !title ||
-          !filePath ||
-          !content
-        ) {
-          throw new Error(
-            "github.createPullRequest requires non-main branch, title, path, and content",
-          );
+        const explicitBase =
+          typeof args.base === "string" && args.base.trim() ? args.base.trim() : "";
+
+        const fileUpdates: { readonly path: string; readonly content: string }[] = [];
+        if (Array.isArray(args.files)) {
+          for (const entry of args.files) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+              continue;
+            }
+            const rec = entry as Record<string, unknown>;
+            const p = typeof rec.path === "string" ? rec.path.replace(/^\/+/, "").trim() : "";
+            const c = typeof rec.content === "string" ? rec.content : "";
+            if (p && !p.includes("..")) {
+              fileUpdates.push({ path: p, content: c });
+            }
+          }
+        } else if (typeof args.path === "string" && typeof args.content === "string") {
+          const p = args.path.replace(/^\/+/, "").trim();
+          if (p && !p.includes("..")) {
+            fileUpdates.push({ path: p, content: args.content });
+          }
+        }
+
+        if (!branch || branch === "main" || branch === "master" || !title) {
+          throw new Error("github.createPullRequest requires non-main branch and title");
         }
         const headers = ghHeaders(injectedSecret);
-        const repoRes = await fetchFn(`${baseUrl}/repos/${repo}`, { headers });
-        if (!repoRes.ok) {
-          throw new Error(`GitHub getRepo failed (HTTP ${repoRes.status})`);
-        }
-        const repoMeta = (await repoRes.json()) as { default_branch?: string };
-        const baseBranch = repoMeta.default_branch ?? "main";
-
-        const refRes = await fetchFn(`${baseUrl}/repos/${repo}/git/ref/heads/${baseBranch}`, {
-          headers,
-        });
-        if (!refRes.ok) {
-          throw new Error(`GitHub getRef(${baseBranch}) failed (HTTP ${refRes.status})`);
-        }
-        const refData = (await refRes.json()) as { object?: { sha?: string } };
-        const baseSha = refData.object?.sha;
-        if (!baseSha) {
-          throw new Error("Could not resolve base branch SHA");
+        let baseBranch = explicitBase;
+        if (!baseBranch) {
+          const repoRes = await fetchFn(`${baseUrl}/repos/${repo}`, { headers });
+          if (!repoRes.ok) {
+            throw new Error(`GitHub getRepo failed (HTTP ${repoRes.status})`);
+          }
+          const repoMeta = (await repoRes.json()) as { default_branch?: string };
+          baseBranch = repoMeta.default_branch ?? "main";
         }
 
-        // Create branch (ignore 422 if branch already exists so crews can push follow-up commits)
-        const createRef = await fetchFn(`${baseUrl}/repos/${repo}/git/refs`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseSha }),
-        });
-        if (!createRef.ok && createRef.status !== 422) {
-          throw new Error(`GitHub createBranch failed (HTTP ${createRef.status})`);
-        }
+        if (fileUpdates.length > 0) {
+          const refRes = await fetchFn(
+            `${baseUrl}/repos/${repo}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
+            { headers },
+          );
+          if (!refRes.ok) {
+            throw new Error(`GitHub getRef(${baseBranch}) failed (HTTP ${refRes.status})`);
+          }
+          const refData = (await refRes.json()) as { object?: { sha?: string } };
+          const baseSha = refData.object?.sha;
+          if (!baseSha) {
+            throw new Error("Could not resolve base branch SHA");
+          }
 
-        // Read existing file SHA on branch if updating an existing file
-        const existingRes = await fetchFn(
-          `${baseUrl}/repos/${repo}/contents/${filePath}?ref=${encodeURIComponent(branch)}`,
-          { headers },
-        );
-        const existingSha = existingRes.ok
-          ? ((await existingRes.json()) as { sha?: string }).sha
-          : undefined;
+          // Create branch (ignore 422 if branch already exists so crews can push follow-up commits)
+          const createRef = await fetchFn(`${baseUrl}/repos/${repo}/git/refs`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseSha }),
+          });
+          if (!createRef.ok && createRef.status !== 422) {
+            throw new Error(`GitHub createBranch failed (HTTP ${createRef.status})`);
+          }
 
-        const commitMsg =
-          typeof args.commitMessage === "string" && args.commitMessage.trim()
-            ? args.commitMessage.trim()
-            : title;
-        const putRes = await fetchFn(`${baseUrl}/repos/${repo}/contents/${filePath}`, {
-          method: "PUT",
-          headers,
-          body: JSON.stringify({
-            message: commitMsg,
-            content: Buffer.from(content, "utf8").toString("base64"),
-            branch,
-            ...(existingSha ? { sha: existingSha } : {}),
-          }),
-        });
-        if (!putRes.ok) {
-          throw new Error(`GitHub commitFile failed (HTTP ${putRes.status})`);
+          const commitMsg =
+            typeof args.commitMessage === "string" && args.commitMessage.trim()
+              ? args.commitMessage.trim()
+              : title;
+          for (const file of fileUpdates) {
+            const existingRes = await fetchFn(
+              `${baseUrl}/repos/${repo}/contents/${file.path}?ref=${encodeURIComponent(branch)}`,
+              { headers },
+            );
+            const existingSha = existingRes.ok
+              ? ((await existingRes.json()) as { sha?: string }).sha
+              : undefined;
+            const putRes = await fetchFn(`${baseUrl}/repos/${repo}/contents/${file.path}`, {
+              method: "PUT",
+              headers,
+              body: JSON.stringify({
+                message: commitMsg,
+                content: Buffer.from(file.content, "utf8").toString("base64"),
+                branch,
+                ...(existingSha ? { sha: existingSha } : {}),
+              }),
+            });
+            if (!putRes.ok) {
+              throw new Error(`GitHub commitFile(${file.path}) failed (HTTP ${putRes.status})`);
+            }
+          }
         }
 
         const prRes = await fetchFn(`${baseUrl}/repos/${repo}/pulls`, {
@@ -427,6 +445,7 @@ export function createGitHubConnectorTools(
           repo,
           branch,
           baseBranch,
+          committedFiles: fileUpdates.length,
           pullNumber: prData.number,
           url: prData.html_url,
           state: prData.state ?? "open",

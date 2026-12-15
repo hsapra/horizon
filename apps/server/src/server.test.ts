@@ -1098,4 +1098,758 @@ describe("@horizon/server live control plane integration", () => {
       );
     expect(createdApprovals).toHaveLength(0);
   });
+
+  it("supports wiki.write/list/read LLM memory, parses first balanced JSON object, and never fabricates unmeasured % KPIs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-wiki-mem-"));
+    let turn = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/api/chat")) {
+        turn += 1;
+        const responses = [
+          `${JSON.stringify({
+            type: "tool_call",
+            tool: "wiki.write",
+            args: {
+              path: "playbooks/cold-build.md",
+              title: "Cold Build Order",
+              body: "Always build @horizon/core before downstream packages.",
+              reason: "Document build order lesson",
+            },
+            reason: "Persist build order playbook",
+          })}\n${JSON.stringify({
+            type: "tool_call",
+            tool: "wiki.list",
+            args: {},
+            reason: "Second object ignored cleanly",
+          })}`,
+          JSON.stringify({
+            type: "tool_call",
+            tool: "wiki.read",
+            args: { path: "playbooks/cold-build.md" },
+            reason: "Verify saved wiki playbook",
+          }),
+          JSON.stringify({
+            type: "final",
+            status: "progressed",
+            action: "Saved LLM wiki playbook",
+            summary: "Persisted cold-build playbook in org-wiki.",
+            overallProgress: "Documented build order in the Org LLM Wiki.",
+            nextMilestone: "Verify clean build on fresh checkout",
+            planUpdate: "# Plan\n- Verify clean build on fresh checkout\n",
+          }),
+        ];
+        return new Response(
+          JSON.stringify({ message: { content: responses[turn - 1] ?? responses.at(-1) } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    const session = await cp.daemon.tickCrew(crewId);
+    expect(session?.outcome?.passed).toBe(true);
+    const readEvt = session?.events.find((e) => e.kind === "tool_call" && e.tool === "wiki.read");
+    expect(readEvt?.kind).toBe("tool_call");
+    if (readEvt?.kind === "tool_call") {
+      expect((readEvt.result as { body?: string }).body).toContain("@horizon/core");
+    }
+
+    const updatedCrew = cp.getState().crews.find((c) => c.id === crewId);
+    const pctMetric = updatedCrew?.responsibilities
+      .flatMap((r) => r.metrics)
+      .find((m) => m.target.includes("%"));
+    if (pctMetric) {
+      expect(pctMetric.current).toBe("—");
+      expect(pctMetric.series).toBeUndefined();
+    }
+  });
+
+  it("runs beyond 8 steps continuously, persists MEMORY.md scratchpad across cycles, and enforces daily budget mid-run", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-longrun-mem-"));
+    let turn = 0;
+    const seenUserPrompts: string[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/chat")) {
+        turn += 1;
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        const firstUser = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        seenUserPrompts.push(firstUser);
+
+        // Cycle 1: run 10 tool steps (> old 8-step wall), saving to MEMORY.md along the way.
+        if (turn === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "crew.updateMemory",
+                  args: {
+                    content: "# Findings\n- Repo build requires core first.",
+                    mode: "replace",
+                  },
+                  reason: "Record initial architecture finding",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (turn <= 10) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "workspace.listFiles",
+                  args: {},
+                  reason: `Inspect workspace step ${turn}`,
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (turn === 11) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "final",
+                  status: "progressed",
+                  action: "Completed 10-step investigation",
+                  summary: "Completed deep investigation beyond 8 steps and saved scratchpad.",
+                  overallProgress: "Mapped workspace and persisted findings to MEMORY.md.",
+                  nextMilestone: "Apply verified fixes",
+                  planUpdate: "# Plan\n- [ ] Apply verified fixes\n",
+                  memoryUpdate:
+                    "# Findings\n- Repo build requires core first.\n- Verified 10 steps in one segment.",
+                  nextCheckSeconds: 30,
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // Cycle 2: verify MEMORY.md was injected and finish cleanly.
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "Resumed from MEMORY.md",
+                summary: "Picked up directly from persisted scratchpad.",
+                nextCheckSeconds: 60,
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    const s1 = await cp.daemon.tickCrew(crewId);
+    expect(s1?.outcome?.passed).toBe(true);
+    const toolEvents = s1?.events.filter((e) => e.kind === "tool_call") ?? [];
+    expect(toolEvents.length).toBe(10);
+
+    // Cycle 2 must receive persisted MEMORY.md in its initial prompt
+    const s2 = await cp.daemon.tickCrew(crewId);
+    expect(s2?.outcome?.passed).toBe(true);
+    const cycle2Prompt = seenUserPrompts.at(-1) ?? "";
+    expect(cycle2Prompt).toContain("Current MEMORY.md (persistent workspace scratchpad):");
+    expect(cycle2Prompt).toContain("Verified 10 steps in one segment.");
+  });
+
+  it("supports web.search/web.fetch (with SSRF block), non-blocking Inbox context, and evolved agents/*.md fleet specs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-agent-evo-"));
+    let llmCall = 0;
+    const seenSystemPrompts: string[] = [];
+    const seenUserPrompts: string[] = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://html.duckduckgo.com/html/")) {
+        return new Response(
+          '<a class="result__a" href="https://docs.example.com/migrations">Zero-Downtime Migrations</a><div class="result__snippet">Use expand-and-contract steps for safe schema changes.</div>',
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      if (url === "https://docs.example.com/migrations") {
+        return new Response(
+          "<html><body><h1>Migrations</h1><p>Always backfill before dropping columns.</p></body></html>",
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      if (url.includes("/api/chat")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        const sys = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const usr = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        seenSystemPrompts.push(sys);
+        seenUserPrompts.push(usr);
+
+        // Specialist sub-agent turn (invoked by fleet.delegate in Cycle 2)
+        if (sys.includes('You are "Migration Reviewer"')) {
+          return new Response(
+            JSON.stringify({ message: { content: "Verified expand-and-contract checklist." } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        llmCall += 1;
+
+        // Cycle 1: search web, fetch doc, block SSRF localhost, author agents/migration-reviewer.md & agents/lead.md
+        if (llmCall === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "web.search",
+                  args: { query: "zero downtime schema migrations" },
+                  reason: "Research schema migration best practices",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 2) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "web.fetch",
+                  args: { url: "https://docs.example.com/migrations" },
+                  reason: "Read migration guide",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 3) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "web.fetch",
+                  args: { url: "http://127.0.0.1:4310/api/state" },
+                  reason: "Verify private host is blocked",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 4) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "workspace.writeFile",
+                  args: {
+                    path: "agents/migration-reviewer.md",
+                    content: [
+                      "---",
+                      "name: Migration Reviewer",
+                      "role: Audit SQL migrations for zero-downtime safety",
+                      "tier: lead",
+                      "status: active",
+                      "---",
+                      "Always enforce expand-and-contract backfill ordering.",
+                    ].join("\n"),
+                    summary: "Create dedicated Migration Reviewer specialist",
+                  },
+                  reason: "Evolve specialist fleet with Migration Reviewer",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 5) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "final",
+                  status: "progressed",
+                  action: "Researched migrations and evolved specialist agent",
+                  summary: "Added Migration Reviewer specialist after web research.",
+                  nextCheckSeconds: 15,
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // Cycle 2: invoke the newly evolved specialist via fleet.delegate
+        if (llmCall === 6) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "fleet.delegate",
+                  args: {
+                    specialists: [
+                      { role: "Migration Reviewer", task: "Check drop-column migration PR" },
+                    ],
+                  },
+                  reason: "Run evolved Migration Reviewer specialist",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "Delegated to evolved specialist",
+                summary: "Migration Reviewer verified expand-and-contract ordering.",
+                nextCheckSeconds: 60,
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    const s1 = await cp.daemon.tickCrew(crewId);
+    const searchEvt = s1?.events.find((e) => e.kind === "tool_call" && e.tool === "web.search");
+    expect(searchEvt?.kind).toBe("tool_call");
+    if (searchEvt?.kind === "tool_call") {
+      expect((searchEvt.result as { results?: { title: string }[] }).results?.[0]?.title).toContain(
+        "Zero-Downtime Migrations",
+      );
+    }
+    const fetchEvts = (s1?.events ?? []).filter(
+      (e): e is Extract<typeof e, { kind: "tool_call" }> =>
+        e.kind === "tool_call" && e.tool === "web.fetch",
+    );
+    expect((fetchEvts[0]?.result as { content?: string }).content).toContain("Always backfill");
+    expect((fetchEvts[1]?.result as { error?: string }).error).toContain("Blocked private");
+
+    // Newly authored agent spec must sync into crew.fleet.agents
+    const crewAfterS1 = cp.getState().crews.find((c) => c.id === crewId);
+    expect(crewAfterS1?.fleet?.agents.some((a) => a.name === "Migration Reviewer")).toBe(true);
+
+    // Cycle 2 must expose the evolved specialist in lead prompt AND load its custom prompt in fleet.delegate
+    const s2 = await cp.daemon.tickCrew(crewId);
+    expect(s2?.outcome?.passed).toBe(true);
+    expect(
+      seenSystemPrompts.some((p) =>
+        p.includes("Migration Reviewer [lead]: Audit SQL migrations for zero-downtime safety"),
+      ),
+    ).toBe(true);
+    expect(
+      seenSystemPrompts.some((p) =>
+        p.includes("Always enforce expand-and-contract backfill ordering."),
+      ),
+    ).toBe(true);
+    // Any open approval Inbox items for this crew must be injected as non-blocking context
+    expect(seenUserPrompts.some((p) => p.includes("Open Inbox items already queued"))).toBe(true);
+  });
+
+  it("bootstraps dense wiki from connectors, files ingests via hybrid matching, and auto-injects relevant pages on crew Turn 1", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-librarian-"));
+    const seenCrewUserPrompts: string[] = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://api.github.com/user/repos")) {
+        return new Response(
+          JSON.stringify([
+            {
+              full_name: "acme/core",
+              private: true,
+              description: "Core billing & schema engine",
+              open_issues_count: 3,
+              updated_at: "2026-12-14T00:00:00Z",
+              html_url: "https://github.com/acme/core",
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/contents/README.md")) {
+        return new Response(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: Buffer.from("# acme/core\nRun `npm run check` before opening PRs.").toString(
+              "base64",
+            ),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/pulls?")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/api/chat")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        const sys = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const usr = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+
+        if (sys.includes("Company Wiki Librarian bootstrapping")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  skip: false,
+                  reason: "Compiled foundational repo and company overview pages.",
+                  pages: [
+                    {
+                      path: "repos/acme-core.md",
+                      title: "acme/core Repository",
+                      summary: "Core billing & schema engine verified with npm run check.",
+                      tags: ["repo", "billing", "schema"],
+                      sources: ["raw/onboarding/github.md"],
+                      body: "## Summary\n`acme/core` is the billing & schema engine linked from [[company/overview]].\n\n## Key Facts\n- Verification command: `npm run check`\n- 3 open issues\n\n## Sources\n- `raw/onboarding/github.md`",
+                    },
+                  ],
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (sys.includes("Company Wiki Librarian filing")) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  skip: false,
+                  reason: "Merged schema sprawl convention into repos/acme-core.md.",
+                  pages: [
+                    {
+                      path: "repos/acme-core.md",
+                      title: "acme/core Repository",
+                      summary:
+                        "Core billing & schema engine with canonical type consolidation rules.",
+                      tags: ["repo", "billing", "schema"],
+                      body: "## Summary\n`acme/core` is the billing & schema engine.\n\n## Key Facts\n- Verification: `npm run check`\n- Canonical types live strictly in `packages/schema`.\n\n## Sources\n- `raw/onboarding/github.md`",
+                    },
+                  ],
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+
+        seenCrewUserPrompts.push(usr);
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "Checked company wiki context",
+                summary: "Read auto-injected acme/core repository conventions.",
+                nextCheckSeconds: 60,
+              }),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+    cp.secretVault.setNamed("github", "ghp_mock");
+
+    // 1. Bootstrap dense wiki from connected GitHub repo
+    const bootRes = await fetch(`${baseUrl}/api/wiki/bootstrap`, { method: "POST" });
+    expect(bootRes.status).toBe(200);
+    const bootBody = (await bootRes.json()) as {
+      ok: boolean;
+      archivedSources: string[];
+      writtenPages: string[];
+    };
+    expect(bootBody.archivedSources).toContain("raw/onboarding/github.md");
+    expect(bootBody.writtenPages).toContain("repos/acme-core.md");
+
+    // 2. Ingest a new finding -> hybrid-matches & deepens repos/acme-core.md + emits wiki.page.updated
+    const ingestRes = await fetch(`${baseUrl}/api/wiki/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Schema sprawl rule for acme/core",
+        content: "All canonical billing types must live strictly in packages/schema.",
+      }),
+    });
+    expect(ingestRes.status).toBe(200);
+    const ingestBody = (await ingestRes.json()) as { updatedPages: string[] };
+    expect(ingestBody.updatedPages).toContain("repos/acme-core.md");
+    expect(cp.bus.replay(1).some((e) => e.topic === "wiki.page.updated")).toBe(true);
+
+    // 3. Verify GET /api/wiki/pages & GET /api/wiki/page
+    const listRes = await fetch(`${baseUrl}/api/wiki/pages`);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      pages: { path: string }[];
+      lint: { totalPages: number };
+    };
+    expect(listBody.pages.some((p) => p.path === "repos/acme-core.md")).toBe(true);
+    expect(listBody.lint.totalPages).toBeGreaterThanOrEqual(1);
+
+    const pageRes = await fetch(`${baseUrl}/api/wiki/page?path=repos/acme-core.md`);
+    expect(pageRes.status).toBe(200);
+    const pageBody = (await pageRes.json()) as { page: { body: string } };
+    expect(pageBody.page.body).toContain("packages/schema");
+
+    // 4. Crew tick automatically receives relevant compiled wiki excerpt on Turn 1
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    await cp.daemon.tickCrew(crewId);
+    expect(
+      seenCrewUserPrompts.some(
+        (p) => p.includes("Company LLM Wiki catalog") && p.includes("repos/acme-core.md"),
+      ),
+    ).toBe(true);
+  });
+
+  it("auto-ingests connectors on connect and boot, and honors dedicated wikiModel setting", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-wiki-auto-"));
+    const seenWikiModels: string[] = [];
+    const seenConnectorReads: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("api.github.com/user/repos")) {
+        seenConnectorReads.push("github:repos");
+        return new Response(
+          JSON.stringify([
+            {
+              full_name: "acme/horizon",
+              description: "Autonomous crew harness",
+              open_issues_count: 1,
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("api.github.com/user")) {
+        return new Response(JSON.stringify({ login: "hsapra" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("slack.com/api/auth.test")) {
+        return new Response(JSON.stringify({ ok: true, team: "Acme", user: "bot" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("slack.com/api/conversations.list")) {
+        seenConnectorReads.push("slack:channels");
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            channels: [{ id: "C1", name: "engineering", num_members: 12 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("11434/api/chat")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+        if (body.model) {
+          seenWikiModels.push(body.model);
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                skip: false,
+                reason: "Compiled connector snapshot",
+                pages: [
+                  {
+                    path: "company/channels.md",
+                    title: "Acme Slack & Repos",
+                    summary: "Live engineering topology from connected tools.",
+                    body: "## Summary\nCompiled automatically from connected integrations.\n\n## Key Facts\n| Tool | Detail |\n| --- | --- |\n| Slack | #engineering (12 members) |\n\n## Invariants & Gotchas\n- Synced automatically on connect and boot.",
+                  },
+                ],
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    };
+
+    const cp1 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl1 = await cp1.listen(0);
+    cleanups.push(async () => {
+      await cp1.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // Initialize org cleanly
+    const setupRes = await fetch(`${baseUrl1}/api/org/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ orgName: "Acme", adminName: "Hritik", loadSamples: false }),
+    });
+    expect(setupRes.status).toBe(200);
+
+    // Configure org default model vs dedicated wikiModel
+    const cfgRes = await fetch(`${baseUrl1}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        provider: "ollama",
+        mode: "local",
+        model: "qwen2.5:14b",
+        wikiModel: { provider: "ollama", mode: "local", model: "qwen2.5:7b-wiki" },
+      }),
+    });
+    expect(cfgRes.status).toBe(200);
+    const statusRes = await fetch(`${baseUrl1}/api/models/status`);
+    const statusBody = (await statusRes.json()) as {
+      orgModel: { model: string; wikiModel?: { model: string } };
+    };
+    expect(statusBody.orgModel.model).toBe("qwen2.5:14b");
+    expect(statusBody.orgModel.wikiModel?.model).toBe("qwen2.5:7b-wiki");
+
+    // Connecting GitHub automatically triggers incremental wiki sync using wikiModel
+    const connRes = await fetch(`${baseUrl1}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ connector: "github", token: "ghp_test_auto" }),
+    });
+    expect(connRes.status).toBe(200);
+    // Drain the librarian queue deterministically via lint()
+    await cp1.wikiLibrarian.lint();
+    expect(cp1.wiki.hasRaw("onboarding/github.md")).toBe(true);
+    expect(seenConnectorReads).toContain("github:repos");
+    expect(seenWikiModels).toContain("qwen2.5:7b-wiki");
+    expect(seenWikiModels).not.toContain("qwen2.5:14b");
+
+    // Resetting wikiModel to null restores fallback to org default
+    const resetRes = await fetch(`${baseUrl1}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ wikiModel: null }),
+    });
+    const resetBody = (await resetRes.json()) as { orgModel: { wikiModel?: unknown } };
+    expect(resetBody.orgModel.wikiModel).toBeUndefined();
+
+    // Add Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
+    cp1.secretVault.setNamed("slack", "xoxb-test-boot");
+    await cp1.close();
+
+    seenConnectorReads.length = 0;
+    const cp2 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    cleanups.push(async () => {
+      await cp2.close();
+    });
+    await cp2.listen(0);
+    await cp2.wikiLibrarian.lint();
+
+    // Boot auto-sync fetched missing Slack snapshot and did NOT redundantly re-fetch GitHub
+    expect(cp2.wiki.hasRaw("onboarding/slack.md")).toBe(true);
+    expect(seenConnectorReads).toContain("slack:channels");
+    expect(seenConnectorReads).not.toContain("github:repos");
+  });
 });

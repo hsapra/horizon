@@ -31,10 +31,23 @@ import {
   crewSlug,
   persistAndVerifyCrewScript,
   persistCrewArtifactFile,
+  syncAgentSpecToFleet,
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
 import { composeInboxBrief } from "./inbox-writer.js";
-import { type OrgModelConfig, invokeOrgModel } from "./llm-adapter.js";
+import {
+  type OrgModelConfig,
+  invokeOrgModel,
+  resolveFleetModels,
+  resolveWriterModel,
+} from "./llm-adapter.js";
+import {
+  buildForensicDigest,
+  collectSignals,
+  makeDiff,
+  verifyScriptSyntax,
+} from "./meta-forensics.js";
+import { extractFirstJsonObject } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 const AGENT_LABELS: Record<MetaAgentKind, string> = {
@@ -45,14 +58,22 @@ const AGENT_LABELS: Record<MetaAgentKind, string> = {
   "boundary-auditor": "Boundary Auditor",
 };
 
-interface PatchDraft {
-  readonly targetKind: "script" | "skill";
-  readonly targetPath: string;
-  readonly title: string;
-  readonly rationale: string;
-  readonly content: string;
-  readonly diffPreview: string;
-}
+type MetaTargetKind = "agent" | "script" | "skill" | "routine" | "eval";
+
+type SynthesisOutcome =
+  | {
+      readonly skipped: true;
+      readonly reason: string;
+    }
+  | {
+      readonly skipped: false;
+      readonly targetKind: MetaTargetKind;
+      readonly targetPath: string;
+      readonly title: string;
+      readonly rationale: string;
+      readonly content: string;
+      readonly diffPreview: string;
+    };
 
 export interface MetaLoopRunInput {
   readonly getState: () => HorizonWorkbenchState;
@@ -77,82 +98,6 @@ export interface MetaLoopRunOutput {
   readonly reason: string;
   readonly metaAgentKind: MetaAgentKind;
   readonly nextVersion: string;
-}
-
-function collectSignals(input: MetaLoopRunInput) {
-  const feedback: FeedbackMatchInput[] = [];
-  const latestSid = input.sessions.at(-1)?.sessionId;
-  for (const item of input.getState().inbox) {
-    if (item.crewId !== input.crew.id || item.status !== "resolved") {
-      continue;
-    }
-    const rule = (item.crystallizedRule ?? item.resolutionNote ?? "").trim();
-    const sid = item.sourceSessionId ?? latestSid;
-    if (rule && sid) {
-      feedback.push({
-        sessionId: sid,
-        ...(item.sourceEventSeq !== undefined ? { forkEventSeq: item.sourceEventSeq } : {}),
-        origin: "inbox_feedback",
-        title: item.title,
-        expectedOutcome: rule,
-        linkedInboxItemId: item.id,
-      });
-    }
-  }
-
-  const errorTools = new Set<string>();
-  let toolErrors = 0;
-  for (const s of input.sessions) {
-    for (const evt of s.events) {
-      if (evt.kind === "inbound_trigger" && typeof evt.payload.feedbackText === "string") {
-        const text = evt.payload.feedbackText.trim();
-        if (text) {
-          feedback.push({
-            sessionId: s.sessionId,
-            forkEventSeq: evt.seq,
-            origin: "inbox_feedback",
-            title: `External feedback (${evt.topic})`,
-            expectedOutcome: text,
-          });
-        }
-      } else if (
-        evt.kind === "tool_call" &&
-        evt.result &&
-        typeof evt.result === "object" &&
-        "error" in evt.result
-      ) {
-        toolErrors += 1;
-        errorTools.add(evt.tool);
-      }
-    }
-  }
-
-  const recentFailed = input.sessions.slice(-3).filter((s) => s.outcome?.passed === false).length;
-  const kind: MetaAgentKind =
-    feedback.length > 0
-      ? "eval-synthesizer"
-      : toolErrors >= 2 || (toolErrors >= 1 && input.sessions.length <= 2)
-        ? "model-bias-calibrator"
-        : input.sessions.length >= 2 && recentFailed >= 2
-          ? "entropy-explorer"
-          : "cost-compressor";
-  return { feedback, kind, errorTools: [...errorTools] };
-}
-
-function makeDiff(prev: string, next: string): string {
-  const del = prev
-    ? prev
-        .split("\n")
-        .slice(0, 4)
-        .map((l) => `- ${l}`)
-    : [];
-  return [
-    ...del,
-    ...next
-      .split("\n")
-      .slice(0, 10)
-      .map((l) => `+ ${l}`),
-  ].join("\n");
 }
 
 function satisfiesRuleText(rule: string, corpus: string): boolean {
@@ -181,87 +126,151 @@ async function synthesizePatch(
   errorTools: readonly string[],
   observedTools: readonly string[],
   nextVersion: string,
-): Promise<PatchDraft> {
+): Promise<SynthesisOutcome> {
   const slug = crewSlug(input.crew.id);
   const isScript = kind === "cost-compressor";
   const defaultPath = canonicalHarnessPath(
     isScript ? "script" : "skill",
     isScript ? `${slug}_check_${input.cycleNumber}.py` : `${slug}_${kind}_${input.cycleNumber}.md`,
   );
-  const existing = join(input.dataDir, "crews", slug, defaultPath);
-  const prev = existsSync(existing) ? readFileSync(existing, "utf8") : "";
 
   if (hasLiveModel(input)) {
     const apiKey =
       input.orgModel.mode === "api_key"
         ? input.secretVault.getNamed(`llm:${input.orgModel.provider}`)
         : undefined;
-    const res = await invokeOrgModel(
-      input.orgModel,
-      {
-        model: input.orgModel.model ?? "haiku",
-        estimatedMaxCostUsd: 0.04,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are a Horizon Meta-Agent. Propose ONE minimal, high-leverage harness patch as strictly valid JSON. Use canonical paths under `scripts/<name>.py` or `skills/<name>.md`.",
-          },
-          {
-            role: "user",
-            content: [
-              `Meta-Agent: ${AGENT_LABELS[kind]} for ${input.crew.name} (${nextVersion})`,
-              `Goal: ${input.crew.goal?.headline ?? input.crew.summary}`,
-              `Observed tools: ${observedTools.join(", ") || "none"}`,
-              `Tool errors: ${errorTools.join(", ") || "none"}`,
-              `Human feedback: ${feedback.map((f) => f.expectedOutcome).join(" | ") || "none"}`,
-              'Return JSON: {"targetKind":"script"|"skill","targetPath":"scripts/...py or skills/...md","title":"short title","rationale":"1-2 sentences","content":"full file content"}',
-            ].join("\n"),
-          },
-        ],
-      },
-      {
-        fetchImpl: input.fetchImpl,
-        allowLiveCli: input.allowLiveCli,
-        ...(apiKey ? { apiKey } : {}),
-      },
-    );
-    const s = res.content.indexOf("{");
-    const e = res.content.lastIndexOf("}");
-    if (s >= 0 && e > s) {
-      try {
-        const p = JSON.parse(res.content.slice(s, e + 1)) as Record<string, unknown>;
-        if (typeof p.content === "string" && p.content.trim()) {
-          const targetKind: "script" | "skill" =
-            p.targetKind === "script" || p.targetKind === "skill"
-              ? p.targetKind
-              : isScript
-                ? "script"
-                : "skill";
-          const rawPath =
-            typeof p.targetPath === "string" && p.targetPath.trim() ? p.targetPath : defaultPath;
-          const targetPath = canonicalHarnessPath(targetKind, rawPath);
-          return {
-            targetKind,
-            targetPath,
-            title:
-              typeof p.title === "string" && p.title.trim()
-                ? p.title.trim()
-                : `${AGENT_LABELS[kind]} (${nextVersion})`,
-            rationale:
-              typeof p.rationale === "string" && p.rationale.trim()
-                ? p.rationale.trim()
-                : `Synthesized from ${input.sessions.length} recorded sessions.`,
-            content: p.content,
-            diffPreview: makeDiff(prev, p.content),
-          };
-        }
-      } catch {
-        // Fall through to deterministic fallback below.
-      }
+    const frontierModel =
+      resolveWriterModel(input.orgModel) ?? resolveFleetModels(input.orgModel, "frontier").lead;
+    const forensicDigest = buildForensicDigest(input, feedback);
+
+    let resContent = "";
+    try {
+      const res = await invokeOrgModel(
+        input.orgModel,
+        {
+          model: frontierModel,
+          estimatedMaxCostUsd: 0.08,
+          messages: [
+            {
+              role: "system",
+              content: [
+                "You are a senior staff engineer serving as a Horizon Meta-Agent evolving an autonomous crew factory to the core. Analyze the full forensic session dossier and propose AT MOST ONE genuinely high-leverage harness upgrade across:",
+                "- `agent` (`agents/lead.md` to evolve the lead agent's core strategy/verification/model tier, OR `agents/<specialist>.md` to create, specialize, re-tier, or retire a specialist sub-agent using YAML frontmatter: name, role, tier: lead|specialist|fast, status: active|retired, followed by its system instructions)",
+                "- `script` (`scripts/<name>.py` — compile repeated work into $0 deterministic code)",
+                "- `routine` (`routines/<name>.md` — multi-step repeatable pipeline instructions)",
+                "- `eval` (`evals/<name>.py` — automated regression check distilled from failures or PR feedback)",
+                "- `skill` (`skills/<name>.md` — focused domain playbook)",
+                "STRICT HORIZON INVARIANTS:",
+                "1. Sandboxes intentionally have ZERO raw credentials (no GITHUB_TOKEN, no API keys). All external authentication happens strictly on the Control Plane host via connectors and `sandbox.repoSync`. NEVER write a script that tries to bypass missing auth with raw `git clone` or `curl` against private URLs.",
+                '2. If a failure is caused strictly by a missing external connector/token or there is no genuinely valuable upgrade to make right now, return {"skip": true, "reason": "one clear sentence"} instead of inventing a low-value workaround.',
+                "3. Never duplicate an existing harness file or a previously rejected/open Meta-Proposal — refine an existing path if improving it.",
+                "4. Every Python file (`scripts/` or `evals/`) must be complete, syntactically valid, self-contained stdlib-only (or repo tools), and immediately runnable via `sandbox.runCode`.",
+                "Output strictly ONE valid JSON object with no markdown prose outside JSON.",
+              ].join("\n"),
+            },
+            {
+              role: "user",
+              content: [
+                `Meta-Agent role: ${AGENT_LABELS[kind]} (${nextVersion})`,
+                "",
+                forensicDigest,
+                "",
+                "Reply with strictly ONE JSON object:",
+                '- Either {"skip": true, "reason": "why no harness patch should be proposed right now"}',
+                '- Or {"skip": false, "targetKind": "agent"|"script"|"skill"|"routine"|"eval", "targetPath": "agents/lead.md | agents/<role>.md | scripts/<name>.py | skills/<name>.md | routines/<name>.md | evals/<name>.py", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content"}',
+              ].join("\n"),
+            },
+          ],
+        },
+        {
+          fetchImpl: input.fetchImpl,
+          allowLiveCli: input.allowLiveCli,
+          ...(apiKey ? { apiKey } : {}),
+          modelOverride: frontierModel,
+        },
+      );
+      resContent = res.content;
+    } catch (err) {
+      return {
+        skipped: true,
+        reason: `Skipped Meta-Loop: live model unavailable (${err instanceof Error ? err.message : String(err)})`,
+      };
     }
+    const jsonText = extractFirstJsonObject(resContent);
+    if (!jsonText) {
+      return {
+        skipped: true,
+        reason: "Skipped Meta-Loop: live model did not return a valid JSON patch.",
+      };
+    }
+    try {
+      const p = JSON.parse(jsonText) as Record<string, unknown>;
+      if (p.skip === true) {
+        return {
+          skipped: true,
+          reason:
+            typeof p.reason === "string" && p.reason.trim()
+              ? p.reason.trim()
+              : "Meta-Agent determined no harness patch is warranted from recent traces.",
+        };
+      }
+      if (typeof p.content === "string" && p.content.trim()) {
+        const targetKind: MetaTargetKind =
+          p.targetKind === "agent" ||
+          p.targetKind === "script" ||
+          p.targetKind === "skill" ||
+          p.targetKind === "routine" ||
+          p.targetKind === "eval"
+            ? p.targetKind
+            : isScript
+              ? "script"
+              : "skill";
+        const rawPath =
+          typeof p.targetPath === "string" && p.targetPath.trim() ? p.targetPath : defaultPath;
+        const targetPath = canonicalHarnessPath(targetKind, rawPath);
+        if (targetKind === "script" || (targetKind === "eval" && targetPath.endsWith(".py"))) {
+          const syntax = await verifyScriptSyntax(targetPath, p.content);
+          if (!syntax.ok) {
+            return {
+              skipped: true,
+              reason: `Synthesized ${targetKind} failed syntax check (${targetPath}): ${syntax.error ?? "invalid syntax"}`,
+            };
+          }
+        }
+        const existingArtifact = input
+          .getState()
+          .artifacts.find((a) => a.crewId === input.crew.id && a.path === targetPath);
+        const diskExisting = join(input.dataDir, "crews", slug, targetPath);
+        const prev =
+          existingArtifact?.content ??
+          (existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : "");
+        return {
+          skipped: false,
+          targetKind,
+          targetPath,
+          title:
+            typeof p.title === "string" && p.title.trim()
+              ? p.title.trim()
+              : `${AGENT_LABELS[kind]} (${nextVersion})`,
+          rationale:
+            typeof p.rationale === "string" && p.rationale.trim()
+              ? p.rationale.trim()
+              : `Synthesized from ${input.sessions.length} recorded sessions.`,
+          content: p.content,
+          diffPreview: makeDiff(prev, p.content),
+        };
+      }
+    } catch {
+      // Malformed JSON from live model -> skip cleanly instead of falling back to boilerplate.
+    }
+    return {
+      skipped: true,
+      reason: "Skipped Meta-Loop: live model returned no actionable patch content.",
+    };
   }
 
+  const diskExisting = join(input.dataDir, "crews", slug, defaultPath);
+  const prev = existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : "";
   const content = isScript
     ? [
         `# Compiled deterministic check (${nextVersion}) from ${input.sessions.length} runs`,
@@ -288,6 +297,7 @@ async function synthesizePatch(
         ? `Calibrate tool arguments for ${errorTools.join(", ")}`
         : "Add bounded exploration strategy for stagnant runs";
   return {
+    skipped: false,
     targetKind: isScript ? "script" : "skill",
     targetPath: defaultPath,
     title,
@@ -338,9 +348,9 @@ function buildReplayTask(
 
 /**
  * Canonical trace-replayed Meta-Loop (ADR 0004).
- * Reuses the EXACT SAME `executeCrewRun` harness engine for both Control (`v1`) and
- * Candidate (`v2`) arms over `CounterfactualWorld.asToolTransport()` — zero duplicate
- * heuristic runners, zero hardcoded paths.
+ * Uses a full forensic trace digest on the frontier model to synthesize (or honestly skip) a
+ * syntax-verified harness patch, then replays Control (`v1`) vs Candidate (`v2`) over
+ * `CounterfactualWorld.asToolTransport()` with the full observed tool surface.
  */
 export async function runTraceReplayedMetaLoop(
   input: MetaLoopRunInput,
@@ -348,13 +358,16 @@ export async function runTraceReplayedMetaLoop(
   const { feedback, kind, errorTools } = collectSignals(input);
   const nextVersion = bumpPatchVersion(input.crew.harnessVersion);
   const proposalId = `meta_${crewSlug(input.crew.id)}_${input.cycleNumber}`;
-  const observedTools = [
-    ...new Set(
-      input.sessions.flatMap((s) =>
-        s.events.flatMap((e) => (e.kind === "tool_call" ? [e.tool] : [])),
-      ),
-    ),
-  ];
+  const observedToolEffects = new Map<string, "read" | "write">();
+  for (const s of input.sessions) {
+    for (const e of s.events) {
+      if (e.kind === "tool_call") {
+        observedToolEffects.set(e.tool, e.effect);
+      }
+    }
+  }
+  const observedTools = [...observedToolEffects.keys()];
+
   const synth = await synthesizePatch(
     input,
     kind,
@@ -363,6 +376,17 @@ export async function runTraceReplayedMetaLoop(
     observedTools,
     nextVersion,
   );
+
+  if (synth.skipped) {
+    return {
+      nextState: input.getState(),
+      proposalId,
+      outcome: "revise",
+      reason: synth.reason,
+      metaAgentKind: kind,
+      nextVersion: input.crew.harnessVersion,
+    };
+  }
 
   const mined = mineReplayCases({
     crewId: input.crew.id,
@@ -396,21 +420,40 @@ export async function runTraceReplayedMetaLoop(
     );
   }
 
+  // Combine connected live connector tools with every tool observed in recorded sessions
+  // (including sandbox.*, wiki.*, etc.) so counterfactual replay mirrors the crew's real tool surface.
   const liveTools = buildLiveConnectorTools({
     secretVault: input.secretVault,
     mcpServers: input.mcpServers,
     fetchImpl: input.fetchImpl,
   });
-  const replayTools = [...liveTools.values()].map(({ def }) => ({
-    name: def.name,
-    effect: def.effect,
-    ...(def.description ? { description: def.description } : {}),
-    ...(def.inputSchema ? { inputSchema: def.inputSchema } : {}),
-  }));
+  const replayToolMap = new Map<
+    string,
+    {
+      readonly name: string;
+      readonly effect: "read" | "write";
+      readonly description?: string;
+      readonly inputSchema?: string;
+    }
+  >();
+  for (const { def } of liveTools.values()) {
+    replayToolMap.set(def.name, {
+      name: def.name,
+      effect: def.effect,
+      ...(def.description ? { description: def.description } : {}),
+      ...(def.inputSchema ? { inputSchema: def.inputSchema } : {}),
+    });
+  }
+  for (const [toolName, eff] of observedToolEffects.entries()) {
+    if (!replayToolMap.has(toolName)) {
+      replayToolMap.set(toolName, { name: toolName, effect: eff });
+    }
+  }
+  const replayTools = [...replayToolMap.values()];
 
   const currentSnapshot = input.getState();
   const baseHarnessFiles = currentSnapshot.artifacts
-    .filter((a) => a.crewId === input.crew.id && (a.kind === "skill" || a.kind === "script"))
+    .filter((a) => a.crewId === input.crew.id && a.kind !== "trace")
     .map((a) => ({ path: a.path, content: a.content }));
   const patchedHarnessFiles = [
     { path: synth.targetPath, content: synth.content },
@@ -422,6 +465,7 @@ export async function runTraceReplayedMetaLoop(
     input.orgModel.mode === "api_key"
       ? input.secretVault.getNamed(`llm:${input.orgModel.provider}`)
       : undefined;
+  const fastModel = resolveFleetModels(input.orgModel, input.crew.modelTier ?? "balanced").fast;
 
   const toolMock = live
     ? createLlmPerToolMock({
@@ -430,7 +474,7 @@ export async function runTraceReplayedMetaLoop(
           const r = await invokeOrgModel(
             input.orgModel,
             {
-              model: input.orgModel.model ?? "haiku",
+              model: fastModel,
               estimatedMaxCostUsd: 0.02,
               messages: [{ role: "user", content: prompt }],
             },
@@ -438,6 +482,7 @@ export async function runTraceReplayedMetaLoop(
               fetchImpl: input.fetchImpl,
               allowLiveCli: input.allowLiveCli,
               ...(apiKey ? { apiKey } : {}),
+              modelOverride: fastModel,
             },
           );
           return r.content;
@@ -480,7 +525,7 @@ export async function runTraceReplayedMetaLoop(
       replayTransport: world.asToolTransport(),
       replayTools,
       harnessFiles: armFiles,
-      maxSteps: 3,
+      maxSteps: 4,
       trigger: {
         triggerKind: "event",
         actor: "replay-harness",
@@ -505,8 +550,16 @@ export async function runTraceReplayedMetaLoop(
     const baseScore = out.session.outcome?.primaryScore ?? (passed ? 0.92 : 0.4);
     world.setState("runPassed", passed);
     world.setState("runScore", passed ? Math.max(baseScore, 0.92) : Math.min(baseScore, 0.45));
-    const llmStepCost = out.costUsd > 0 ? out.costUsd : 0.004;
-    return { costUsd: synth.targetKind === "script" && arm === "candidate" ? 0 : llmStepCost };
+    // Live runs report actual measured LLM token cost for both arms (never fabricated savings);
+    // offline unit tests without a live LLM model a compiled script replacing the stub turn.
+    const costUsd = live
+      ? out.costUsd
+      : synth.targetKind === "script" && arm === "candidate"
+        ? 0
+        : out.costUsd > 0
+          ? out.costUsd
+          : 0.004;
+    return { costUsd };
   };
 
   const verdict = await evaluateWithControlArm({
@@ -642,6 +695,10 @@ export async function runTraceReplayedMetaLoop(
       summary: synth.title,
       content: synth.content,
     };
+    const fleetModelsForSync = resolveFleetModels(
+      input.orgModel,
+      input.crew.modelTier ?? "balanced",
+    );
     nextState = {
       ...nextState,
       artifacts: upsertCrewArtifact(nextState.artifacts, artifact),
@@ -652,7 +709,13 @@ export async function runTraceReplayedMetaLoop(
                 ? attachScriptToFleet(c, artifact, `${input.crew.id}/s_meta_${input.cycleNumber}`)
                 : c,
             )
-          : nextState.crews,
+          : synth.targetKind === "agent"
+            ? nextState.crews.map((c) =>
+                c.id === input.crew.id
+                  ? syncAgentSpecToFleet(c, persistedPath, synth.content, fleetModelsForSync)
+                  : c,
+              )
+            : nextState.crews,
     };
     input.wiki.writePage(`playbooks/meta-${slug}-${input.cycleNumber}`, {
       title: `Promoted ${nextVersion} (${input.crew.name}) — ${AGENT_LABELS[kind]}`,

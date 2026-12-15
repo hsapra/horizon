@@ -16,12 +16,18 @@ import {
   attachScriptToFleet,
   crewSlug,
   recordModelRouteSpend,
+  syncAgentSpecToFleet,
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
-import type { OrgModelConfig } from "./llm-adapter.js";
+import {
+  LiveModelUnavailableError,
+  type OrgModelConfig,
+  resolveFleetModels,
+} from "./llm-adapter.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
+import type { WikiLibrarian } from "./wiki-librarian.js";
 
 export interface CrewDaemonStatus {
   readonly running: boolean;
@@ -51,6 +57,7 @@ export interface CrewDaemonOptions {
   readonly bus: GlobalEventBus;
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
+  readonly wikiLibrarian?: WikiLibrarian;
   readonly secretVault: EncryptedHostVault;
   readonly sandboxManager?: SandboxManager;
   readonly pendingWrites: Map<string, PendingToolWrite>;
@@ -86,6 +93,8 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
   let totalSessionsRecorded = 0;
   let totalMetaCycles = 0;
   const sessionsSinceMeta = new Map<string, number>();
+  const consecutiveModelFailures = new Map<string, number>();
+  const crewSpendDate = new Map<string, string>();
   const crewTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let coordinatorTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -220,9 +229,32 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       }
 
       const now = options.nowMs();
-      const dailyCap = crew.dailyBudgetUsd ?? 25;
-      const spentToday = crew.spentTodayUsd ?? 0;
+      const todayKey = new Date(now).toISOString().slice(0, 10);
+      const lastDay = crewSpendDate.get(crewId);
+      let activeCrew = crew;
+      if (lastDay && lastDay !== todayKey && (crew.spentTodayUsd ?? 0) > 0) {
+        activeCrew = { ...crew, spentTodayUsd: 0 };
+        options.setState({
+          ...state,
+          crews: state.crews.map((c) => (c.id === crewId ? activeCrew : c)),
+        });
+      }
+      crewSpendDate.set(crewId, todayKey);
+
+      const dailyCap = activeCrew.dailyBudgetUsd ?? 25;
+      const spentToday = activeCrew.spentTodayUsd ?? 0;
       if (dailyCap > 0 && spentToday >= dailyCap) {
+        const capNote = `Paused for today — reached $${dailyCap.toFixed(0)}/day spend cap (resets tomorrow)`;
+        if (activeCrew.goal && activeCrew.goal.nextStep !== capNote) {
+          options.setState({
+            ...options.getState(),
+            crews: options
+              .getState()
+              .crews.map((c) =>
+                c.id === crewId && c.goal ? { ...c, goal: { ...c.goal, nextStep: capNote } } : c,
+              ),
+          });
+        }
         await options.bus.publish({
           topic: "crew.budget.paused",
           sourcePrincipal: crewId,
@@ -244,8 +276,9 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             id: workId,
             crewId,
             kind: "crew-task",
-            label: isDryRun ? `Dry-run check: ${crew.name}` : `Running cycle for ${crew.name}`,
+            label: isDryRun ? `Dry-run check: ${crew.name}` : `Starting cycle for ${crew.name}`,
             startedSecondsAgo: 0,
+            startedAtMs: now,
             plane: "agent",
           },
           ...state.workingNow.filter((w) => w.id !== workId),
@@ -274,8 +307,15 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       });
       const assigneeMember = taggedMember ?? state.orgMembers[0];
       const harnessFiles = state.artifacts
-        .filter((a) => a.crewId === crewId && (a.kind === "skill" || a.kind === "script"))
+        .filter((a) => a.crewId === crewId && a.kind !== "trace")
         .map((a) => ({ path: a.path, content: a.content }));
+      const pendingInboxItems = state.inbox
+        .filter((i) => i.crewId === crewId && i.status === "open")
+        .map((i) => ({
+          category: i.category,
+          title: i.title,
+          contextEntity: i.contextEntity,
+        }));
       const learnedRules = [
         ...state.proceduralMemory
           .filter((r) => r.crewName === crew.name || r.scope === "shared-org")
@@ -284,29 +324,83 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           .filter((i) => i.crewId === crewId && i.status === "resolved" && i.resolutionNote)
           .map((i) => `${i.title}: ${i.resolutionNote}`),
       ].slice(0, 12);
-      const runOut = await executeCrewRun({
-        runId,
-        crew,
-        assignee: {
-          name: assigneeMember?.name ?? "Org Admin",
-          role: assigneeMember?.role ?? "Org Admin",
-        },
-        orgMembers: state.orgMembers.map((m) => ({ name: m.name, role: m.role })),
-        dataDir: options.dataDir,
-        nowMs: options.nowMs,
-        store: options.store,
-        wiki: options.wiki,
-        secretVault: options.secretVault,
-        ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
-        mcpServers: options.getMcpServers(),
-        orgModel: modelConfig,
-        fetchImpl,
-        allowLiveCli: options.allowLiveCli ?? false,
-        pendingWrites: options.pendingWrites,
-        harnessFiles,
-        learnedRules,
-        ...(trigger ? { trigger } : {}),
-      });
+      let runOut: Awaited<ReturnType<typeof executeCrewRun>>;
+      try {
+        runOut = await executeCrewRun({
+          runId,
+          crew: activeCrew,
+          assignee: {
+            name: assigneeMember?.name ?? "Org Admin",
+            role: assigneeMember?.role ?? "Org Admin",
+          },
+          orgMembers: state.orgMembers.map((m) => ({ name: m.name, role: m.role })),
+          dataDir: options.dataDir,
+          nowMs: options.nowMs,
+          store: options.store,
+          wiki: options.wiki,
+          ...(options.wikiLibrarian ? { wikiLibrarian: options.wikiLibrarian } : {}),
+          secretVault: options.secretVault,
+          ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
+          mcpServers: options.getMcpServers(),
+          orgModel: modelConfig,
+          fetchImpl,
+          allowLiveCli: options.allowLiveCli ?? false,
+          pendingWrites: options.pendingWrites,
+          harnessFiles,
+          learnedRules,
+          ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
+          onProgress: (label) => {
+            const cur = options.getState();
+            options.setState({
+              ...cur,
+              workingNow: cur.workingNow.map((w) => (w.id === workId ? { ...w, label } : w)),
+            });
+            void options.bus.publish({
+              topic: "crew.run.progress",
+              sourcePrincipal: crewId,
+              targetScope: crewId,
+              payload: { sessionId: runId, label },
+            });
+          },
+          ...(trigger ? { trigger } : {}),
+        });
+      } catch (err) {
+        const cur = options.getState();
+        const reason = err instanceof Error ? err.message : String(err);
+        const failures = (consecutiveModelFailures.get(crewId) ?? 0) + 1;
+        consecutiveModelFailures.set(crewId, failures);
+        const backoffMs = Math.min(15 * 60_000, 120_000 * 2 ** Math.min(3, failures - 1));
+        options.setState({
+          ...cur,
+          workingNow: cur.workingNow.filter((w) => w.id !== workId),
+          crews: cur.crews.map((c) =>
+            c.id === crewId && c.goal
+              ? {
+                  ...c,
+                  goal: {
+                    ...c.goal,
+                    nextStep: `Waiting to retry — model temporarily unavailable (${Math.round(backoffMs / 60_000)}m backoff)`,
+                  },
+                }
+              : c,
+          ),
+        });
+        await options.bus.publish({
+          topic: "crew.run.backoff",
+          sourcePrincipal: crewId,
+          targetScope: crewId,
+          payload: {
+            reason,
+            isModelUnavailable: err instanceof LiveModelUnavailableError,
+            retryInMs: backoffMs,
+          },
+        });
+        if (running && crewStatus(activeCrew) !== "paused") {
+          scheduleCrewNext(crewId, backoffMs);
+        }
+        return null;
+      }
+      consecutiveModelFailures.delete(crewId);
 
       appendSession(crewId, runOut.session);
       totalSessionsRecorded += 1;
@@ -326,9 +420,12 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           runOut.overallProgress ?? runOut.summary,
           runOut.nextStep,
         );
+        const fleetModelsForSync = resolveFleetModels(modelConfig, updated.modelTier ?? "balanced");
         for (const art of runOut.authoredArtifacts) {
           if (art.kind === "script") {
             updated = attachScriptToFleet(updated, art, `${crewId}/s_${art.path}`);
+          } else if (art.kind === "agent") {
+            updated = syncAgentSpecToFleet(updated, art.path, art.content, fleetModelsForSync);
           }
         }
         if (runOut.spawnedSpecialists && runOut.spawnedSpecialists.length > 0 && updated.fleet) {
@@ -426,7 +523,35 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           summary: runOut.summary,
         },
       });
-      await options.sandboxManager?.pauseIdle(crewId);
+      if (
+        options.wikiLibrarian &&
+        !isDryRun &&
+        runOut.session.outcome?.passed &&
+        runOut.summary.length > 25 &&
+        options.allowLiveCli
+      ) {
+        options.wikiLibrarian.enqueueIngest({
+          title: `${crew.name}: ${runOut.action}`,
+          source: `crew:${crew.id}/${runId}`,
+          ownerCrew: crew.name,
+          content: [
+            `Crew goal: ${crew.goal?.headline ?? crew.summary}`,
+            `Action: ${runOut.action}`,
+            `Summary: ${runOut.summary}`,
+            ...(runOut.overallProgress ? [`Overall progress: ${runOut.overallProgress}`] : []),
+            ...(runOut.authoredArtifacts.length > 0
+              ? [`Authored files: ${runOut.authoredArtifacts.map((a) => a.path).join(", ")}`]
+              : []),
+          ].join("\n"),
+        });
+      }
+      // Non-blocking Inbox: pending `approval` items stay parked in the outbox while the
+      // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
+      // itself explicitly declared all remaining work blocked (`needs_human_input`).
+      const blockedOnAllWork = runOut.status === "needs_human_input";
+      if (blockedOnAllWork || crewStatus(crew) === "paused" || runOut.nextCheckSeconds > 15) {
+        await options.sandboxManager?.pauseIdle(crewId);
+      }
 
       const count = (sessionsSinceMeta.get(crewId) ?? 0) + 1;
       sessionsSinceMeta.set(crewId, count);
@@ -435,19 +560,11 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         await runMetaLoopInner(crewId);
       }
 
-      const waitingOnHuman = options
-        .getState()
-        .inbox.some(
-          (i) =>
-            i.crewId === crewId &&
-            i.status === "open" &&
-            (i.category === "known_unknown" || i.category === "approval"),
-        );
-      if (running && crewStatus(crew) !== "paused" && !waitingOnHuman) {
+      if (running && crewStatus(crew) !== "paused" && !blockedOnAllWork) {
         const nextDelayMs =
           tickIntervalMs < 5_000
             ? tickIntervalMs
-            : Math.min(tickIntervalMs, Math.max(15_000, runOut.nextCheckSeconds * 1000));
+            : Math.min(tickIntervalMs, Math.max(5_000, runOut.nextCheckSeconds * 1000));
         scheduleCrewNext(crewId, nextDelayMs);
       }
 

@@ -8,12 +8,14 @@ import {
 } from "@horizon/core";
 import {
   type ConnectedMcpServer,
+  DEFAULT_CONNECTOR_REGISTRY,
   MCP_PRESETS,
   type McpToolPermission,
   discoverMcpTools,
 } from "@horizon/proxy";
 import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/sandbox";
 import { runHostDoctor, testModelProvider, testOrgConnector } from "../doctor.js";
+import type { ModelSelection, OrgModelConfig } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
 import { type RouteContext, readJson, sendJson, toStringMap } from "./context.js";
 
@@ -147,6 +149,10 @@ export async function handlePublicSetupRoutes(
       targetScope: "org",
       payload: { orgName, teams, loadSamples },
     });
+    ctx.wiki.ensureSchema(orgName);
+    if (!loadSamples) {
+      void ctx.wikiLibrarian.bootstrap();
+    }
     sendJson(res, 200, { ok: true, orgName, sessionToken });
     return true;
   }
@@ -163,13 +169,10 @@ export async function handlePublicSetupRoutes(
   }
 
   if (method === "GET" && path === "/api/connectors/status") {
-    sendJson(res, 200, {
-      connected: {
-        github: connectorStatusEntry(ctx, "github"),
-        slack: connectorStatusEntry(ctx, "slack"),
-        teams: connectorStatusEntry(ctx, "teams"),
-      },
-    });
+    const connected = Object.fromEntries(
+      DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [id, connectorStatusEntry(ctx, id)]),
+    );
+    sendJson(res, 200, { connected });
     return true;
   }
 
@@ -334,42 +337,69 @@ export async function handleMutatingSetupRoutes(
   if (method === "POST" && path === "/api/models/config") {
     const body = await readJson(req);
     const current = ctx.getOrgModel();
-    const provider =
-      body.provider === "anthropic" ||
-      body.provider === "openai" ||
-      body.provider === "gemini" ||
-      body.provider === "ollama" ||
-      body.provider === "openrouter"
-        ? body.provider
-        : current.provider;
-    const mode =
-      body.mode === "cli" || body.mode === "api_key" || body.mode === "local"
-        ? body.mode
-        : current.mode;
+    const parseSelection = (
+      raw: Record<string, unknown>,
+      fallback: ModelSelection,
+    ): ModelSelection => {
+      const provider =
+        raw.provider === "anthropic" ||
+        raw.provider === "openai" ||
+        raw.provider === "gemini" ||
+        raw.provider === "ollama" ||
+        raw.provider === "openrouter"
+          ? raw.provider
+          : fallback.provider;
+      const mode =
+        raw.mode === "cli" || raw.mode === "api_key" || raw.mode === "local"
+          ? raw.mode
+          : fallback.mode;
+      const reasoningEffort =
+        raw.reasoningEffort === "low" ||
+        raw.reasoningEffort === "medium" ||
+        raw.reasoningEffort === "high" ||
+        raw.reasoningEffort === "xhigh" ||
+        raw.reasoningEffort === "max"
+          ? raw.reasoningEffort
+          : fallback.reasoningEffort;
+      const speedMode =
+        raw.speedMode === "standard" || raw.speedMode === "fast"
+          ? raw.speedMode
+          : fallback.speedMode;
+      const model =
+        typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : fallback.model;
+      return {
+        provider,
+        mode,
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(speedMode ? { speedMode } : {}),
+      };
+    };
+
+    const primary = parseSelection(body, current);
     const monthlyCapUsd =
       typeof body.monthlyCapUsd === "number" && body.monthlyCapUsd >= 0
         ? body.monthlyCapUsd
         : current.monthlyCapUsd;
-    const reasoningEffort =
-      body.reasoningEffort === "low" ||
-      body.reasoningEffort === "medium" ||
-      body.reasoningEffort === "high" ||
-      body.reasoningEffort === "xhigh" ||
-      body.reasoningEffort === "max"
-        ? body.reasoningEffort
-        : current.reasoningEffort;
-    const speedMode =
-      body.speedMode === "standard" || body.speedMode === "fast"
-        ? body.speedMode
-        : current.speedMode;
-    const nextModel = {
-      ...current,
-      provider,
-      mode,
+    let wikiModel: ModelSelection | undefined = current.wikiModel;
+    if ("wikiModel" in body) {
+      if (body.wikiModel === null) {
+        wikiModel = undefined;
+      } else if (
+        body.wikiModel &&
+        typeof body.wikiModel === "object" &&
+        !Array.isArray(body.wikiModel)
+      ) {
+        wikiModel = parseSelection(
+          body.wikiModel as Record<string, unknown>,
+          current.wikiModel ?? primary,
+        );
+      }
+    }
+    const nextModel: OrgModelConfig = {
+      ...primary,
       monthlyCapUsd,
-      ...(typeof body.model === "string" && body.model.trim() ? { model: body.model.trim() } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      ...(speedMode ? { speedMode } : {}),
+      ...(wikiModel ? { wikiModel } : {}),
     };
     ctx.setOrgModel(nextModel);
     ctx.persist();
@@ -379,14 +409,15 @@ export async function handleMutatingSetupRoutes(
 
   if (method === "POST" && path === "/api/connectors/test") {
     const body = await readJson(req);
-    const connector: OrgConnectorId | null =
-      body.connector === "slack" || body.connector === "github" || body.connector === "teams"
-        ? body.connector
-        : null;
-    if (!connector) {
+    const plugin =
+      typeof body.connector === "string"
+        ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
+        : undefined;
+    if (!plugin) {
       sendJson(res, 400, { error: "unsupported_connector" });
       return true;
     }
+    const connector: OrgConnectorId = plugin.id;
     const mode = body.mode === "cli" ? "cli" : "token";
     let token = typeof body.token === "string" ? body.token.trim() : "";
     if (connector === "github" && mode === "cli") {
@@ -405,6 +436,9 @@ export async function handleMutatingSetupRoutes(
       ctx.secretVault.setNamed(connector, token);
       ctx.setConnectorAccount(connector, result.account);
       ctx.persist();
+      if (ctx.getOrgMeta().initialized) {
+        ctx.wikiLibrarian.enqueueConnectorSync(connector);
+      }
     }
     sendJson(res, 200, result);
     return true;

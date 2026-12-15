@@ -62,6 +62,35 @@ export interface JoinSession {
   readonly team: string;
 }
 
+export interface WikiPageSummary {
+  readonly path: string;
+  readonly title: string;
+  readonly visibility: string;
+  readonly snippet: string;
+  readonly summary?: string;
+  readonly tags?: readonly string[];
+  readonly sources?: readonly string[];
+  readonly ownerCrew?: string;
+  readonly updatedAt?: string;
+  readonly backlinkCount?: number;
+  readonly score?: number;
+}
+
+export interface WikiPageDetail extends WikiPageSummary {
+  readonly body: string;
+  readonly status?: "active" | "needs_review" | "superseded";
+  readonly links: readonly string[];
+  readonly backlinks: readonly string[];
+}
+
+export interface WikiLintSummary {
+  readonly totalPages: number;
+  readonly orphanPages: readonly string[];
+  readonly thinPages: readonly string[];
+  readonly brokenLinks: readonly { readonly from: string; readonly target: string }[];
+  readonly contradictions: readonly { readonly path: string; readonly title: string }[];
+}
+
 export interface WireBusEvent {
   readonly seq: number;
   readonly timestampMs: number;
@@ -159,7 +188,18 @@ export interface SandboxProviderManifest {
   readonly configFields: readonly ConfigField[];
 }
 
-export type ConnectorId = "slack" | "github" | "teams";
+export type ConnectorId =
+  | "slack"
+  | "github"
+  | "teams"
+  | "sentry"
+  | "datadog"
+  | "posthog"
+  | "notion"
+  | "airtable"
+  | "hubspot"
+  | "stripe"
+  | "resend";
 export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
 
 export interface ConnectorStatusEntry {
@@ -207,14 +247,18 @@ export interface ConnectedMcpServer {
   readonly tools: readonly McpTool[];
 }
 
+export interface ModelSelection {
+  readonly provider: ModelProvider;
+  readonly mode: ModelMode;
+  readonly model?: string;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly speedMode?: SpeedMode;
+}
+
 export interface OrgModelStatus {
-  readonly orgModel: {
-    readonly provider: ModelProvider;
-    readonly mode: ModelMode;
-    readonly model?: string;
-    readonly reasoningEffort?: ReasoningEffort;
-    readonly speedMode?: SpeedMode;
+  readonly orgModel: ModelSelection & {
     readonly monthlyCapUsd: number;
+    readonly wikiModel?: ModelSelection;
   };
   readonly savedApiKeys: Readonly<Record<Exclude<ModelProvider, "ollama">, boolean>>;
 }
@@ -383,11 +427,13 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     }) => post<CheckResult>("/api/models/test", input),
     getModelStatus: () => call<OrgModelStatus>("/api/models/status"),
     setModelConfig: (input: {
-      readonly provider: ModelProvider;
-      readonly mode: ModelMode;
-      readonly model: string;
+      readonly provider?: ModelProvider;
+      readonly mode?: ModelMode;
+      readonly model?: string;
       readonly reasoningEffort?: ReasoningEffort;
       readonly speedMode?: SpeedMode;
+      readonly monthlyCapUsd?: number;
+      readonly wikiModel?: ModelSelection | null;
     }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
     getConnectorStatus: () =>
       call<{ readonly connected: Record<ConnectorId, ConnectorStatusEntry> }>(
@@ -397,6 +443,54 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       post<CheckResult>("/api/connectors/test", { connector: "github", mode: "cli" }),
     testConnector: (connector: ConnectorId, secret: string) =>
       post<CheckResult>("/api/connectors/test", { connector, token: secret }),
+    listWikiPages: () =>
+      call<{
+        readonly pages: readonly WikiPageSummary[];
+        readonly lint: WikiLintSummary;
+        readonly log: readonly string[];
+        readonly schema: string;
+      }>("/api/wiki/pages"),
+    searchWiki: (q: string) =>
+      call<{ readonly hits: readonly WikiPageSummary[] }>(
+        `/api/wiki/search?q=${encodeURIComponent(q)}`,
+      ),
+    getWikiPage: (path: string) =>
+      call<{ readonly page: WikiPageDetail }>(`/api/wiki/page?path=${encodeURIComponent(path)}`),
+    saveWikiPage: (input: {
+      readonly path: string;
+      readonly title: string;
+      readonly body: string;
+      readonly summary?: string;
+    }) =>
+      call<{ readonly ok: true; readonly page: WikiPageDetail }>("/api/wiki/page", {
+        method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    bootstrapWiki: () =>
+      post<{
+        readonly ok: true;
+        readonly archivedSources: readonly string[];
+        readonly writtenPages: readonly string[];
+        readonly detail: string;
+      }>("/api/wiki/bootstrap", {}),
+    ingestWiki: (input: {
+      readonly title: string;
+      readonly content: string;
+      readonly namespaceHint?: string;
+    }) =>
+      post<{
+        readonly ok: true;
+        readonly skipped: boolean;
+        readonly reason: string;
+        readonly rawPath: string;
+        readonly updatedPages: readonly string[];
+      }>("/api/wiki/ingest", input),
+    lintWiki: () =>
+      post<{
+        readonly ok: true;
+        readonly report: WikiLintSummary;
+        readonly updatedPages: readonly string[];
+      }>("/api/wiki/lint", {}),
     subscribe(onEvent: (event: WireBusEvent) => void): () => void {
       const source = new EventSource(`${baseUrl}/api/events`);
       source.addEventListener("bus", (e) => onEvent(JSON.parse((e as MessageEvent<string>).data)));

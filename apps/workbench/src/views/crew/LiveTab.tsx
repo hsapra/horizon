@@ -15,13 +15,16 @@ function formatElapsed(seconds: number): string {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
-function useSecondsSinceMount(): number {
-  const [seconds, setSeconds] = useState(0);
+function useClockTick(): { readonly elapsed: number; readonly nowMs: number } {
+  const [tick, setTick] = useState(() => ({ elapsed: 0, nowMs: Date.now() }));
   useEffect(() => {
-    const id = window.setInterval(() => setSeconds((s) => s + 1), 1000);
+    const id = window.setInterval(
+      () => setTick((prev) => ({ elapsed: prev.elapsed + 1, nowMs: Date.now() })),
+      1000,
+    );
     return () => window.clearInterval(id);
   }, []);
-  return seconds;
+  return tick;
 }
 
 interface LiveTabProps {
@@ -259,7 +262,7 @@ function WorkingOnNow({
   readonly items: readonly WorkingNowItem[];
   readonly onRunNow: () => void | Promise<void>;
 }) {
-  const elapsed = useSecondsSinceMount();
+  const { elapsed, nowMs } = useClockTick();
   const [runningNow, setRunningNow] = useState(false);
   const status = crewStatus(crew);
   const paused = status === "paused";
@@ -297,7 +300,13 @@ function WorkingOnNow({
               <span className="block text-[var(--ink)]">{item.label}</span>
             </span>
             <span className="tabular-nums shrink-0 text-[11.5px] text-[var(--muted)]">
-              {paused ? "—" : formatElapsed(item.startedSecondsAgo + elapsed)}
+              {paused
+                ? "—"
+                : formatElapsed(
+                    item.startedAtMs
+                      ? Math.max(0, Math.floor((nowMs - item.startedAtMs) / 1000))
+                      : item.startedSecondsAgo + elapsed,
+                  )}
             </span>
           </li>
         ))}

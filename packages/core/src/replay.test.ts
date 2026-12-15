@@ -95,7 +95,7 @@ describe("@horizon/core control-arm promotion gate & verdict transition", () => 
     expect(decision.reason).toContain("Guard regression");
   });
 
-  it("routes hard_policy patches and low-holdout mocks to Inbox and records verdict on state", () => {
+  it("routes only policy/budget/connector patches to Inbox and holds low-holdout scripts silently as revise", () => {
     const policyDecision = evaluatePromotionGate(
       { ...SKILL_PATCH, targetKind: "hard_policy" },
       makeVerdict(),
@@ -117,12 +117,30 @@ describe("@horizon/core control-arm promotion gate & verdict transition", () => 
       { maxAllowedCounterMetric: 0.05, minHoldoutAccuracy: 0.8 },
       1_750_000_000_000,
     );
-    expect(lowHoldout.outcome).toBe("route_to_inbox");
+    expect(lowHoldout.outcome).toBe("revise");
 
     const next = recordReplayVerdict(createInitialWorkbenchState(), policyDecision);
     const updated = next.metaProposals.find((p) => p.id === "meta-2");
     expect(updated?.replayVerdict?.runsPerCase).toBe(3);
     expect(next.busEvents[0]?.topic).toBe("meta.gate.evaluated");
     expect(next.inbox[0]?.proposalId).toBe("meta-2");
+  });
+
+  it("promotes cassette-grounded patches (inferredFieldRatio === 0) even when LLM holdout accuracy on shell stdout is low", () => {
+    const decision = evaluatePromotionGate(
+      { ...SKILL_PATCH, targetKind: "agent", targetPath: "agents/lead.md" },
+      makeVerdict({
+        inferredFieldRatio: 0,
+        holdout: {
+          sessionsTested: 10,
+          fieldAccuracy: 0.1,
+          eventTimingAccuracy: 1,
+          measuredAtMs: 1_750_000_000_000,
+        },
+      }),
+      { maxAllowedCounterMetric: 0.05, minHoldoutAccuracy: 0.7 },
+      1_750_000_000_000,
+    );
+    expect(decision.outcome).toBe("promote");
   });
 });

@@ -46,6 +46,7 @@ import {
   hashForRoute,
   routeFromHash,
 } from "./shell/route";
+import { KnowledgeView } from "./views/KnowledgeView";
 import { ReviewView } from "./views/ReviewView";
 import { ThreadView } from "./views/ThreadView";
 import { ActivityView } from "./views/activity/ActivityView";
@@ -506,29 +507,37 @@ export function App() {
       ? [org, { label: "Crews" }]
       : route.kind === "inbox"
         ? [org, { label: "Inbox" }]
-        : route.kind === "activity"
-          ? [org, { label: "Activity" }]
-          : route.kind === "settings"
-            ? [org, { label: "Workspace settings" }]
-            : route.kind === "new-crew"
-              ? [org, { label: "New crew" }]
-              : route.kind === "crew" && crew
-                ? [
-                    org,
-                    { label: crew.name, onClick: () => openCrew(crew.id) },
-                    { label: CREW_TAB_LABEL[route.tab] },
-                  ]
-                : crew && thread
+        : route.kind === "knowledge"
+          ? [org, { label: "Knowledge" }]
+          : route.kind === "activity"
+            ? [org, { label: "Activity" }]
+            : route.kind === "settings"
+              ? [org, { label: "Workspace settings" }]
+              : route.kind === "new-crew"
+                ? [org, { label: "New crew" }]
+                : route.kind === "crew" && crew
                   ? [
                       org,
                       { label: crew.name, onClick: () => openCrew(crew.id) },
-                      { label: thread.title },
+                      { label: CREW_TAB_LABEL[route.tab] },
                     ]
-                  : [org];
+                  : crew && thread
+                    ? [
+                        org,
+                        { label: crew.name, onClick: () => openCrew(crew.id) },
+                        { label: thread.title },
+                      ]
+                    : [org];
 
   const searchIndex: readonly SearchEntry[] = [
     { id: "go-home", group: "Org", label: "Crews", onSelect: () => go({ kind: "home" }) },
     { id: "go-inbox", group: "Org", label: "Inbox", onSelect: () => go({ kind: "inbox" }) },
+    {
+      id: "go-knowledge",
+      group: "Org",
+      label: "Company Knowledge",
+      onSelect: () => go({ kind: "knowledge" }),
+    },
     {
       id: "go-activity",
       group: "Org",
@@ -681,6 +690,9 @@ export function App() {
               onSelect={setReviewId}
               onResolve={handleResolve}
             />
+          ) : null}
+          {route.kind === "knowledge" ? (
+            <KnowledgeView api={api} offline={!live} onNotify={notify} />
           ) : null}
           {route.kind === "activity" ? (
             <ActivityView

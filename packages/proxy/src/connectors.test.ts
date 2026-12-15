@@ -1,6 +1,7 @@
 import type { TraceEvent } from "@horizon/core";
 import { describe, expect, it } from "vitest";
 import { HorizonProxyClient } from "./client.js";
+import { DEFAULT_CONNECTOR_REGISTRY } from "./connector-registry.js";
 import { createGitHubConnectorTools, createSlackConnectorTools } from "./connectors.js";
 import { createHorizonProxyServer } from "./server.js";
 
@@ -263,6 +264,264 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
       ]);
       expect(recorded).toHaveLength(4);
       expect(recorded.every((e) => e.kind === "tool_call" && e.effect === "read")).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("verifies and executes Sentry, Datadog, and PostHog via DEFAULT_CONNECTOR_REGISTRY", async () => {
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === "https://sentry.io/api/0/organizations/") {
+        return new Response(JSON.stringify([{ slug: "acme", name: "Acme Corp" }]), { status: 200 });
+      }
+      if (url.startsWith("https://sentry.io/api/0/organizations/acme/issues/")) {
+        return new Response(
+          JSON.stringify([{ id: "901", shortId: "ACME-9", title: "TypeError: x is undefined" }]),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.us5.datadoghq.com/api/v1/validate") {
+        return new Response(JSON.stringify({ valid: true }), { status: 200 });
+      }
+      if (url === "https://api.us5.datadoghq.com/api/v2/logs/events/search") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "log1",
+                attributes: { service: "checkout", status: "error", message: "Timeout 504" },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://eu.posthog.com/api/projects/") {
+        return new Response(JSON.stringify({ results: [{ id: 42, name: "Web App" }] }), {
+          status: 200,
+        });
+      }
+      if (url === "https://eu.posthog.com/api/projects/42/query/") {
+        return new Response(
+          JSON.stringify({ columns: ["event", "count"], results: [["$pageview", 1280]] }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const sentryVerify = await DEFAULT_CONNECTOR_REGISTRY.get("sentry")?.verify(
+      "sntrys_tok",
+      fakeFetch,
+    );
+    expect(sentryVerify?.healthy).toBe(true);
+    expect(sentryVerify?.account).toBe("Acme Corp");
+
+    const ddVerify = await DEFAULT_CONNECTOR_REGISTRY.get("datadog")?.verify(
+      "dd_api:dd_app@us5.datadoghq.com",
+      fakeFetch,
+    );
+    expect(ddVerify?.healthy).toBe(true);
+    expect(ddVerify?.account).toBe("us5.datadoghq.com");
+
+    const phVerify = await DEFAULT_CONNECTOR_REGISTRY.get("posthog")?.verify(
+      "phx_key@https://eu.posthog.com",
+      fakeFetch,
+    );
+    expect(phVerify?.healthy).toBe(true);
+    expect(phVerify?.account).toBe("Web App");
+
+    const server = createHorizonProxyServer({
+      credentials: {
+        getServiceSecret: (c) =>
+          c === "sentry"
+            ? "sntrys_tok"
+            : c === "datadog"
+              ? "dd_api:dd_app@us5.datadoghq.com"
+              : c === "posthog"
+                ? "phx_key@https://eu.posthog.com"
+                : undefined,
+        getPersonalSecret: () => undefined,
+      },
+      tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((p) =>
+        p.createTools({ fetchImpl: fakeFetch }),
+      ),
+      async llmHandler() {
+        return { content: "", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
+      },
+    });
+    const baseUrl = await server.listen({ port: 0 });
+    try {
+      const tokens = server.issueRunTokens({
+        runId: "run_obs",
+        crewId: "crew/sre",
+        responsibilityId: "resp-1",
+        goalId: "goal-1",
+        authMode: "service-only",
+        allowedTools: ["sentry.listIssues", "datadog.searchLogs", "posthog.queryHogQL"],
+        budgetCapUsd: 1,
+      });
+      const client = new HorizonProxyClient({
+        transport: { baseUrl },
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      });
+
+      const issues = await client.callTool<{ org: string; issues: { shortId: string }[] }>(
+        "sentry.listIssues",
+        {},
+      );
+      expect(issues.result.org).toBe("acme");
+      expect(issues.result.issues[0]?.shortId).toBe("ACME-9");
+
+      const logs = await client.callTool<{ logs: { service: string }[] }>("datadog.searchLogs", {
+        query: "service:checkout",
+      });
+      expect(logs.result.logs[0]?.service).toBe("checkout");
+
+      const hogql = await client.callTool<{ rows: [string, number][] }>("posthog.queryHogQL", {
+        query: "SELECT event, count() FROM events GROUP BY event",
+      });
+      expect(hogql.result.rows[0]).toEqual(["$pageview", 1280]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("opens GitHub PRs from already-pushed branches or multi-file commits, and verifies/runs business connectors", async () => {
+    const prPayloads: Record<string, unknown>[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://api.github.com/repos/acme/app") {
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      }
+      if (url === "https://api.github.com/repos/acme/app/pulls" && init?.method === "POST") {
+        prPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            number: 99,
+            html_url: "https://github.com/acme/app/pull/99",
+            state: "open",
+          }),
+          { status: 201 },
+        );
+      }
+      if (url === "https://api.notion.com/v1/users/me") {
+        return new Response(JSON.stringify({ name: "Horizon Bot" }), { status: 200 });
+      }
+      if (url === "https://api.notion.com/v1/search") {
+        return new Response(
+          JSON.stringify({
+            results: [{ id: "pg_1", object: "page", url: "https://notion.so/pg_1" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.stripe.com/v1/account") {
+        return new Response(
+          JSON.stringify({
+            id: "acct_1",
+            settings: { dashboard: { display_name: "Acme Billing" } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://api.stripe.com/v1/invoices")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "in_1", status: "open", amount_due: 4900, currency: "usd" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.resend.com/domains") {
+        return new Response(JSON.stringify({ data: [{ name: "acme.dev" }] }), { status: 200 });
+      }
+      if (url === "https://api.resend.com/emails" && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "em_42" }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    expect(
+      (await DEFAULT_CONNECTOR_REGISTRY.get("notion")?.verify("ntn_1", fakeFetch))?.account,
+    ).toBe("Horizon Bot");
+    expect(
+      (await DEFAULT_CONNECTOR_REGISTRY.get("stripe")?.verify("rk_1", fakeFetch))?.account,
+    ).toBe("Acme Billing");
+    expect(
+      (await DEFAULT_CONNECTOR_REGISTRY.get("resend")?.verify("re_1", fakeFetch))?.account,
+    ).toBe("acme.dev");
+
+    const server = createHorizonProxyServer({
+      credentials: {
+        getServiceSecret: (c) => `tok_${c}`,
+        getPersonalSecret: () => undefined,
+      },
+      tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((p) =>
+        p.createTools({ fetchImpl: fakeFetch }),
+      ),
+      async llmHandler() {
+        return { content: "", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
+      },
+    });
+    const baseUrl = await server.listen({ port: 0 });
+    try {
+      const tokens = server.issueRunTokens({
+        runId: "run_biz",
+        crewId: "crew/ops",
+        responsibilityId: "resp-1",
+        goalId: "goal-1",
+        authMode: "service-only",
+        allowedTools: [
+          "github.createPullRequest",
+          "notion.search",
+          "stripe.listInvoices",
+          "resend.sendEmail",
+        ],
+        budgetCapUsd: 1,
+      });
+      const client = new HorizonProxyClient({
+        transport: { baseUrl },
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      });
+
+      // Open PR directly from an already-pushed branch (zero file uploads needed)
+      const pr = await client.callTool<{ pullNumber: number; committedFiles: number }>(
+        "github.createPullRequest",
+        {
+          repo: "acme/app",
+          branch: "fix/ordered-workspace-build",
+          title: "fix: ordered workspace build",
+          body: "Already pushed via git.",
+        },
+      );
+      expect(pr.result.pullNumber).toBe(99);
+      expect(pr.result.committedFiles).toBe(0);
+      expect(prPayloads[0]?.head).toBe("fix/ordered-workspace-build");
+
+      const pages = await client.callTool<{ results: { id: string }[] }>("notion.search", {
+        query: "Roadmap",
+      });
+      expect(pages.result.results[0]?.id).toBe("pg_1");
+
+      const invoices = await client.callTool<{ invoices: { id: string }[] }>(
+        "stripe.listInvoices",
+        {
+          status: "open",
+        },
+      );
+      expect(invoices.result.invoices[0]?.id).toBe("in_1");
+
+      const email = await client.callTool<{ id: string }>("resend.sendEmail", {
+        from: "ops@acme.dev",
+        to: "founder@acme.dev",
+        subject: "Weekly digest",
+        text: "All systems green.",
+      });
+      expect(email.result.id).toBe("em_42");
     } finally {
       await server.close();
     }

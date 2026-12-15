@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type {
+  AgentHarnessSpec,
   Crew,
   FleetTriggerKind,
   HarnessArtifact,
@@ -9,19 +10,17 @@ import type {
   ToolTransport,
   TraceEvent,
 } from "@horizon/core";
-import { canonicalHarnessPath, crewMode } from "@horizon/core";
+import { crewMode, parseAgentHarnessSpec } from "@horizon/core";
 import {
   type CapabilityClaims,
   type ConnectedMcpServer,
+  DEFAULT_CONNECTOR_REGISTRY,
   type RpcToolDefinition,
-  createGitHubConnectorTools,
   createMcpProxyTools,
-  createSlackConnectorTools,
 } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
-import type { SandboxBrowserRequest, SandboxFsRequest } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
-import { crewSlug, persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
+import { crewSlug } from "./daemon-helpers.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import {
@@ -30,10 +29,23 @@ import {
   invokeOrgModel,
   resolveFleetModels,
 } from "./llm-adapter.js";
+import {
+  DEFAULT_CHECKPOINT_STEPS,
+  type RunnerStep,
+  buildModelMessages,
+  describeWriteTarget,
+  extractNextStepFromPlan,
+  listWorkspaceFiles,
+  parseRunnerStep,
+  readCrewMemory,
+  readCrewPlan,
+  trimClean,
+  writeCrewMemory,
+} from "./runner-helpers.js";
+import { executeBuiltInTool } from "./runner-tools.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
-
-const DEFAULT_MAX_STEPS = 8;
+import type { WikiLibrarian } from "./wiki-librarian.js";
 
 export interface InboundCrewTrigger {
   readonly triggerKind: FleetTriggerKind;
@@ -68,6 +80,7 @@ export interface CrewRunInput {
   readonly nowMs: () => number;
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
+  readonly wikiLibrarian?: WikiLibrarian;
   readonly secretVault: EncryptedHostVault;
   readonly sandboxManager?: SandboxManager;
   readonly mcpServers: readonly ConnectedMcpServer[];
@@ -85,10 +98,18 @@ export interface CrewRunInput {
     readonly description?: string;
     readonly inputSchema?: string;
   }[];
-  /** Additional harness skill/script context injected into the system prompt (used by both live and v1/v2 replay). */
+  /** Additional harness agent/skill/script/routine/eval context injected into the run (live & replay). */
   readonly harnessFiles?: readonly { readonly path: string; readonly content: string }[];
   /** Human-approved rules & Inbox answers learned by this crew. */
   readonly learnedRules?: readonly string[];
+  /** Currently open Inbox items for this crew so it skips queued writes and continues other work. */
+  readonly pendingInboxItems?: readonly {
+    readonly category: string;
+    readonly title: string;
+    readonly contextEntity: string;
+  }[];
+  /** Optional live step progress callback so the UI displays current step/tool in real time. */
+  readonly onProgress?: (label: string) => void;
   readonly maxSteps?: number;
 }
 
@@ -116,31 +137,6 @@ interface ResolvedToolEntry {
   readonly requireInboxApproval: boolean;
 }
 
-type KpiReadingEntry = {
-  readonly value: number;
-  readonly display?: string;
-  readonly evidence: string;
-};
-
-type RunnerStep =
-  | {
-      readonly type: "tool_call";
-      readonly tool: string;
-      readonly args: Record<string, unknown>;
-      readonly reason: string;
-    }
-  | {
-      readonly type: "final";
-      readonly status: "progressed" | "needs_human_input";
-      readonly action: string;
-      readonly summary: string;
-      readonly overallProgress?: string;
-      readonly nextMilestone?: string;
-      readonly nextCheckSeconds: number;
-      readonly inboxQuestion?: string;
-      readonly kpiReadings?: Readonly<Record<string, KpiReadingEntry>>;
-    };
-
 export function buildLiveConnectorTools(params: {
   readonly secretVault: EncryptedHostVault;
   readonly mcpServers: readonly ConnectedMcpServer[];
@@ -148,13 +144,11 @@ export function buildLiveConnectorTools(params: {
   readonly allowAskInbox?: boolean;
 }): Map<string, ResolvedToolEntry> {
   const map = new Map<string, ResolvedToolEntry>();
-  if (params.secretVault.getNamed("github")) {
-    for (const def of createGitHubConnectorTools({ fetchImpl: params.fetchImpl })) {
-      map.set(def.name, { def, requireInboxApproval: false });
+  for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
+    if (!params.secretVault.getNamed(plugin.id)) {
+      continue;
     }
-  }
-  if (params.secretVault.getNamed("slack")) {
-    for (const def of createSlackConnectorTools({ fetchImpl: params.fetchImpl })) {
+    for (const def of plugin.createTools({ fetchImpl: params.fetchImpl })) {
       map.set(def.name, { def, requireInboxApproval: false });
     }
   }
@@ -182,10 +176,6 @@ export function buildLiveConnectorTools(params: {
     }
   }
   return map;
-}
-
-function resolveSecret(vault: EncryptedHostVault, connector: string): string | undefined {
-  return vault.getNamed(connector) ?? vault.getById(connector);
 }
 
 function makeClaims(
@@ -220,7 +210,8 @@ async function invokeLiveTool(params: {
   { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly error: string }
 > {
   const secret =
-    resolveSecret(params.secretVault, params.def.connector) ??
+    params.secretVault.getNamed(params.def.connector) ??
+    params.secretVault.getById(params.def.connector) ??
     (params.def.name.startsWith("mcp.") ? "mcp_public" : undefined);
   if (!secret) {
     return { ok: false, error: `missing_credential:${params.def.connector}` };
@@ -238,159 +229,6 @@ async function invokeLiveTool(params: {
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
-}
-
-function listWorkspaceFiles(baseDir: string, rootDir = baseDir): string[] {
-  if (!existsSync(baseDir)) {
-    return [];
-  }
-  const out: string[] = [];
-  for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
-    if (entry.name.startsWith(".")) {
-      continue;
-    }
-    const full = join(baseDir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...listWorkspaceFiles(full, rootDir));
-    } else {
-      out.push(relative(rootDir, full).replace(/\\/g, "/"));
-    }
-  }
-  return out.slice(0, 50);
-}
-
-function readCrewPlan(crewDir: string): string {
-  const file = join(crewDir, "PLAN.md");
-  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 2_000) : "";
-}
-
-function trimClean(text: string, maxChars: number): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (clean.length <= maxChars) {
-    return clean;
-  }
-  const cut = clean.slice(0, maxChars);
-  const lastSpace = cut.lastIndexOf(" ");
-  return `${(lastSpace > maxChars * 0.5 ? cut.slice(0, lastSpace) : cut).replace(/[.,;:\-–]+$/, "")}…`;
-}
-
-function extractNextStepFromPlan(planText: string): string | undefined {
-  if (!planText.trim()) {
-    return undefined;
-  }
-  const lines = planText.split("\n").map((l) => l.trim());
-  const unchecked = lines.find((l) => /^[-*]\s*\[\s\]\s+/.test(l));
-  if (unchecked) {
-    return trimClean(unchecked.replace(/^[-*]\s*\[\s\]\s+/, ""), 110);
-  }
-  return undefined;
-}
-
-function describeWriteTarget(tool: string, args: Record<string, unknown>): string {
-  const repo = typeof args.repo === "string" ? args.repo : "";
-  const issue =
-    typeof args.issueNumber === "number" || typeof args.issueNumber === "string"
-      ? `#${args.issueNumber}`
-      : "";
-  const channel = typeof args.channel === "string" ? `#${args.channel}` : "";
-  if (repo) {
-    return issue ? `${repo} ${issue}` : repo;
-  }
-  return channel || tool;
-}
-
-function parseRunnerStep(raw: string): RunnerStep {
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1] ?? raw;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    try {
-      const parsed = JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
-      if (parsed.type === "tool_call" && typeof parsed.tool === "string" && parsed.tool.trim()) {
-        const args =
-          parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)
-            ? (parsed.args as Record<string, unknown>)
-            : {};
-        return {
-          type: "tool_call",
-          tool: parsed.tool.trim(),
-          args,
-          reason:
-            typeof parsed.reason === "string" && parsed.reason.trim()
-              ? parsed.reason.trim()
-              : `Invoke ${parsed.tool.trim()}`,
-        };
-      }
-      const status = parsed.status === "needs_human_input" ? "needs_human_input" : "progressed";
-      const rawNext =
-        typeof parsed.nextCheckSeconds === "number" && Number.isFinite(parsed.nextCheckSeconds)
-          ? parsed.nextCheckSeconds
-          : status === "needs_human_input"
-            ? 300
-            : 90;
-      const inboxQuestion =
-        typeof parsed.inboxQuestion === "string" && parsed.inboxQuestion.trim()
-          ? parsed.inboxQuestion.trim()
-          : undefined;
-      const kpiReadings: Record<string, KpiReadingEntry> = {};
-      if (Array.isArray(parsed.kpiReadings)) {
-        for (const item of parsed.kpiReadings) {
-          if (!item || typeof item !== "object" || Array.isArray(item)) {
-            continue;
-          }
-          const rec = item as Record<string, unknown>;
-          const label = typeof rec.label === "string" ? rec.label.trim() : "";
-          const value =
-            typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
-          const evidence = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
-          const display =
-            typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
-          if (label && Number.isFinite(value) && evidence) {
-            kpiReadings[label] = {
-              value,
-              evidence: evidence.slice(0, 260),
-              ...(display ? { display: display.slice(0, 40) } : {}),
-            };
-          }
-        }
-      }
-      const overallProgress =
-        typeof parsed.overallProgress === "string" && parsed.overallProgress.trim()
-          ? trimClean(parsed.overallProgress, 240)
-          : undefined;
-      const nextMilestone =
-        typeof parsed.nextMilestone === "string" && parsed.nextMilestone.trim()
-          ? trimClean(parsed.nextMilestone, 110)
-          : undefined;
-      return {
-        type: "final",
-        status,
-        action:
-          typeof parsed.action === "string" && parsed.action.trim()
-            ? parsed.action.trim()
-            : "advance_goal",
-        summary:
-          typeof parsed.summary === "string" && parsed.summary.trim()
-            ? parsed.summary.trim()
-            : "Completed crew cycle.",
-        ...(overallProgress ? { overallProgress } : {}),
-        ...(nextMilestone ? { nextMilestone } : {}),
-        nextCheckSeconds: Math.max(15, Math.min(600, Math.round(rawNext))),
-        ...(inboxQuestion ? { inboxQuestion } : {}),
-        ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
-      };
-    } catch {
-      // fall through
-    }
-  }
-  return {
-    type: "final",
-    status: "progressed",
-    action: "advance_goal",
-    summary: raw.trim().slice(0, 160) || "Completed crew cycle.",
-    nextCheckSeconds: 120,
-  };
 }
 
 /**
@@ -452,6 +290,81 @@ export async function executeApprovedWrite(params: {
   return { tool: pending.tool, result: invoked.result, alreadyExecuted: false };
 }
 
+function buildSystemPrompt(params: {
+  readonly crew: Crew;
+  readonly leadModel: string;
+  readonly fleetModels: {
+    readonly lead: string;
+    readonly specialist: string;
+    readonly fast: string;
+  };
+  readonly leadAgentSpec?: AgentHarnessSpec;
+  readonly specialistSpecs: readonly AgentHarnessSpec[];
+  readonly hasSandbox: boolean;
+  readonly externalToolLines: readonly string[];
+  readonly harnessContext: string;
+  readonly maxSteps: number;
+}): string {
+  const sandboxToolLines = params.hasSandbox
+    ? [
+        "- sandbox.status (read) — Inspect sandbox isolation, installed runtimes, cloned repos, and screenshots | args: {}",
+        "- sandbox.repoSync (read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth | args: { owner: string, repo: string, branch?: string, dir?: string }",
+        '- sandbox.fs (read/write workspace) — list, read (startLine/endLine), write, patch, search, or delete files inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, replaceAll?: boolean, query?: string }',
+        "- sandbox.exec (read) — Run terminal commands inside /workspace (tests, builds, linters, git diff) with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
+        '- sandbox.browser (read) — Headless Chromium verification: optionally boot an app server, load a URL, click/fill/wait/eval, collect errors, capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, steps?: [{ action: "click"|"fill"|"wait"|"eval", selector?: string, value?: string, script?: string, ms?: number }] }',
+        "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
+      ]
+    : [];
+
+  const builtInToolLines = [
+    ...sandboxToolLines,
+    "- web.search (read) — Search the public internet for docs, API references, and error fixes | args: { query: string, maxResults?: number }",
+    "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
+    '- fleet.delegate (read) — Spawn 1-4 parallel specialist sub-agents (matching agents/*.md or ad-hoc roles) | args: { specialists: [{ role: string, tier?: "lead"|"specialist"|"fast", task: string }] }',
+    "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
+    "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
+    "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
+    '- wiki.write (write) — Create/update a dense Markdown page directly in the Company LLM Wiki (include ## Summary, ## Key Facts, ## Invariants & Gotchas, ## Sources, and [[wikilinks]]) | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
+    '- wiki.ingest (write) — Archive a raw discovery and have the Wiki Librarian hybrid-match and merge it into the right namespace/pages | args: { title: string, content: string, source?: string, namespaceHint?: "company"|"repos"|"systems"|"customers"|"decisions"|"playbooks" }',
+    "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
+    '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
+    "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
+    "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
+    "- workspace.writeFile (write workspace) — Write reusable code/specs under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
+  ];
+
+  return [
+    "You are an autonomous Horizon crew lead orchestrating a dynamic fleet of specialists + structured deterministic software inside the Horizon Control Plane.",
+    ...(params.leadAgentSpec?.prompt
+      ? [
+          "",
+          "Evolved Lead Agent Operating Instructions (agents/lead.md):",
+          params.leadAgentSpec.prompt.slice(0, 2_400),
+        ]
+      : []),
+    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Invoke ONE listed tool per message by replying with strictly ONE JSON object in the tool_call format below; Horizon executes it and returns the JSON result in the next message.",
+    `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}. Use fleet.delegate whenever tasks benefit from parallel specialists.`,
+    ...(params.specialistSpecs.length > 0
+      ? [
+          "Active evolved specialist agents in your fleet (invoke via fleet.delegate with their exact role name):",
+          ...params.specialistSpecs.map((s) => `- ${s.name} [${s.tier}]: ${s.role} (${s.path})`),
+        ]
+      : []),
+    "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has three memory layers: (1) PLAN.md (living roadmap), (2) MEMORY.md & notes/ (working scratchpad for findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (3) Org LLM Wiki (wiki.write/read/list for durable playbooks). Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
+    'AUTONOMY: Solve technical, library, and architecture questions yourself using web.search, web.fetch, sandbox.browser, and sandbox.exec. Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep shipping other unblocked work.',
+    "",
+    "Available tools:",
+    ...builtInToolLines,
+    ...params.externalToolLines,
+    "",
+    `Reply with strictly ONE valid JSON object (up to ${params.maxSteps} tool steps before automatic checkpoint & 5s resume):`,
+    '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
+    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional updated PLAN.md","memoryUpdate":"optional updated MEMORY.md scratchpad","nextCheckSeconds":60,"inboxQuestion":"ONLY as a last resort when ALL remaining work is blocked on a human product/business decision","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+    "Only include a kpiReadings entry when you directly observed or measured that KPI using your tools in this run; never guess or invent counts.",
+    ...(params.harnessContext ? ["", "Active harness files:", params.harnessContext] : []),
+  ].join("\n");
+}
+
 /**
  * Canonical crew harness execution engine used identically for BOTH live production cycles
  * and ADR 0004 counterfactual replay (`replayTransport` set).
@@ -461,7 +374,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const isReplay = input.replayTransport !== undefined;
   const mode = crewMode(input.crew);
   const isDryRun = mode === "dry_run";
-  const maxSteps = input.maxSteps ?? (isReplay ? 4 : DEFAULT_MAX_STEPS);
+  const maxSteps = input.maxSteps ?? (isReplay ? 4 : DEFAULT_CHECKPOINT_STEPS);
   const slug = crewSlug(input.crew.id);
   const crewDir = join(input.dataDir, "crews", slug);
   const goalHeadline = input.crew.goal?.headline ?? input.crew.summary;
@@ -472,6 +385,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         secretVault: input.secretVault,
         mcpServers: input.mcpServers,
         fetchImpl: input.fetchImpl,
+        allowAskInbox: true,
       });
 
   const externalToolLines = isReplay
@@ -485,52 +399,58 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       );
 
   const fleetModels = resolveFleetModels(input.orgModel, input.crew.modelTier ?? "balanced");
-
-  const sandboxToolLines =
-    !isReplay && input.sandboxManager
-      ? [
-          "- sandbox.status (read) — Inspect sandbox isolation, installed runtimes (node, python3, git, playwright, xvfb), cloned repos, and screenshots | args: {}",
-          "- sandbox.repoSync (read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth (zero tokens enter the sandbox) | args: { owner: string, repo: string, branch?: string, dir?: string }",
-          '- sandbox.fs (read/write workspace) — Full sandbox filesystem: list, read (with startLine/endLine), write, patch (exact find/replace), search, or delete files inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, replaceAll?: boolean, query?: string }',
-          "- sandbox.exec (read) — Run any terminal command inside /workspace (npm test, npx vitest run, pytest, builds, linters, git diff) with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
-          '- sandbox.browser (read) — Headless Chromium + virtual desktop verification: optionally boot an app server (startCommand + port), load a URL, run click/fill/wait/eval steps, collect console/page/HTTP errors, and capture a PNG screenshot | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, steps?: [{ action: "click"|"fill"|"wait"|"eval", selector?: string, value?: string, script?: string, ms?: number }] }',
-          "- sandbox.runCode (read) — Execute a crew-authored deterministic .py/.mjs/.js/.sh module inside the sandbox with optional JSON input | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
-        ]
-      : [];
-
-  const builtInToolLines = [
-    ...sandboxToolLines,
-    '- fleet.delegate (read) — Dynamically spawn 1-4 parallel specialist sub-agents (e.g. Architect, Frontend Engineer, Backend Engineer, QA Reviewer) to analyze, design, draft code, or review sub-tasks simultaneously | args: { specialists: [{ role: string, tier?: "lead"|"specialist"|"fast", task: string }] }',
-    "- wiki.search (read) — Search org-wiki playbooks and knowledge | args: { query: string }",
-    "- crew.updatePlan (write workspace) — Update persistent PLAN.md with next milestones | args: { plan: string }",
-    "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
-    "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
-    "- workspace.writeFile (write workspace) — Write reusable deterministic modules, software, or skills under software/, scripts/, or skills/ | args: { path: string, content: string, summary?: string }",
-  ];
+  const allAgentSpecs = (input.harnessFiles ?? [])
+    .filter((f) => f.path.startsWith("agents/") && f.path.endsWith(".md"))
+    .map((f) => parseAgentHarnessSpec(f.path, f.content));
+  const leadAgentSpec = allAgentSpecs.find((a) => a.isLead && a.status === "active");
+  const specialistSpecs = allAgentSpecs.filter((a) => !a.isLead && a.status === "active");
+  const leadModel = leadAgentSpec ? fleetModels[leadAgentSpec.tier] : fleetModels.lead;
 
   const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
   const currentPlan = isReplay ? "" : readCrewPlan(crewDir);
+  const currentMemory = isReplay ? "" : readCrewMemory(crewDir);
+  const wikiCaller = { teamIds: [...input.crew.access.sharedTeams] };
+  const wikiIndex = input.wiki
+    .listPages(wikiCaller)
+    .slice(0, 16)
+    .map((p) => `- ${p.path}: ${p.title}${p.summary ? ` — ${p.summary}` : ""}`);
+  const relevantWikiExcerpts = isReplay
+    ? []
+    : input.wiki
+        .search(
+          `${goalHeadline} ${currentPlan.slice(0, 260)} ${input.trigger?.feedbackText ?? ""}`,
+          wikiCaller,
+          4,
+        )
+        .map((hit) => {
+          const page = input.wiki.readPage(hit.path, wikiCaller);
+          if (!page) {
+            return null;
+          }
+          const bl =
+            page.backlinks.length > 0
+              ? ` | backlinks: ${page.backlinks.slice(0, 4).join(", ")}`
+              : "";
+          return `### [[${page.path}]] ${page.title}${bl}\n${page.body.slice(0, 650)}`;
+        })
+        .filter((x): x is string => Boolean(x));
   const harnessContext = (input.harnessFiles ?? [])
-    .slice(0, 6)
+    .filter((f) => !f.path.startsWith("agents/"))
+    .slice(0, 8)
     .map((f) => `### ${f.path}\n${f.content.slice(0, 1_200)}`)
     .join("\n\n");
 
-  const systemPrompt = [
-    "You are an autonomous Horizon crew lead orchestrating a dynamic fleet of specialists + structured deterministic software inside the Horizon Control Plane.",
-    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Invoke ANY listed tool by replying with strictly one JSON object in the tool_call format below; Horizon executes it and returns the real JSON result in the next message. Never claim a listed tool is unavailable.",
-    `Model routing for this crew (${input.crew.modelTier ?? "balanced"} tier): lead=${fleetModels.lead}, specialist=${fleetModels.specialist}, fast=${fleetModels.fast}. Use fleet.delegate whenever a complex or end-to-end task benefits from parallel specialist sub-agents working concurrently.`,
-    "You are persistent and continuous: maintain a living PLAN.md, use your persistent sandbox workstation (sandbox.repoSync, sandbox.fs, sandbox.exec, sandbox.browser, sandbox.runCode) to inspect complete repos, run real test suites, verify live UI flows in Chromium, and build reusable deterministic software under software/ whenever work repeats. Respect all guardrails and set nextCheckSeconds (15-600) to pace your next autonomous cycle.",
-    "",
-    "Available tools:",
-    ...builtInToolLines,
-    ...externalToolLines,
-    "",
-    `Reply with strictly ONE valid JSON object (max ${maxSteps} steps):`,
-    '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
-    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this specific run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far (what has been achieved overall and where things stand — no internal milestone IDs like M1/M2 or raw tool debug details)","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","nextCheckSeconds":60,"inboxQuestion":"only when genuinely blocked on a human product/business/policy decision that cannot be solved in your sandbox","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
-    "Only include a kpiReadings entry when you directly observed or measured that KPI using your tools in this run; never guess or invent counts.",
-    ...(harnessContext ? ["", "Active harness files:", harnessContext] : []),
-  ].join("\n");
+  const systemPrompt = buildSystemPrompt({
+    crew: input.crew,
+    leadModel,
+    fleetModels,
+    ...(leadAgentSpec ? { leadAgentSpec } : {}),
+    specialistSpecs,
+    hasSandbox: !isReplay && Boolean(input.sandboxManager),
+    externalToolLines,
+    harnessContext,
+    maxSteps,
+  });
 
   let seq = 0;
   const nextSeq = (): number => {
@@ -578,8 +498,30 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         ...(input.learnedRules && input.learnedRules.length > 0
           ? [`Learned rules & human Inbox answers (MUST follow): ${input.learnedRules.join(" | ")}`]
           : []),
+        ...(input.pendingInboxItems && input.pendingInboxItems.length > 0
+          ? [
+              `Open Inbox items already queued for human review (do NOT re-attempt these exact actions; continue all other unblocked work):\n${input.pendingInboxItems
+                .slice(0, 8)
+                .map((i) => `- [${i.category}] ${i.title} (${i.contextEntity})`)
+                .join("\n")}`,
+            ]
+          : []),
         `Workspace files: ${workspaceFiles.join(", ") || "None yet"}`,
+        ...(wikiIndex.length > 0
+          ? [
+              `Company LLM Wiki catalog (hybrid-search via wiki.search / file discoveries via wiki.ingest):\n${wikiIndex.join("\n")}`,
+            ]
+          : ["Company LLM Wiki: None yet — file dense findings with wiki.ingest or wiki.write"]),
+        ...(relevantWikiExcerpts.length > 0
+          ? [
+              "Relevant Company LLM Wiki excerpts (auto-retrieved for your goal):",
+              ...relevantWikiExcerpts,
+            ]
+          : []),
         ...(currentPlan ? [`Current PLAN.md:\n${currentPlan}`] : []),
+        ...(currentMemory
+          ? [`Current MEMORY.md (persistent workspace scratchpad):\n${currentMemory}`]
+          : []),
         ...(input.trigger?.feedbackText
           ? [
               `External feedback (${input.trigger.topic} from ${input.trigger.actor}): ${input.trigger.feedbackText}`,
@@ -603,19 +545,29 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }[] = [];
   let totalCostUsd = 0;
   let finalStep: Extract<RunnerStep, { type: "final" }> | null = null;
+  let hitDailyBudgetMidRun = false;
+  let memorySavedThisRun = false;
+  const toolAuditLog: string[] = [];
+  const dailyCap = input.crew.dailyBudgetUsd ?? 25;
+  const spentBeforeRun = input.crew.spentTodayUsd ?? 0;
 
   for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+    if (!isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
+      hitDailyBudgetMidRun = true;
+      break;
+    }
     const llmStartedAt = input.nowMs();
-    const modelName = fleetModels.lead;
-    const lastPrompt = messages.at(-1)?.content ?? "";
+    input.onProgress?.(`Step ${stepIdx + 1}/${maxSteps} · Thinking (${leadModel})`);
+    const modelMessages = buildModelMessages(messages);
+    const lastPrompt = modelMessages.at(-1)?.content ?? "";
     const llmRes = await invokeOrgModel(
       input.orgModel,
-      { model: modelName, estimatedMaxCostUsd: 0.08, messages },
+      { model: leadModel, estimatedMaxCostUsd: 0.08, messages: modelMessages },
       {
         fetchImpl: input.fetchImpl,
         allowLiveCli: input.allowLiveCli,
         ...(apiKey ? { apiKey } : {}),
-        modelOverride: modelName,
+        modelOverride: leadModel,
       },
     );
     const llmFinishedAt = input.nowMs();
@@ -624,7 +576,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       seq: nextSeq(),
       atMs: llmStartedAt,
       kind: "llm_turn",
-      model: modelName,
+      model: leadModel,
       durationMs: Math.max(0, llmFinishedAt - llmStartedAt),
       inputTokens: llmRes.inputTokens,
       outputTokens: llmRes.outputTokens,
@@ -632,6 +584,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       promptPreview: lastPrompt.slice(0, 1_200),
       responsePreview: llmRes.content.slice(0, 1_800),
     });
+
     const step = parseRunnerStep(llmRes.content);
     if (step.type === "final") {
       finalStep = step;
@@ -639,332 +592,53 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
 
     messages.push({ role: "assistant", content: llmRes.content });
+    input.onProgress?.(
+      `Step ${stepIdx + 1}/${maxSteps} · ${step.tool} — ${trimClean(step.reason, 64)}`,
+    );
     const stepAtMs = input.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";
 
-    if (step.tool === "sandbox.status" && !isReplay && input.sandboxManager) {
-      observation = boundJsonValue(await input.sandboxManager.status(input.crew), 4_000);
-    } else if (step.tool === "sandbox.repoSync" && !isReplay && input.sandboxManager) {
-      const owner = typeof step.args.owner === "string" ? step.args.owner : "";
-      const repo = typeof step.args.repo === "string" ? step.args.repo : "";
-      const branch = typeof step.args.branch === "string" ? step.args.branch : undefined;
-      const dir = typeof step.args.dir === "string" ? step.args.dir : undefined;
-      observation = boundJsonValue(
-        await input.sandboxManager.repoSync(input.crew, {
-          owner,
-          repo,
-          ...(branch ? { branch } : {}),
-          ...(dir ? { dir } : {}),
-        }),
-        4_000,
-      );
-    } else if (step.tool === "sandbox.fs" && !isReplay && input.sandboxManager) {
-      const op = step.args.op;
-      const reqPath = typeof step.args.path === "string" ? step.args.path : undefined;
-      if (op === "write" || op === "patch" || op === "delete") {
-        effect = "write";
-      }
-      try {
-        let fsReq: SandboxFsRequest;
-        if (op === "list") {
-          fsReq = {
-            op: "list",
-            ...(reqPath ? { path: reqPath } : {}),
-            ...(typeof step.args.maxDepth === "number" ? { maxDepth: step.args.maxDepth } : {}),
-          };
-        } else if (op === "read") {
-          fsReq = {
-            op: "read",
-            path: reqPath ?? "",
-            ...(typeof step.args.startLine === "number" ? { startLine: step.args.startLine } : {}),
-            ...(typeof step.args.endLine === "number" ? { endLine: step.args.endLine } : {}),
-          };
-        } else if (op === "write") {
-          fsReq = {
-            op: "write",
-            path: reqPath ?? "",
-            content: typeof step.args.content === "string" ? step.args.content : "",
-          };
-        } else if (op === "patch") {
-          fsReq = {
-            op: "patch",
-            path: reqPath ?? "",
-            find: typeof step.args.find === "string" ? step.args.find : "",
-            replace: typeof step.args.replace === "string" ? step.args.replace : "",
-            ...(typeof step.args.replaceAll === "boolean"
-              ? { replaceAll: step.args.replaceAll }
-              : {}),
-          };
-        } else if (op === "search") {
-          fsReq = {
-            op: "search",
-            query: typeof step.args.query === "string" ? step.args.query : "",
-            ...(reqPath ? { path: reqPath } : {}),
-            ...(typeof step.args.caseSensitive === "boolean"
-              ? { caseSensitive: step.args.caseSensitive }
-              : {}),
-          };
-        } else if (op === "delete") {
-          fsReq = { op: "delete", path: reqPath ?? "" };
-        } else {
-          observation = {
-            error: "Unsupported sandbox.fs op (use list, read, write, patch, search, or delete)",
-          };
-          fsReq = { op: "list" };
-        }
-        if (observation === undefined) {
-          observation = boundJsonValue(await input.sandboxManager.fs(input.crew, fsReq), 10_000);
-        }
-      } catch (err) {
-        observation = { error: err instanceof Error ? err.message : String(err) };
-      }
-    } else if (step.tool === "sandbox.exec" && !isReplay && input.sandboxManager) {
-      const command = typeof step.args.command === "string" ? step.args.command.trim() : "";
-      const cwd = typeof step.args.cwd === "string" ? step.args.cwd : undefined;
-      const timeoutSec =
-        typeof step.args.timeoutSec === "number" ? step.args.timeoutSec : undefined;
-      if (!command) {
-        observation = { error: "sandbox.exec requires a non-empty command" };
-      } else {
-        try {
-          observation = boundJsonValue(
-            await input.sandboxManager.exec(input.crew, {
-              command,
-              ...(cwd ? { cwd } : {}),
-              ...(timeoutSec !== undefined ? { timeoutSec } : {}),
-            }),
-            9_000,
-          );
-        } catch (err) {
-          observation = { error: err instanceof Error ? err.message : String(err) };
-        }
-      }
-    } else if (step.tool === "sandbox.browser" && !isReplay && input.sandboxManager) {
-      const url = typeof step.args.url === "string" ? step.args.url.trim() : "";
-      if (!url) {
-        observation = { error: "sandbox.browser requires a url" };
-      } else {
-        const rawSteps = Array.isArray(step.args.steps)
-          ? (step.args.steps as SandboxBrowserRequest["steps"])
-          : undefined;
-        const browserReq: SandboxBrowserRequest = {
-          url,
-          ...(typeof step.args.startCommand === "string"
-            ? { startCommand: step.args.startCommand }
-            : {}),
-          ...(typeof step.args.cwd === "string" ? { cwd: step.args.cwd } : {}),
-          ...(typeof step.args.port === "number" ? { port: step.args.port } : {}),
-          ...(typeof step.args.waitMs === "number" ? { waitMs: step.args.waitMs } : {}),
-          ...(typeof step.args.screenshotName === "string"
-            ? { screenshotName: step.args.screenshotName }
-            : {}),
-          ...(rawSteps ? { steps: rawSteps } : {}),
-        };
-        try {
-          observation = boundJsonValue(
-            await input.sandboxManager.browser(input.crew, browserReq),
-            8_000,
-          );
-        } catch (err) {
-          observation = { error: err instanceof Error ? err.message : String(err) };
-        }
-      }
-    } else if (step.tool === "sandbox.runCode" && !isReplay && input.sandboxManager) {
-      const codePath = typeof step.args.path === "string" ? step.args.path.trim() : "";
-      const codeArgs = Array.isArray(step.args.args)
-        ? step.args.args.filter((a): a is string => typeof a === "string")
-        : undefined;
-      const codeInput =
-        step.args.input && typeof step.args.input === "object" && !Array.isArray(step.args.input)
-          ? (step.args.input as Record<string, unknown>)
-          : undefined;
-      const timeoutSec =
-        typeof step.args.timeoutSec === "number" ? step.args.timeoutSec : undefined;
-      if (!codePath) {
-        observation = { error: "sandbox.runCode requires a path" };
-      } else {
-        try {
-          observation = boundJsonValue(
-            await input.sandboxManager.runCode(input.crew, {
-              path: codePath,
-              ...(codeArgs ? { args: codeArgs } : {}),
-              ...(codeInput ? { input: codeInput } : {}),
-              ...(timeoutSec !== undefined ? { timeoutSec } : {}),
-            }),
-            8_000,
-          );
-        } catch (err) {
-          observation = { error: err instanceof Error ? err.message : String(err) };
-        }
-      }
-    } else if (step.tool === "fleet.delegate") {
-      const rawList = Array.isArray(step.args.specialists) ? step.args.specialists : [];
-      const specs = rawList
-        .flatMap((entry) => {
-          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-            return [];
-          }
-          const rec = entry as Record<string, unknown>;
-          const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "";
-          const task = typeof rec.task === "string" && rec.task.trim() ? rec.task.trim() : "";
-          const tier: "lead" | "specialist" | "fast" =
-            rec.tier === "lead" || rec.tier === "fast" ? rec.tier : "specialist";
-          return role && task
-            ? [{ role: role.slice(0, 48), tier, task: task.slice(0, 1_800) }]
-            : [];
-        })
-        .slice(0, 4);
+    const builtIn = await executeBuiltInTool(
+      {
+        runId: input.runId,
+        crew: input.crew,
+        slug,
+        crewDir,
+        dataDir: input.dataDir,
+        goalHeadline,
+        isReplay,
+        currentPlan,
+        currentMemory,
+        harnessFiles: input.harnessFiles ?? [],
+        specialistSpecs,
+        fleetModels,
+        wiki: input.wiki,
+        wikiCaller,
+        ...(input.wikiLibrarian ? { wikiLibrarian: input.wikiLibrarian } : {}),
+        ...(input.sandboxManager ? { sandboxManager: input.sandboxManager } : {}),
+        orgModel: input.orgModel,
+        ...(apiKey ? { apiKey } : {}),
+        fetchImpl: input.fetchImpl,
+        allowLiveCli: input.allowLiveCli,
+        nowMs: input.nowMs,
+        nextSeq,
+        addCostUsd: (usd) => {
+          totalCostUsd += usd;
+        },
+        recordEvent: (evt) => events.push(evt),
+        recordArtifact: (art) => authoredArtifacts.push(art),
+        recordSpecialist: (entry) => spawnedSpecialists.push(entry),
+      },
+      step,
+    );
 
-      if (specs.length === 0) {
-        observation = { error: "specialists_required" };
-      } else {
-        const results = await Promise.all(
-          specs.map(async (spec) => {
-            const specModel = fleetModels[spec.tier];
-            const specStart = input.nowMs();
-            const specPrompt = [
-              `Crew: ${input.crew.name}`,
-              `Overall goal: ${goalHeadline}`,
-              `Guardrails: ${(input.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
-              ...(currentPlan ? [`Current PLAN.md:\n${currentPlan.slice(0, 900)}`] : []),
-              `Your specialist role: ${spec.role}`,
-              `Assigned task:\n${spec.task}`,
-            ].join("\n\n");
-            const res = await invokeOrgModel(
-              input.orgModel,
-              {
-                model: specModel,
-                estimatedMaxCostUsd: 0.06,
-                messages: [
-                  {
-                    role: "system",
-                    content:
-                      "You are a specialist sub-agent inside a Horizon crew fleet. Return concrete, high-signal engineering/domain deliverables (exact code, diffs, findings, or action items) in plain text or JSON — no filler.",
-                  },
-                  { role: "user", content: specPrompt },
-                ],
-              },
-              {
-                fetchImpl: input.fetchImpl,
-                allowLiveCli: input.allowLiveCli,
-                ...(apiKey ? { apiKey } : {}),
-                modelOverride: specModel,
-              },
-            );
-            const specEnd = input.nowMs();
-            totalCostUsd += res.actualCostUsd;
-            spawnedSpecialists.push({
-              role: spec.role,
-              model: specModel,
-              costUsd: res.actualCostUsd,
-            });
-            events.push({
-              seq: nextSeq(),
-              atMs: specStart,
-              kind: "llm_turn",
-              model: `${specModel} · ${spec.role}`,
-              durationMs: Math.max(0, specEnd - specStart),
-              inputTokens: res.inputTokens,
-              outputTokens: res.outputTokens,
-              costUsd: res.actualCostUsd,
-              promptPreview: spec.task.slice(0, 1_000),
-              responsePreview: res.content.slice(0, 1_800),
-            });
-            return {
-              role: spec.role,
-              model: specModel,
-              output: res.content.slice(0, 1_600),
-            };
-          }),
-        );
-        observation = boundJsonValue({ delegatedCount: results.length, results });
+    if (builtIn.handled) {
+      effect = builtIn.effect;
+      observation = builtIn.observation;
+      if (builtIn.memorySaved) {
+        memorySavedThisRun = true;
       }
-    } else if (step.tool === "wiki.search") {
-      const query = typeof step.args.query === "string" ? step.args.query : "";
-      const hits = input.wiki
-        .search(query, { teamIds: [...input.crew.access.sharedTeams] })
-        .slice(0, 5)
-        .map((h) => ({ path: h.path, title: h.title, snippet: h.snippet }));
-      observation = boundJsonValue({ query, hits });
-    } else if (step.tool === "crew.updatePlan") {
-      effect = "write";
-      const planText = typeof step.args.plan === "string" ? step.args.plan.trim() : "";
-      if (!isReplay && planText) {
-        mkdirSync(crewDir, { recursive: true });
-        writeFileSync(join(crewDir, "PLAN.md"), planText, "utf8");
-      }
-      observation = { saved: Boolean(planText), path: "PLAN.md" };
-    } else if (step.tool === "workspace.listFiles") {
-      observation = {
-        files: isReplay
-          ? (input.harnessFiles ?? []).map((f) => f.path)
-          : listWorkspaceFiles(crewDir),
-      };
-    } else if (step.tool === "workspace.readFile") {
-      const reqPath = typeof step.args.path === "string" ? step.args.path : "";
-      const safeRel = reqPath.replace(/\\/g, "/").replace(/^\/+/, "");
-      if (isReplay) {
-        const hit = (input.harnessFiles ?? []).find((f) => f.path === safeRel);
-        observation = hit
-          ? { path: hit.path, content: hit.content.slice(0, 2_000) }
-          : { error: "not_found" };
-      } else if (safeRel && !safeRel.includes("..")) {
-        const full = join(crewDir, safeRel);
-        observation = existsSync(full)
-          ? { path: safeRel, content: readFileSync(full, "utf8").slice(0, 2_000) }
-          : { error: "not_found" };
-      } else {
-        observation = { error: "invalid_path" };
-      }
-    } else if (step.tool === "workspace.writeFile" || step.tool === "crew.writeScript") {
-      effect = "write";
-      const rawPath =
-        typeof step.args.path === "string"
-          ? step.args.path
-          : typeof step.args.filename === "string"
-            ? step.args.filename
-            : "scripts/tool.py";
-      const content =
-        typeof step.args.content === "string"
-          ? step.args.content
-          : typeof step.args.code === "string"
-            ? step.args.code
-            : "";
-      const summary = typeof step.args.summary === "string" ? step.args.summary : step.reason;
-      const isSkill = rawPath.startsWith("skills/") || rawPath.endsWith(".md");
-      const canonical = canonicalHarnessPath(isSkill ? "skill" : "script", rawPath);
-      let ranInSandbox = false;
-      let stdout = "";
-      if (!isReplay) {
-        if (canonical.startsWith("scripts/") && canonical.endsWith(".py")) {
-          const res = await persistAndVerifyCrewScript(
-            input.dataDir,
-            slug,
-            canonical,
-            content,
-            input.allowLiveCli,
-          );
-          ranInSandbox = res.ranInSandbox;
-          stdout = res.stdout;
-        } else {
-          persistCrewArtifactFile(input.dataDir, slug, canonical, content);
-        }
-      }
-      authoredArtifacts.push({
-        id: `${input.crew.id}/art_${canonical.replace(/[^a-z0-9]+/gi, "_")}`,
-        crewId: input.crew.id,
-        kind: isSkill ? "skill" : "script",
-        path: canonical,
-        authoredBy: "crew",
-        updatedAt: "just now",
-        runsLast7d: ranInSandbox ? 1 : 0,
-        tokenCostUsd: 0,
-        summary,
-        content,
-        sessionId: input.runId,
-      });
-      observation = { path: canonical, ranInSandbox, stdout };
     } else if (input.replayTransport) {
       const meta = (input.replayTools ?? []).find((t) => t.name === step.tool);
       effect = meta?.effect ?? "read";
@@ -1000,9 +674,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           observation = { status: "dry_run_drafted", tool: entry.def.name, args: step.args };
         } else {
           let pausedBy: string | null = null;
-          if (entry.requireInboxApproval) {
-            pausedBy = "MCP tool permission requires Inbox approval";
-          } else if (input.crew.autonomy === "propose") {
+          if (input.crew.autonomy === "propose") {
             pausedBy = "Propose mode requires approval before external writes";
           } else if (mode === "guarded") {
             const gate = await evaluateWriteGuardrails({
@@ -1093,35 +765,32 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               tool: entry.def.name,
               pausedBy,
             };
+          } else if (dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
+            observation = { error: "daily_budget_exceeded", tool: entry.def.name };
           } else {
-            const dailyCap = input.crew.dailyBudgetUsd ?? 25;
-            if (dailyCap > 0 && (input.crew.spentTodayUsd ?? 0) + totalCostUsd >= dailyCap) {
-              observation = { error: "daily_budget_exceeded", tool: entry.def.name };
-            } else {
-              const invoked = await invokeLiveTool({
-                def: entry.def,
+            const invoked = await invokeLiveTool({
+              def: entry.def,
+              runId: input.runId,
+              crew: input.crew,
+              crewId: input.crew.id,
+              args: step.args,
+              secretVault: input.secretVault,
+              nowSec: Math.floor(stepAtMs / 1000),
+            });
+            if (invoked.ok) {
+              observation = boundJsonValue(invoked.result);
+              input.store.saveOutbox({
+                idempotencyKey: `outbox_${input.runId}_${stepIdx}`,
                 runId: input.runId,
-                crew: input.crew,
-                crewId: input.crew.id,
-                args: step.args,
-                secretVault: input.secretVault,
-                nowSec: Math.floor(stepAtMs / 1000),
+                stepKey: `step_${stepIdx}`,
+                actionType: entry.def.name,
+                idempotent: true,
+                status: "sent",
+                result: observation,
+                updatedAt: stepAtMs,
               });
-              if (invoked.ok) {
-                observation = boundJsonValue(invoked.result);
-                input.store.saveOutbox({
-                  idempotencyKey: `outbox_${input.runId}_${stepIdx}`,
-                  runId: input.runId,
-                  stepKey: `step_${stepIdx}`,
-                  actionType: entry.def.name,
-                  idempotent: true,
-                  status: "sent",
-                  result: observation,
-                  updatedAt: stepAtMs,
-                });
-              } else {
-                observation = { error: invoked.error };
-              }
+            } else {
+              observation = { error: invoked.error };
             }
           }
         }
@@ -1129,6 +798,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
 
     const toolFinishedAt = input.nowMs();
+    toolAuditLog.push(`${step.tool}: ${trimClean(step.reason, 90)}`);
     events.push({
       seq: nextSeq(),
       atMs: stepAtMs,
@@ -1141,22 +811,98 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       durationMs: Math.max(0, toolFinishedAt - stepAtMs),
       provenance: [{ path: "/", kind: "recorded" }],
     });
+    const remainingSteps = maxSteps - (stepIdx + 1);
+    const budgetTag =
+      !isReplay && dailyCap > 0
+        ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${dailyCap.toFixed(0)} daily budget`
+        : "";
+    const stepHint =
+      remainingSteps === 0
+        ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
+        : remainingSteps <= 2
+          ? ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write or return final JSON.]`
+          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]`;
     messages.push({
       role: "user",
-      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}\nRespond with the next tool_call JSON or final JSON.`,
+      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}\nRespond with strictly ONE tool_call JSON or final JSON.`,
     });
   }
 
+  const hitCheckpointLimit = !finalStep && !hitDailyBudgetMidRun;
+
+  if (!finalStep && !hitDailyBudgetMidRun) {
+    messages.push({
+      role: "user",
+      content: isReplay
+        ? 'Replay step budget reached. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing your decision and outcome.'
+        : 'Checkpoint segment complete — you will automatically resume in 5 seconds if work remains. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing what you accomplished in this segment, overallProgress, nextMilestone, any kpiReadings you directly measured, planUpdate (updated PLAN.md), and memoryUpdate (updated MEMORY.md scratchpad so you pick up immediately without re-investigating).',
+    });
+    const wrapStart = input.nowMs();
+    const wrapRes = await invokeOrgModel(
+      input.orgModel,
+      { model: leadModel, messages: buildModelMessages(messages), estimatedMaxCostUsd: 0.04 },
+      {
+        ...(apiKey ? { apiKey } : {}),
+        fetchImpl: input.fetchImpl,
+        allowLiveCli: input.allowLiveCli,
+        modelOverride: leadModel,
+      },
+    );
+    const wrapEnd = input.nowMs();
+    totalCostUsd += wrapRes.actualCostUsd;
+    events.push({
+      seq: nextSeq(),
+      atMs: wrapStart,
+      kind: "llm_turn",
+      model: `${leadModel} · wrap-up`,
+      durationMs: Math.max(0, wrapEnd - wrapStart),
+      inputTokens: wrapRes.inputTokens,
+      outputTokens: wrapRes.outputTokens,
+      costUsd: wrapRes.actualCostUsd,
+      promptPreview: "Checkpoint summary, PLAN.md & MEMORY.md persistence",
+      responsePreview: wrapRes.content.slice(0, 1_800),
+    });
+    const parsedWrap = parseRunnerStep(wrapRes.content);
+    if (parsedWrap.type === "final") {
+      finalStep = parsedWrap;
+    }
+  }
+
+  if (!isReplay && finalStep?.planUpdate) {
+    mkdirSync(crewDir, { recursive: true });
+    writeFileSync(join(crewDir, "PLAN.md"), finalStep.planUpdate, "utf8");
+  }
+  if (!isReplay && finalStep?.memoryUpdate) {
+    writeCrewMemory(crewDir, finalStep.memoryUpdate, "replace");
+    memorySavedThisRun = true;
+  } else if (!isReplay && hitDailyBudgetMidRun && !memorySavedThisRun && toolAuditLog.length > 0) {
+    const stamp = new Date(input.nowMs()).toISOString();
+    writeCrewMemory(
+      crewDir,
+      [
+        `## Auto-checkpoint (${stamp} — paused at $${dailyCap.toFixed(0)}/day budget cap)`,
+        ...toolAuditLog.slice(-10).map((line) => `- ${line}`),
+      ].join("\n"),
+      "append",
+    );
+  }
+
   const finishedAt = input.nowMs();
-  const action = finalStep?.action ?? "complete_tool_steps";
+  const action =
+    finalStep?.action ?? (hitDailyBudgetMidRun ? "checkpoint_daily_budget" : "complete_tool_steps");
   const summary =
     finalStep?.summary ??
-    (createdInboxItems.length > 0
-      ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
-      : "Completed continuous crew cycle.");
+    (hitDailyBudgetMidRun
+      ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
+      : createdInboxItems.length > 0
+        ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
+        : "Completed continuous crew cycle.");
   const status = finalStep?.status ?? "progressed";
-  const nextCheckSeconds =
-    finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90);
+  const nextCheckSeconds = hitDailyBudgetMidRun
+    ? 300
+    : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
+      ? 5
+      : (finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90));
   const llmTurns = events.filter((e) => e.kind === "llm_turn").length;
   const plane: "script" | "agent" = llmTurns === 0 ? "script" : "agent";
 
@@ -1223,7 +969,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       ? finalStep.kpiReadings
       : undefined;
 
-  const passed = status === "progressed" && !hadToolError;
+  const passed =
+    Boolean(finalStep) && !finalStep?.parseFailed && status === "progressed" && !hadToolError;
+
   return {
     session: {
       sessionId: input.runId,
@@ -1235,7 +983,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       events,
       outcome: {
         passed,
-        primaryScore: passed ? 1 : 0.4,
+        primaryScore: passed ? 0.9 : 0.45,
         counterMetric: 0,
         summary,
         ...(groundedReadings ? { kpiReadings: groundedReadings } : {}),
@@ -1245,7 +993,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     summary,
     ...(finalStep?.overallProgress ? { overallProgress: finalStep.overallProgress } : {}),
     status,
-    costUsd: totalCostUsd,
+    costUsd: Number(totalCostUsd.toFixed(6)),
     nextCheckSeconds,
     authoredArtifacts,
     createdInboxItems,

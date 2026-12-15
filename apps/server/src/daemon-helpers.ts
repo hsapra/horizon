@@ -2,12 +2,13 @@ import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type {
-  Crew,
-  HarnessArtifact,
-  ModelRoute,
-  ResponsibilityMetric,
-  SessionRecord,
+import {
+  type Crew,
+  type HarnessArtifact,
+  type ModelRoute,
+  type ResponsibilityMetric,
+  type SessionRecord,
+  parseAgentHarnessSpec,
 } from "@horizon/core";
 import type { OrgModelConfig } from "./llm-adapter.js";
 
@@ -43,6 +44,57 @@ export function upsertCrewArtifact(
     artifact,
     ...artifacts.filter((a) => !(a.crewId === artifact.crewId && a.path === artifact.path)),
   ];
+}
+
+export function syncAgentSpecToFleet(
+  crew: Crew,
+  path: string,
+  content: string,
+  fleetModels: { readonly lead: string; readonly specialist: string; readonly fast: string },
+): Crew {
+  if (!crew.fleet) {
+    return crew;
+  }
+  const spec = parseAgentHarnessSpec(path, content);
+  if (spec.isLead) {
+    return crew;
+  }
+  const agentId = `${crew.id}/agent_${spec.slug}`;
+  const model = fleetModels[spec.tier];
+  const matches = (a: { readonly id: string; readonly name: string }): boolean =>
+    a.id === agentId || a.name.trim().toLowerCase() === spec.name.trim().toLowerCase();
+
+  if (spec.status === "retired") {
+    return {
+      ...crew,
+      fleet: {
+        ...crew.fleet,
+        agents: crew.fleet.agents.filter((a) => !matches(a)),
+      },
+    };
+  }
+  const existing = crew.fleet.agents.find(matches);
+  const nextAgents = existing
+    ? crew.fleet.agents.map((a) =>
+        matches(a) ? { ...a, name: spec.name, role: spec.role, model } : a,
+      )
+    : [
+        ...crew.fleet.agents,
+        {
+          id: agentId,
+          name: spec.name,
+          role: spec.role,
+          model,
+          costPerRunUsd: 0,
+        },
+      ];
+  return {
+    ...crew,
+    fleet: {
+      ...crew.fleet,
+      agents: nextAgents.slice(0, 12),
+    },
+  };
 }
 
 export function attachScriptToFleet(crew: Crew, artifact: HarnessArtifact, scriptId: string): Crew {
@@ -202,36 +254,11 @@ function updateMetricFromTraces(
     };
   }
 
-  const hint = `${metric.label} ${metric.target}`.toLowerCase();
-  const isDuration = /\b(m|min|s|sec|mttr|latency|time|duration|response)\b/.test(hint);
-  const isRate = /%|rate|pass|accuracy|ratio|coverage|share/.test(hint);
   const runNotes = recentSessions.map((s) => s.outcome?.summary ?? "Completed run.");
   const runIds = recentSessions.map((s) => s.sessionId);
 
-  if (isDuration) {
-    return {
-      ...rest,
-      current: `${stats.medianDurationSec}s`,
-      delta,
-      status: stats.passRatePct >= 80 ? "on_track" : "watch",
-      series: stats.durationSeries,
-      seriesNotes: runNotes,
-      seriesSessionIds: runIds,
-    };
-  }
-  if (isRate) {
-    return {
-      ...rest,
-      current: `${stats.passRatePct}%`,
-      delta,
-      status: stats.passRatePct >= 80 ? "on_track" : "watch",
-      series: stats.passRateSeries,
-      seriesNotes: runNotes,
-      seriesSessionIds: runIds,
-    };
-  }
-
-  // Domain-specific count KPI without a grounded measurement yet: never fabricate a run-counter chart.
+  // Never fabricate domain KPI values or charts from internal run-counter/crash-rate stats.
+  // A KPI stays unmeasured until the crew directly observes and reports a grounded `kpiReadings` entry.
   const { series: _oldSeries, ...withoutSeries } = rest;
   return {
     ...withoutSeries,
@@ -241,6 +268,25 @@ function updateMetricFromTraces(
     seriesNotes: runNotes,
     seriesSessionIds: runIds,
   };
+}
+
+function computePrimaryGoalProgress(metric: ResponsibilityMetric | undefined): number {
+  const latestVal = metric?.series?.at(-1);
+  if (latestVal === undefined || !metric) {
+    return 0;
+  }
+  const targetMatch = metric.target.match(/[\d.]+/);
+  const targetNum = targetMatch ? Number(targetMatch[0]) : Number.NaN;
+  if (!Number.isFinite(targetNum) || targetNum <= 0) {
+    return latestVal > 0 ? 1 : 0;
+  }
+  const lowerIsBetter = metric.target.trim().startsWith("<");
+  const ratio = lowerIsBetter
+    ? latestVal <= targetNum
+      ? 1
+      : targetNum / Math.max(latestVal, 1e-6)
+    : latestVal / targetNum;
+  return Number(Math.max(0, Math.min(1, ratio)).toFixed(2));
 }
 
 /**
@@ -262,9 +308,9 @@ export function applyEmpiricalCrewMetrics(
     ...(idx === 0 ? { latest: { headline: latestSummary, at: "just now" } } : {}),
     metrics: r.metrics.map((m) => updateMetricFromTraces(m, stats, sessions)),
   }));
-  const primaryCurrent = updatedResponsibilities[0]?.metrics[0]?.current ?? "—";
-  const progress =
-    stats.runsCompleted > 0 ? Number((stats.passedRuns / stats.runsCompleted).toFixed(2)) : 0;
+  const primaryMetric = updatedResponsibilities[0]?.metrics[0];
+  const primaryCurrent = primaryMetric?.current ?? "—";
+  const progress = computePrimaryGoalProgress(primaryMetric);
 
   return {
     ...crew,

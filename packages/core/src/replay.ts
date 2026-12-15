@@ -181,8 +181,11 @@ export interface ReplayCase {
 }
 
 export type PatchTargetKind =
+  | "agent"
   | "script"
   | "skill"
+  | "routine"
+  | "eval"
   | "strategy_arm"
   | "hard_policy"
   | "budget_cap"
@@ -322,15 +325,18 @@ export function evaluatePromotionGate(
     }
   }
 
+  // Only enforce LLM mock holdout accuracy when replay actually relied on inferred mock fields.
+  // When inferredFieldRatio is 0, 100% of tool calls hit exact recorded cassettes.
   if (
     policy.minHoldoutAccuracy !== undefined &&
     verdict.holdout !== undefined &&
+    verdict.inferredFieldRatio > 0 &&
     verdict.holdout.fieldAccuracy < policy.minHoldoutAccuracy
   ) {
     return {
       proposalId: verdict.proposalId,
-      outcome: "route_to_inbox",
-      reason: `Mock holdout accuracy (${(verdict.holdout.fieldAccuracy * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; routing to human Inbox.`,
+      outcome: "revise",
+      reason: `Mock holdout accuracy (${(verdict.holdout.fieldAccuracy * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; holding patch until simulation is better grounded.`,
       verdict,
       evaluatedAtMs,
     };
@@ -342,8 +348,8 @@ export function evaluatePromotionGate(
   ) {
     return {
       proposalId: verdict.proposalId,
-      outcome: "route_to_inbox",
-      reason: `Replay relied heavily on inferred fields (${(verdict.inferredFieldRatio * 100).toFixed(0)}%); routing to human Inbox.`,
+      outcome: "revise",
+      reason: `Replay relied heavily on inferred fields (${(verdict.inferredFieldRatio * 100).toFixed(0)}%); holding patch for more recorded traces.`,
       verdict,
       evaluatedAtMs,
     };
@@ -509,13 +515,109 @@ export function recordReplayVerdict(
 }
 
 const HARNESS_LAYOUT: Record<PatchTargetKind, { readonly dir: string; readonly ext: string }> = {
+  agent: { dir: "agents", ext: ".md" },
   script: { dir: "scripts", ext: ".py" },
   skill: { dir: "skills", ext: ".md" },
-  strategy_arm: { dir: "skills", ext: ".md" },
+  routine: { dir: "routines", ext: ".md" },
+  eval: { dir: "evals", ext: ".py" },
+  strategy_arm: { dir: "agents", ext: ".md" },
   hard_policy: { dir: "policies", ext: ".md" },
   budget_cap: { dir: "policies", ext: ".json" },
   connector_scope: { dir: "policies", ext: ".json" },
 };
+
+export type AgentTier = "lead" | "specialist" | "fast";
+
+export interface AgentHarnessSpec {
+  readonly path: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly role: string;
+  readonly tier: AgentTier;
+  readonly status: "active" | "retired";
+  readonly isLead: boolean;
+  readonly prompt: string;
+}
+
+/**
+ * Pure parser for canonical `agents/<slug>.md` harness files with optional YAML-style frontmatter:
+ * ---
+ * name: Migration Reviewer
+ * role: Verify schema migrations for rollback safety
+ * tier: lead | specialist | fast
+ * status: active | retired
+ * ---
+ * <agent system instructions>
+ */
+export function parseAgentHarnessSpec(path: string, content: string): AgentHarnessSpec {
+  const normalized = path.replace(/\\/g, "/");
+  const fileName = normalized.split("/").at(-1) ?? "agent.md";
+  const slug = fileName.replace(/\.[^.]+$/, "").toLowerCase() || "agent";
+  const isLead = slug === "lead";
+  const defaultName = isLead
+    ? "Crew Lead"
+    : slug
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(" ");
+
+  let name = defaultName;
+  let role = isLead ? "Lead orchestrator" : `${defaultName} specialist`;
+  let tier: AgentTier = isLead ? "lead" : "specialist";
+  let status: "active" | "retired" = "active";
+  let prompt = content.trim();
+
+  const lines = content.split("\n");
+  if (lines[0]?.trim() === "---") {
+    const closeIdx = lines.findIndex((line, i) => i > 0 && line.trim() === "---");
+    if (closeIdx > 0) {
+      prompt = lines
+        .slice(closeIdx + 1)
+        .join("\n")
+        .trim();
+      for (const rawLine of lines.slice(1, closeIdx)) {
+        const idx = rawLine.indexOf(":");
+        if (idx <= 0) {
+          continue;
+        }
+        const key = rawLine.slice(0, idx).trim().toLowerCase();
+        const rawVal = rawLine.slice(idx + 1).trim();
+        const value =
+          (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+          (rawVal.startsWith("'") && rawVal.endsWith("'"))
+            ? rawVal.slice(1, -1).trim()
+            : rawVal;
+        if (!value) {
+          continue;
+        }
+        if (key === "name") {
+          name = value.slice(0, 64);
+        } else if (key === "role") {
+          role = value.slice(0, 140);
+        } else if (
+          key === "tier" &&
+          (value === "lead" || value === "specialist" || value === "fast")
+        ) {
+          tier = value;
+        } else if (key === "status" && (value === "active" || value === "retired")) {
+          status = value;
+        }
+      }
+    }
+  }
+
+  return {
+    path: normalized,
+    slug,
+    name,
+    role,
+    tier,
+    status,
+    isLead,
+    prompt,
+  };
+}
 
 /**
  * Normalizes any proposed harness file path into Horizon's canonical directory layout

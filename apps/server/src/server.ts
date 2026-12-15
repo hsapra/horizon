@@ -6,10 +6,9 @@ import { type GlobalEventBus, createGlobalEventBus } from "@horizon/bus";
 import { type HorizonWorkbenchState, createInitialWorkbenchState } from "@horizon/core";
 import {
   type ConnectedMcpServer,
+  DEFAULT_CONNECTOR_REGISTRY,
   type HorizonProxyServer,
-  createGitHubConnectorTools,
   createHorizonProxyServer,
-  createSlackConnectorTools,
 } from "@horizon/proxy";
 import { type RuntimeStore, createRuntimeStore } from "@horizon/runtime";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
@@ -42,6 +41,7 @@ import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js"
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
+import { type WikiLibrarian, createWikiLibrarian } from "./wiki-librarian.js";
 
 export interface ControlPlaneOptions {
   readonly dataDir: string;
@@ -63,6 +63,7 @@ export interface HorizonControlPlane {
   readonly bus: GlobalEventBus;
   readonly store: RuntimeStore;
   readonly wiki: OrgWiki;
+  readonly wikiLibrarian: WikiLibrarian;
   readonly proxy: HorizonProxyServer;
   readonly daemon: CrewDaemon;
   readonly secretVault: EncryptedHostVault;
@@ -104,6 +105,18 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const bus = createGlobalEventBus(nowMs);
   const store = createRuntimeStore(join(options.dataDir, "runtime-state.json"));
   const wiki = createOrgWiki(join(options.dataDir, "org-wiki"));
+  wiki.ensureSchema(orgMeta.orgName);
+  const wikiLibrarian = createWikiLibrarian({
+    wiki,
+    bus,
+    secretVault,
+    getOrgName: () => orgMeta.orgName || state.orgName,
+    getTeams: () => orgMeta.teams,
+    getOrgModel: () => orgModel,
+    fetchImpl,
+    allowLiveCli: options.allowLiveCli ?? false,
+    nowMs,
+  });
   const sandboxRegistry = createSandboxProviderRegistry(fetchImpl);
   const sandboxManager = createSandboxManager({
     dataDir: options.dataDir,
@@ -119,10 +132,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
       getPersonalSecret: () => undefined,
     },
-    tools: [
-      ...createGitHubConnectorTools({ fetchImpl }),
-      ...createSlackConnectorTools({ fetchImpl }),
-    ],
+    tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((plugin) => plugin.createTools({ fetchImpl })),
     llmHandler: (req) =>
       invokeOrgModel(orgModel, req, { fetchImpl, allowLiveCli: options.allowLiveCli ?? false }),
   });
@@ -132,6 +142,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     bus,
     store,
     wiki,
+    wikiLibrarian,
     secretVault,
     sandboxManager,
     pendingWrites,
@@ -179,6 +190,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     bus,
     store,
     wiki,
+    wikiLibrarian,
     proxy,
     daemon,
     secretVault,
@@ -304,6 +316,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     bus,
     store,
     wiki,
+    wikiLibrarian,
     proxy,
     daemon,
     secretVault,
@@ -331,6 +344,9 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       }
       if (options.autoStartDaemon) {
         daemon.start();
+      }
+      if (orgMeta.initialized) {
+        wikiLibrarian.syncMissingConnectors();
       }
       return controlPlaneUrl;
     },

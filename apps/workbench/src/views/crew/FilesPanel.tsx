@@ -3,6 +3,7 @@ import { FileCode2, FileText, Folder } from "lucide-react";
 import { useState } from "react";
 
 const FOLDERS: readonly { readonly kind: ArtifactKind; readonly name: string }[] = [
+  { kind: "agent", name: "agents" },
   { kind: "script", name: "software" },
   { kind: "skill", name: "skills" },
   { kind: "routine", name: "routines" },

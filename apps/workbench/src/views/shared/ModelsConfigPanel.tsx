@@ -1,5 +1,5 @@
 import { Wallet } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ControlPlane, Doctor, ModelProvider } from "../../api/controlPlane";
 import { CopyField } from "../../components/CopyField";
 import { ProviderLogo } from "../../components/ProviderLogo";
@@ -14,10 +14,23 @@ interface ModelsConfigPanelProps {
   readonly offline: boolean;
   readonly onRecheck: () => void;
   readonly onVerified: (provider: ModelProvider) => void;
+  readonly initialMonthlyCapUsd?: number | undefined;
 }
 
-export function ModelsConfigPanel({ rows, ...rest }: ModelsConfigPanelProps) {
-  const [cap, setCap] = useState(500);
+export function ModelsConfigPanel({ rows, initialMonthlyCapUsd, ...rest }: ModelsConfigPanelProps) {
+  const [cap, setCap] = useState(initialMonthlyCapUsd ?? 500);
+  useEffect(() => {
+    if (initialMonthlyCapUsd !== undefined) {
+      setCap(initialMonthlyCapUsd);
+    }
+  }, [initialMonthlyCapUsd]);
+
+  function saveCap(nextCap: number) {
+    if (!rest.offline && Number.isFinite(nextCap) && nextCap >= 0) {
+      void rest.api.setModelConfig({ monthlyCapUsd: nextCap });
+    }
+  }
+
   return (
     <>
       <Band title="Providers">
@@ -37,6 +50,12 @@ export function ModelsConfigPanel({ rows, ...rest }: ModelsConfigPanelProps) {
                 inputMode="decimal"
                 value={cap}
                 onChange={(e) => setCap(Number(e.target.value) || 0)}
+                onBlur={() => saveCap(cap)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    saveCap(cap);
+                  }
+                }}
                 className={`${INPUT} w-20 text-right`}
               />
               <span className="text-[var(--muted)]">/ month</span>

@@ -800,11 +800,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
   const hitCheckpointLimit = !finalStep && !hitDailyBudgetMidRun;
 
-  if (!finalStep && !isReplay && !hitDailyBudgetMidRun) {
+  if (!finalStep && !hitDailyBudgetMidRun) {
     messages.push({
       role: "user",
-      content:
-        'Checkpoint segment complete — you will automatically resume in 5 seconds if work remains. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing what you accomplished in this segment, overallProgress, nextMilestone, any kpiReadings you directly measured, planUpdate (updated PLAN.md), and memoryUpdate (updated MEMORY.md scratchpad so you pick up immediately without re-investigating).',
+      content: isReplay
+        ? 'Replay step budget reached. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing your decision and outcome.'
+        : 'Checkpoint segment complete — you will automatically resume in 5 seconds if work remains. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing what you accomplished in this segment, overallProgress, nextMilestone, any kpiReadings you directly measured, planUpdate (updated PLAN.md), and memoryUpdate (updated MEMORY.md scratchpad so you pick up immediately without re-investigating).',
     });
     const wrapStart = input.nowMs();
     const wrapRes = await invokeOrgModel(

@@ -525,7 +525,7 @@ export async function runTraceReplayedMetaLoop(
       replayTransport: world.asToolTransport(),
       replayTools,
       harnessFiles: armFiles,
-      maxSteps: 3,
+      maxSteps: 4,
       trigger: {
         triggerKind: "event",
         actor: "replay-harness",

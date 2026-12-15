@@ -325,9 +325,12 @@ export function evaluatePromotionGate(
     }
   }
 
+  // Only enforce LLM mock holdout accuracy when replay actually relied on inferred mock fields.
+  // When inferredFieldRatio is 0, 100% of tool calls hit exact recorded cassettes.
   if (
     policy.minHoldoutAccuracy !== undefined &&
     verdict.holdout !== undefined &&
+    verdict.inferredFieldRatio > 0 &&
     verdict.holdout.fieldAccuracy < policy.minHoldoutAccuracy
   ) {
     return {

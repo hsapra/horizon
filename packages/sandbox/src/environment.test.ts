@@ -47,6 +47,10 @@ describe("@horizon/sandbox workspace environment", () => {
       expect(env.ANTHROPIC_API_KEY).toBeUndefined();
       expect(env.GITHUB_TOKEN).toBeUndefined();
       expect(env.HOME).toContain(".sandbox-env/home");
+      expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+      expect(env.GCM_INTERACTIVE).toBe("never");
+      expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
+      expect(env.GIT_SSH_COMMAND).toBe("ssh -o BatchMode=yes");
 
       const driver = createScopedWorkspaceDriver(ws);
       const handle = await driver.start({

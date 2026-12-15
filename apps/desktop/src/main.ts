@@ -114,7 +114,12 @@ async function startDaemon(): Promise<DaemonStatus> {
       process.execPath,
       [CLI, "start", "--port", String(PORT), "--data-dir", dataDir],
       {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: "1",
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+        },
         stdio: ["ignore", "pipe", "pipe"],
       },
     );

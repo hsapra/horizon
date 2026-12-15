@@ -305,6 +305,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
         HOME: join(workspaceDir, ".sandbox-env", "home"),
         GIT_TERMINAL_PROMPT: "0",
+        GCM_INTERACTIVE: "never",
+        GIT_CONFIG_NOSYSTEM: "1",
       };
       mkdirSync(gitEnv.HOME, { recursive: true });
 

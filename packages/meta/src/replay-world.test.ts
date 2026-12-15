@@ -267,9 +267,9 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
     expect(holdout.sessionsTested).toBe(1);
     expect(holdout.fieldAccuracy).toBe(1);
 
-    // Local sandbox/shell tools must not tank external-world holdout calibration on dynamic stdout/durationMs.
-    const sandboxOnlySession: SessionRecord = {
-      sessionId: "sess_sandbox_only",
+    // Long multi-line text blobs score smoothly by token overlap instead of brittle byte-equality.
+    const longTextSession: SessionRecord = {
+      sessionId: "sess_long_text",
       crewId: "crew/eng",
       configVersion: "v0.1.0",
       startedAtMs: T0,
@@ -280,31 +280,37 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
           seq: 1,
           atMs: T0,
           kind: "tool_call",
-          tool: "sandbox.exec",
+          tool: "custom.runSuite",
           effect: "read",
           scope: "service",
-          args: { command: "git status" },
-          result: { exitCode: 0, stdout: "clean", durationMs: 42 },
+          args: { suite: "unit" },
+          result: {
+            ok: true,
+            log: "Running test suite\npackages/core passed 10/10 tests\npackages/meta passed 4/4 tests\nAll checks passed",
+          },
           provenance: [{ path: "/", kind: "recorded" }],
         },
         {
           seq: 2,
           atMs: T0 + 1000,
           kind: "tool_call",
-          tool: "sandbox.exec",
+          tool: "custom.runSuite",
           effect: "read",
           scope: "service",
-          args: { command: "make check" },
-          result: { exitCode: 0, stdout: "118 passed in 3.9s", durationMs: 3910 },
+          args: { suite: "unit", retry: 1 },
+          result: {
+            ok: true,
+            log: "Running test suite\npackages/core passed 10/10 tests\npackages/meta passed 4/4 tests\nAll checks passed in 2.1s",
+          },
           provenance: [{ path: "/", kind: "recorded" }],
         },
       ],
     };
-    const sandboxHoldout = await runMockHoldoutTest({
-      sessions: [sandboxOnlySession],
+    const textHoldout = await runMockHoldoutTest({
+      sessions: [longTextSession],
       measuredAtMs: T0 + 10_000,
     });
-    expect(sandboxHoldout.sessionsTested).toBe(0);
-    expect(sandboxHoldout.fieldAccuracy).toBe(1);
+    expect(textHoldout.sessionsTested).toBe(1);
+    expect(textHoldout.fieldAccuracy).toBeGreaterThan(0.8);
   });
 });

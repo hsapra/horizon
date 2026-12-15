@@ -181,20 +181,20 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
         if (evt.scope === "personal" && !allowPersonal) {
           continue;
         }
-        // Holdout calibrates external connector mocks, not nondeterministic local shell/workspace outputs.
-        if (isLocalRuntimeTool(evt.tool)) {
-          continue;
-        }
         if (!options.toolMock && !seenTools.has(evt.tool)) {
           continue;
         }
-        evaluatedInSession = true;
         const res = await world.callTool({
           tool: evt.tool,
           effect: "read",
           scope: evt.scope,
           args: evt.args,
         });
+        // Skip ungrounded cold-start reads where the simulator had no matching cassette/overlay/evidence.
+        if (res.mockAnswer.resolutionTier === "inferred" && !seenTools.has(evt.tool)) {
+          continue;
+        }
+        evaluatedInSession = true;
         const score = compareLeafFields(evt.result, res.mockAnswer.value);
         totalFields += score.total;
         matchedFields += score.matched;
@@ -220,23 +220,34 @@ export async function runMockHoldoutTest(options: MockHoldoutOptions): Promise<M
   };
 }
 
-const LOCAL_RUNTIME_TOOL_PREFIXES = ["sandbox.", "workspace.", "fleet.", "wiki.", "crew."] as const;
-const VOLATILE_TELEMETRY_KEYS = new Set([
-  "durationMs",
-  "latencyMs",
-  "atMs",
-  "timestampMs",
-  "startedAtMs",
-  "endedAtMs",
-]);
-
-function isLocalRuntimeTool(tool: string): boolean {
-  return LOCAL_RUNTIME_TOOL_PREFIXES.some((prefix) => tool.startsWith(prefix));
-}
-
 function firstActionSeq(session: SessionRecord): number {
   const firstTool = session.events.find((e) => e.kind === "tool_call");
   return firstTool?.seq ?? session.events[0]?.seq ?? 0;
+}
+
+function tokenJaccard(a: string, b: string): number {
+  const tokens = (s: string): Set<string> =>
+    new Set(
+      s
+        .toLowerCase()
+        .split(/\W+/)
+        .filter((t) => t.length >= 2),
+    );
+  const ta = tokens(a);
+  const tb = tokens(b);
+  if (ta.size === 0 && tb.size === 0) {
+    return 1;
+  }
+  if (ta.size === 0 || tb.size === 0) {
+    return 0;
+  }
+  let inter = 0;
+  for (const t of ta) {
+    if (tb.has(t)) {
+      inter += 1;
+    }
+  }
+  return inter / (ta.size + tb.size - inter);
 }
 
 function compareLeafFields(
@@ -244,7 +255,16 @@ function compareLeafFields(
   actual: unknown,
 ): { readonly total: number; readonly matched: number } {
   if (expected === null || typeof expected !== "object") {
-    return { total: 1, matched: Object.is(expected, actual) ? 1 : 0 };
+    if (Object.is(expected, actual)) {
+      return { total: 1, matched: 1 };
+    }
+    if (typeof expected === "string" && typeof actual === "string") {
+      const isLongText = expected.length > 80 || expected.includes("\n") || actual.includes("\n");
+      if (isLongText) {
+        return { total: 1, matched: tokenJaccard(expected, actual) };
+      }
+    }
+    return { total: 1, matched: 0 };
   }
   if (Array.isArray(expected)) {
     const actualArr = Array.isArray(actual) ? actual : [];
@@ -262,7 +282,7 @@ function compareLeafFields(
     actual && typeof actual === "object" && !Array.isArray(actual)
       ? (actual as Record<string, unknown>)
       : {};
-  const keys = Object.keys(expRec).filter((k) => !VOLATILE_TELEMETRY_KEYS.has(k));
+  const keys = Object.keys(expRec);
   if (keys.length === 0) {
     return { total: 1, matched: Object.keys(actRec).length === 0 ? 1 : 0 };
   }

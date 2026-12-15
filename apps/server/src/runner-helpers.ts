@@ -236,14 +236,7 @@ export function parseRunnerStep(raw: string): RunnerStep {
               : `Invoke ${parsed.tool.trim()}`,
         };
       }
-      const looksLikeXmlTool = raw.includes("<invoke") || raw.includes("</invoke>");
-      const hasFinalFields =
-        parsed.type === "final" ||
-        (!looksLikeXmlTool &&
-          (typeof parsed.summary === "string" ||
-            typeof parsed.action === "string" ||
-            typeof parsed.status === "string"));
-      if (!hasFinalFields) {
+      if (parsed.type !== "final") {
         return {
           type: "final",
           status: "progressed",

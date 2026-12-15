@@ -324,7 +324,7 @@ function NodeCard({
       onClick={() =>
         onSelect(isSelected ? null : { id: node.id, role: node.role, mode: node.mode })
       }
-      className={`pressable group flex w-full max-w-[270px] flex-col rounded-[10px] border px-3 py-2.5 text-left transition-colors duration-150 ${
+      className={`pressable group flex w-[224px] shrink-0 flex-col rounded-[10px] border px-3 py-2.5 text-left transition-colors duration-150 ${
         isSelected
           ? "border-[var(--accent)] bg-[var(--accent-soft)]"
           : "border-[var(--border)] bg-[var(--bg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-subtle)]"
@@ -387,26 +387,31 @@ function SubtreeBranch({
   readonly selectedId: string | null;
   readonly onSelect: (filter: AgentTraceFilter | null) => void;
 }) {
+  const count = node.children.length;
   return (
     <div className="flex flex-col items-center">
       <NodeCard node={node} selectedId={selectedId} onSelect={onSelect} />
-      {node.children.length > 0 ? (
+      {count > 0 ? (
         <div className="flex flex-col items-center">
-          {/* Vertical trunk from parent */}
           <div aria-hidden="true" className="h-5 w-px bg-[var(--border-strong)]" />
-          <div className="relative flex flex-wrap justify-center gap-3 pt-4">
-            {/* Horizontal connector bar spanning children when 2+ children exist */}
-            {node.children.length > 1 ? (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute top-0 right-12 left-12 h-px bg-[var(--border-strong)]"
-              />
-            ) : null}
-            {node.children.map((child) => (
-              <div key={child.id} className="relative flex flex-col items-center">
+          <div className="flex flex-nowrap items-start justify-center">
+            {node.children.map((child, idx) => (
+              <div key={child.id} className="relative flex flex-col items-center px-2 pt-4">
+                {count > 1 && idx > 0 ? (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 left-0 h-px w-1/2 bg-[var(--border-strong)]"
+                  />
+                ) : null}
+                {count > 1 && idx < count - 1 ? (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 right-0 h-px w-1/2 bg-[var(--border-strong)]"
+                  />
+                ) : null}
                 <div
                   aria-hidden="true"
-                  className="absolute -top-4 h-4 w-px bg-[var(--border-strong)]"
+                  className="pointer-events-none absolute top-0 left-1/2 h-4 w-px -translate-x-1/2 bg-[var(--border-strong)]"
                 />
                 <SubtreeBranch node={child} selectedId={selectedId} onSelect={onSelect} />
               </div>

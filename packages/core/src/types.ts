@@ -195,12 +195,20 @@ export interface MetaProposal {
   readonly gateDecision?: PromotionGateDecision;
 }
 
-export type SandboxProvider = "mac-mini-local" | "e2b" | "modal" | "daytona" | "horizond-remote";
+export type SandboxProvider =
+  | "mac-mini-local"
+  | "e2b"
+  | "modal"
+  | "daytona"
+  | "http-microvm"
+  | "horizond-remote";
 
 export interface SandboxPool {
   readonly id: string;
   readonly name: string;
   readonly provider: SandboxProvider;
+  /** Registry plugin ID (e.g. "modal", "e2b", "daytona", "http-microvm", "local-container"). */
+  readonly providerId?: string;
   readonly location: string;
   readonly isolation: string;
   readonly latencyLabel: string;

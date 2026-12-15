@@ -31,6 +31,7 @@ import {
   buildLiveConnectorTools,
   collectRecentVerificationEvidence,
   executeApprovedWrite,
+  hydratePrFilesFromRemoteSandbox,
   hydratePrFilesFromSandbox,
   invokeLiveTool,
 } from "./runner-connectors.js";
@@ -592,10 +593,20 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       } else {
         effect = "write";
         const eventSeq = seq + 1;
-        const writeArgs =
+        let writeArgs =
           entry.def.name === "github.createPullRequest"
             ? hydratePrFilesFromSandbox(input.dataDir, input.crew.id, step.args)
             : step.args;
+        if (
+          entry.def.name === "github.createPullRequest" &&
+          input.sandboxManager &&
+          !Array.isArray(writeArgs.files)
+        ) {
+          const sm = input.sandboxManager;
+          writeArgs = await hydratePrFilesFromRemoteSandbox(input.crew, writeArgs, (c, cmd) =>
+            sm.exec(c, cmd),
+          );
+        }
         if (isDryRun) {
           observation = { status: "dry_run_drafted", tool: entry.def.name, args: writeArgs };
         } else {

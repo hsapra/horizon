@@ -17,5 +17,8 @@
   },
   "devDependencies": {
     "@horizon/proxy": "*"
+  },
+  "dependencies": {
+    "modal": "^0.12.0"
   }
 }

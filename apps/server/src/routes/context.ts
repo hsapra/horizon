@@ -8,6 +8,7 @@ import type { SandboxProviderRegistry } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import type { PendingToolWrite } from "../crew-runner.js";
 import type { CrewDaemon } from "../daemon.js";
+import type { ConnectorEventPoller } from "../event-poller.js";
 import type { OrgModelConfig } from "../llm-adapter.js";
 import type { OrgConnectorId, PersistedOrgMeta } from "../persistence.js";
 import type { SandboxManager } from "../sandbox-manager.js";
@@ -36,6 +37,7 @@ export interface RouteContext {
   readonly wikiLibrarian: WikiLibrarian;
   readonly proxy: HorizonProxyServer;
   readonly daemon: CrewDaemon;
+  readonly eventPoller: ConnectorEventPoller;
   readonly secretVault: EncryptedHostVault;
   readonly sandboxRegistry: SandboxProviderRegistry;
   readonly sandboxManager: SandboxManager;
@@ -54,7 +56,13 @@ export interface RouteContext {
   setOrgModel(next: OrgModelConfig): void;
   getConnectorAccounts(): Partial<Record<OrgConnectorId, string>>;
   setConnectorAccount(connector: OrgConnectorId, account: string | undefined): void;
+  getSandboxPoolConfig(poolId: string, providerId?: string): Record<string, string>;
+  setSandboxPoolConfig(poolId: string, config: Record<string, string>): void;
   getControlPlaneUrl(): string;
+  getPublicUrl(): string;
+  setPublicUrl(url: string): void;
+  getRequireSignedWebhooks(): boolean;
+  setRequireSignedWebhooks(next: boolean): void;
   persist(): void;
   signInvite(payload: InvitePayload): string;
   verifyInvite(token: string): InvitePayload | null;
@@ -135,12 +143,16 @@ export function createInviteSigner(secret: Buffer) {
 export function isBearerAuthorized(
   req: IncomingMessage,
   validTokens: ReadonlySet<string>,
+  queryToken?: string | null,
 ): boolean {
   const auth = req.headers.authorization;
-  if (!auth?.startsWith("Bearer ")) {
+  const rawToken = auth?.startsWith("Bearer ")
+    ? auth.slice("Bearer ".length).trim()
+    : (queryToken?.trim() ?? "");
+  if (!rawToken) {
     return false;
   }
-  const candidate = Buffer.from(auth.slice("Bearer ".length).trim());
+  const candidate = Buffer.from(rawToken);
   for (const valid of validTokens) {
     const expected = Buffer.from(valid);
     if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) {

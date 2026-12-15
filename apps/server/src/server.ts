@@ -16,6 +16,7 @@ import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
 import type { PendingToolWrite } from "./crew-runner.js";
 import { type CrewDaemon, createCrewDaemon } from "./daemon.js";
 import { readGitHubCliToken } from "./doctor.js";
+import { type ConnectorEventPoller, createConnectorEventPoller } from "./event-poller.js";
 import { DEFAULT_ORG_MODEL, type OrgModelConfig, invokeOrgModel } from "./llm-adapter.js";
 import {
   type OrgConnectorId,
@@ -39,6 +40,7 @@ import {
 } from "./routes/crews.js";
 import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
+import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
 import { type WikiLibrarian, createWikiLibrarian } from "./wiki-librarian.js";
@@ -49,12 +51,16 @@ export interface ControlPlaneOptions {
   readonly fetchImpl?: typeof fetch;
   readonly staticDir?: string;
   readonly allowedOrigins?: readonly string[];
+  readonly publicUrl?: string;
   readonly requireAuth?: boolean;
+  readonly requireSignedWebhooks?: boolean;
   readonly adminToken?: string;
   readonly skipCliProbes?: boolean;
   readonly autoStartDaemon?: boolean;
   readonly daemonTickIntervalMs?: number;
   readonly metaLoopEveryNSessions?: number;
+  readonly enableEventPoller?: boolean;
+  readonly eventPollIntervalMs?: number;
   readonly allowLiveCli?: boolean;
   readonly readGitHubCliToken?: () => Promise<string | null>;
 }
@@ -66,6 +72,7 @@ export interface HorizonControlPlane {
   readonly wikiLibrarian: WikiLibrarian;
   readonly proxy: HorizonProxyServer;
   readonly daemon: CrewDaemon;
+  readonly eventPoller: ConnectorEventPoller;
   readonly secretVault: EncryptedHostVault;
   readonly adminToken: string;
   getState(): HorizonWorkbenchState;
@@ -94,6 +101,20 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   let connectorAccounts: Partial<Record<OrgConnectorId, string>> = {
     ...(persisted?.connectorAccounts ?? {}),
   };
+  let sandboxPoolConfigs: Record<string, Record<string, string>> = {
+    ...(persisted?.sandboxPoolConfigs ?? {}),
+  };
+  let publicUrlOverride =
+    options.publicUrl?.trim().replace(/\/$/, "") ||
+    process.env.HORIZON_PUBLIC_URL?.trim().replace(/\/$/, "") ||
+    persisted?.publicUrl?.trim().replace(/\/$/, "") ||
+    "";
+  let requireSignedWebhooks =
+    options.requireSignedWebhooks ??
+    persisted?.requireSignedWebhooks ??
+    (process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "true" ||
+      process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "1" ||
+      Boolean(options.requireAuth));
   let controlPlaneUrl = "http://127.0.0.1:4310";
   const persist = () => {
     try {
@@ -103,6 +124,9 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         mcpServers,
         orgModel,
         connectorAccounts,
+        sandboxPoolConfigs,
+        ...(publicUrlOverride ? { publicUrl: publicUrlOverride } : {}),
+        requireSignedWebhooks,
       });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code ?? "ERR";
@@ -112,6 +136,18 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   };
 
   const secretVault = createEncryptedHostVault(options.dataDir);
+  if (
+    process.env.HORIZON_GITHUB_WEBHOOK_SECRET?.trim() &&
+    !secretVault.getNamed("webhook:github")
+  ) {
+    secretVault.setNamed("webhook:github", process.env.HORIZON_GITHUB_WEBHOOK_SECRET.trim());
+  }
+  if (process.env.HORIZON_SLACK_WEBHOOK_SECRET?.trim() && !secretVault.getNamed("webhook:slack")) {
+    secretVault.setNamed("webhook:slack", process.env.HORIZON_SLACK_WEBHOOK_SECRET.trim());
+  }
+  if (process.env.HORIZON_WEBHOOK_SECRET?.trim() && !secretVault.getNamed("webhook:generic")) {
+    secretVault.setNamed("webhook:generic", process.env.HORIZON_WEBHOOK_SECRET.trim());
+  }
   const bus = createGlobalEventBus(nowMs);
   const store = createRuntimeStore(join(options.dataDir, "runtime-state.json"));
   const wiki = createOrgWiki(join(options.dataDir, "org-wiki"));
@@ -128,12 +164,17 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     nowMs,
   });
   const sandboxRegistry = createSandboxProviderRegistry(fetchImpl);
+  const getSandboxPoolConfig = (poolId: string, providerId?: string): Record<string, string> => ({
+    ...(providerId ? (sandboxPoolConfigs[providerId] ?? {}) : {}),
+    ...(sandboxPoolConfigs[poolId] ?? {}),
+  });
   const sandboxManager = createSandboxManager({
     dataDir: options.dataDir,
     secretVault,
     sandboxRegistry,
     getPools: () => state.sandboxPools,
-    getControlPlaneUrl: () => controlPlaneUrl,
+    getPoolConfig: getSandboxPoolConfig,
+    getControlPlaneUrl: () => publicUrlOverride || controlPlaneUrl,
     skipContainerProbes: options.skipCliProbes ?? false,
   });
   const pendingWrites = new Map<string, PendingToolWrite>();
@@ -175,11 +216,33 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       : {}),
   });
 
+  const eventPoller = createConnectorEventPoller({
+    dataDir: options.dataDir,
+    bus,
+    daemon,
+    secretVault,
+    getState: () => state,
+    fetchImpl,
+    nowMs,
+    allowLiveCli: options.allowLiveCli ?? false,
+    ...(options.eventPollIntervalMs !== undefined
+      ? { pollIntervalMs: options.eventPollIntervalMs }
+      : {}),
+  });
+
   const activeRunsByCrew = new Map<string, Set<string>>();
   const sseClients = new Set<ServerResponse>();
   const inviteSigner = createInviteSigner(randomBytes(32));
   const usedInvites = new Set<string>();
-  const adminToken = options.adminToken ?? `hrz_adm_${randomBytes(16).toString("hex")}`;
+  const persistedAdminToken = secretVault.getNamed("control-plane:admin-token");
+  const adminToken =
+    options.adminToken?.trim() ||
+    process.env.HORIZON_ADMIN_TOKEN?.trim() ||
+    persistedAdminToken ||
+    `hrz_adm_${randomBytes(16).toString("hex")}`;
+  if (!persistedAdminToken && !options.adminToken && !process.env.HORIZON_ADMIN_TOKEN) {
+    secretVault.setNamed("control-plane:admin-token", adminToken);
+  }
   const validSessionTokens = new Set<string>([adminToken]);
   let server: Server | null = null;
 
@@ -211,6 +274,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     wikiLibrarian,
     proxy,
     daemon,
+    eventPoller,
     secretVault,
     sandboxRegistry,
     sandboxManager,
@@ -241,7 +305,26 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         ? { ...connectorAccounts, [connector]: account }
         : { ...connectorAccounts };
     },
+    getSandboxPoolConfig,
+    setSandboxPoolConfig: (poolId, config) => {
+      sandboxPoolConfigs = { ...sandboxPoolConfigs, [poolId]: { ...config } };
+    },
     getControlPlaneUrl: () => controlPlaneUrl,
+    getPublicUrl: () => publicUrlOverride || controlPlaneUrl,
+    setPublicUrl: (url) => {
+      publicUrlOverride = url.trim().replace(/\/$/, "");
+      state = {
+        ...state,
+        hostAppliance: {
+          ...state.hostAppliance,
+          tailscaleUrl: publicUrlOverride || controlPlaneUrl,
+        },
+      };
+    },
+    getRequireSignedWebhooks: () => requireSignedWebhooks,
+    setRequireSignedWebhooks: (next) => {
+      requireSignedWebhooks = next;
+    },
     persist,
     signInvite: inviteSigner.sign,
     verifyInvite: inviteSigner.verify,
@@ -275,6 +358,30 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         });
         return;
       }
+
+      if (await handleWebhookRoutes(ctx, req, res, method, path)) {
+        return;
+      }
+
+      const isBootstrapPublic =
+        path === "/api/org" ||
+        path === "/api/org/setup" ||
+        path === "/api/auth/join" ||
+        path === "/api/doctor" ||
+        path === "/api/sandboxes/providers";
+      if (
+        options.requireAuth &&
+        !isBootstrapPublic &&
+        !isBearerAuthorized(
+          req,
+          validSessionTokens,
+          path === "/api/events" ? url.searchParams.get("token") : null,
+        )
+      ) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+
       if (method === "GET" && path === "/api/state") {
         sendJson(res, 200, state);
         return;
@@ -295,20 +402,11 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       }
 
       if (
-        (await handleWebhookRoutes(ctx, req, res, method, path)) ||
+        (await handleWebhookAdminRoutes(ctx, req, res, method, path)) ||
         (await handlePublicSetupRoutes(ctx, req, res, method, path)) ||
         (await handlePublicCrewRoutes(ctx, req, res, method, path)) ||
         (await handlePublicOrgRoutes(ctx, req, res, method, path, url))
       ) {
-        return;
-      }
-
-      if (
-        (method === "POST" || method === "PATCH") &&
-        options.requireAuth &&
-        !isBearerAuthorized(req, validSessionTokens)
-      ) {
-        sendJson(res, 401, { error: "unauthorized" });
         return;
       }
 
@@ -340,6 +438,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     wikiLibrarian,
     proxy,
     daemon,
+    eventPoller,
     secretVault,
     adminToken,
     getState: () => state,
@@ -356,15 +455,21 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         server?.listen(port, host, () => resolve());
       });
       const addr = server.address() as AddressInfo;
-      controlPlaneUrl = `http://${host}:${addr.port}`;
+      controlPlaneUrl = `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${addr.port}`;
       if (!persisted && !orgMeta.initialized) {
         state = {
           ...state,
-          hostAppliance: { ...state.hostAppliance, tailscaleUrl: controlPlaneUrl },
+          hostAppliance: {
+            ...state.hostAppliance,
+            tailscaleUrl: publicUrlOverride || controlPlaneUrl,
+          },
         };
       }
       if (options.autoStartDaemon) {
         daemon.start();
+        if (options.enableEventPoller !== false) {
+          eventPoller.start();
+        }
       }
       if (orgMeta.initialized) {
         wikiLibrarian.syncMissingConnectors();
@@ -372,6 +477,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       return controlPlaneUrl;
     },
     async close() {
+      eventPoller.stop();
       daemon.stop();
       await sandboxManager.disposeAll();
       for (const client of sseClients) {

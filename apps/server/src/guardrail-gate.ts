@@ -131,7 +131,7 @@ export async function evaluateWriteGuardrails(
     const res = await invokeOrgModel(
       input.orgModel,
       {
-        model: fleet.fast,
+        model: fleet.specialist,
         messages: [
           {
             role: "system",
@@ -146,7 +146,7 @@ export async function evaluateWriteGuardrails(
         ...(input.apiKey ? { apiKey: input.apiKey } : {}),
         fetchImpl: input.fetchImpl,
         allowLiveCli: input.allowLiveCli,
-        modelOverride: fleet.fast,
+        modelOverride: fleet.specialist,
       },
     );
     const parsed = parseGateResponse(res.content);

@@ -39,6 +39,7 @@ function SandboxRow({
   readonly provider: SandboxProviderManifest;
 }) {
   const [open, setOpen] = useState(false);
+  const [poolName, setPoolName] = useState(provider.displayName);
   const [config, setConfig] = useState<Record<string, string>>({});
   const [pairing, setPairing] = useState<string | null>(null);
   const [added, setAdded] = useState(false);
@@ -55,16 +56,17 @@ function SandboxRow({
   }
 
   async function add() {
+    setError(null);
     const result = await api.addSandboxPool({
       providerId: provider.id,
-      name: provider.displayName,
+      name: poolName.trim() || provider.displayName,
       config,
     });
     if (result.ok) {
       setAdded(true);
       onPoolAdded(result.data.pool);
     } else {
-      setError("Couldn't add this pool. Check the settings and try again.");
+      setError(result.message ?? "Couldn't add this pool. Check the settings and try again.");
     }
   }
 
@@ -102,7 +104,25 @@ function SandboxRow({
               </p>
             )
           ) : (
-            <ConfigFields fields={provider.configFields} values={config} onChange={setConfig} />
+            <div className="space-y-2.5">
+              <div>
+                <label
+                  htmlFor={`pool-name-${provider.id}`}
+                  className="block text-[12px] text-[var(--muted)]"
+                >
+                  Pool name
+                </label>
+                <input
+                  id={`pool-name-${provider.id}`}
+                  type="text"
+                  value={poolName}
+                  onChange={(e) => setPoolName(e.target.value)}
+                  placeholder={provider.displayName}
+                  className="mt-1 h-8 w-full max-w-[420px] rounded-[6px] border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <ConfigFields fields={provider.configFields} values={config} onChange={setConfig} />
+            </div>
           )}
           <div className="flex items-center gap-2">
             {remote ? null : (

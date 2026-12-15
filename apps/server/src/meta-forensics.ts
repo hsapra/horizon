@@ -5,7 +5,7 @@ import { extname, join } from "node:path";
 import { promisify } from "node:util";
 import type { Crew, HorizonWorkbenchState, MetaAgentKind, SessionRecord } from "@horizon/core";
 import type { FeedbackMatchInput } from "@horizon/meta";
-import type { ConnectedMcpServer } from "@horizon/proxy";
+import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import type { OrgWiki } from "@horizon/wiki";
 import { crewSlug } from "./daemon-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
@@ -155,7 +155,7 @@ export function buildForensicDigest(
   const slug = crewSlug(input.crew.id);
   const crewDir = join(input.dataDir, "crews", slug);
 
-  const connectorStatus = (["github", "slack", "teams"] as const).map(
+  const connectorStatus = DEFAULT_CONNECTOR_REGISTRY.ids().map(
     (id) => `${id}=${input.secretVault.getNamed(id) ? "connected" : "NOT connected"}`,
   );
   const mcpNames = input.mcpServers

@@ -24,6 +24,8 @@ const ALL_SURFACES: readonly { readonly id: ProviderLogoId; readonly name: strin
   { id: "notion", name: "Notion" },
   { id: "stripe", name: "Stripe" },
   { id: "sentry", name: "Sentry" },
+  { id: "datadog", name: "Datadog" },
+  { id: "posthog", name: "PostHog" },
   { id: "hubspot", name: "HubSpot" },
 ];
 

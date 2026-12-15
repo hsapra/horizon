@@ -5,12 +5,14 @@ import type { ReactNode } from "react";
 import {
   type SimpleIcon,
   siAnthropic,
+  siDatadog,
   siGithub,
   siHubspot,
   siLinear,
   siModelcontextprotocol,
   siNotion,
   siOllama,
+  siPosthog,
   siSentry,
   siStripe,
 } from "simple-icons";
@@ -38,6 +40,8 @@ export type ProviderLogoId =
   | "notion"
   | "stripe"
   | "sentry"
+  | "datadog"
+  | "posthog"
   | "hubspot"
   | "mcp";
 
@@ -69,6 +73,8 @@ const BRAND_ICONS: Partial<Record<ProviderLogoId, SimpleIcon>> = {
   notion: siNotion,
   stripe: siStripe,
   sentry: siSentry,
+  datadog: siDatadog,
+  posthog: siPosthog,
   hubspot: siHubspot,
   mcp: siModelcontextprotocol,
 };

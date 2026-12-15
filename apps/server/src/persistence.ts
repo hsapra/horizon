@@ -2,8 +2,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import type { ServerResponse } from "node:http";
 import { extname, join, resolve } from "node:path";
 import type { HorizonWorkbenchState } from "@horizon/core";
-import type { ConnectedMcpServer } from "@horizon/proxy";
+import type { ConnectedMcpServer, OrgConnectorId } from "@horizon/proxy";
 import type { OrgModelConfig } from "./llm-adapter.js";
+
+export type { OrgConnectorId };
 
 export interface PersistedOrgMeta {
   readonly initialized: boolean;
@@ -11,8 +13,6 @@ export interface PersistedOrgMeta {
   readonly teams: readonly string[];
   readonly adminName?: string;
 }
-
-export type OrgConnectorId = "github" | "slack" | "teams";
 
 export interface PersistedControlPlaneData {
   readonly org: PersistedOrgMeta;

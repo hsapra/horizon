@@ -8,6 +8,7 @@ import {
 } from "@horizon/core";
 import {
   type ConnectedMcpServer,
+  DEFAULT_CONNECTOR_REGISTRY,
   MCP_PRESETS,
   type McpToolPermission,
   discoverMcpTools,
@@ -163,13 +164,10 @@ export async function handlePublicSetupRoutes(
   }
 
   if (method === "GET" && path === "/api/connectors/status") {
-    sendJson(res, 200, {
-      connected: {
-        github: connectorStatusEntry(ctx, "github"),
-        slack: connectorStatusEntry(ctx, "slack"),
-        teams: connectorStatusEntry(ctx, "teams"),
-      },
-    });
+    const connected = Object.fromEntries(
+      DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [id, connectorStatusEntry(ctx, id)]),
+    );
+    sendJson(res, 200, { connected });
     return true;
   }
 
@@ -379,14 +377,15 @@ export async function handleMutatingSetupRoutes(
 
   if (method === "POST" && path === "/api/connectors/test") {
     const body = await readJson(req);
-    const connector: OrgConnectorId | null =
-      body.connector === "slack" || body.connector === "github" || body.connector === "teams"
-        ? body.connector
-        : null;
-    if (!connector) {
+    const plugin =
+      typeof body.connector === "string"
+        ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
+        : undefined;
+    if (!plugin) {
       sendJson(res, 400, { error: "unsupported_connector" });
       return true;
     }
+    const connector: OrgConnectorId = plugin.id;
     const mode = body.mode === "cli" ? "cli" : "token";
     let token = typeof body.token === "string" ? body.token.trim() : "";
     if (connector === "github" && mode === "cli") {

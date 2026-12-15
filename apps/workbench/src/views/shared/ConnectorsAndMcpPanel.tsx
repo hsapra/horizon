@@ -27,6 +27,32 @@ const SURFACES: readonly {
   },
 ];
 
+const OBSERVABILITY: readonly {
+  readonly id: ConnectorId;
+  readonly name: string;
+  readonly detail: string;
+  readonly placeholder: string;
+}[] = [
+  {
+    id: "sentry",
+    name: "Sentry",
+    detail: "Exceptions, stack traces, and releases",
+    placeholder: "sntrys_…",
+  },
+  {
+    id: "datadog",
+    name: "Datadog",
+    detail: "Logs, metrics, and alert monitors",
+    placeholder: "apiKey:appKey (optional @us5.datadoghq.com)",
+  },
+  {
+    id: "posthog",
+    name: "PostHog",
+    detail: "HogQL analytics, funnels, and feature flags",
+    placeholder: "phx_… (optional #projectId@https://eu.posthog.com)",
+  },
+];
+
 const SURFACE_GUIDES: Partial<
   Record<
     ConnectorId,
@@ -50,6 +76,30 @@ const SURFACE_GUIDES: Partial<
       "In Microsoft Teams, open the target channel → click “…” → Workflows.",
       "Choose “Post to a channel when a webhook request is received” and copy the generated https://… URL.",
       "Paste the webhook URL above and click Connect & test.",
+    ],
+  },
+  sentry: {
+    linkLabel: "Create Sentry token",
+    linkUrl: "https://sentry.io/settings/account/api/auth-tokens/",
+    steps: [
+      "Click “Create Sentry token” with event:read, project:read, and event:write scopes.",
+      "Paste the sntrys_… token above and click Connect & test.",
+    ],
+  },
+  datadog: {
+    linkLabel: "Open Datadog API keys",
+    linkUrl: "https://app.datadoghq.com/organization-settings/api-keys",
+    steps: [
+      "Copy an API Key and an Application Key from Organization Settings.",
+      "Paste them as apiKey:appKey above (add @datadoghq.eu or @us5.datadoghq.com if not on US1) and click Connect & test.",
+    ],
+  },
+  posthog: {
+    linkLabel: "Create PostHog API key",
+    linkUrl: "https://us.posthog.com/settings/user-api-keys",
+    steps: [
+      "Create a Personal API Key with Query, Insight, and Feature Flag read scopes.",
+      "Paste the phx_… key above (append @https://eu.posthog.com for EU cloud) and click Connect & test.",
     ],
   },
 };
@@ -129,6 +179,25 @@ export function ConnectorsAndMcpPanel({
     <>
       <Band title="Surfaces">
         {SURFACES.map((s) => (
+          <SurfaceRow
+            key={s.id}
+            surface={s}
+            api={api}
+            offline={offline}
+            doctor={doctor}
+            controlPlaneUrl={controlPlaneUrl}
+            entry={status[s.id]}
+            onConnected={(account) =>
+              setStatus((prev) => ({
+                ...prev,
+                [s.id]: account ? { connected: true, account } : { connected: true },
+              }))
+            }
+          />
+        ))}
+      </Band>
+      <Band title="Observability & analytics">
+        {OBSERVABILITY.map((s) => (
           <SurfaceRow
             key={s.id}
             surface={s}

@@ -54,6 +54,9 @@ const SURFACE_NAMES = {
   github: "GitHub",
   slack: "Slack",
   teams: "Microsoft Teams",
+  sentry: "Sentry",
+  datadog: "Datadog",
+  posthog: "PostHog",
 } as const;
 
 export function NewCrewChat({
@@ -90,7 +93,7 @@ export function NewCrewChat({
       }
       const items: ConnectedIntegration[] = [];
       if (connRes.ok) {
-        for (const id of ["github", "slack", "teams"] as const) {
+        for (const id of ["github", "slack", "teams", "sentry", "datadog", "posthog"] as const) {
           const entry = connRes.data.connected[id];
           if (entry?.connected) {
             items.push({

@@ -6,10 +6,9 @@ import { type GlobalEventBus, createGlobalEventBus } from "@horizon/bus";
 import { type HorizonWorkbenchState, createInitialWorkbenchState } from "@horizon/core";
 import {
   type ConnectedMcpServer,
+  DEFAULT_CONNECTOR_REGISTRY,
   type HorizonProxyServer,
-  createGitHubConnectorTools,
   createHorizonProxyServer,
-  createSlackConnectorTools,
 } from "@horizon/proxy";
 import { type RuntimeStore, createRuntimeStore } from "@horizon/runtime";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
@@ -119,10 +118,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
       getPersonalSecret: () => undefined,
     },
-    tools: [
-      ...createGitHubConnectorTools({ fetchImpl }),
-      ...createSlackConnectorTools({ fetchImpl }),
-    ],
+    tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((plugin) => plugin.createTools({ fetchImpl })),
     llmHandler: (req) =>
       invokeOrgModel(orgModel, req, { fetchImpl, allowLiveCli: options.allowLiveCli ?? false }),
   });

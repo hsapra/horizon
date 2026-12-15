@@ -159,7 +159,7 @@ export interface SandboxProviderManifest {
   readonly configFields: readonly ConfigField[];
 }
 
-export type ConnectorId = "slack" | "github" | "teams";
+export type ConnectorId = "slack" | "github" | "teams" | "sentry" | "datadog" | "posthog";
 export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
 
 export interface ConnectorStatusEntry {

@@ -14,10 +14,9 @@ import { crewMode, parseAgentHarnessSpec } from "@horizon/core";
 import {
   type CapabilityClaims,
   type ConnectedMcpServer,
+  DEFAULT_CONNECTOR_REGISTRY,
   type RpcToolDefinition,
-  createGitHubConnectorTools,
   createMcpProxyTools,
-  createSlackConnectorTools,
 } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
@@ -141,13 +140,11 @@ export function buildLiveConnectorTools(params: {
   readonly allowAskInbox?: boolean;
 }): Map<string, ResolvedToolEntry> {
   const map = new Map<string, ResolvedToolEntry>();
-  if (params.secretVault.getNamed("github")) {
-    for (const def of createGitHubConnectorTools({ fetchImpl: params.fetchImpl })) {
-      map.set(def.name, { def, requireInboxApproval: false });
+  for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
+    if (!params.secretVault.getNamed(plugin.id)) {
+      continue;
     }
-  }
-  if (params.secretVault.getNamed("slack")) {
-    for (const def of createSlackConnectorTools({ fetchImpl: params.fetchImpl })) {
+    for (const def of plugin.createTools({ fetchImpl: params.fetchImpl })) {
       map.set(def.name, { def, requireInboxApproval: false });
     }
   }

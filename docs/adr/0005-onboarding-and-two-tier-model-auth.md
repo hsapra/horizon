@@ -8,7 +8,7 @@ Teams adopting an open-source org harness need a sub-5-minute Mac mini setup, cl
 
 ## Decision
 
-1. **5-Step Appliance Onboarding (`npx horizon onboard --install-daemon`):**
+1. **5-Step Appliance Onboarding (planned; `npx horizon onboard --install-daemon` is not yet implemented):**
    - Step 1: Detect Mac mini/Linux hardware, select local `SandboxDriver` (Apple Container → OCI Container), boot embedded Postgres, install `launchd`/`systemd` background service, expose Workbench over LAN/Tailscale.
    - Step 2: Configure **LLM Proxy** model pools and monthly org spend caps.
    - Step 3: Bind Slack/Teams + Org Service Accounts; allow teammates to link Per-User Personal Connectors strictly inside their own scoped sub-sessions.

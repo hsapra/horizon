@@ -11,7 +11,7 @@ Horizon separates **Organizational State & Governance (Control Plane)** from **C
 2. **Sandbox Plane (Isolated, Swappable, Drag-and-Drop Assignable):**
    - Executes crew-authored deterministic `scripts/`, `routines/`, and tool commands inside isolated sandboxes.
    - Ships with a **Built-in Local Sandbox** on the host Mac mini / Linux box (Apple `container` / Docker with `--read-only` rootfs and dropped capabilities).
-   - Supports **External Sandbox Pools** (E2B, Modal, Daytona, Kubernetes) and **Outbound Remote Machine Daemons (`horizond`)** with zero inbound ports required.
+   - Supports **External Sandbox Pools** (E2B, Modal, Daytona, Kubernetes) and **Outbound Remote Machine Daemons (`horizond`, planned)** with zero inbound ports required.
 3. **Global Event Bus:**
    - Typed, replayable, ACL-enforced pub/sub backbone connecting Systems of Record, Crews, Inbox, Metrics, and Meta-Agents.
    - Enables both reactive crew-to-crew workflows and deterministic time-range replay for simulations.

@@ -13,7 +13,7 @@ Horizon crews author and execute their own deterministic `scripts/` and `routine
    - **Auto-detection priority on Mac mini:**
      1. **Apple Native Linux Containers (`Virtualization.framework`)** when available on Apple Silicon macOS — dedicated hardware microVM per sandbox (~80MB RAM, zero Docker daemon bloat).
      2. **Standard OCI Containers (Colima / Podman / OrbStack / Docker)** with `--network=none --read-only --cap-drop=ALL` and memory/CPU cgroup limits — works identically across macOS and Linux.
-   - **External Scale-Out Pools:** Pluggable cloud microVMs (**E2B**, **Modal**, **Daytona**) and outbound-only private runners (`horizond` over mTLS/WebSocket with zero inbound ports).
+   - **External Scale-Out Pools:** Pluggable cloud microVMs (**E2B**, **Modal**, **Daytona**) and outbound-only private runners (`horizond`, planned, over mTLS/WebSocket with zero inbound ports).
    - Configured once at **Org Workspace Setup / Settings** so every crew inherits the org default automatically (with optional per-crew override under advanced crew settings).
 
 2. **Host-Level Fail-Closed RPC & Credential Proxy (Zero Secrets / Zero Direct Network in Sandbox):**

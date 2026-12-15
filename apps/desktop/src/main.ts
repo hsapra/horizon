@@ -5,6 +5,7 @@ import type { HorizonWorkbenchState } from "@horizon/core";
 import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage, shell } from "electron";
 import type { DaemonStatus, MenuBarSummary } from "./bridge";
 import { CHANNELS } from "./channels";
+import { isSafeExternalUrl } from "./external-url";
 import { menuBarSummary, trayTitle } from "./summary";
 
 const PORT = 4310;
@@ -137,7 +138,9 @@ function showWindow() {
     },
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
     return { action: "deny" };
   });
   win.on("closed", () => {
@@ -208,7 +211,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle(CHANNELS.stopDaemon, stopDaemon);
     ipcMain.handle(CHANNELS.getMenuBarSummary, summary);
     ipcMain.handle(CHANNELS.openExternalUrl, (_event, url: string) => {
-      if (/^https?:\/\//.test(url)) {
+      if (typeof url === "string" && isSafeExternalUrl(url)) {
         return shell.openExternal(url);
       }
     });

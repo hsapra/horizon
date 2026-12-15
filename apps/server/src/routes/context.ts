@@ -14,6 +14,7 @@ import type { OrgModelConfig } from "../llm-adapter.js";
 import type { OAuthManager } from "../oauth.js";
 import type { OrgConnectorId, PersistedOrgMeta } from "../persistence.js";
 import type { SandboxManager } from "../sandbox-manager.js";
+import type { AuthenticatedSession, SessionRole, SessionStore } from "../sessions.js";
 import type { EncryptedHostVault } from "../vault.js";
 import type { WikiLibrarian } from "../wiki-librarian.js";
 
@@ -28,6 +29,7 @@ export interface InvitePayload {
 
 export interface RouteContext {
   readonly dataDir: string;
+  readonly requireAuth: boolean;
   readonly nowMs: () => number;
   readonly fetchImpl: typeof fetch;
   readonly skipCliProbes: boolean;
@@ -47,8 +49,10 @@ export interface RouteContext {
   readonly sandboxManager: SandboxManager;
   readonly activeRunsByCrew: Map<string, Set<string>>;
   readonly pendingWrites: Map<string, PendingToolWrite>;
+  readonly sessionStore: SessionStore;
   readonly validSessionTokens: Set<string>;
   readonly usedInvites: Set<string>;
+  resolveCaller(req: IncomingMessage, queryToken?: string | null): AuthenticatedSession | null;
   readonly readGitHubCliToken: () => Promise<string | null>;
   getState(): HorizonWorkbenchState;
   setState(next: HorizonWorkbenchState): void;
@@ -166,6 +170,40 @@ export function isBearerAuthorized(
   return false;
 }
 
+/**
+ * Enforces server-side RBAC on a route.
+ * - When `ctx.requireAuth` is true: requires a valid Bearer session AND matching role (`401`/`403`).
+ * - When `ctx.requireAuth` is false (local dev): if a Bearer session IS supplied, enforces its role;
+ *   otherwise synthesizes the local default org admin session.
+ */
+export function requireRole(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  allowedRoles: readonly SessionRole[],
+): AuthenticatedSession | null {
+  const session = ctx.resolveCaller(req);
+  if (!session) {
+    if (ctx.requireAuth) {
+      sendJson(res, 401, { error: "unauthorized" });
+      return null;
+    }
+    const firstMember = ctx.getState().orgMembers[0];
+    return {
+      userId: firstMember?.id ?? "usr_admin",
+      name: ctx.getOrgMeta().adminName ?? firstMember?.name ?? "Org Admin",
+      role: "admin",
+      teams: ctx.getOrgMeta().teams,
+      createdAtMs: ctx.nowMs(),
+    };
+  }
+  if (!allowedRoles.includes(session.role)) {
+    sendJson(res, 403, { error: "forbidden", requiredRoles: allowedRoles });
+    return null;
+  }
+  return session;
+}
+
 export function applyCorsHeaders(
   req: IncomingMessage,
   res: ServerResponse,
@@ -187,7 +225,7 @@ export function applyCorsHeaders(
     "access-control-allow-headers",
     "authorization,content-type,x-horizon-user,x-horizon-teams",
   );
-  res.setHeader("access-control-allow-methods", "GET,POST,PATCH,OPTIONS");
+  res.setHeader("access-control-allow-methods", "GET,POST,PUT,PATCH,OPTIONS");
 }
 
 export function sendJson(res: ServerResponse, status: number, payload: unknown): void {

@@ -1,6 +1,33 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OrgConnectorId } from "@horizon/proxy";
-import { type RouteContext, readJson, sendJson } from "./context.js";
+import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
+
+function authorizeOAuthScope(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  scope: "service" | "personal",
+  requestedUserId: unknown,
+): { readonly ok: true; readonly userId?: string } | { readonly ok: false } {
+  if (scope === "personal") {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
+      return { ok: false };
+    }
+    const resolved = ctx.resolveCaller(req);
+    const fallbackUserId =
+      typeof requestedUserId === "string" && requestedUserId.trim()
+        ? requestedUserId.trim()
+        : undefined;
+    const userId = ctx.requireAuth || resolved ? caller.userId : fallbackUserId;
+    return userId ? { ok: true, userId } : { ok: true };
+  }
+  const caller = requireRole(ctx, req, res, ["admin"]);
+  if (!caller) {
+    return { ok: false };
+  }
+  return { ok: true };
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -68,7 +95,7 @@ function renderCallbackPage(input: {
  */
 export async function handlePublicOAuthRoutes(
   ctx: RouteContext,
-  _req: IncomingMessage,
+  req: IncomingMessage,
   res: ServerResponse,
   method: string,
   path: string,
@@ -93,15 +120,17 @@ export async function handlePublicOAuthRoutes(
         }
         ctx.persist();
       }
+      const isPersonal = result.scope === "personal" && Boolean(result.userId);
       await ctx.bus.publish({
         topic: "connector.oauth.connected",
         sourcePrincipal:
           result.scope === "personal" ? `user/${result.userId ?? "member"}` : "user/admin",
-        targetScope: "org",
+        targetScope: isPersonal ? `personal/${result.userId}` : "org",
         payload: {
           providerId: result.providerId,
           connectorIds: result.connectorIds,
           scope: result.scope ?? "service",
+          ...(isPersonal ? { ownerUserId: result.userId } : {}),
           ...(result.account ? { account: result.account } : {}),
         },
       });
@@ -125,7 +154,16 @@ export async function handlePublicOAuthRoutes(
 
   if (method === "GET" && path === "/api/oauth/providers") {
     const scope = url.searchParams.get("scope") === "personal" ? "personal" : "service";
-    const userId = url.searchParams.get("userId") ?? undefined;
+    let userId: string | undefined;
+    if (scope === "personal") {
+      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+      if (!caller) {
+        return true;
+      }
+      const resolved = ctx.resolveCaller(req);
+      userId =
+        ctx.requireAuth || resolved ? caller.userId : (url.searchParams.get("userId") ?? undefined);
+    }
     sendJson(res, 200, {
       providers: ctx.oauthManager.listProviders(scope, userId),
       gmailPoller: ctx.gmailPoller.status(),
@@ -147,6 +185,9 @@ export async function handleMutatingOAuthRoutes(
   path: string,
 ): Promise<boolean> {
   if (method === "POST" && path === "/api/oauth/config") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
     const clientId = typeof body.clientId === "string" ? body.clientId : "";
@@ -170,8 +211,11 @@ export async function handleMutatingOAuthRoutes(
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
     const scope = body.scope === "personal" ? "personal" : "service";
-    const userId =
-      typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
+    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId);
+    if (!authz.ok) {
+      return true;
+    }
+    const userId = authz.userId;
     const services = Array.isArray(body.services)
       ? body.services.filter(
           (s): s is OrgConnectorId => typeof s === "string" && s.trim().length > 0,
@@ -202,8 +246,11 @@ export async function handleMutatingOAuthRoutes(
     const body = await readJson(req);
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
     const scope = body.scope === "personal" ? "personal" : "service";
-    const userId =
-      typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
+    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId);
+    if (!authz.ok) {
+      return true;
+    }
+    const userId = authz.userId;
     const updated = Boolean(
       accountId && ctx.oauthManager.setDefaultAccount(providerId, accountId, scope, userId),
     );
@@ -232,8 +279,11 @@ export async function handleMutatingOAuthRoutes(
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
     const label = typeof body.label === "string" ? body.label : "";
     const scope = body.scope === "personal" ? "personal" : "service";
-    const userId =
-      typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
+    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId);
+    if (!authz.ok) {
+      return true;
+    }
+    const userId = authz.userId;
     const updated = Boolean(
       accountId && ctx.oauthManager.updateAccountLabel(providerId, accountId, label, scope, userId),
     );
@@ -253,8 +303,11 @@ export async function handleMutatingOAuthRoutes(
     const providerId = decodeURIComponent(discMatch[1]);
     const body = await readJson(req);
     const scope = body.scope === "personal" ? "personal" : "service";
-    const userId =
-      typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
+    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId);
+    if (!authz.ok) {
+      return true;
+    }
+    const userId = authz.userId;
     const accountId =
       typeof body.accountId === "string" && body.accountId.trim()
         ? body.accountId.trim()
@@ -278,6 +331,9 @@ export async function handleMutatingOAuthRoutes(
   }
 
   if (method === "POST" && path === "/api/oauth/gmail/poll") {
+    if (!requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      return true;
+    }
     const result = await ctx.gmailPoller.pollOnce();
     sendJson(res, 200, { ok: true, ...result, poller: ctx.gmailPoller.status() });
     return true;

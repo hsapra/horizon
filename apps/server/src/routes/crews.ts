@@ -18,7 +18,7 @@ import {
 } from "@horizon/core";
 import { safeWorkspacePath } from "@horizon/sandbox";
 import { planCrewWithModel } from "../crew-planner.js";
-import { type RouteContext, readJson, sendJson } from "./context.js";
+import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
 export { handleWebhookRoutes } from "./webhooks.js";
 
@@ -109,6 +109,9 @@ export async function handleMutatingCrewRoutes(
   path: string,
 ): Promise<boolean> {
   if (method === "POST" && path === "/api/crews/plan") {
+    if (!requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      return true;
+    }
     const body = await readJson(req);
     const goal = typeof body.goal === "string" ? body.goal.trim() : "";
     if (!goal) {
@@ -152,6 +155,10 @@ export async function handleMutatingCrewRoutes(
   }
 
   if (method === "POST" && path === "/api/crews") {
+    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
+    if (!caller) {
+      return true;
+    }
     const body = await readJson(req);
     const rawCrew = body.crew as Crew | undefined;
     if (!rawCrew || typeof rawCrew.id !== "string" || typeof rawCrew.name !== "string") {
@@ -196,7 +203,7 @@ export async function handleMutatingCrewRoutes(
     ctx.persist();
     await ctx.bus.publish({
       topic: "crew.created",
-      sourcePrincipal: "user/builder",
+      sourcePrincipal: `user/${caller.userId}`,
       targetScope: crew.id,
       payload: { name: crew.name, status: crew.status ?? "active" },
     });
@@ -209,6 +216,10 @@ export async function handleMutatingCrewRoutes(
 
   const patchMatch = /^\/api\/crews\/(.+)$/.exec(path);
   if (method === "PATCH" && patchMatch?.[1]) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
+    if (!caller) {
+      return true;
+    }
     const crewId = decodeURIComponent(patchMatch[1]);
     let state = ctx.getState();
     const existing = state.crews.find((c) => c.id === crewId);
@@ -225,7 +236,7 @@ export async function handleMutatingCrewRoutes(
       ctx.persist();
       await ctx.bus.publish({
         topic: "crew.settings.updated",
-        sourcePrincipal: "user/builder",
+        sourcePrincipal: `user/${caller.userId}`,
         targetScope: crewId,
         payload: { archived: true },
       });
@@ -312,7 +323,7 @@ export async function handleMutatingCrewRoutes(
     const updatedCrew = state.crews.find((c) => c.id === crewId);
     await ctx.bus.publish({
       topic: "crew.settings.updated",
-      sourcePrincipal: "user/builder",
+      sourcePrincipal: `user/${caller.userId}`,
       targetScope: crewId,
       payload: {
         ...(status !== undefined ? { status } : {}),
@@ -330,6 +341,9 @@ export async function handleMutatingCrewRoutes(
 
   const tickMatch = /^\/api\/crews\/(.+)\/tick$/.exec(path);
   if (method === "POST" && tickMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      return true;
+    }
     const crewId = decodeURIComponent(tickMatch[1]);
     const session = await ctx.daemon.tickCrew(crewId);
     if (!session) {
@@ -342,6 +356,9 @@ export async function handleMutatingCrewRoutes(
 
   const metaLoopMatch = /^\/api\/crews\/(.+)\/meta-loop$/.exec(path);
   if (method === "POST" && metaLoopMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin", "builder"])) {
+      return true;
+    }
     const crewId = decodeURIComponent(metaLoopMatch[1]);
     const result = await ctx.daemon.runMetaLoop(crewId);
     if (!result) {
@@ -354,6 +371,10 @@ export async function handleMutatingCrewRoutes(
 
   const statusMatch = /^\/api\/crews\/(.+)\/status$/.exec(path);
   if (method === "POST" && statusMatch?.[1]) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
+    if (!caller) {
+      return true;
+    }
     const crewId = decodeURIComponent(statusMatch[1]);
     const body = await readJson(req);
     const status = body.status as CrewStatus | undefined;
@@ -366,7 +387,7 @@ export async function handleMutatingCrewRoutes(
     const revokedCount = status === "paused" ? revokeCrewRuns(ctx, crewId) : 0;
     await ctx.bus.publish({
       topic: "crew.status.changed",
-      sourcePrincipal: "user/builder",
+      sourcePrincipal: `user/${caller.userId}`,
       targetScope: crewId,
       payload: { status, revokedRuns: revokedCount },
     });
@@ -379,6 +400,10 @@ export async function handleMutatingCrewRoutes(
 
   const nudgeMatch = /^\/api\/crews\/(.+)\/nudge$/.exec(path);
   if (method === "POST" && nudgeMatch?.[1]) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
+      return true;
+    }
     const crewId = decodeURIComponent(nudgeMatch[1]);
     const body = await readJson(req);
     const text = typeof body.text === "string" ? body.text.trim() : "";
@@ -398,7 +423,7 @@ export async function handleMutatingCrewRoutes(
     });
     await ctx.bus.publish({
       topic: "crew.steering.nudged",
-      sourcePrincipal: "user/builder",
+      sourcePrincipal: `user/${caller.userId}`,
       targetScope: crewId,
       payload: { text },
     });
@@ -409,6 +434,9 @@ export async function handleMutatingCrewRoutes(
 
   const watchdogMatch = /^\/api\/crews\/(.+)\/watchdog$/.exec(path);
   if (method === "POST" && watchdogMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin", "builder"])) {
+      return true;
+    }
     const crewId = decodeURIComponent(watchdogMatch[1]);
     let state = ctx.getState();
     const crew = state.crews.find((c) => c.id === crewId);

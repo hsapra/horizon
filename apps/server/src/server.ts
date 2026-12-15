@@ -45,6 +45,14 @@ import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js"
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
 import { createSandboxManager } from "./sandbox-manager.js";
+import {
+  type AuthenticatedSession,
+  type SessionStore,
+  createSessionStore,
+  extractRequestToken,
+  filterStateForCaller,
+  isBusEventVisibleToCaller,
+} from "./sessions.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
 import { type WikiLibrarian, createWikiLibrarian } from "./wiki-librarian.js";
 
@@ -79,6 +87,7 @@ export interface HorizonControlPlane {
   readonly oauthManager: OAuthManager;
   readonly gmailPoller: GmailEventPoller;
   readonly secretVault: EncryptedHostVault;
+  readonly sessionStore: SessionStore;
   readonly adminToken: string;
   getState(): HorizonWorkbenchState;
   getOrgMeta(): PersistedOrgMeta;
@@ -253,7 +262,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   });
 
   const activeRunsByCrew = new Map<string, Set<string>>();
-  const sseClients = new Set<ServerResponse>();
+  const sseClients = new Map<ServerResponse, AuthenticatedSession | null>();
   const inviteSigner = createInviteSigner(randomBytes(32));
   const usedInvites = new Set<string>();
   const persistedAdminToken = secretVault.getNamed("control-plane:admin-token");
@@ -265,14 +274,53 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   if (!persistedAdminToken && !options.adminToken && !process.env.HORIZON_ADMIN_TOKEN) {
     secretVault.setNamed("control-plane:admin-token", adminToken);
   }
+  const sessionStore = createSessionStore({
+    secretVault,
+    adminToken,
+    nowMs,
+    getAdminSession: () => {
+      const adminMember = state.orgMembers[0];
+      return {
+        userId: adminMember?.id ?? "usr_admin",
+        name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
+        role: "admin",
+        teams: orgMeta.teams,
+        createdAtMs: 0,
+      };
+    },
+  });
   const validSessionTokens = new Set<string>([adminToken]);
+  const resolveCaller = (
+    req: IncomingMessage,
+    queryToken?: string | null,
+  ): AuthenticatedSession | null => {
+    const resolved = sessionStore.resolveRequest(req, queryToken);
+    if (resolved) {
+      return resolved;
+    }
+    // Backwards compatibility if a test manually inserted into validSessionTokens.
+    if (isBearerAuthorized(req, validSessionTokens, queryToken)) {
+      const adminMember = state.orgMembers[0];
+      return {
+        userId: adminMember?.id ?? "usr_admin",
+        name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
+        role: "admin",
+        teams: orgMeta.teams,
+        createdAtMs: 0,
+      };
+    }
+    return null;
+  };
   let server: Server | null = null;
 
   bus.subscribe("*", (evt) => {
     const frame = `event: bus\ndata: ${JSON.stringify(evt)}\n\n`;
-    for (const res of sseClients) {
+    for (const [res, clientSession] of sseClients.entries()) {
       if (res.destroyed || res.writableEnded) {
         sseClients.delete(res);
+        continue;
+      }
+      if (!isBusEventVisibleToCaller(evt, clientSession, Boolean(options.requireAuth))) {
         continue;
       }
       try {
@@ -285,6 +333,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
   const ctx: RouteContext = {
     dataDir: options.dataDir,
+    requireAuth: Boolean(options.requireAuth),
     nowMs,
     fetchImpl,
     skipCliProbes: options.skipCliProbes ?? false,
@@ -304,8 +353,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     sandboxManager,
     activeRunsByCrew,
     pendingWrites,
+    sessionStore,
     validSessionTokens,
     usedInvites,
+    resolveCaller,
     readGitHubCliToken: options.readGitHubCliToken ?? readGitHubCliToken,
     getState: () => state,
     setState: (next) => {
@@ -395,28 +446,43 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         return;
       }
 
+      const queryToken = path === "/api/events" ? url.searchParams.get("token") : null;
+      const caller = resolveCaller(req, queryToken);
       const isBootstrapPublic =
         path === "/api/org" ||
         path === "/api/org/setup" ||
         path === "/api/auth/join" ||
         path === "/api/doctor" ||
         path === "/api/sandboxes/providers" ||
-        path === "/api/oauth/providers";
-      if (
-        options.requireAuth &&
-        !isBootstrapPublic &&
-        !isBearerAuthorized(
-          req,
-          validSessionTokens,
-          path === "/api/events" ? url.searchParams.get("token") : null,
-        )
-      ) {
+        (method === "GET" &&
+          path === "/api/oauth/providers" &&
+          url.searchParams.get("scope") !== "personal");
+      if (options.requireAuth && !isBootstrapPublic && !caller) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
 
+      if (method === "GET" && path === "/api/auth/me") {
+        const effective = caller ?? {
+          userId: state.orgMembers[0]?.id ?? "usr_admin",
+          name: orgMeta.adminName ?? state.orgMembers[0]?.name ?? "Org Admin",
+          role: "admin" as const,
+          teams: orgMeta.teams,
+          createdAtMs: 0,
+        };
+        sendJson(res, 200, { session: effective });
+        return;
+      }
+
+      if (method === "POST" && path === "/api/auth/logout") {
+        const rawTok = extractRequestToken(req);
+        const revoked = rawTok ? sessionStore.revoke(rawTok) : false;
+        sendJson(res, 200, { ok: true, revoked });
+        return;
+      }
+
       if (method === "GET" && path === "/api/state") {
-        sendJson(res, 200, state);
+        sendJson(res, 200, filterStateForCaller(state, caller));
         return;
       }
       if (method === "GET" && path === "/api/events") {
@@ -426,7 +492,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
           connection: "keep-alive",
         });
         res.write(": connected\n\n");
-        sseClients.add(res);
+        sseClients.set(res, caller);
         const dropClient = () => sseClients.delete(res);
         req.on("close", dropClient);
         res.on("error", dropClient);
@@ -477,6 +543,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     oauthManager,
     gmailPoller,
     secretVault,
+    sessionStore,
     adminToken,
     getState: () => state,
     getOrgMeta: () => orgMeta,
@@ -519,7 +586,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       eventPoller.stop();
       daemon.stop();
       await sandboxManager.disposeAll();
-      for (const client of sseClients) {
+      for (const client of sseClients.keys()) {
         client.end();
       }
       sseClients.clear();

@@ -17,7 +17,7 @@ import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/
 import { runHostDoctor, testModelProvider, testOrgConnector } from "../doctor.js";
 import type { ModelSelection, OrgModelConfig } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
-import { type RouteContext, readJson, sendJson, toStringMap } from "./context.js";
+import { type RouteContext, readJson, requireRole, sendJson, toStringMap } from "./context.js";
 
 function buildCleanState(
   orgName: string,
@@ -141,8 +141,12 @@ export async function handlePublicSetupRoutes(
     ctx.setState(nextState);
     ctx.persist();
 
-    const sessionToken = `hrz_ses_${randomBytes(16).toString("hex")}`;
-    ctx.validSessionTokens.add(sessionToken);
+    const sessionToken = ctx.sessionStore.issue({
+      userId: nextState.orgMembers[0]?.id ?? "usr_admin",
+      name: adminName,
+      role: "admin",
+      teams,
+    });
     await ctx.bus.publish({
       topic: "org.initialized",
       sourcePrincipal: "user/admin",
@@ -238,6 +242,9 @@ export async function handleMutatingSetupRoutes(
   path: string,
 ): Promise<boolean> {
   if (method === "POST" && path === "/api/sandboxes/test") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId : "";
     const poolId = typeof body.poolId === "string" ? body.poolId.trim() : "";
@@ -270,6 +277,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/sandboxes/pairing") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const cpUrl =
       typeof body.controlPlaneUrl === "string" && body.controlPlaneUrl.trim()
@@ -280,6 +290,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/settings/default-sandbox") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const poolId = typeof body.poolId === "string" ? body.poolId : "";
     const state = ctx.getState();
@@ -294,6 +307,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/sandboxes/pools") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId : "";
     const plugin = ctx.sandboxRegistry.get(providerId);
@@ -375,6 +391,9 @@ export async function handleMutatingSetupRoutes(
 
   const patchPoolMatch = /^\/api\/sandboxes\/pools\/([^/]+)$/.exec(path);
   if (method === "PATCH" && patchPoolMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const poolId = decodeURIComponent(patchPoolMatch[1]);
     const state = ctx.getState();
     const existing = state.sandboxPools.find((p) => p.id === poolId);
@@ -468,6 +487,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/models/test") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const provider =
       body.provider === "anthropic" ||
@@ -508,6 +530,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/models/config") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const current = ctx.getOrgModel();
     const parseSelection = (
@@ -581,6 +606,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/connectors/test") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const plugin =
       typeof body.connector === "string"
@@ -618,6 +646,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/mcp/servers") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const preset = MCP_PRESETS.find((p) => p.id === body.presetId);
     const urlStr =
@@ -660,6 +691,9 @@ export async function handleMutatingSetupRoutes(
 
   const mcpPermMatch = /^\/api\/mcp\/servers\/([^/]+)\/permissions$/.exec(path);
   if (method === "POST" && mcpPermMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const serverId = decodeURIComponent(mcpPermMatch[1]);
     const body = await readJson(req);
     const toolName = typeof body.toolName === "string" ? body.toolName : "";
@@ -694,6 +728,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/settings/org-url") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const raw = typeof body.url === "string" ? body.url.trim().replace(/\/+$/, "") : "";
     let parsed: URL;

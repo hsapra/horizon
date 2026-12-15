@@ -106,6 +106,8 @@ export interface CrewRunInput {
     readonly title: string;
     readonly contextEntity: string;
   }[];
+  /** Optional live step progress callback so the UI displays current step/tool in real time. */
+  readonly onProgress?: (label: string) => void;
   readonly maxSteps?: number;
 }
 
@@ -526,6 +528,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       break;
     }
     const llmStartedAt = input.nowMs();
+    input.onProgress?.(`Step ${stepIdx + 1}/${maxSteps} · Thinking (${leadModel})`);
     const modelMessages = buildModelMessages(messages);
     const lastPrompt = modelMessages.at(-1)?.content ?? "";
     const llmRes = await invokeOrgModel(
@@ -560,6 +563,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
 
     messages.push({ role: "assistant", content: llmRes.content });
+    input.onProgress?.(
+      `Step ${stepIdx + 1}/${maxSteps} · ${step.tool} — ${trimClean(step.reason, 64)}`,
+    );
     const stepAtMs = input.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";

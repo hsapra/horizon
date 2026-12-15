@@ -350,6 +350,7 @@ export interface WorkingNowItem {
   readonly kind: WorkingNowKind;
   readonly label: string;
   readonly startedSecondsAgo: number;
+  readonly startedAtMs?: number;
   readonly threadId?: string;
   readonly plane?: ExecutionPlane;
 }

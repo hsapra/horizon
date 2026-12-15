@@ -1,4 +1,11 @@
 import {
+  createAirtableConnectorTools,
+  createHubSpotConnectorTools,
+  createNotionConnectorTools,
+  createResendConnectorTools,
+  createStripeConnectorTools,
+} from "./business-connectors.js";
+import {
   type ConnectorOptions,
   createGitHubConnectorTools,
   createSlackConnectorTools,
@@ -12,7 +19,18 @@ import {
 } from "./telemetry-connectors.js";
 import type { RpcToolDefinition } from "./types.js";
 
-export type OrgConnectorId = "github" | "slack" | "teams" | "sentry" | "datadog" | "posthog";
+export type OrgConnectorId =
+  | "github"
+  | "slack"
+  | "teams"
+  | "sentry"
+  | "datadog"
+  | "posthog"
+  | "notion"
+  | "airtable"
+  | "hubspot"
+  | "stripe"
+  | "resend";
 
 export interface ConnectorVerificationResult {
   readonly healthy: boolean;
@@ -23,7 +41,7 @@ export interface ConnectorVerificationResult {
 export interface ConnectorPlugin {
   readonly id: OrgConnectorId;
   readonly displayName: string;
-  readonly category: "surface" | "observability";
+  readonly category: "surface" | "observability" | "business";
   readonly verify: (
     secret: string,
     fetchImpl: typeof fetch,
@@ -256,6 +274,173 @@ export const DEFAULT_CONNECTOR_REGISTRY = new ConnectorPluginRegistry()
         return {
           healthy: false,
           detail: err instanceof Error ? err.message : "Could not reach PostHog API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "notion",
+    displayName: "Notion",
+    category: "business",
+    createTools: createNotionConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "Notion integration token is required." };
+      }
+      try {
+        const res = await fetchImpl("https://api.notion.com/v1/users/me", {
+          headers: { authorization: `Bearer ${secret}`, "notion-version": "2022-06-28" },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          return { healthy: false, detail: `Notion auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as { name?: string };
+        return {
+          healthy: true,
+          detail: `Connected to Notion${data.name ? ` (${data.name})` : ""}.`,
+          ...(data.name ? { account: data.name } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach Notion API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "airtable",
+    displayName: "Airtable",
+    category: "business",
+    createTools: createAirtableConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "Airtable personal access token is required." };
+      }
+      try {
+        const res = await fetchImpl("https://api.airtable.com/v0/meta/whoami", {
+          headers: { authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          return { healthy: false, detail: `Airtable auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as { email?: string; id?: string };
+        const account = data.email ?? data.id;
+        return {
+          healthy: true,
+          detail: `Connected to Airtable${account ? ` (${account})` : ""}.`,
+          ...(account ? { account } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach Airtable API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "hubspot",
+    displayName: "HubSpot",
+    category: "business",
+    createTools: createHubSpotConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "HubSpot private app token is required." };
+      }
+      try {
+        const res = await fetchImpl("https://api.hubapi.com/account-info/v3/details", {
+          headers: { authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          return { healthy: false, detail: `HubSpot auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as { portalId?: number; uiDomain?: string };
+        const account = data.portalId ? `Portal ${data.portalId}` : data.uiDomain;
+        return {
+          healthy: true,
+          detail: `Connected to HubSpot${account ? ` (${account})` : ""}.`,
+          ...(account ? { account } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach HubSpot API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "stripe",
+    displayName: "Stripe",
+    category: "business",
+    createTools: createStripeConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "Stripe API key is required." };
+      }
+      try {
+        const res = await fetchImpl("https://api.stripe.com/v1/account", {
+          headers: { authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          return { healthy: false, detail: `Stripe auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as {
+          settings?: { dashboard?: { display_name?: string } };
+          id?: string;
+        };
+        const account = data.settings?.dashboard?.display_name ?? data.id;
+        return {
+          healthy: true,
+          detail: `Connected to Stripe${account ? ` (${account})` : ""}.`,
+          ...(account ? { account } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach Stripe API",
+        };
+      }
+    },
+  })
+  .register({
+    id: "resend",
+    displayName: "Resend",
+    category: "business",
+    createTools: createResendConnectorTools,
+    async verify(raw, fetchImpl) {
+      const secret = raw.trim();
+      if (!secret) {
+        return { healthy: false, detail: "Resend API key is required." };
+      }
+      try {
+        const res = await fetchImpl("https://api.resend.com/domains", {
+          headers: { authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) {
+          return { healthy: false, detail: `Resend auth failed (HTTP ${res.status})` };
+        }
+        const data = (await res.json()) as { data?: { name?: string }[] };
+        const account = data.data?.[0]?.name;
+        return {
+          healthy: true,
+          detail: `Connected to Resend${account ? ` (${account})` : ""}.`,
+          ...(account ? { account } : {}),
+        };
+      } catch (err) {
+        return {
+          healthy: false,
+          detail: err instanceof Error ? err.message : "Could not reach Resend API",
         };
       }
     },

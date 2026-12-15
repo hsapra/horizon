@@ -1,4 +1,5 @@
 export * from "./budget.js";
+export * from "./business-connectors.js";
 export * from "./client.js";
 export * from "./connector-registry.js";
 export * from "./connectors.js";

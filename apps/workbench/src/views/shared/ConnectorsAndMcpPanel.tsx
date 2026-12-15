@@ -53,6 +53,34 @@ const OBSERVABILITY: readonly {
   },
 ];
 
+const BUSINESS: readonly {
+  readonly id: ConnectorId;
+  readonly name: string;
+  readonly detail: string;
+  readonly placeholder: string;
+}[] = [
+  { id: "notion", name: "Notion", detail: "Docs, wikis, and team databases", placeholder: "ntn_…" },
+  {
+    id: "airtable",
+    name: "Airtable",
+    detail: "Bases, trackers, and ops tables",
+    placeholder: "pat…",
+  },
+  {
+    id: "hubspot",
+    name: "HubSpot",
+    detail: "CRM contacts, deals, and notes",
+    placeholder: "pat-na1-…",
+  },
+  {
+    id: "stripe",
+    name: "Stripe",
+    detail: "Customers, invoices, and subscriptions",
+    placeholder: "rk_live_… or sk_…",
+  },
+  { id: "resend", name: "Resend", detail: "Outbound email and digests", placeholder: "re_…" },
+];
+
 const SURFACE_GUIDES: Partial<
   Record<
     ConnectorId,
@@ -100,6 +128,46 @@ const SURFACE_GUIDES: Partial<
     steps: [
       "Create a Personal API Key with Query, Insight, and Feature Flag read scopes.",
       "Paste the phx_… key above (append @https://eu.posthog.com for EU cloud) and click Connect & test.",
+    ],
+  },
+  notion: {
+    linkLabel: "Create Notion integration",
+    linkUrl: "https://www.notion.so/profile/integrations",
+    steps: [
+      "Create an internal integration and share target pages/databases with it in Notion.",
+      "Copy the ntn_… Internal Integration Secret, paste it above, and click Connect & test.",
+    ],
+  },
+  airtable: {
+    linkLabel: "Create Airtable token",
+    linkUrl: "https://airtable.com/create/tokens",
+    steps: [
+      "Create a Personal Access Token with schema.bases:read, data.records:read, and data.records:write.",
+      "Paste the pat… token above and click Connect & test.",
+    ],
+  },
+  hubspot: {
+    linkLabel: "Open HubSpot private apps",
+    linkUrl: "https://app.hubspot.com/private-apps",
+    steps: [
+      "Create a Private App with CRM contacts, deals, and notes scopes.",
+      "Paste the pat-… access token above and click Connect & test.",
+    ],
+  },
+  stripe: {
+    linkLabel: "Create Stripe restricted key",
+    linkUrl: "https://dashboard.stripe.com/apikeys/create",
+    steps: [
+      "Create a Restricted Key with read access to Customers, Invoices, and Subscriptions.",
+      "Paste the rk_live_… (or rk_test_…) key above and click Connect & test.",
+    ],
+  },
+  resend: {
+    linkLabel: "Create Resend API key",
+    linkUrl: "https://resend.com/api-keys",
+    steps: [
+      "Create an API key on a verified sending domain.",
+      "Paste the re_… key above and click Connect & test.",
     ],
   },
 };
@@ -198,6 +266,25 @@ export function ConnectorsAndMcpPanel({
       </Band>
       <Band title="Observability & analytics">
         {OBSERVABILITY.map((s) => (
+          <SurfaceRow
+            key={s.id}
+            surface={s}
+            api={api}
+            offline={offline}
+            doctor={doctor}
+            controlPlaneUrl={controlPlaneUrl}
+            entry={status[s.id]}
+            onConnected={(account) =>
+              setStatus((prev) => ({
+                ...prev,
+                [s.id]: account ? { connected: true, account } : { connected: true },
+              }))
+            }
+          />
+        ))}
+      </Band>
+      <Band title="Business & knowledge">
+        {BUSINESS.map((s) => (
           <SurfaceRow
             key={s.id}
             surface={s}

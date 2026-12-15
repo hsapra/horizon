@@ -4,6 +4,7 @@ import openrouterColor from "@lobehub/icons-static-svg/icons/openrouter-color.sv
 import type { ReactNode } from "react";
 import {
   type SimpleIcon,
+  siAirtable,
   siAnthropic,
   siDatadog,
   siGithub,
@@ -13,6 +14,7 @@ import {
   siNotion,
   siOllama,
   siPosthog,
+  siResend,
   siSentry,
   siStripe,
 } from "simple-icons";
@@ -38,11 +40,13 @@ export type ProviderLogoId =
   | "teams"
   | "linear"
   | "notion"
+  | "airtable"
   | "stripe"
   | "sentry"
   | "datadog"
   | "posthog"
   | "hubspot"
+  | "resend"
   | "mcp";
 
 const stroke = {
@@ -71,11 +75,13 @@ const BRAND_ICONS: Partial<Record<ProviderLogoId, SimpleIcon>> = {
   github: siGithub,
   linear: siLinear,
   notion: siNotion,
+  airtable: siAirtable,
   stripe: siStripe,
   sentry: siSentry,
   datadog: siDatadog,
   posthog: siPosthog,
   hubspot: siHubspot,
+  resend: siResend,
   mcp: siModelcontextprotocol,
 };
 

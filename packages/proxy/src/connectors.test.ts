@@ -388,4 +388,142 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
       await server.close();
     }
   });
+
+  it("opens GitHub PRs from already-pushed branches or multi-file commits, and verifies/runs business connectors", async () => {
+    const prPayloads: Record<string, unknown>[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://api.github.com/repos/acme/app") {
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      }
+      if (url === "https://api.github.com/repos/acme/app/pulls" && init?.method === "POST") {
+        prPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            number: 99,
+            html_url: "https://github.com/acme/app/pull/99",
+            state: "open",
+          }),
+          { status: 201 },
+        );
+      }
+      if (url === "https://api.notion.com/v1/users/me") {
+        return new Response(JSON.stringify({ name: "Horizon Bot" }), { status: 200 });
+      }
+      if (url === "https://api.notion.com/v1/search") {
+        return new Response(
+          JSON.stringify({
+            results: [{ id: "pg_1", object: "page", url: "https://notion.so/pg_1" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.stripe.com/v1/account") {
+        return new Response(
+          JSON.stringify({
+            id: "acct_1",
+            settings: { dashboard: { display_name: "Acme Billing" } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://api.stripe.com/v1/invoices")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "in_1", status: "open", amount_due: 4900, currency: "usd" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.resend.com/domains") {
+        return new Response(JSON.stringify({ data: [{ name: "acme.dev" }] }), { status: 200 });
+      }
+      if (url === "https://api.resend.com/emails" && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "em_42" }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    expect(
+      (await DEFAULT_CONNECTOR_REGISTRY.get("notion")?.verify("ntn_1", fakeFetch))?.account,
+    ).toBe("Horizon Bot");
+    expect(
+      (await DEFAULT_CONNECTOR_REGISTRY.get("stripe")?.verify("rk_1", fakeFetch))?.account,
+    ).toBe("Acme Billing");
+    expect(
+      (await DEFAULT_CONNECTOR_REGISTRY.get("resend")?.verify("re_1", fakeFetch))?.account,
+    ).toBe("acme.dev");
+
+    const server = createHorizonProxyServer({
+      credentials: {
+        getServiceSecret: (c) => `tok_${c}`,
+        getPersonalSecret: () => undefined,
+      },
+      tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((p) =>
+        p.createTools({ fetchImpl: fakeFetch }),
+      ),
+      async llmHandler() {
+        return { content: "", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
+      },
+    });
+    const baseUrl = await server.listen({ port: 0 });
+    try {
+      const tokens = server.issueRunTokens({
+        runId: "run_biz",
+        crewId: "crew/ops",
+        responsibilityId: "resp-1",
+        goalId: "goal-1",
+        authMode: "service-only",
+        allowedTools: [
+          "github.createPullRequest",
+          "notion.search",
+          "stripe.listInvoices",
+          "resend.sendEmail",
+        ],
+        budgetCapUsd: 1,
+      });
+      const client = new HorizonProxyClient({
+        transport: { baseUrl },
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      });
+
+      // Open PR directly from an already-pushed branch (zero file uploads needed)
+      const pr = await client.callTool<{ pullNumber: number; committedFiles: number }>(
+        "github.createPullRequest",
+        {
+          repo: "acme/app",
+          branch: "fix/ordered-workspace-build",
+          title: "fix: ordered workspace build",
+          body: "Already pushed via git.",
+        },
+      );
+      expect(pr.result.pullNumber).toBe(99);
+      expect(pr.result.committedFiles).toBe(0);
+      expect(prPayloads[0]?.head).toBe("fix/ordered-workspace-build");
+
+      const pages = await client.callTool<{ results: { id: string }[] }>("notion.search", {
+        query: "Roadmap",
+      });
+      expect(pages.result.results[0]?.id).toBe("pg_1");
+
+      const invoices = await client.callTool<{ invoices: { id: string }[] }>(
+        "stripe.listInvoices",
+        {
+          status: "open",
+        },
+      );
+      expect(invoices.result.invoices[0]?.id).toBe("in_1");
+
+      const email = await client.callTool<{ id: string }>("resend.sendEmail", {
+        from: "ops@acme.dev",
+        to: "founder@acme.dev",
+        subject: "Weekly digest",
+        text: "All systems green.",
+      });
+      expect(email.result.id).toBe("em_42");
+    } finally {
+      await server.close();
+    }
+  });
 });

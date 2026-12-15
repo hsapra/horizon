@@ -57,6 +57,11 @@ const SURFACE_NAMES = {
   sentry: "Sentry",
   datadog: "Datadog",
   posthog: "PostHog",
+  notion: "Notion",
+  airtable: "Airtable",
+  hubspot: "HubSpot",
+  stripe: "Stripe",
+  resend: "Resend",
 } as const;
 
 export function NewCrewChat({
@@ -93,7 +98,19 @@ export function NewCrewChat({
       }
       const items: ConnectedIntegration[] = [];
       if (connRes.ok) {
-        for (const id of ["github", "slack", "teams", "sentry", "datadog", "posthog"] as const) {
+        for (const id of [
+          "github",
+          "slack",
+          "teams",
+          "sentry",
+          "datadog",
+          "posthog",
+          "notion",
+          "airtable",
+          "hubspot",
+          "stripe",
+          "resend",
+        ] as const) {
           const entry = connRes.data.connected[id];
           if (entry?.connected) {
             items.push({

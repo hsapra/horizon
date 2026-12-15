@@ -22,11 +22,13 @@ const ALL_SURFACES: readonly { readonly id: ProviderLogoId; readonly name: strin
   { id: "teams", name: "Microsoft Teams" },
   { id: "linear", name: "Linear" },
   { id: "notion", name: "Notion" },
+  { id: "airtable", name: "Airtable" },
   { id: "stripe", name: "Stripe" },
   { id: "sentry", name: "Sentry" },
   { id: "datadog", name: "Datadog" },
   { id: "posthog", name: "PostHog" },
   { id: "hubspot", name: "HubSpot" },
+  { id: "resend", name: "Resend" },
 ];
 
 interface ComposerBarProps {

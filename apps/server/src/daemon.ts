@@ -274,8 +274,9 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             id: workId,
             crewId,
             kind: "crew-task",
-            label: isDryRun ? `Dry-run check: ${crew.name}` : `Running cycle for ${crew.name}`,
+            label: isDryRun ? `Dry-run check: ${crew.name}` : `Starting cycle for ${crew.name}`,
             startedSecondsAgo: 0,
+            startedAtMs: now,
             plane: "agent",
           },
           ...state.workingNow.filter((w) => w.id !== workId),
@@ -345,6 +346,19 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           harnessFiles,
           learnedRules,
           ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
+          onProgress: (label) => {
+            const cur = options.getState();
+            options.setState({
+              ...cur,
+              workingNow: cur.workingNow.map((w) => (w.id === workId ? { ...w, label } : w)),
+            });
+            void options.bus.publish({
+              topic: "crew.run.progress",
+              sourcePrincipal: crewId,
+              targetScope: crewId,
+              payload: { sessionId: runId, label },
+            });
+          },
           ...(trigger ? { trigger } : {}),
         });
       } catch (err) {

@@ -489,6 +489,7 @@ function buildSystemPrompt(params: {
     "- ALWAYS attach `entityKey` (e.g. `branch/<name>`, `pr/<num>`, `issue/<num>`, `account/<id>`) when delegating work on a specific entity so workers inherit persistent `entities/<key>.md` state across runs without context rot.",
     "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) whenever a recurring role emerges so future runs inherit it automatically.",
     "- ALWAYS spawn a fresh-context `verify` worker before any PR or external write; proceed only on verdict `pass`.",
+    "- END-TO-END OWNERSHIP OF IN-FLIGHT DELIVERABLES: Never fire-and-forget external deliverables (PRs, tickets, incidents, customer threads). Delegate a workstream `manager` or specialist tagged with that deliverable's `entityKey` to monitor status/checks/feedback via read-only connectors, spawn sub-specialists/verifiers if anything fails or changes, and return verified updates for you to push idempotently until resolved.",
     "- STAY single-threaded ONLY for trivial 1-2 step checks, plan/memory/wiki synthesis, and final external connector writes.",
     ...(params.specialistSpecs.length > 0
       ? [
@@ -711,6 +712,37 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let memorySavedThisRun = false;
   const toolAuditLog: string[] = [];
   const dailyCap = input.crew.dailyBudgetUsd ?? 25;
+  const readOnlyEntries = new Map(
+    [...liveTools.entries()].filter(([, entry]) => entry.def.effect === "read"),
+  );
+  const readOnlyConnectors =
+    !isReplay && readOnlyEntries.size > 0
+      ? {
+          toolLines: [...readOnlyEntries.values()].map(
+            ({ def }) =>
+              `- ${def.name} (read)${def.description ? ` — ${def.description}` : ""}${def.inputSchema ? ` | args: ${def.inputSchema}` : ""}`,
+          ),
+          has: (toolName: string) => readOnlyEntries.has(toolName),
+          invoke: async (toolName: string, toolArgs: Record<string, unknown>): Promise<unknown> => {
+            const entry = readOnlyEntries.get(toolName);
+            if (!entry) {
+              return { error: "tool_unavailable", tool: toolName };
+            }
+            const invoked = await invokeLiveTool({
+              def: entry.def,
+              runId: input.runId,
+              crew: input.crew,
+              crewId: input.crew.id,
+              args: toolArgs,
+              secretVault: input.secretVault,
+              nowSec: Math.floor(input.nowMs() / 1000),
+            });
+            return invoked.ok
+              ? boundJsonValue(invoked.result, 30, 3_500)
+              : { error: invoked.error };
+          },
+        }
+      : undefined;
   const spentBeforeRun = input.crew.spentTodayUsd ?? 0;
 
   for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
@@ -791,6 +823,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         ...(input.wikiLibrarian ? { wikiLibrarian: input.wikiLibrarian } : {}),
         ...(input.sandboxManager ? { sandboxManager: input.sandboxManager } : {}),
         ...(input.replayTransport ? { replayTransport: input.replayTransport } : {}),
+        ...(readOnlyConnectors ? { readOnlyConnectors } : {}),
         orgModel: input.orgModel,
         ...(apiKey ? { apiKey } : {}),
         fetchImpl: input.fetchImpl,

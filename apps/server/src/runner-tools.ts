@@ -47,6 +47,11 @@ export interface BuiltInToolContext {
   readonly wikiLibrarian?: WikiLibrarian;
   readonly sandboxManager?: SandboxManager;
   readonly replayTransport?: ToolTransport;
+  readonly readOnlyConnectors?: {
+    readonly toolLines: readonly string[];
+    readonly has: (tool: string) => boolean;
+    readonly invoke: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
+  };
   readonly orgModel: OrgModelConfig;
   readonly apiKey?: string;
   readonly fetchImpl: typeof fetch;

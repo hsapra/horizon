@@ -228,6 +228,9 @@ export async function runDelegatedWorker(
     "",
     `Available tools (max ${maxSteps} steps):`,
     ...workerToolCatalog(spec.mode, depth, hasSandbox),
+    ...(ctx.readOnlyConnectors && ctx.readOnlyConnectors.toolLines.length > 0
+      ? ["", "Connected read-only external tools:", ...ctx.readOnlyConnectors.toolLines]
+      : []),
     "",
     "Respond with strictly ONE JSON object per turn:",
     '- Tool call: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"}',
@@ -344,13 +347,18 @@ export async function runDelegatedWorker(
     const toolStartMs = ctx.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";
-    if (!isToolAllowedForWorker(action.tool, action.args, spec.mode, depth)) {
+    const isAllowed =
+      isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
+      Boolean(ctx.readOnlyConnectors?.has(action.tool));
+    if (!isAllowed) {
       observation = {
         error: "tool_disallowed_for_worker_mode",
         tool: action.tool,
         mode: spec.mode,
         depth,
       };
+    } else if (ctx.readOnlyConnectors?.has(action.tool)) {
+      observation = await ctx.readOnlyConnectors.invoke(action.tool, action.args);
     } else {
       const childCtx: BuiltInToolContext = {
         ...ctx,

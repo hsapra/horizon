@@ -2,12 +2,13 @@ import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type {
-  Crew,
-  HarnessArtifact,
-  ModelRoute,
-  ResponsibilityMetric,
-  SessionRecord,
+import {
+  type Crew,
+  type HarnessArtifact,
+  type ModelRoute,
+  type ResponsibilityMetric,
+  type SessionRecord,
+  parseAgentHarnessSpec,
 } from "@horizon/core";
 import type { OrgModelConfig } from "./llm-adapter.js";
 
@@ -43,6 +44,57 @@ export function upsertCrewArtifact(
     artifact,
     ...artifacts.filter((a) => !(a.crewId === artifact.crewId && a.path === artifact.path)),
   ];
+}
+
+export function syncAgentSpecToFleet(
+  crew: Crew,
+  path: string,
+  content: string,
+  fleetModels: { readonly lead: string; readonly specialist: string; readonly fast: string },
+): Crew {
+  if (!crew.fleet) {
+    return crew;
+  }
+  const spec = parseAgentHarnessSpec(path, content);
+  if (spec.isLead) {
+    return crew;
+  }
+  const agentId = `${crew.id}/agent_${spec.slug}`;
+  const model = fleetModels[spec.tier];
+  const matches = (a: { readonly id: string; readonly name: string }): boolean =>
+    a.id === agentId || a.name.trim().toLowerCase() === spec.name.trim().toLowerCase();
+
+  if (spec.status === "retired") {
+    return {
+      ...crew,
+      fleet: {
+        ...crew.fleet,
+        agents: crew.fleet.agents.filter((a) => !matches(a)),
+      },
+    };
+  }
+  const existing = crew.fleet.agents.find(matches);
+  const nextAgents = existing
+    ? crew.fleet.agents.map((a) =>
+        matches(a) ? { ...a, name: spec.name, role: spec.role, model } : a,
+      )
+    : [
+        ...crew.fleet.agents,
+        {
+          id: agentId,
+          name: spec.name,
+          role: spec.role,
+          model,
+          costPerRunUsd: 0,
+        },
+      ];
+  return {
+    ...crew,
+    fleet: {
+      ...crew.fleet,
+      agents: nextAgents.slice(0, 12),
+    },
+  };
 }
 
 export function attachScriptToFleet(crew: Crew, artifact: HarnessArtifact, scriptId: string): Crew {

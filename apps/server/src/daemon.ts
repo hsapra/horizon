@@ -16,9 +16,14 @@ import {
   attachScriptToFleet,
   crewSlug,
   recordModelRouteSpend,
+  syncAgentSpecToFleet,
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
-import { LiveModelUnavailableError, type OrgModelConfig } from "./llm-adapter.js";
+import {
+  LiveModelUnavailableError,
+  type OrgModelConfig,
+  resolveFleetModels,
+} from "./llm-adapter.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
@@ -299,8 +304,15 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       });
       const assigneeMember = taggedMember ?? state.orgMembers[0];
       const harnessFiles = state.artifacts
-        .filter((a) => a.crewId === crewId && (a.kind === "skill" || a.kind === "script"))
+        .filter((a) => a.crewId === crewId && a.kind !== "trace")
         .map((a) => ({ path: a.path, content: a.content }));
+      const pendingInboxItems = state.inbox
+        .filter((i) => i.crewId === crewId && i.status === "open")
+        .map((i) => ({
+          category: i.category,
+          title: i.title,
+          contextEntity: i.contextEntity,
+        }));
       const learnedRules = [
         ...state.proceduralMemory
           .filter((r) => r.crewName === crew.name || r.scope === "shared-org")
@@ -332,6 +344,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           pendingWrites: options.pendingWrites,
           harnessFiles,
           learnedRules,
+          ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
           ...(trigger ? { trigger } : {}),
         });
       } catch (err) {
@@ -390,9 +403,12 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           runOut.overallProgress ?? runOut.summary,
           runOut.nextStep,
         );
+        const fleetModelsForSync = resolveFleetModels(modelConfig, updated.modelTier ?? "balanced");
         for (const art of runOut.authoredArtifacts) {
           if (art.kind === "script") {
             updated = attachScriptToFleet(updated, art, `${crewId}/s_${art.path}`);
+          } else if (art.kind === "agent") {
+            updated = syncAgentSpecToFleet(updated, art.path, art.content, fleetModelsForSync);
           }
         }
         if (runOut.spawnedSpecialists && runOut.spawnedSpecialists.length > 0 && updated.fleet) {
@@ -490,15 +506,11 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           summary: runOut.summary,
         },
       });
-      const waitingOnHuman = options
-        .getState()
-        .inbox.some(
-          (i) =>
-            i.crewId === crewId &&
-            i.status === "open" &&
-            (i.category === "known_unknown" || i.category === "approval"),
-        );
-      if (waitingOnHuman || crewStatus(crew) === "paused" || runOut.nextCheckSeconds > 15) {
+      // Non-blocking Inbox: pending `approval` items stay parked in the outbox while the
+      // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
+      // itself explicitly declared all remaining work blocked (`needs_human_input`).
+      const blockedOnAllWork = runOut.status === "needs_human_input";
+      if (blockedOnAllWork || crewStatus(crew) === "paused" || runOut.nextCheckSeconds > 15) {
         await options.sandboxManager?.pauseIdle(crewId);
       }
 
@@ -509,15 +521,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         await runMetaLoopInner(crewId);
       }
 
-      const stillWaitingOnHuman = options
-        .getState()
-        .inbox.some(
-          (i) =>
-            i.crewId === crewId &&
-            i.status === "open" &&
-            (i.category === "known_unknown" || i.category === "approval"),
-        );
-      if (running && crewStatus(crew) !== "paused" && !stillWaitingOnHuman) {
+      if (running && crewStatus(crew) !== "paused" && !blockedOnAllWork) {
         const nextDelayMs =
           tickIntervalMs < 5_000
             ? tickIntervalMs

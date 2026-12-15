@@ -1,8 +1,5 @@
-import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
-import { promisify } from "node:util";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   type Crew,
   type HarnessArtifact,
@@ -34,6 +31,7 @@ import {
   crewSlug,
   persistAndVerifyCrewScript,
   persistCrewArtifactFile,
+  syncAgentSpecToFleet,
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
 import { composeInboxBrief } from "./inbox-writer.js";
@@ -43,9 +41,14 @@ import {
   resolveFleetModels,
   resolveWriterModel,
 } from "./llm-adapter.js";
+import {
+  buildForensicDigest,
+  collectSignals,
+  makeDiff,
+  verifyScriptSyntax,
+} from "./meta-forensics.js";
+import { extractFirstJsonObject } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
-
-const execFileAsync = promisify(execFile);
 
 const AGENT_LABELS: Record<MetaAgentKind, string> = {
   "eval-synthesizer": "Eval Synthesizer",
@@ -55,6 +58,8 @@ const AGENT_LABELS: Record<MetaAgentKind, string> = {
   "boundary-auditor": "Boundary Auditor",
 };
 
+type MetaTargetKind = "agent" | "script" | "skill" | "routine" | "eval";
+
 type SynthesisOutcome =
   | {
       readonly skipped: true;
@@ -62,7 +67,7 @@ type SynthesisOutcome =
     }
   | {
       readonly skipped: false;
-      readonly targetKind: "script" | "skill";
+      readonly targetKind: MetaTargetKind;
       readonly targetPath: string;
       readonly title: string;
       readonly rationale: string;
@@ -93,326 +98,6 @@ export interface MetaLoopRunOutput {
   readonly reason: string;
   readonly metaAgentKind: MetaAgentKind;
   readonly nextVersion: string;
-}
-
-function extractFirstJsonObject(raw: string): string | null {
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1] ?? raw;
-  const start = candidate.indexOf("{");
-  if (start === -1) {
-    return null;
-  }
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < candidate.length; i += 1) {
-    const ch = candidate[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "{") {
-      depth += 1;
-    } else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        return candidate.slice(start, i + 1);
-      }
-    }
-  }
-  return null;
-}
-
-function collectSignals(input: MetaLoopRunInput) {
-  const feedback: FeedbackMatchInput[] = [];
-  const latestSid = input.sessions.at(-1)?.sessionId;
-  for (const item of input.getState().inbox) {
-    if (item.crewId !== input.crew.id || item.status !== "resolved") {
-      continue;
-    }
-    const rule = (item.crystallizedRule ?? item.resolutionNote ?? "").trim();
-    const sid = item.sourceSessionId ?? latestSid;
-    if (rule && sid) {
-      feedback.push({
-        sessionId: sid,
-        ...(item.sourceEventSeq !== undefined ? { forkEventSeq: item.sourceEventSeq } : {}),
-        origin: "inbox_feedback",
-        title: item.title,
-        expectedOutcome: rule,
-        linkedInboxItemId: item.id,
-      });
-    }
-  }
-
-  const errorTools = new Set<string>();
-  let toolErrors = 0;
-  for (const s of input.sessions) {
-    for (const evt of s.events) {
-      if (evt.kind === "inbound_trigger" && typeof evt.payload.feedbackText === "string") {
-        const text = evt.payload.feedbackText.trim();
-        if (text) {
-          feedback.push({
-            sessionId: s.sessionId,
-            forkEventSeq: evt.seq,
-            origin: "inbox_feedback",
-            title: `External feedback (${evt.topic})`,
-            expectedOutcome: text,
-          });
-        }
-      } else if (
-        evt.kind === "tool_call" &&
-        evt.result &&
-        typeof evt.result === "object" &&
-        "error" in evt.result
-      ) {
-        toolErrors += 1;
-        errorTools.add(evt.tool);
-      }
-    }
-  }
-
-  const recentFailed = input.sessions.slice(-3).filter((s) => s.outcome?.passed === false).length;
-  const kind: MetaAgentKind =
-    feedback.length > 0
-      ? "eval-synthesizer"
-      : toolErrors >= 2 || (toolErrors >= 1 && input.sessions.length <= 2)
-        ? "model-bias-calibrator"
-        : input.sessions.length >= 2 && recentFailed >= 2
-          ? "entropy-explorer"
-          : "cost-compressor";
-  return { feedback, kind, errorTools: [...errorTools] };
-}
-
-/** Builds a clean unified diff preview up to 120 lines so human reviewers can inspect the real code. */
-function makeDiff(prev: string, next: string): string {
-  const prevLines = prev ? prev.split("\n") : [];
-  const nextLines = next.split("\n");
-  if (prevLines.length === 0) {
-    const shown = nextLines.slice(0, 120).map((l) => `+ ${l}`);
-    if (nextLines.length > 120) {
-      shown.push(`+ ... (${nextLines.length - 120} more lines)`);
-    }
-    return shown.join("\n");
-  }
-  let prefix = 0;
-  while (
-    prefix < prevLines.length &&
-    prefix < nextLines.length &&
-    prevLines[prefix] === nextLines[prefix]
-  ) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < prevLines.length - prefix &&
-    suffix < nextLines.length - prefix &&
-    prevLines[prevLines.length - 1 - suffix] === nextLines[nextLines.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
-  const removed = prevLines.slice(prefix, prevLines.length - suffix).map((l) => `- ${l}`);
-  const added = nextLines.slice(prefix, nextLines.length - suffix).map((l) => `+ ${l}`);
-  const contextBefore = prevLines.slice(Math.max(0, prefix - 2), prefix).map((l) => `  ${l}`);
-  const contextAfter = prevLines
-    .slice(prevLines.length - suffix, prevLines.length - suffix + 2)
-    .map((l) => `  ${l}`);
-  const combined = [...contextBefore, ...removed, ...added, ...contextAfter];
-  if (combined.length > 120) {
-    return [...combined.slice(0, 120), `  ... (${combined.length - 120} more diff lines)`].join(
-      "\n",
-    );
-  }
-  return combined.join("\n");
-}
-
-function summarizeToolResultForForensics(result: unknown): string {
-  if (!result || typeof result !== "object" || Array.isArray(result)) {
-    return String(result ?? "").slice(0, 260);
-  }
-  const rec = result as Record<string, unknown>;
-  if (typeof rec.error === "string") {
-    return `ERROR: ${rec.error.slice(0, 320)}`;
-  }
-  if (typeof rec.exitCode === "number") {
-    const out = typeof rec.stdout === "string" ? rec.stdout.trim() : "";
-    const err = typeof rec.stderr === "string" ? rec.stderr.trim() : "";
-    const tail = (err || out).slice(-260).replace(/\s+/g, " ");
-    return `exitCode=${rec.exitCode}${rec.timedOut ? " (TIMED OUT)" : ""}${tail ? ` | ${tail}` : ""}`;
-  }
-  return JSON.stringify(result).slice(0, 260);
-}
-
-/**
- * Builds a complete, bounded forensic dossier from live traces, workspace files, Org LLM Wiki,
- * connector availability, guardrails, KPIs, and prior Meta-Proposals so the Meta-Agent diagnoses
- * real root causes instead of guessing blindly from tool names.
- */
-function buildForensicDigest(
-  input: MetaLoopRunInput,
-  feedback: readonly FeedbackMatchInput[],
-): string {
-  const state = input.getState();
-  const slug = crewSlug(input.crew.id);
-  const crewDir = join(input.dataDir, "crews", slug);
-
-  // 1. Connector & integration availability
-  const connectorStatus = (["github", "slack", "teams"] as const).map((id) => {
-    const connected = Boolean(input.secretVault.getNamed(id));
-    return `${id}=${connected ? "connected" : "NOT connected"}`;
-  });
-  const mcpNames = input.mcpServers
-    .filter((s) => s.status === "connected")
-    .map((s) => `${s.name} (${s.tools.length} tools)`);
-
-  // 2. Existing harness files, PLAN.md, and Org LLM Wiki index
-  const existingArtifacts = state.artifacts
-    .filter((a) => a.crewId === input.crew.id && (a.kind === "script" || a.kind === "skill"))
-    .slice(0, 8);
-  const planPath = join(crewDir, "PLAN.md");
-  const planExcerpt = existsSync(planPath) ? readFileSync(planPath, "utf8").slice(0, 1_200) : "";
-  const memoryPath = join(crewDir, "MEMORY.md");
-  const memoryExcerpt = existsSync(memoryPath)
-    ? readFileSync(memoryPath, "utf8").slice(0, 1_200)
-    : "";
-  const wikiPages = input.wiki
-    .listPages({ teamIds: [...input.crew.access.sharedTeams] })
-    .slice(0, 10);
-
-  // 3. Prior proposals for this crew (prevent repeating rejected/open patches)
-  const priorProposals = state.metaProposals
-    .filter((p) => p.crewId === input.crew.id)
-    .slice(0, 6)
-    .map(
-      (p) =>
-        `- [${p.status}] ${p.targetPath}: ${p.title} (${p.gateDecision?.reason ?? p.metricImpact})`,
-    );
-
-  // 4. Repeated tool & command frequency across sessions
-  const toolCounts = new Map<string, number>();
-  const execCmdCounts = new Map<string, number>();
-  for (const s of input.sessions) {
-    for (const evt of s.events) {
-      if (evt.kind !== "tool_call") {
-        continue;
-      }
-      toolCounts.set(evt.tool, (toolCounts.get(evt.tool) ?? 0) + 1);
-      if (evt.tool === "sandbox.exec" && typeof evt.args.command === "string") {
-        const key = evt.args.command.trim().slice(0, 90);
-        execCmdCounts.set(key, (execCmdCounts.get(key) ?? 0) + 1);
-      }
-    }
-  }
-  const topTools = [...toolCounts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10)
-    .map(([name, n]) => `${name} (${n}x)`);
-  const repeatedCmds = [...execCmdCounts.entries()]
-    .filter(([, n]) => n >= 2)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([cmd, n]) => `(${n}x) ${cmd}`);
-
-  // 5. Recent session forensic traces (last 5 sessions)
-  const recentTraces = input.sessions.slice(-5).map((s, idx) => {
-    const toolLines = s.events
-      .filter((e): e is Extract<typeof e, { kind: "tool_call" }> => e.kind === "tool_call")
-      .slice(0, 10)
-      .map((e) => {
-        const compactArgs = JSON.stringify(e.args).slice(0, 140);
-        return `    • ${e.tool}(${compactArgs}) => ${summarizeToolResultForForensics(e.result)}`;
-      });
-    const llmTurns = s.events.filter((e) => e.kind === "llm_turn").length;
-    const totalCost = s.events.reduce((sum, e) => sum + (e.kind === "llm_turn" ? e.costUsd : 0), 0);
-    return [
-      `  Session ${idx + 1} [${s.sessionId}] passed=${Boolean(s.outcome?.passed)} llmTurns=${llmTurns} cost=$${totalCost.toFixed(3)}`,
-      `  Summary: ${(s.outcome?.summary ?? "").slice(0, 200)}`,
-      ...toolLines,
-    ].join("\n");
-  });
-
-  // 6. Tracked KPIs
-  const kpiLines = input.crew.responsibilities
-    .flatMap((r) => r.metrics)
-    .map((m) => `- ${m.label}: current=${m.current} (target ${m.target})`);
-
-  return [
-    `Crew: ${input.crew.name} (${input.crew.harnessVersion})`,
-    `Goal: ${input.crew.goal?.headline ?? input.crew.summary}`,
-    `Guardrails: ${(input.crew.guardrails ?? []).join(" | ") || "Standard"}`,
-    `Host connectors: ${connectorStatus.join(", ")}${mcpNames.length > 0 ? ` | MCP: ${mcpNames.join(", ")}` : ""}`,
-    "",
-    "Tracked KPIs:",
-    ...(kpiLines.length > 0 ? kpiLines : ["- None"]),
-    "",
-    `Tool frequency across ${input.sessions.length} runs: ${topTools.join(", ") || "none"}`,
-    ...(repeatedCmds.length > 0
-      ? [`Repeated shell commands:\n${repeatedCmds.map((c) => `  - ${c}`).join("\n")}`]
-      : []),
-    "",
-    "Existing harness files:",
-    ...(existingArtifacts.length > 0
-      ? existingArtifacts.map(
-          (a) =>
-            `- ${a.path} (${a.runsLast7d} runs): ${a.summary}\n\`\`\`\n${a.content.slice(0, 500)}\n\`\`\``,
-        )
-      : ["- None yet"]),
-    ...(planExcerpt ? ["", `Current PLAN.md:\n${planExcerpt}`] : []),
-    ...(memoryExcerpt ? ["", `Current MEMORY.md:\n${memoryExcerpt}`] : []),
-    ...(wikiPages.length > 0
-      ? ["", "Org LLM Wiki pages:", ...wikiPages.map((p) => `- ${p.path}: ${p.title}`)]
-      : []),
-    ...(priorProposals.length > 0
-      ? [
-          "",
-          "Prior Meta-Proposals (do NOT duplicate rejected or open proposals):",
-          ...priorProposals,
-        ]
-      : []),
-    ...(feedback.length > 0
-      ? [
-          "",
-          "Human feedback & resolved Inbox rules:",
-          ...feedback.map((f) => `- ${f.title}: ${f.expectedOutcome}`),
-        ]
-      : []),
-    "",
-    "Recent session forensic traces:",
-    ...recentTraces,
-  ].join("\n");
-}
-
-async function verifyScriptSyntax(
-  targetPath: string,
-  content: string,
-): Promise<{ readonly ok: boolean; readonly error?: string }> {
-  const ext = extname(targetPath).toLowerCase();
-  const dir = join(tmpdir(), `horizon-meta-syntax-${Date.now()}`);
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, `check${ext || ".py"}`);
-  try {
-    writeFileSync(file, content, "utf8");
-    if (ext === ".py") {
-      await execFileAsync("python3", ["-m", "py_compile", file], { timeout: 5_000 });
-    } else if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
-      await execFileAsync("node", ["--check", file], { timeout: 5_000 });
-    } else if (ext === ".sh") {
-      await execFileAsync("sh", ["-n", file], { timeout: 5_000 });
-    }
-    return { ok: true };
-  } catch (err) {
-    const e = err as { stderr?: string; message?: string };
-    return { ok: false, error: (e.stderr || e.message || String(err)).slice(0, 400) };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 }
 
 function satisfiesRuleText(rule: string, corpus: string): boolean {
@@ -469,12 +154,17 @@ async function synthesizePatch(
             {
               role: "system",
               content: [
-                "You are a senior staff engineer serving as a Horizon Meta-Agent. Analyze the full forensic session dossier and propose AT MOST ONE genuinely high-leverage harness upgrade (a clean reusable deterministic module under `scripts/<name>.py` or a targeted playbook skill under `skills/<name>.md`).",
+                "You are a senior staff engineer serving as a Horizon Meta-Agent evolving an autonomous crew factory to the core. Analyze the full forensic session dossier and propose AT MOST ONE genuinely high-leverage harness upgrade across:",
+                "- `agent` (`agents/lead.md` to evolve the lead agent's core strategy/verification/model tier, OR `agents/<specialist>.md` to create, specialize, re-tier, or retire a specialist sub-agent using YAML frontmatter: name, role, tier: lead|specialist|fast, status: active|retired, followed by its system instructions)",
+                "- `script` (`scripts/<name>.py` — compile repeated work into $0 deterministic code)",
+                "- `routine` (`routines/<name>.md` — multi-step repeatable pipeline instructions)",
+                "- `eval` (`evals/<name>.py` — automated regression check distilled from failures or PR feedback)",
+                "- `skill` (`skills/<name>.md` — focused domain playbook)",
                 "STRICT HORIZON INVARIANTS:",
                 "1. Sandboxes intentionally have ZERO raw credentials (no GITHUB_TOKEN, no API keys). All external authentication happens strictly on the Control Plane host via connectors and `sandbox.repoSync`. NEVER write a script that tries to bypass missing auth with raw `git clone` or `curl` against private URLs.",
-                '2. If a failure is caused strictly by a missing external connector/token or there is no genuinely valuable harness upgrade to make right now, return {"skip": true, "reason": "one clear sentence"} instead of inventing a low-value workaround.',
+                '2. If a failure is caused strictly by a missing external connector/token or there is no genuinely valuable upgrade to make right now, return {"skip": true, "reason": "one clear sentence"} instead of inventing a low-value workaround.',
                 "3. Never duplicate an existing harness file or a previously rejected/open Meta-Proposal — refine an existing path if improving it.",
-                "4. Every Python script must be complete, syntactically valid, self-contained stdlib-only (or repo tools), and immediately runnable via `sandbox.runCode`.",
+                "4. Every Python file (`scripts/` or `evals/`) must be complete, syntactically valid, self-contained stdlib-only (or repo tools), and immediately runnable via `sandbox.runCode`.",
                 "Output strictly ONE valid JSON object with no markdown prose outside JSON.",
               ].join("\n"),
             },
@@ -487,7 +177,7 @@ async function synthesizePatch(
                 "",
                 "Reply with strictly ONE JSON object:",
                 '- Either {"skip": true, "reason": "why no harness patch should be proposed right now"}',
-                '- Or {"skip": false, "targetKind": "script"|"skill", "targetPath": "scripts/<name>.py or skills/<name>.md", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content"}',
+                '- Or {"skip": false, "targetKind": "agent"|"script"|"skill"|"routine"|"eval", "targetPath": "agents/lead.md | agents/<role>.md | scripts/<name>.py | skills/<name>.md | routines/<name>.md | evals/<name>.py", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content"}',
               ].join("\n"),
             },
           ],
@@ -525,8 +215,12 @@ async function synthesizePatch(
         };
       }
       if (typeof p.content === "string" && p.content.trim()) {
-        const targetKind: "script" | "skill" =
-          p.targetKind === "script" || p.targetKind === "skill"
+        const targetKind: MetaTargetKind =
+          p.targetKind === "agent" ||
+          p.targetKind === "script" ||
+          p.targetKind === "skill" ||
+          p.targetKind === "routine" ||
+          p.targetKind === "eval"
             ? p.targetKind
             : isScript
               ? "script"
@@ -534,12 +228,12 @@ async function synthesizePatch(
         const rawPath =
           typeof p.targetPath === "string" && p.targetPath.trim() ? p.targetPath : defaultPath;
         const targetPath = canonicalHarnessPath(targetKind, rawPath);
-        if (targetKind === "script") {
+        if (targetKind === "script" || (targetKind === "eval" && targetPath.endsWith(".py"))) {
           const syntax = await verifyScriptSyntax(targetPath, p.content);
           if (!syntax.ok) {
             return {
               skipped: true,
-              reason: `Synthesized script failed syntax check (${targetPath}): ${syntax.error ?? "invalid syntax"}`,
+              reason: `Synthesized ${targetKind} failed syntax check (${targetPath}): ${syntax.error ?? "invalid syntax"}`,
             };
           }
         }
@@ -759,7 +453,7 @@ export async function runTraceReplayedMetaLoop(
 
   const currentSnapshot = input.getState();
   const baseHarnessFiles = currentSnapshot.artifacts
-    .filter((a) => a.crewId === input.crew.id && (a.kind === "skill" || a.kind === "script"))
+    .filter((a) => a.crewId === input.crew.id && a.kind !== "trace")
     .map((a) => ({ path: a.path, content: a.content }));
   const patchedHarnessFiles = [
     { path: synth.targetPath, content: synth.content },
@@ -1001,6 +695,10 @@ export async function runTraceReplayedMetaLoop(
       summary: synth.title,
       content: synth.content,
     };
+    const fleetModelsForSync = resolveFleetModels(
+      input.orgModel,
+      input.crew.modelTier ?? "balanced",
+    );
     nextState = {
       ...nextState,
       artifacts: upsertCrewArtifact(nextState.artifacts, artifact),
@@ -1011,7 +709,13 @@ export async function runTraceReplayedMetaLoop(
                 ? attachScriptToFleet(c, artifact, `${input.crew.id}/s_meta_${input.cycleNumber}`)
                 : c,
             )
-          : nextState.crews,
+          : synth.targetKind === "agent"
+            ? nextState.crews.map((c) =>
+                c.id === input.crew.id
+                  ? syncAgentSpecToFleet(c, persistedPath, synth.content, fleetModelsForSync)
+                  : c,
+              )
+            : nextState.crews,
     };
     input.wiki.writePage(`playbooks/meta-${slug}-${input.cycleNumber}`, {
       title: `Promoted ${nextVersion} (${input.crew.name}) — ${AGENT_LABELS[kind]}`,

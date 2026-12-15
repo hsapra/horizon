@@ -1,0 +1,306 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import { promisify } from "node:util";
+import type { Crew, HorizonWorkbenchState, MetaAgentKind, SessionRecord } from "@horizon/core";
+import type { FeedbackMatchInput } from "@horizon/meta";
+import type { ConnectedMcpServer } from "@horizon/proxy";
+import type { OrgWiki } from "@horizon/wiki";
+import { crewSlug } from "./daemon-helpers.js";
+import type { EncryptedHostVault } from "./vault.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface MetaForensicsContext {
+  readonly getState: () => HorizonWorkbenchState;
+  readonly crew: Crew;
+  readonly sessions: readonly SessionRecord[];
+  readonly dataDir: string;
+  readonly wiki: OrgWiki;
+  readonly secretVault: EncryptedHostVault;
+  readonly mcpServers: readonly ConnectedMcpServer[];
+}
+
+export function collectSignals(input: MetaForensicsContext): {
+  readonly feedback: FeedbackMatchInput[];
+  readonly kind: MetaAgentKind;
+  readonly errorTools: string[];
+} {
+  const feedback: FeedbackMatchInput[] = [];
+  const latestSid = input.sessions.at(-1)?.sessionId;
+  for (const item of input.getState().inbox) {
+    if (item.crewId !== input.crew.id || item.status !== "resolved") {
+      continue;
+    }
+    const rule = (item.crystallizedRule ?? item.resolutionNote ?? "").trim();
+    const sid = item.sourceSessionId ?? latestSid;
+    if (rule && sid) {
+      feedback.push({
+        sessionId: sid,
+        ...(item.sourceEventSeq !== undefined ? { forkEventSeq: item.sourceEventSeq } : {}),
+        origin: "inbox_feedback",
+        title: item.title,
+        expectedOutcome: rule,
+        linkedInboxItemId: item.id,
+      });
+    }
+  }
+
+  const errorTools = new Set<string>();
+  let toolErrors = 0;
+  for (const s of input.sessions) {
+    for (const evt of s.events) {
+      if (evt.kind === "inbound_trigger" && typeof evt.payload.feedbackText === "string") {
+        const text = evt.payload.feedbackText.trim();
+        if (text) {
+          feedback.push({
+            sessionId: s.sessionId,
+            forkEventSeq: evt.seq,
+            origin: "inbox_feedback",
+            title: `External feedback (${evt.topic})`,
+            expectedOutcome: text,
+          });
+        }
+      } else if (
+        evt.kind === "tool_call" &&
+        evt.result &&
+        typeof evt.result === "object" &&
+        "error" in evt.result
+      ) {
+        toolErrors += 1;
+        errorTools.add(evt.tool);
+      }
+    }
+  }
+
+  const recentFailed = input.sessions.slice(-3).filter((s) => s.outcome?.passed === false).length;
+  const kind: MetaAgentKind =
+    feedback.length > 0
+      ? "eval-synthesizer"
+      : toolErrors >= 2 || (toolErrors >= 1 && input.sessions.length <= 2)
+        ? "model-bias-calibrator"
+        : input.sessions.length >= 2 && recentFailed >= 2
+          ? "entropy-explorer"
+          : "cost-compressor";
+  return { feedback, kind, errorTools: [...errorTools] };
+}
+
+/** Builds a clean unified diff preview up to 120 lines. */
+export function makeDiff(prev: string, next: string): string {
+  const prevLines = prev ? prev.split("\n") : [];
+  const nextLines = next.split("\n");
+  if (prevLines.length === 0) {
+    const shown = nextLines.slice(0, 120).map((l) => `+ ${l}`);
+    if (nextLines.length > 120) {
+      shown.push(`+ ... (${nextLines.length - 120} more lines)`);
+    }
+    return shown.join("\n");
+  }
+  let prefix = 0;
+  while (
+    prefix < prevLines.length &&
+    prefix < nextLines.length &&
+    prevLines[prefix] === nextLines[prefix]
+  ) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < prevLines.length - prefix &&
+    suffix < nextLines.length - prefix &&
+    prevLines[prevLines.length - 1 - suffix] === nextLines[nextLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const combined = [
+    ...prevLines.slice(Math.max(0, prefix - 2), prefix).map((l) => `  ${l}`),
+    ...prevLines.slice(prefix, prevLines.length - suffix).map((l) => `- ${l}`),
+    ...nextLines.slice(prefix, nextLines.length - suffix).map((l) => `+ ${l}`),
+    ...prevLines
+      .slice(prevLines.length - suffix, prevLines.length - suffix + 2)
+      .map((l) => `  ${l}`),
+  ];
+  return combined.length > 120
+    ? [...combined.slice(0, 120), `  ... (${combined.length - 120} more diff lines)`].join("\n")
+    : combined.join("\n");
+}
+
+function summarizeToolResult(result: unknown): string {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    return String(result ?? "").slice(0, 260);
+  }
+  const rec = result as Record<string, unknown>;
+  if (typeof rec.error === "string") {
+    return `ERROR: ${rec.error.slice(0, 320)}`;
+  }
+  if (typeof rec.exitCode === "number") {
+    const out = typeof rec.stdout === "string" ? rec.stdout.trim() : "";
+    const err = typeof rec.stderr === "string" ? rec.stderr.trim() : "";
+    const tail = (err || out).slice(-260).replace(/\s+/g, " ");
+    return `exitCode=${rec.exitCode}${rec.timedOut ? " (TIMED OUT)" : ""}${tail ? ` | ${tail}` : ""}`;
+  }
+  return JSON.stringify(result).slice(0, 260);
+}
+
+/**
+ * Builds a bounded forensic dossier from live traces, workspace files, Org LLM Wiki,
+ * connector availability, fleet agents, KPIs, and prior Meta-Proposals.
+ */
+export function buildForensicDigest(
+  input: MetaForensicsContext,
+  feedback: readonly FeedbackMatchInput[],
+): string {
+  const state = input.getState();
+  const slug = crewSlug(input.crew.id);
+  const crewDir = join(input.dataDir, "crews", slug);
+
+  const connectorStatus = (["github", "slack", "teams"] as const).map(
+    (id) => `${id}=${input.secretVault.getNamed(id) ? "connected" : "NOT connected"}`,
+  );
+  const mcpNames = input.mcpServers
+    .filter((s) => s.status === "connected")
+    .map((s) => `${s.name} (${s.tools.length} tools)`);
+
+  const existingArtifacts = state.artifacts
+    .filter((a) => a.crewId === input.crew.id && a.kind !== "trace")
+    .slice(0, 12);
+  const fleetAgentLines = (input.crew.fleet?.agents ?? []).map(
+    (a) => `- ${a.name} (${a.model}): ${a.role}`,
+  );
+  const planPath = join(crewDir, "PLAN.md");
+  const planExcerpt = existsSync(planPath) ? readFileSync(planPath, "utf8").slice(0, 1_200) : "";
+  const memoryPath = join(crewDir, "MEMORY.md");
+  const memoryExcerpt = existsSync(memoryPath)
+    ? readFileSync(memoryPath, "utf8").slice(0, 1_200)
+    : "";
+  const wikiPages = input.wiki
+    .listPages({ teamIds: [...input.crew.access.sharedTeams] })
+    .slice(0, 10);
+  const priorProposals = state.metaProposals
+    .filter((p) => p.crewId === input.crew.id)
+    .slice(0, 6)
+    .map(
+      (p) =>
+        `- [${p.status}] ${p.targetPath}: ${p.title} (${p.gateDecision?.reason ?? p.metricImpact})`,
+    );
+
+  const toolCounts = new Map<string, number>();
+  const execCmdCounts = new Map<string, number>();
+  for (const s of input.sessions) {
+    for (const evt of s.events) {
+      if (evt.kind !== "tool_call") {
+        continue;
+      }
+      toolCounts.set(evt.tool, (toolCounts.get(evt.tool) ?? 0) + 1);
+      if (evt.tool === "sandbox.exec" && typeof evt.args.command === "string") {
+        const key = evt.args.command.trim().slice(0, 90);
+        execCmdCounts.set(key, (execCmdCounts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  const topTools = [...toolCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([name, n]) => `${name} (${n}x)`);
+  const repeatedCmds = [...execCmdCounts.entries()]
+    .filter(([, n]) => n >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([cmd, n]) => `(${n}x) ${cmd}`);
+
+  const recentTraces = input.sessions.slice(-5).map((s, idx) => {
+    const toolLines = s.events
+      .filter((e): e is Extract<typeof e, { kind: "tool_call" }> => e.kind === "tool_call")
+      .slice(0, 10)
+      .map(
+        (e) =>
+          `    • ${e.tool}(${JSON.stringify(e.args).slice(0, 140)}) => ${summarizeToolResult(e.result)}`,
+      );
+    const llmTurns = s.events.filter((e) => e.kind === "llm_turn").length;
+    const totalCost = s.events.reduce((sum, e) => sum + (e.kind === "llm_turn" ? e.costUsd : 0), 0);
+    return [
+      `  Session ${idx + 1} [${s.sessionId}] passed=${Boolean(s.outcome?.passed)} llmTurns=${llmTurns} cost=$${totalCost.toFixed(3)}`,
+      `  Summary: ${(s.outcome?.summary ?? "").slice(0, 200)}`,
+      ...toolLines,
+    ].join("\n");
+  });
+
+  const kpiLines = input.crew.responsibilities
+    .flatMap((r) => r.metrics)
+    .map((m) => `- ${m.label}: current=${m.current} (target ${m.target})`);
+
+  return [
+    `Crew: ${input.crew.name} (${input.crew.harnessVersion})`,
+    `Goal: ${input.crew.goal?.headline ?? input.crew.summary}`,
+    `Guardrails: ${(input.crew.guardrails ?? []).join(" | ") || "Standard"}`,
+    `Host connectors: ${connectorStatus.join(", ")}${mcpNames.length > 0 ? ` | MCP: ${mcpNames.join(", ")}` : ""}`,
+    "",
+    "Active fleet agents:",
+    ...(fleetAgentLines.length > 0 ? fleetAgentLines : ["- Default crew lead only"]),
+    "",
+    "Tracked KPIs:",
+    ...(kpiLines.length > 0 ? kpiLines : ["- None"]),
+    "",
+    `Tool frequency across ${input.sessions.length} runs: ${topTools.join(", ") || "none"}`,
+    ...(repeatedCmds.length > 0
+      ? [`Repeated shell commands:\n${repeatedCmds.map((c) => `  - ${c}`).join("\n")}`]
+      : []),
+    "",
+    "Existing harness files:",
+    ...(existingArtifacts.length > 0
+      ? existingArtifacts.map(
+          (a) =>
+            `- ${a.path} (${a.runsLast7d} runs): ${a.summary}\n\`\`\`\n${a.content.slice(0, 500)}\n\`\`\``,
+        )
+      : ["- None yet"]),
+    ...(planExcerpt ? ["", `Current PLAN.md:\n${planExcerpt}`] : []),
+    ...(memoryExcerpt ? ["", `Current MEMORY.md:\n${memoryExcerpt}`] : []),
+    ...(wikiPages.length > 0
+      ? ["", "Org LLM Wiki pages:", ...wikiPages.map((p) => `- ${p.path}: ${p.title}`)]
+      : []),
+    ...(priorProposals.length > 0
+      ? [
+          "",
+          "Prior Meta-Proposals (do NOT duplicate rejected or open proposals):",
+          ...priorProposals,
+        ]
+      : []),
+    ...(feedback.length > 0
+      ? [
+          "",
+          "Human feedback & resolved Inbox rules:",
+          ...feedback.map((f) => `- ${f.title}: ${f.expectedOutcome}`),
+        ]
+      : []),
+    "",
+    "Recent session forensic traces:",
+    ...recentTraces,
+  ].join("\n");
+}
+
+export async function verifyScriptSyntax(
+  targetPath: string,
+  content: string,
+): Promise<{ readonly ok: boolean; readonly error?: string }> {
+  const ext = extname(targetPath).toLowerCase();
+  const dir = join(tmpdir(), `horizon-meta-syntax-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `check${ext || ".py"}`);
+  try {
+    writeFileSync(file, content, "utf8");
+    if (ext === ".py") {
+      await execFileAsync("python3", ["-m", "py_compile", file], { timeout: 5_000 });
+    } else if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+      await execFileAsync("node", ["--check", file], { timeout: 5_000 });
+    } else if (ext === ".sh") {
+      await execFileAsync("sh", ["-n", file], { timeout: 5_000 });
+    }
+    return { ok: true };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    return { ok: false, error: (e.stderr || e.message || String(err)).slice(0, 400) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

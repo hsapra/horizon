@@ -152,7 +152,7 @@ export interface Crew {
   readonly spentTodayUsd?: number;
 }
 
-export type ArtifactKind = "script" | "skill" | "routine" | "eval" | "trace";
+export type ArtifactKind = "agent" | "script" | "skill" | "routine" | "eval" | "trace";
 
 export interface HarnessArtifact {
   readonly id: string;

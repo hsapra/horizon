@@ -1301,4 +1301,223 @@ describe("@horizon/server live control plane integration", () => {
     expect(cycle2Prompt).toContain("Current MEMORY.md (persistent workspace scratchpad):");
     expect(cycle2Prompt).toContain("Verified 10 steps in one segment.");
   });
+
+  it("supports web.search/web.fetch (with SSRF block), non-blocking Inbox context, and evolved agents/*.md fleet specs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-agent-evo-"));
+    let llmCall = 0;
+    const seenSystemPrompts: string[] = [];
+    const seenUserPrompts: string[] = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://html.duckduckgo.com/html/")) {
+        return new Response(
+          '<a class="result__a" href="https://docs.example.com/migrations">Zero-Downtime Migrations</a><div class="result__snippet">Use expand-and-contract steps for safe schema changes.</div>',
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      if (url === "https://docs.example.com/migrations") {
+        return new Response(
+          "<html><body><h1>Migrations</h1><p>Always backfill before dropping columns.</p></body></html>",
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      if (url.includes("/api/chat")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: { role: string; content: string }[];
+        };
+        const sys = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const usr = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        seenSystemPrompts.push(sys);
+        seenUserPrompts.push(usr);
+
+        // Specialist sub-agent turn (invoked by fleet.delegate in Cycle 2)
+        if (sys.includes('You are "Migration Reviewer"')) {
+          return new Response(
+            JSON.stringify({ message: { content: "Verified expand-and-contract checklist." } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        llmCall += 1;
+
+        // Cycle 1: search web, fetch doc, block SSRF localhost, author agents/migration-reviewer.md & agents/lead.md
+        if (llmCall === 1) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "web.search",
+                  args: { query: "zero downtime schema migrations" },
+                  reason: "Research schema migration best practices",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 2) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "web.fetch",
+                  args: { url: "https://docs.example.com/migrations" },
+                  reason: "Read migration guide",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 3) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "web.fetch",
+                  args: { url: "http://127.0.0.1:4310/api/state" },
+                  reason: "Verify private host is blocked",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 4) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "workspace.writeFile",
+                  args: {
+                    path: "agents/migration-reviewer.md",
+                    content: [
+                      "---",
+                      "name: Migration Reviewer",
+                      "role: Audit SQL migrations for zero-downtime safety",
+                      "tier: lead",
+                      "status: active",
+                      "---",
+                      "Always enforce expand-and-contract backfill ordering.",
+                    ].join("\n"),
+                    summary: "Create dedicated Migration Reviewer specialist",
+                  },
+                  reason: "Evolve specialist fleet with Migration Reviewer",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (llmCall === 5) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "final",
+                  status: "progressed",
+                  action: "Researched migrations and evolved specialist agent",
+                  summary: "Added Migration Reviewer specialist after web research.",
+                  nextCheckSeconds: 15,
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // Cycle 2: invoke the newly evolved specialist via fleet.delegate
+        if (llmCall === 6) {
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  type: "tool_call",
+                  tool: "fleet.delegate",
+                  args: {
+                    specialists: [
+                      { role: "Migration Reviewer", task: "Check drop-column migration PR" },
+                    ],
+                  },
+                  reason: "Run evolved Migration Reviewer specialist",
+                }),
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                type: "final",
+                status: "progressed",
+                action: "Delegated to evolved specialist",
+                summary: "Migration Reviewer verified expand-and-contract ordering.",
+                nextCheckSeconds: 60,
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: fakeFetch,
+      skipCliProbes: true,
+    });
+    const baseUrl = await cp.listen(0);
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
+    });
+
+    const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
+    const s1 = await cp.daemon.tickCrew(crewId);
+    const searchEvt = s1?.events.find((e) => e.kind === "tool_call" && e.tool === "web.search");
+    expect(searchEvt?.kind).toBe("tool_call");
+    if (searchEvt?.kind === "tool_call") {
+      expect((searchEvt.result as { results?: { title: string }[] }).results?.[0]?.title).toContain(
+        "Zero-Downtime Migrations",
+      );
+    }
+    const fetchEvts = (s1?.events ?? []).filter(
+      (e): e is Extract<typeof e, { kind: "tool_call" }> =>
+        e.kind === "tool_call" && e.tool === "web.fetch",
+    );
+    expect((fetchEvts[0]?.result as { content?: string }).content).toContain("Always backfill");
+    expect((fetchEvts[1]?.result as { error?: string }).error).toContain("Blocked private");
+
+    // Newly authored agent spec must sync into crew.fleet.agents
+    const crewAfterS1 = cp.getState().crews.find((c) => c.id === crewId);
+    expect(crewAfterS1?.fleet?.agents.some((a) => a.name === "Migration Reviewer")).toBe(true);
+
+    // Cycle 2 must expose the evolved specialist in lead prompt AND load its custom prompt in fleet.delegate
+    const s2 = await cp.daemon.tickCrew(crewId);
+    expect(s2?.outcome?.passed).toBe(true);
+    expect(
+      seenSystemPrompts.some((p) =>
+        p.includes("Migration Reviewer [lead]: Audit SQL migrations for zero-downtime safety"),
+      ),
+    ).toBe(true);
+    expect(
+      seenSystemPrompts.some((p) =>
+        p.includes("Always enforce expand-and-contract backfill ordering."),
+      ),
+    ).toBe(true);
+    // Any open approval Inbox items for this crew must be injected as non-blocking context
+    expect(seenUserPrompts.some((p) => p.includes("Open Inbox items already queued"))).toBe(true);
+  });
 });

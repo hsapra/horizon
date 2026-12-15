@@ -247,14 +247,18 @@ export interface ConnectedMcpServer {
   readonly tools: readonly McpTool[];
 }
 
+export interface ModelSelection {
+  readonly provider: ModelProvider;
+  readonly mode: ModelMode;
+  readonly model?: string;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly speedMode?: SpeedMode;
+}
+
 export interface OrgModelStatus {
-  readonly orgModel: {
-    readonly provider: ModelProvider;
-    readonly mode: ModelMode;
-    readonly model?: string;
-    readonly reasoningEffort?: ReasoningEffort;
-    readonly speedMode?: SpeedMode;
+  readonly orgModel: ModelSelection & {
     readonly monthlyCapUsd: number;
+    readonly wikiModel?: ModelSelection;
   };
   readonly savedApiKeys: Readonly<Record<Exclude<ModelProvider, "ollama">, boolean>>;
 }
@@ -423,11 +427,13 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     }) => post<CheckResult>("/api/models/test", input),
     getModelStatus: () => call<OrgModelStatus>("/api/models/status"),
     setModelConfig: (input: {
-      readonly provider: ModelProvider;
-      readonly mode: ModelMode;
-      readonly model: string;
+      readonly provider?: ModelProvider;
+      readonly mode?: ModelMode;
+      readonly model?: string;
       readonly reasoningEffort?: ReasoningEffort;
       readonly speedMode?: SpeedMode;
+      readonly monthlyCapUsd?: number;
+      readonly wikiModel?: ModelSelection | null;
     }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
     getConnectorStatus: () =>
       call<{ readonly connected: Record<ConnectorId, ConnectorStatusEntry> }>(

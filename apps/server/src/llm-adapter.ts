@@ -33,13 +33,27 @@ export class LiveModelUnavailableError extends Error {
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
-export interface OrgModelConfig {
+export interface ModelSelection {
   readonly provider: "anthropic" | "openai" | "gemini" | "ollama" | "openrouter";
   readonly mode: "cli" | "api_key" | "local";
   readonly model?: string;
   readonly reasoningEffort?: ReasoningEffort;
   readonly speedMode?: "standard" | "fast";
+}
+
+export interface OrgModelConfig extends ModelSelection {
   readonly monthlyCapUsd: number;
+  readonly wikiModel?: ModelSelection;
+}
+
+export function resolveWikiModelConfig(config: OrgModelConfig): OrgModelConfig {
+  if (!config.wikiModel) {
+    return config;
+  }
+  return {
+    ...config.wikiModel,
+    monthlyCapUsd: config.monthlyCapUsd,
+  };
 }
 
 export const DEFAULT_ORG_MODEL: OrgModelConfig = {

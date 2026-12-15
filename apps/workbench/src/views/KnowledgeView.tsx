@@ -393,7 +393,7 @@ export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
         setSelectedPath(res.data.writtenPages[0]);
       }
     } else {
-      onNotify("Could not bootstrap wiki from connectors.");
+      onNotify("Could not re-sync wiki from connectors.");
     }
   }
 
@@ -457,8 +457,8 @@ export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
         <div>
           <h1 className="text-[19px] font-semibold tracking-[-0.01em]">Company Knowledge</h1>
           <p className="mt-1 text-[13px] text-[var(--muted)]">
-            Shared LLM wiki maintained across connectors, crews, and the event bus. Every crew reads
-            relevant pages automatically at run start.
+            Shared LLM wiki synced automatically from connected tools, crews, and the event bus.
+            Every crew reads relevant pages at run start.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -479,7 +479,7 @@ export function KnowledgeView({ api, offline, onNotify }: KnowledgeViewProps) {
             disabled={offline || busy !== null}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            {busy === "bootstrap" ? "Bootstrapping…" : "Bootstrap from connectors"}
+            {busy === "bootstrap" ? "Syncing…" : "Re-sync connectors"}
           </Button>
         </div>
       </header>

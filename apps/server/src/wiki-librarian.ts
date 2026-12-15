@@ -1,7 +1,12 @@
 import type { GlobalEventBus } from "@horizon/bus";
 import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import type { OrgWiki, WikiLintReport, WikiPage } from "@horizon/wiki";
-import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
+import {
+  type OrgModelConfig,
+  invokeOrgModel,
+  resolveFleetModels,
+  resolveWikiModelConfig,
+} from "./llm-adapter.js";
 import { extractFirstJsonObject } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -23,6 +28,7 @@ export interface WikiIngestInput {
   readonly content: string;
   readonly ownerCrew: string;
   readonly namespaceHint?: string;
+  readonly rawArchivePath?: string;
 }
 
 export interface WikiIngestResult {
@@ -42,6 +48,8 @@ export interface WikiLibrarian {
   bootstrap(): Promise<WikiBootstrapResult>;
   ingest(input: WikiIngestInput): Promise<WikiIngestResult>;
   enqueueIngest(input: WikiIngestInput): void;
+  enqueueConnectorSync(connectorId: string): void;
+  syncMissingConnectors(): readonly string[];
   lint(): Promise<{ readonly report: WikiLintReport; readonly updatedPages: readonly string[] }>;
 }
 
@@ -56,12 +64,121 @@ function slugify(text: string): string {
 }
 
 function hasLiveModel(deps: WikiLibrarianDeps): boolean {
-  const cfg = deps.getOrgModel();
+  const cfg = resolveWikiModelConfig(deps.getOrgModel());
   return (
-    deps.allowLiveCli ||
+    (cfg.mode === "cli" && deps.allowLiveCli) ||
     cfg.mode === "local" ||
     (cfg.mode === "api_key" && Boolean(deps.secretVault.getNamed(`llm:${cfg.provider}`)))
   );
+}
+
+const SIMPLE_CONNECTOR_SNAPSHOTS: readonly {
+  readonly connector: string;
+  readonly tool: string;
+  readonly args: Record<string, unknown>;
+  readonly namespaceHint: string;
+}[] = [
+  { connector: "slack", tool: "slack.listChannels", args: { limit: 20 }, namespaceHint: "company" },
+  { connector: "notion", tool: "notion.search", args: { limit: 15 }, namespaceHint: "company" },
+  { connector: "sentry", tool: "sentry.listIssues", args: { limit: 10 }, namespaceHint: "systems" },
+  {
+    connector: "posthog",
+    tool: "posthog.listInsights",
+    args: { limit: 12 },
+    namespaceHint: "systems",
+  },
+  {
+    connector: "datadog",
+    tool: "datadog.listMonitors",
+    args: { limit: 15 },
+    namespaceHint: "systems",
+  },
+  {
+    connector: "hubspot",
+    tool: "hubspot.listDeals",
+    args: { limit: 15 },
+    namespaceHint: "customers",
+  },
+  {
+    connector: "stripe",
+    tool: "stripe.listSubscriptions",
+    args: { limit: 15 },
+    namespaceHint: "customers",
+  },
+  { connector: "airtable", tool: "airtable.listBases", args: {}, namespaceHint: "systems" },
+];
+
+interface ConnectorSnapshot {
+  readonly connector: string;
+  readonly rawPath: string;
+  readonly content: string;
+  readonly namespaceHint: string;
+}
+
+async function collectConnectorSnapshot(
+  deps: WikiLibrarianDeps,
+  connectorId: string,
+): Promise<ConnectorSnapshot | null> {
+  if (connectorId === "github") {
+    const ghRepos = (await safeToolRead(deps, "github", "github.listRepos", { limit: 6 })) as {
+      repos?: { fullName: string; description?: string; openIssues?: number }[];
+    } | null;
+    if (!ghRepos?.repos || ghRepos.repos.length === 0) {
+      return null;
+    }
+    const orgName = deps.getOrgName();
+    const repoDetails: string[] = [
+      `# GitHub Repositories (${orgName})`,
+      ...ghRepos.repos.map(
+        (r) =>
+          `- ${r.fullName}: ${r.description || "no description"} (${r.openIssues ?? 0} open issues)`,
+      ),
+    ];
+    for (const repo of ghRepos.repos.slice(0, 3)) {
+      for (const docFile of ["README.md", "AGENTS.md", "package.json"]) {
+        const file = (await safeToolRead(deps, "github", "github.getFile", {
+          repo: repo.fullName,
+          path: docFile,
+          startLine: 1,
+          endLine: 120,
+        })) as { content?: string } | null;
+        if (file?.content) {
+          repoDetails.push(`\n## ${repo.fullName} — ${docFile}\n${file.content.slice(0, 2_200)}`);
+        }
+      }
+      const prs = (await safeToolRead(deps, "github", "github.listPullRequests", {
+        repo: repo.fullName,
+        state: "open",
+        limit: 6,
+      })) as { pullRequests?: { number: number; title: string; user: string }[] } | null;
+      if (prs?.pullRequests && prs.pullRequests.length > 0) {
+        repoDetails.push(
+          `\n## ${repo.fullName} — Open PRs\n${prs.pullRequests.map((p) => `- #${p.number} ${p.title} (@${p.user})`).join("\n")}`,
+        );
+      }
+    }
+    const content = repoDetails.join("\n");
+    const rawPath = deps.wiki.archiveRaw("onboarding/github.md", content);
+    return { connector: "github", rawPath, content, namespaceHint: "repos" };
+  }
+
+  const entry = SIMPLE_CONNECTOR_SNAPSHOTS.find((c) => c.connector === connectorId);
+  if (!entry) {
+    return null;
+  }
+  const data = await safeToolRead(deps, entry.connector, entry.tool, entry.args);
+  if (!data) {
+    return null;
+  }
+  const serialized = JSON.stringify(data, null, 2).slice(0, 3_500);
+  const content = `# ${entry.connector} snapshot\n\n\`\`\`json\n${serialized}\n\`\`\`\n`;
+  const rawPath = deps.wiki.archiveRaw(`onboarding/${entry.connector}.md`, content);
+  return {
+    connector: entry.connector,
+    rawPath,
+    content: serialized,
+    namespaceHint: entry.namespaceHint,
+  };
 }
 
 async function safeToolRead(
@@ -207,8 +324,8 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
     systemPrompt: string,
     userPrompt: string,
   ): Promise<string> {
-    const cfg = deps.getOrgModel();
-    const model = resolveFleetModels(cfg, "balanced")[tier];
+    const cfg = resolveWikiModelConfig(deps.getOrgModel());
+    const model = cfg.model?.trim() || resolveFleetModels(cfg, "balanced")[tier];
     const apiKey =
       cfg.mode === "api_key" ? deps.secretVault.getNamed(`llm:${cfg.provider}`) : undefined;
     const res = await invokeOrgModel(
@@ -259,69 +376,13 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
     const sourceSections: string[] = [];
 
     // 1. Collect read-only snapshots from every connected connector
-    const ghRepos = (await safeToolRead(deps, "github", "github.listRepos", { limit: 6 })) as {
-      repos?: { fullName: string; description?: string; openIssues?: number }[];
-    } | null;
-    if (ghRepos?.repos && ghRepos.repos.length > 0) {
-      const repoDetails: string[] = [
-        `# GitHub Repositories (${orgName})`,
-        ...ghRepos.repos.map(
-          (r) =>
-            `- ${r.fullName}: ${r.description || "no description"} (${r.openIssues ?? 0} open issues)`,
-        ),
-      ];
-      for (const repo of ghRepos.repos.slice(0, 3)) {
-        for (const docFile of ["README.md", "AGENTS.md", "package.json"]) {
-          const file = (await safeToolRead(deps, "github", "github.getFile", {
-            repo: repo.fullName,
-            path: docFile,
-            startLine: 1,
-            endLine: 120,
-          })) as { content?: string } | null;
-          if (file?.content) {
-            repoDetails.push(`\n## ${repo.fullName} — ${docFile}\n${file.content.slice(0, 2_200)}`);
-          }
-        }
-        const prs = (await safeToolRead(deps, "github", "github.listPullRequests", {
-          repo: repo.fullName,
-          state: "open",
-          limit: 6,
-        })) as { pullRequests?: { number: number; title: string; user: string }[] } | null;
-        if (prs?.pullRequests && prs.pullRequests.length > 0) {
-          repoDetails.push(
-            `\n## ${repo.fullName} — Open PRs\n${prs.pullRequests.map((p) => `- #${p.number} ${p.title} (@${p.user})`).join("\n")}`,
-          );
-        }
-      }
-      const rawPath = deps.wiki.archiveRaw("onboarding/github.md", repoDetails.join("\n"));
-      archivedSources.push(rawPath);
-      sourceSections.push(`### Source: ${rawPath}\n${repoDetails.join("\n").slice(0, 5_000)}`);
-    }
-
-    const simpleConnectors: readonly {
-      readonly connector: string;
-      readonly tool: string;
-      readonly args: Record<string, unknown>;
-    }[] = [
-      { connector: "slack", tool: "slack.listChannels", args: { limit: 20 } },
-      { connector: "notion", tool: "notion.search", args: { limit: 15 } },
-      { connector: "sentry", tool: "sentry.listIssues", args: { limit: 10 } },
-      { connector: "posthog", tool: "posthog.listInsights", args: { limit: 12 } },
-      { connector: "datadog", tool: "datadog.listMonitors", args: { limit: 15 } },
-      { connector: "hubspot", tool: "hubspot.listDeals", args: { limit: 15 } },
-      { connector: "stripe", tool: "stripe.listSubscriptions", args: { limit: 15 } },
-      { connector: "airtable", tool: "airtable.listBases", args: {} },
-    ];
-    for (const entry of simpleConnectors) {
-      const data = await safeToolRead(deps, entry.connector, entry.tool, entry.args);
-      if (data) {
-        const serialized = JSON.stringify(data, null, 2).slice(0, 3_500);
-        const rawPath = deps.wiki.archiveRaw(
-          `onboarding/${entry.connector}.md`,
-          `# ${entry.connector} snapshot\n\n\`\`\`json\n${serialized}\n\`\`\`\n`,
-        );
-        archivedSources.push(rawPath);
-        sourceSections.push(`### Source: ${rawPath}\n${serialized.slice(0, 1_800)}`);
+    const snapshotIds = ["github", ...SIMPLE_CONNECTOR_SNAPSHOTS.map((c) => c.connector)];
+    for (const connectorId of snapshotIds) {
+      const snap = await collectConnectorSnapshot(deps, connectorId);
+      if (snap) {
+        archivedSources.push(snap.rawPath);
+        const cap = connectorId === "github" ? 5_000 : 1_800;
+        sourceSections.push(`### Source: ${snap.rawPath}\n${snap.content.slice(0, cap)}`);
       }
     }
 
@@ -428,17 +489,19 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
   async function ingestImpl(input: WikiIngestInput): Promise<WikiIngestResult> {
     const schema = deps.wiki.ensureSchema(deps.getOrgName());
     const stamp = new Date(deps.nowMs()).toISOString().replace(/[:.]/g, "-");
-    const rawPath = deps.wiki.archiveRaw(
-      `bus/${stamp}-${slugify(input.title)}.md`,
-      [
-        `# ${input.title}`,
-        `- Source: ${input.source}`,
-        `- Author: ${input.ownerCrew}`,
-        `- Captured: ${new Date(deps.nowMs()).toISOString()}`,
-        "",
-        input.content,
-      ].join("\n"),
-    );
+    const rawPath =
+      input.rawArchivePath ??
+      deps.wiki.archiveRaw(
+        `bus/${stamp}-${slugify(input.title)}.md`,
+        [
+          `# ${input.title}`,
+          `- Source: ${input.source}`,
+          `- Author: ${input.ownerCrew}`,
+          `- Captured: ${new Date(deps.nowMs()).toISOString()}`,
+          "",
+          input.content,
+        ].join("\n"),
+      );
 
     const query = `${input.title} ${input.namespaceHint ?? ""} ${input.content.slice(0, 400)}`;
     const matchedHits = deps.wiki.search(query, { teamIds: [] }, 6);
@@ -628,6 +691,22 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
     return { report: deps.wiki.lint({ teamIds: [] }), updatedPages: updated.map((u) => u.path) };
   }
 
+  async function syncConnectorImpl(connectorId: string): Promise<WikiIngestResult | null> {
+    deps.wiki.ensureSchema(deps.getOrgName());
+    const snap = await collectConnectorSnapshot(deps, connectorId);
+    if (!snap) {
+      return null;
+    }
+    return ingestImpl({
+      title: `${connectorId} workspace snapshot`,
+      source: `connector:${connectorId}`,
+      ownerCrew: "Wiki Librarian",
+      namespaceHint: snap.namespaceHint,
+      rawArchivePath: snap.rawPath,
+      content: snap.content,
+    });
+  }
+
   return {
     bootstrap: () => enqueue(bootstrapImpl),
     ingest: (input) => enqueue(() => ingestImpl(input)),
@@ -642,6 +721,30 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
           }
         }
       });
+    },
+    enqueueConnectorSync(connectorId) {
+      void enqueue(async () => {
+        const res = await syncConnectorImpl(connectorId);
+        if (res && !res.skipped && res.updatedPages.length > 0) {
+          ingestsSinceLint += 1;
+          if (ingestsSinceLint >= 10) {
+            ingestsSinceLint = 0;
+            await lintImpl();
+          }
+        }
+      });
+    },
+    syncMissingConnectors() {
+      const queued: string[] = [];
+      for (const id of DEFAULT_CONNECTOR_REGISTRY.ids()) {
+        if (deps.secretVault.getNamed(id) && !deps.wiki.hasRaw(`onboarding/${id}.md`)) {
+          queued.push(id);
+          void enqueue(async () => {
+            await syncConnectorImpl(id);
+          });
+        }
+      }
+      return queued;
     },
     lint: () => enqueue(lintImpl),
   };

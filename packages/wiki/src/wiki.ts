@@ -62,6 +62,7 @@ export interface WikiLintReport {
 export interface OrgWiki {
   ensureSchema(orgName?: string): string;
   readSchema(): string;
+  hasRaw(relPath: string): boolean;
   archiveRaw(relPath: string, content: string): string;
   readLog(limit?: number): readonly string[];
   writePage(relPath: string, input: WikiPageInput): WikiPage;
@@ -303,6 +304,23 @@ export function createOrgWiki(
     return readFileSync(schemaPath, "utf8");
   }
 
+  function resolveRawPath(relPath: string): { readonly abs: string; readonly normalized: string } {
+    const clean = relPath
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/^raw\//, "");
+    if (!clean || clean.includes("..")) {
+      throw new Error(`Invalid raw archive path: ${relPath}`);
+    }
+    const normalized = `raw/${clean}`;
+    const abs = resolve(absRoot, normalized);
+    if (!abs.startsWith(`${resolve(absRoot, "raw")}${sep}`)) {
+      throw new Error(`Raw path escapes raw/: ${relPath}`);
+    }
+    return { abs, normalized };
+  }
+
   return {
     ensureSchema,
 
@@ -310,20 +328,16 @@ export function createOrgWiki(
       return ensureSchema();
     },
 
+    hasRaw(relPath): boolean {
+      try {
+        return existsSync(resolveRawPath(relPath).abs);
+      } catch {
+        return false;
+      }
+    },
+
     archiveRaw(relPath, content): string {
-      const clean = relPath
-        .trim()
-        .replace(/\\/g, "/")
-        .replace(/^\/+/, "")
-        .replace(/^raw\//, "");
-      if (!clean || clean.includes("..")) {
-        throw new Error(`Invalid raw archive path: ${relPath}`);
-      }
-      const normalized = `raw/${clean}`;
-      const abs = resolve(absRoot, normalized);
-      if (!abs.startsWith(`${resolve(absRoot, "raw")}${sep}`)) {
-        throw new Error(`Raw path escapes raw/: ${relPath}`);
-      }
+      const { abs, normalized } = resolveRawPath(relPath);
       mkdirSync(dirname(abs), { recursive: true });
       atomicWrite(abs, content);
       return normalized;

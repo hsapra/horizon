@@ -345,6 +345,9 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       if (options.autoStartDaemon) {
         daemon.start();
       }
+      if (orgMeta.initialized) {
+        wikiLibrarian.syncMissingConnectors();
+      }
       return controlPlaneUrl;
     },
     async close() {

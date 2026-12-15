@@ -4,6 +4,7 @@ import type {
   Doctor,
   ModelMode,
   ModelProvider,
+  ModelSelection,
   OrgModelStatus,
   ReasoningEffort,
   SpeedMode,
@@ -264,7 +265,7 @@ export function resolveModelProviders(
 
 export function findFamilyMatch(
   providers: readonly ResolvedProvider[],
-  active: OrgModelStatus["orgModel"] | null,
+  active: ModelSelection | null,
 ): {
   readonly providerId: ModelProvider;
   readonly family: ModelFamily | null;
@@ -319,8 +320,9 @@ function loadFavorites(): readonly string[] {
 
 interface ModelPickerPopoverProps {
   readonly providers: readonly ResolvedProvider[];
-  readonly active: OrgModelStatus["orgModel"] | null;
+  readonly active: ModelSelection | null;
   readonly saving: boolean;
+  readonly placement?: "up" | "down";
   readonly onSelect: (
     provider: ResolvedProvider,
     modelId: string,
@@ -335,6 +337,7 @@ export function ModelPickerPopover({
   providers,
   active,
   saving,
+  placement = "up",
   onSelect,
   onClose,
   onOpenSettings,
@@ -455,7 +458,11 @@ export function ModelPickerPopover({
   return (
     <section
       aria-label="Choose model and reasoning effort"
-      className="fade-in absolute right-0 bottom-full z-[var(--z-dropdown)] mb-2 w-[min(560px,100%)] overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--bg)] shadow-[var(--shadow-pop)]"
+      className={`fade-in absolute right-0 z-[var(--z-dropdown)] overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--bg)] shadow-[var(--shadow-pop)] ${
+        placement === "down"
+          ? "top-full mt-2 w-[min(560px,90vw)]"
+          : "bottom-full mb-2 w-[min(560px,100%)]"
+      }`}
     >
       <div className="flex min-h-[280px]">
         {/* Far-left vertical provider rail */}

@@ -1697,4 +1697,159 @@ describe("@horizon/server live control plane integration", () => {
       ),
     ).toBe(true);
   });
+
+  it("auto-ingests connectors on connect and boot, and honors dedicated wikiModel setting", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-wiki-auto-"));
+    const seenWikiModels: string[] = [];
+    const seenConnectorReads: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("api.github.com/user/repos")) {
+        seenConnectorReads.push("github:repos");
+        return new Response(
+          JSON.stringify([
+            {
+              full_name: "acme/horizon",
+              description: "Autonomous crew harness",
+              open_issues_count: 1,
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("api.github.com/user")) {
+        return new Response(JSON.stringify({ login: "hsapra" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("slack.com/api/auth.test")) {
+        return new Response(JSON.stringify({ ok: true, team: "Acme", user: "bot" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("slack.com/api/conversations.list")) {
+        seenConnectorReads.push("slack:channels");
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            channels: [{ id: "C1", name: "engineering", num_members: 12 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("11434/api/chat")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+        if (body.model) {
+          seenWikiModels.push(body.model);
+        }
+        return new Response(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                skip: false,
+                reason: "Compiled connector snapshot",
+                pages: [
+                  {
+                    path: "company/channels.md",
+                    title: "Acme Slack & Repos",
+                    summary: "Live engineering topology from connected tools.",
+                    body: "## Summary\nCompiled automatically from connected integrations.\n\n## Key Facts\n| Tool | Detail |\n| --- | --- |\n| Slack | #engineering (12 members) |\n\n## Invariants & Gotchas\n- Synced automatically on connect and boot.",
+                  },
+                ],
+              }),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    };
+
+    const cp1 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    const baseUrl1 = await cp1.listen(0);
+    cleanups.push(async () => {
+      await cp1.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // Initialize org cleanly
+    const setupRes = await fetch(`${baseUrl1}/api/org/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ orgName: "Acme", adminName: "Hritik", loadSamples: false }),
+    });
+    expect(setupRes.status).toBe(200);
+
+    // Configure org default model vs dedicated wikiModel
+    const cfgRes = await fetch(`${baseUrl1}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        provider: "ollama",
+        mode: "local",
+        model: "qwen2.5:14b",
+        wikiModel: { provider: "ollama", mode: "local", model: "qwen2.5:7b-wiki" },
+      }),
+    });
+    expect(cfgRes.status).toBe(200);
+    const statusRes = await fetch(`${baseUrl1}/api/models/status`);
+    const statusBody = (await statusRes.json()) as {
+      orgModel: { model: string; wikiModel?: { model: string } };
+    };
+    expect(statusBody.orgModel.model).toBe("qwen2.5:14b");
+    expect(statusBody.orgModel.wikiModel?.model).toBe("qwen2.5:7b-wiki");
+
+    // Connecting GitHub automatically triggers incremental wiki sync using wikiModel
+    const connRes = await fetch(`${baseUrl1}/api/connectors/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ connector: "github", token: "ghp_test_auto" }),
+    });
+    expect(connRes.status).toBe(200);
+    // Drain the librarian queue deterministically via lint()
+    await cp1.wikiLibrarian.lint();
+    expect(cp1.wiki.hasRaw("onboarding/github.md")).toBe(true);
+    expect(seenConnectorReads).toContain("github:repos");
+    expect(seenWikiModels).toContain("qwen2.5:7b-wiki");
+    expect(seenWikiModels).not.toContain("qwen2.5:14b");
+
+    // Resetting wikiModel to null restores fallback to org default
+    const resetRes = await fetch(`${baseUrl1}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ wikiModel: null }),
+    });
+    const resetBody = (await resetRes.json()) as { orgModel: { wikiModel?: unknown } };
+    expect(resetBody.orgModel.wikiModel).toBeUndefined();
+
+    // Add Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
+    cp1.secretVault.setNamed("slack", "xoxb-test-boot");
+    await cp1.close();
+
+    seenConnectorReads.length = 0;
+    const cp2 = createHorizonControlPlane({
+      dataDir: dir,
+      requireAuth: false,
+      skipCliProbes: true,
+      fetchImpl: mockFetch,
+    });
+    cleanups.push(async () => {
+      await cp2.close();
+    });
+    await cp2.listen(0);
+    await cp2.wikiLibrarian.lint();
+
+    // Boot auto-sync fetched missing Slack snapshot and did NOT redundantly re-fetch GitHub
+    expect(cp2.wiki.hasRaw("onboarding/slack.md")).toBe(true);
+    expect(seenConnectorReads).toContain("slack:channels");
+    expect(seenConnectorReads).not.toContain("github:repos");
+  });
 });

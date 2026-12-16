@@ -1,7 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
+import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
 import type { InboundCrewTrigger } from "../crew-runner.js";
+import { crewSlug } from "../daemon-helpers.js";
 import { type RouteContext, readJson, readRawBody, requireRole, sendJson } from "./context.js";
 
 function verifyHmac(expected: string, actual: string): boolean {
@@ -145,6 +148,58 @@ export async function handleWebhookRoutes(
     });
 
     const matched = matchWebhookCrews(ctx.getState(), "github");
+    const pr = payload.pull_request as Record<string, unknown> | undefined;
+    const prUrl = typeof pr?.html_url === "string" ? pr.html_url : undefined;
+    const prTitle = typeof pr?.title === "string" ? pr.title : "";
+    const prNumber = typeof pr?.number === "number" ? pr.number : undefined;
+    const prMerged = Boolean(pr?.merged);
+    const review = payload.review as Record<string, unknown> | undefined;
+    const reviewState = typeof review?.state === "string" ? review.state : undefined;
+
+    if (matched.length > 0) {
+      const now = ctx.nowMs();
+      for (const crew of matched) {
+        const crewDir = join(ctx.dataDir, "crews", crewSlug(crew.id));
+        if (event === "pull_request" && action === "closed" && prMerged) {
+          const summary = `Merged PR${prNumber !== undefined ? ` #${prNumber}` : ""}${repo ? ` (${repo})` : ""}${prTitle ? `: ${prTitle}` : ""}`;
+          recordOutcomeEntry(crewDir, {
+            atMs: now,
+            kind: "pr_merged",
+            summary,
+            actor,
+            ...(entityKey ? { entityKey } : {}),
+            ...(prUrl ? { prUrl } : {}),
+          });
+          attachFeedbackToMatchingBacklogItem(
+            crewDir,
+            `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
+            summary,
+            now,
+            { status: "shipped", ...(prUrl ? { prUrl } : {}) },
+          );
+        } else if (event === "pull_request_review") {
+          const summary = `PR review${reviewState ? ` (${reviewState})` : ""}${prNumber !== undefined ? ` on #${prNumber}` : ""}${feedbackText ? `: ${feedbackText}` : ""}`;
+          recordOutcomeEntry(crewDir, {
+            atMs: now,
+            kind: "pr_review_feedback",
+            summary,
+            actor,
+            ...(entityKey ? { entityKey } : {}),
+            ...(prUrl ? { prUrl } : {}),
+          });
+          if (feedbackText || reviewState) {
+            attachFeedbackToMatchingBacklogItem(
+              crewDir,
+              `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
+              summary,
+              now,
+              prUrl ? { prUrl } : undefined,
+            );
+          }
+        }
+      }
+    }
+
     const trigger: InboundCrewTrigger = {
       triggerKind: "webhook",
       actor,

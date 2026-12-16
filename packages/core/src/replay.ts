@@ -1,3 +1,4 @@
+import type { RunScoreBreakdown } from "./scoring.js";
 import type {
   ExecutionPlane,
   FleetTriggerKind,
@@ -133,6 +134,25 @@ export interface ReplayForkMetadata {
   readonly arm: "control" | "candidate";
 }
 
+export interface SessionOutcome {
+  readonly passed: boolean;
+  readonly primaryScore: number;
+  readonly counterMetric: number;
+  readonly summary?: string;
+  readonly scoreBreakdown?: RunScoreBreakdown;
+  readonly scoreLabel?: string;
+  readonly kpiReadings?: Readonly<
+    Record<
+      string,
+      {
+        readonly value: number;
+        readonly display?: string;
+        readonly evidence: string;
+      }
+    >
+  >;
+}
+
 export interface SessionRecord {
   readonly sessionId: string;
   readonly crewId: string;
@@ -142,22 +162,7 @@ export interface SessionRecord {
   readonly scope: ToolScope;
   readonly fork?: ReplayForkMetadata;
   readonly events: readonly TraceEvent[];
-  readonly outcome?: {
-    readonly passed: boolean;
-    readonly primaryScore: number;
-    readonly counterMetric: number;
-    readonly summary?: string;
-    readonly kpiReadings?: Readonly<
-      Record<
-        string,
-        {
-          readonly value: number;
-          readonly display?: string;
-          readonly evidence: string;
-        }
-      >
-    >;
-  };
+  readonly outcome?: SessionOutcome;
 }
 
 export interface WorldEvent {

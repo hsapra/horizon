@@ -255,7 +255,7 @@ function buildSystemPrompt(params: {
           ...params.specialistSpecs.map((s) => `- ${s.name} [${s.tier}]: ${s.role} (${s.path})`),
         ]
       : []),
-    "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has four memory layers: (1) BACKLOG.json / BACKLOG.md (structured work items with prior-art audits & anti-reopen gate), (2) PLAN.md (living roadmap), (3) MEMORY.md & notes/ (working scratchpad for findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (4) Org LLM Wiki (wiki.write/read/list for durable playbooks). Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
+    "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has four memory layers: (1) BACKLOG.json / BACKLOG.md (structured work items with prior-art audits & anti-reopen gate), (2) PLAN.md (living roadmap), (3) MEMORY.md & notes/ (working scratchpad for durable findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (4) Org LLM Wiki (wiki.write/read/list for durable playbooks). MEMORY HYGIENE: NEVER write transient runtime control-plane states (daily spend caps reached, user pauses, turn limits, or temporary rate limits) into MEMORY.md or PLAN.md — those are ephemeral and tracked by the Control Plane. Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
     "PRIOR-ART & DIRECT-EVIDENCE DISCIPLINE (Universal across all domains):",
     "1. Check Repo Skills & `BACKLOG.json` first: Inspect any auto-discovered repo `SKILL.md` files and call `backlog.list` before starting investigation. Respect the anti-reopen gate on `already_covered`, `rejected`, or `shipped` items — never rediscover closed work without genuinely new evidence or a different hypothesis.",
     "2. Audit Prior Art & Existing Mechanisms Before Proposing Anything New: Before proposing or building a new feature, script, or workflow, inspect existing code, configuration, feature flags, jobs, or playbooks and record `existingPriorArt` via `backlog.upsert`. If something already exists but is disabled or unreliable, diagnose *why* instead of duplicating it.",
@@ -470,6 +470,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     `- Authorized Team Connectors: ${authorizedTeamsList.join(", ") || "Org defaults"}`,
   ].join("\n");
 
+  const initialDailyCap =
+    !isReplay && input.getLiveDailyBudgetUsd
+      ? input.getLiveDailyBudgetUsd()
+      : (input.crew.dailyBudgetUsd ?? 25);
+  const initialSpentToday = input.crew.spentTodayUsd ?? 0;
   const authoritativeBrief = buildAuthoritativeCrewBrief({
     crew: input.crew,
     goalHeadline,
@@ -480,6 +485,14 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     ...(repoSkills.length > 0 ? { repoSkills } : {}),
     currentPlan,
     currentMemory,
+    liveBudget: {
+      dailyCapUsd: initialDailyCap,
+      spentTodayUsd: initialSpentToday,
+      remainingUsd:
+        initialDailyCap > 0
+          ? Math.max(0, initialDailyCap - initialSpentToday)
+          : Number.POSITIVE_INFINITY,
+    },
     maxContextChars: 24_000,
   });
 
@@ -1182,13 +1195,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     toolAuditLog.length > 0
   ) {
     const stamp = new Date(input.nowMs()).toISOString();
-    const pauseReason = pausedMidRun
-      ? "paused mid-run by user"
-      : `paused at $${getCurrentDailyCap().toFixed(0)}/day budget cap`;
+    // Record ONLY completed work steps — never pollute durable MEMORY.md with ephemeral runtime
+    // budget-cap or user-pause notices (those live strictly in Control Plane TraceEvents).
     writeCrewMemory(
       crewDir,
       [
-        `## Auto-checkpoint (${stamp} — ${pauseReason})`,
+        `## Interrupted run checkpoint (${stamp})`,
         ...toolAuditLog.slice(-10).map((line) => `- ${line}`),
       ].join("\n"),
       "append",

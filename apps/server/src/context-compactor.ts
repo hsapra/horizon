@@ -62,8 +62,8 @@ async function compactFileWithModel(params: {
             content: [
               `You compact and semantically reconcile a Horizon crew's ${params.fileName} between runs so context stays concise, authoritative, and contradiction-free.`,
               "Output clean Markdown with strictly TWO top-level sections:",
-              "1. `## Settled State & Reconciled Decisions` — high-density summary that resolves ANY stale goals, qualitative priorities, or thresholds conflicting with active human steering, collapses shipped/rejected/already-covered work (cross-checked against BACKLOG.json and OUTCOMES.jsonl) into 1-line outcomes, and retains key file paths & invariants.",
-              "2. `## Recent Findings & Active Next Steps` — preserve recent active findings and unchecked `- [ ]` next steps cleanly, updating or dropping any line superseded by active human steering or closed outcomes.",
+              "1. `## Settled State & Reconciled Decisions` — high-density summary that resolves ANY stale goals, qualitative priorities, or thresholds conflicting with active human steering, collapses shipped/rejected/already-covered work (cross-checked against BACKLOG.json and OUTCOMES.jsonl) into 1-line outcomes, removes obsolete transient runtime notices (old daily budget-cap pauses, user pauses, step limits, temporary rate limits), and retains key file paths & invariants.",
+              "2. `## Recent Findings & Active Next Steps` — preserve recent active findings and unchecked `- [ ]` next steps cleanly, updating or dropping any line superseded by active human steering, closed outcomes, or stale budget/pause notices.",
               "Never invent facts, never drop active human steering directives, and do not wrap the output in code fences.",
             ].join("\n"),
           },

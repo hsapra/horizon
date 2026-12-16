@@ -605,34 +605,85 @@ function BudgetField({
   onSave,
 }: { readonly value: number; readonly spent: number; readonly onSave: (usd: number) => void }) {
   const [draft, setDraft] = useState(String(value));
+
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  const parsed = Number(draft);
+  const valid = draft.trim() !== "" && Number.isFinite(parsed) && parsed >= 0;
+  const dirty = valid && parsed !== value;
+  const atCap = value > 0 && spent >= value;
+  const remaining = value > 0 ? Math.max(0, value - spent) : null;
+
   function commit() {
-    const n = Number(draft);
-    if (Number.isFinite(n) && n >= 0 && n !== value) {
-      onSave(n);
-    } else {
+    if (dirty) {
+      onSave(parsed);
+    } else if (!valid) {
       setDraft(String(value));
     }
   }
+
+  function addHeadroom(delta: number) {
+    const nextCap = Math.ceil(Math.max(value, spent)) + delta;
+    setDraft(String(nextCap));
+    onSave(nextCap);
+  }
+
   return (
-    <div className="tabular-nums flex items-center gap-3 text-[13px]">
-      <label className="flex items-center gap-1 text-[var(--ink)]">
-        $
-        <input
-          aria-label="Daily spend cap in dollars"
-          inputMode="decimal"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={commit}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              commit();
-            }
-          }}
-          className="h-8 w-16 rounded-[6px] border border-[var(--border)] px-2 text-right outline-none focus:border-[var(--accent)]"
-        />
-        <span className="text-[var(--muted)]">/ day</span>
-      </label>
-      <span className="text-[12px] text-[var(--muted)]">${spent.toFixed(2)} spent today</span>
+    <div className="tabular-nums space-y-1.5 text-[13px]">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <label className="flex items-center gap-1 text-[var(--ink)]">
+          $
+          <input
+            aria-label="Daily spend cap in dollars"
+            inputMode="decimal"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                commit();
+              }
+            }}
+            className="h-8 w-20 rounded-[6px] border border-[var(--border)] px-2 text-right outline-none focus:border-[var(--accent)]"
+          />
+          <span className="text-[var(--muted)]">/ day</span>
+        </label>
+        {dirty ? (
+          <Button variant="primary" onClick={commit} className="h-7 px-2.5 text-[12px]">
+            Save
+          </Button>
+        ) : null}
+        <span className="text-[12px] text-[var(--muted)]">
+          ${spent.toFixed(2)} spent today
+          {remaining !== null ? ` · $${remaining.toFixed(2)} left` : " · unlimited"}
+        </span>
+        {atCap ? (
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="secondary"
+              onClick={() => addHeadroom(25)}
+              className="h-7 px-2 text-[12px]"
+            >
+              +$25
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => addHeadroom(50)}
+              className="h-7 px-2 text-[12px]"
+            >
+              +$50
+            </Button>
+          </div>
+        ) : null}
+      </div>
+      {atCap ? (
+        <p className="text-[12px] text-[var(--danger)]" role="alert">
+          Daily cap reached (${spent.toFixed(2)} spent of ${value.toFixed(2)}/day). Raise total cap
+          above ${spent.toFixed(2)} or click +$25 / +$50 to resume immediately.
+        </p>
+      ) : null}
     </div>
   );
 }

@@ -397,14 +397,21 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
 
       const now = options.nowMs();
       const todayKey = new Date(now).toISOString().slice(0, 10);
-      const lastDay = crewSpendDate.get(crewId);
+      const latestSessionDay = listPersistedSessions(crewId).at(-1)?.startedAtMs;
+      const latestSessionDate =
+        typeof latestSessionDay === "number"
+          ? new Date(latestSessionDay).toISOString().slice(0, 10)
+          : undefined;
+      const lastDay = crew.spentDate ?? crewSpendDate.get(crewId) ?? latestSessionDate;
       let activeCrew = crew;
       if (lastDay && lastDay !== todayKey && (crew.spentTodayUsd ?? 0) > 0) {
-        activeCrew = { ...crew, spentTodayUsd: 0 };
+        activeCrew = { ...crew, spentTodayUsd: 0, spentDate: todayKey };
         options.setState({
           ...state,
           crews: state.crews.map((c) => (c.id === crewId ? activeCrew : c)),
         });
+      } else if (!crew.spentDate) {
+        activeCrew = { ...crew, spentDate: todayKey };
       }
       crewSpendDate.set(crewId, todayKey);
 
@@ -689,6 +696,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           runOut.costUsd,
           runOut.overallProgress ?? runOut.summary,
           runOut.nextStep,
+          todayKey,
         );
         const fleetModelsForSync = resolveFleetModels(modelConfig, updated.modelTier ?? "balanced");
         for (const art of runOut.authoredArtifacts) {

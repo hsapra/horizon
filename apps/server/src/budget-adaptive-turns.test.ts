@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Crew, createInitialWorkbenchState } from "@horizon/core";
@@ -6,6 +6,7 @@ import { createRuntimeStore } from "@horizon/runtime";
 import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
 import { executeCrewRun } from "./crew-runner.js";
+import { crewSlug } from "./daemon-helpers.js";
 import { savePersistedData } from "./persistence.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
@@ -318,5 +319,203 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
     const updated = cp.getState().crews.find((c) => c.id === targetCrew.id);
     expect(updated?.dailyBudgetUsd).toBe(50);
     expect(updated?.goal?.nextStep).toContain("Daily budget raised to $50/day");
+  });
+
+  it("injects live Control Plane budget into Authoritative Brief on Turn 1 and never pollutes MEMORY.md with budget-cap pause notes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-memory-hygiene-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const crew = makeTestCrew({ dailyBudgetUsd: 75, spentTodayUsd: 25 });
+    const crewDir = join(dir, "crews", crewSlug(crew.id));
+    mkdirSync(crewDir, { recursive: true });
+    writeFileSync(
+      join(crewDir, "MEMORY.md"),
+      "## Old note\n- Previous run paused at $25/day budget cap.\n",
+      "utf8",
+    );
+
+    const vault = createEncryptedHostVault(dir);
+    vault.setNamed("llm:openai", "sk-test");
+    const store = createRuntimeStore(join(dir, "runtime.json"));
+    const wiki = createOrgWiki(join(dir, "wiki"));
+
+    let liveCap = 75;
+    let callCount = 0;
+    const leadTurn1Prompts: string[] = [];
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: { role: string; content: string }[];
+      };
+      const msgs = body.messages ?? [];
+      callCount += 1;
+      if (callCount === 1) {
+        leadTurn1Prompts.push(msgs[1]?.content ?? "");
+        // Drop live cap mid-run so the run halts for daily budget after executing 1 tool call
+        liveCap = 25;
+        return openAiResponse(
+          JSON.stringify({
+            type: "tool_call",
+            tool: "workspace.listFiles",
+            args: {},
+            reason: "Check workspace files",
+          }),
+        );
+      }
+      return openAiResponse(
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "done",
+          summary: "done",
+          nextCheckSeconds: 60,
+        }),
+      );
+    };
+
+    await executeCrewRun({
+      runId: "run_mem_hygiene",
+      crew,
+      assignee: { name: "Admin", role: "Org Admin" },
+      dataDir: dir,
+      nowMs: () => 1_765_000_000_000,
+      store,
+      wiki,
+      secretVault: vault,
+      mcpServers: [],
+      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4o", monthlyCapUsd: 200 },
+      fetchImpl: mockFetch,
+      allowLiveCli: false,
+      pendingWrites: new Map(),
+      getLiveDailyBudgetUsd: () => liveCap,
+      maxSteps: 4,
+    });
+
+    // Turn 1 brief explicitly told the Lead its live budget ($75/day, $50 remaining) & to ignore stale cap notes
+    expect(leadTurn1Prompts[0]).toContain("Live Control Plane budget: $75.00/day");
+    expect(leadTurn1Prompts[0]).toContain("$50.00 remaining");
+    expect(leadTurn1Prompts[0]).toContain("Never self-pause for budget");
+
+    // Mid-run auto-checkpoint wrote completed tool progress WITHOUT polluting MEMORY.md with "paused at $X/day budget cap"
+    const memAfter = readFileSync(join(crewDir, "MEMORY.md"), "utf8");
+    expect(memAfter).toContain("## Interrupted run checkpoint");
+    const checkpointPart = memAfter.split("## Interrupted run checkpoint")[1] ?? "";
+    expect(checkpointPart.toLowerCase()).not.toContain("budget cap");
+    expect(checkpointPart.toLowerCase()).not.toContain("paused");
+  });
+
+  it("persists spentDate across restarts to reset yesterday's spend and returns 409 daily_budget_cap_reached on /tick when over cap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-spent-date-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const initial = createInitialWorkbenchState();
+    const targetCrew = initial.crews[0];
+    if (!targetCrew) {
+      throw new Error("Fixture crew missing");
+    }
+
+    const todayIso = "2026-12-16";
+    const yesterdayIso = "2026-12-15";
+    const todayMs = Date.parse(`${todayIso}T14:00:00.000Z`);
+
+    // 1. Crew already at cap TODAY -> POST /tick returns 409 daily_budget_cap_reached
+    savePersistedData(dir, {
+      org: { initialized: true, orgName: "Test Org", teams: ["Engineering"] },
+      state: {
+        ...initial,
+        crews: initial.crews.map((c) =>
+          c.id === targetCrew.id
+            ? {
+                ...c,
+                status: "active",
+                dailyBudgetUsd: 25,
+                spentTodayUsd: 26.5,
+                spentDate: todayIso,
+              }
+            : c,
+        ),
+      },
+    });
+
+    const mockFetch: typeof fetch = async () =>
+      openAiResponse(
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Resumed cleanly",
+          summary: "Resumed after new day reset.",
+          nextCheckSeconds: 60,
+        }),
+      );
+
+    const cpToday = createHorizonControlPlane({
+      dataDir: dir,
+      nowMs: () => todayMs,
+      fetchImpl: mockFetch,
+      skipCliProbes: true,
+      allowLiveCli: false,
+      autoStartDaemon: false,
+      enableEventPoller: false,
+    });
+    cleanups.push(() => cpToday.close());
+    cpToday.secretVault.setNamed("llm:openai", "sk-test");
+    const urlToday = await cpToday.listen(0);
+
+    const blockedTick = await fetch(
+      `${urlToday}/api/crews/${encodeURIComponent(targetCrew.id)}/tick`,
+      { method: "POST" },
+    );
+    expect(blockedTick.status).toBe(409);
+    const blockedBody = (await blockedTick.json()) as {
+      error: string;
+      spentTodayUsd: number;
+      dailyBudgetUsd: number;
+    };
+    expect(blockedBody.error).toBe("daily_budget_cap_reached");
+    expect(blockedBody.spentTodayUsd).toBe(26.5);
+    expect(blockedBody.dailyBudgetUsd).toBe(25);
+    await cpToday.close();
+
+    // 2. Restart on the NEXT UTC day (spentDate === yesterday) -> spentTodayUsd resets to 0 & crew runs!
+    savePersistedData(dir, {
+      org: { initialized: true, orgName: "Test Org", teams: ["Engineering"] },
+      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4o", monthlyCapUsd: 200 },
+      state: {
+        ...initial,
+        crews: initial.crews.map((c) =>
+          c.id === targetCrew.id
+            ? {
+                ...c,
+                status: "active",
+                dailyBudgetUsd: 25,
+                spentTodayUsd: 26.5,
+                spentDate: yesterdayIso,
+              }
+            : c,
+        ),
+      },
+    });
+
+    const cpNextDay = createHorizonControlPlane({
+      dataDir: dir,
+      nowMs: () => todayMs,
+      fetchImpl: mockFetch,
+      skipCliProbes: true,
+      allowLiveCli: false,
+      autoStartDaemon: false,
+      enableEventPoller: false,
+    });
+    cleanups.push(() => cpNextDay.close());
+    const urlNextDay = await cpNextDay.listen(0);
+
+    const resumedTick = await fetch(
+      `${urlNextDay}/api/crews/${encodeURIComponent(targetCrew.id)}/tick`,
+      { method: "POST" },
+    );
+    expect(resumedTick.status).toBe(200);
+    const refreshedCrew = cpNextDay.getState().crews.find((c) => c.id === targetCrew.id);
+    expect(refreshedCrew?.spentDate).toBe(todayIso);
+    expect((refreshedCrew?.spentTodayUsd ?? 99) < 1).toBe(true);
+    expect(existsSync(join(dir, "workbench-state.json"))).toBe(true);
   });
 });

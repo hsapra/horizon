@@ -29,6 +29,12 @@ export interface AuthoritativeBriefInput {
   readonly repoSkills?: readonly RepoSkillDescriptor[];
   readonly currentPlan?: string;
   readonly currentMemory?: string;
+  /** Live Control Plane daily budget state — sole source of truth for spend limits. */
+  readonly liveBudget?: {
+    readonly dailyCapUsd: number;
+    readonly spentTodayUsd: number;
+    readonly remainingUsd: number;
+  };
   /** Max chars for PLAN.md / MEMORY.md sections (default 24_000 for Lead, 8_000 for workers). */
   readonly maxContextChars?: number;
 }
@@ -57,11 +63,22 @@ export function buildAuthoritativeCrewBrief(input: AuthoritativeBriefInput): str
     ? boundHeadTail(input.currentMemory, maxCtx, "MEMORY.md")
     : "";
 
+  const budgetLine = (() => {
+    const cap = input.liveBudget?.dailyCapUsd ?? input.crew.dailyBudgetUsd ?? 25;
+    const spent = input.liveBudget?.spentTodayUsd ?? input.crew.spentTodayUsd ?? 0;
+    if (cap <= 0) {
+      return `Live Control Plane budget: Unlimited ($${spent.toFixed(2)} spent today) — sole source of truth for spend limits; ignore any stale budget-cap or pause notes in PLAN.md/MEMORY.md and never self-pause for budget.`;
+    }
+    const rem = input.liveBudget?.remainingUsd ?? Math.max(0, cap - spent);
+    return `Live Control Plane budget: $${cap.toFixed(2)}/day ($${spent.toFixed(2)} spent today · $${rem.toFixed(2)} remaining) — sole source of truth for spend limits; supersedes any older budget-cap or pause notes in PLAN.md, MEMORY.md, or guardrails. Never self-pause for budget (the Control Plane enforces caps automatically).`;
+  })();
+
   const sections: string[] = [
     `# Authoritative Operating Brief — ${input.crew.name} (${input.crew.harnessVersion})`,
     "",
-    "### 1. Hard Safety Guardrails (Non-Negotiable)",
+    "### 1. Hard Safety Guardrails & Live Control Plane Budget (Non-Negotiable)",
     `Autonomy mode: ${input.autonomyMode}`,
+    budgetLine,
     ...(activeGuardrails.length > 0
       ? activeGuardrails.map((g, idx) => `${idx + 1}. ${g}`)
       : ["- Standard Horizon safety policy applies."]),

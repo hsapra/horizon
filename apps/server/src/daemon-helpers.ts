@@ -303,8 +303,11 @@ export function applyEmpiricalCrewMetrics(
   costUsd: number,
   latestSummary: string,
   nextStep?: string,
+  spentDate?: string,
 ): Crew {
-  const spentTodayUsd = Number(((crew.spentTodayUsd ?? 0) + costUsd).toFixed(4));
+  const baseSpent =
+    spentDate && crew.spentDate && crew.spentDate !== spentDate ? 0 : (crew.spentTodayUsd ?? 0);
+  const spentTodayUsd = Number((baseSpent + costUsd).toFixed(4));
   const stats = summarizeEmpiricalSessions(sessions);
   const updatedResponsibilities = crew.responsibilities.map((r, idx) => ({
     ...r,
@@ -319,6 +322,7 @@ export function applyEmpiricalCrewMetrics(
   return {
     ...crew,
     spentTodayUsd,
+    ...(spentDate ? { spentDate } : crew.spentDate ? { spentDate: crew.spentDate } : {}),
     evalPassRate: stats.runsCompleted > 0 ? stats.passRatePct : crew.evalPassRate,
     ...(stats.runsCompleted > 0
       ? {

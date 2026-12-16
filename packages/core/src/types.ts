@@ -173,6 +173,8 @@ export interface Crew {
   readonly modelTier?: CrewModelTier;
   readonly dailyBudgetUsd?: number;
   readonly spentTodayUsd?: number;
+  /** UTC date (YYYY-MM-DD) when `spentTodayUsd` was last recorded so daily spend resets cleanly across restarts. */
+  readonly spentDate?: string;
   readonly devEnvironment?: CrewDevEnvironment;
 }
 

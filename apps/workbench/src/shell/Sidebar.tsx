@@ -38,15 +38,14 @@ const current = "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium";
 
 export function Sidebar(props: SidebarProps) {
   const { state, route, collapsed, backdrop } = props;
-  const hasBackdrop = backdrop !== "none";
   const backdropMeta = BACKDROP_OPTIONS.find((o) => o.id === backdrop);
 
   return (
     <aside
       aria-label="Workbench"
-      className={`sticky top-0 z-10 flex h-screen shrink-0 flex-col border-r border-[var(--border)] transition-[width] duration-200 lg:top-2.5 lg:h-[calc(100vh-20px)] lg:rounded-[12px] lg:border ${
-        hasBackdrop ? "bg-[var(--sidebar)]/80 backdrop-blur-md" : "bg-[var(--sidebar)]"
-      } ${collapsed ? "w-[56px]" : "w-[252px]"}`}
+      className={`glass-sidebar sticky top-0 z-10 flex h-screen shrink-0 flex-col border-r border-[var(--border-chrome)] transition-[width] duration-200 ${
+        collapsed ? "w-[56px]" : "w-[252px]"
+      }`}
     >
       <div
         className={`flex h-12 items-center ${collapsed ? "justify-center" : "justify-between pr-2 pl-3"}`}
@@ -88,7 +87,7 @@ export function Sidebar(props: SidebarProps) {
           icon={<MessageSquare className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
           onClick={() => props.onNavigate({ kind: "chat" })}
           trailing={
-            <kbd className="font-mono-code rounded-[4px] border border-[var(--border)] px-1 text-[10px] text-[var(--muted)]">
+            <kbd className="font-mono-code rounded-[4px] border border-[var(--border-chrome)] px-1 text-[10px] text-[var(--muted)]">
               ⌘J
             </kbd>
           }
@@ -193,7 +192,7 @@ export function Sidebar(props: SidebarProps) {
         </ul>
       </nav>
 
-      <div className="space-y-0.5 border-t border-[var(--border)] p-2">
+      <div className="space-y-0.5 border-t border-[var(--border-chrome)] p-2">
         <NavRow
           collapsed={collapsed}
           active={route.kind === "settings"}

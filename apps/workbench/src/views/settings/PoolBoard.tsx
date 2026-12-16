@@ -86,7 +86,9 @@ export function PoolBoard({
                 setOverPoolId(null);
               }}
               className={`rounded-[12px] border p-5 transition-[border-color,background-color] duration-150 ${
-                isOver ? "border-[var(--ink)] bg-[var(--surface-subtle)]" : "border-[var(--border)]"
+                isOver
+                  ? "border-[var(--ink)] bg-[var(--surface-subtle)]"
+                  : "border-[var(--border)] bg-[var(--surface-panel-strong)]"
               }`}
             >
               <PoolHeader

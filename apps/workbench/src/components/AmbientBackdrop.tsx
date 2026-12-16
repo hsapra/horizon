@@ -103,10 +103,10 @@ const ARTWORK_BY_PRESET: Readonly<Record<Exclude<BackdropPreset, "none">, string
 };
 
 /**
- * Non-interactive desktop outer-frame watercolor backdrop.
- * Renders strictly behind the floating workspace surface (`z-0`, `pointer-events-none`)
- * so the painterly foliage and shoreline softly frame the window edges and translucent
- * sidebar while the inner pure-white canvas preserves 100% contrast.
+ * Full-bleed atmospheric watercolor backdrop molded seamlessly behind the desktop canvas.
+ * Renders non-interactively (`z-0`, `pointer-events-none`) with a sculpted radial + vertical
+ * luminous mist wash so trees, sky corners, sea horizon, and wildflowers remain unmistakably
+ * visible around the workspace while lifting central reading areas for crisp ink contrast.
  */
 export function AmbientBackdrop({ preset }: { readonly preset: BackdropPreset }) {
   if (preset === "none") {
@@ -118,16 +118,15 @@ export function AmbientBackdrop({ preset }: { readonly preset: BackdropPreset })
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 overflow-hidden select-none bg-[var(--sidebar)]"
+      className="pointer-events-none fixed inset-0 z-0 overflow-hidden select-none bg-[var(--bg)]"
     >
       <img
         src={src}
         alt=""
         decoding="async"
-        className="h-full w-full object-cover object-left-bottom opacity-90 transition-opacity duration-200"
+        className="h-full w-full object-cover object-bottom opacity-100 transition-opacity duration-200"
       />
-      {/* Whisper luminosity wash so outer frame chrome stays calm and never muddies text */}
-      <div className="absolute inset-0 bg-[var(--bg)]/18" />
+      <div className="backdrop-mist absolute inset-0" />
     </div>
   );
 }

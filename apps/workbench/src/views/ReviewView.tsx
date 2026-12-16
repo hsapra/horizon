@@ -163,10 +163,10 @@ export function ReviewView({
   }
 
   return (
-    <div className="flex h-[calc(100vh-44px)] min-h-[520px]">
+    <div className="flex h-[calc(100vh-48px)] min-h-[520px]">
       <section
         aria-label="Messages"
-        className="flex w-[360px] shrink-0 flex-col border-r border-[var(--border)]"
+        className="glass-pane-list flex w-[360px] shrink-0 flex-col border-r border-[var(--border-chrome)]"
       >
         <div className="flex items-center justify-between gap-2 px-4 pt-4">
           <h1 className="text-[15px] font-semibold">Inbox</h1>
@@ -208,7 +208,7 @@ export function ReviewView({
           </div>
         </div>
         <div className="px-4 pt-2.5">
-          <label className="flex h-7 items-center gap-2 rounded-[7px] border border-[var(--border)] px-2.5 text-[12.5px] focus-within:border-[var(--accent)]">
+          <label className="glass-panel-strong flex h-7 items-center gap-2 rounded-[7px] border border-[var(--border-chrome)] px-2.5 text-[12.5px] focus-within:border-[var(--accent)]">
             <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
             <input
               type="search"
@@ -286,7 +286,7 @@ export function ReviewView({
         </ul>
       </section>
 
-      <section aria-label="Message" className="min-w-0 flex-1 overflow-y-auto">
+      <section aria-label="Message" className="min-w-0 flex-1 overflow-y-auto px-4 py-4">
         {current ? (
           <Message
             key={current.id}
@@ -373,7 +373,7 @@ function Message({
   }
 
   return (
-    <article className="mx-auto max-w-[720px] px-8 pt-7 pb-10">
+    <article className="glass-sheet mx-auto max-w-[720px] px-8 pt-7 pb-10">
       <div className="flex items-start justify-between gap-4">
         <h2 className="text-[19px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
           {item.title}
@@ -478,7 +478,7 @@ function Message({
                   ? "Answer in plain English. The crew follows it from now on."
                   : "Edit what the crew should do"
               }
-              className="w-full resize-y rounded-[10px] border border-[var(--border)] px-3 py-2.5 text-[14px] leading-[1.55] outline-none transition-[border-color] duration-150 placeholder:text-[var(--faint)] focus:border-[var(--accent)] disabled:opacity-60"
+              className="w-full resize-y rounded-[10px] border border-[var(--border)] bg-[var(--surface-panel-strong)] px-3 py-2.5 text-[14px] leading-[1.55] outline-none transition-[border-color] duration-150 placeholder:text-[var(--faint)] focus:border-[var(--accent)] disabled:opacity-60"
             />
           </label>
           {resolveError ? (

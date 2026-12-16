@@ -76,7 +76,7 @@ export function LiveTab(props: LiveTabProps) {
     <div className="space-y-7">
       <section aria-label="Steer this crew">
         <form
-          className="flex items-center gap-2 rounded-[10px] border border-[var(--border-strong)] py-1 pr-1 pl-3 transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
+          className="flex items-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-panel-strong)] py-1 pr-1 pl-3 transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
           onSubmit={(e) => {
             e.preventDefault();
             nudge(draft);

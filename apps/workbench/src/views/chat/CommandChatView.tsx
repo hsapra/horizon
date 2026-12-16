@@ -145,7 +145,7 @@ export function CommandChatView(props: CommandChatViewProps) {
   // Empty / Hero State
   if (messages.length === 0) {
     return (
-      <div className="mx-auto flex min-h-[calc(100vh-76px)] w-full max-w-[740px] flex-col justify-center px-6 py-10">
+      <div className="mx-auto flex min-h-[calc(100vh-48px)] w-full max-w-[740px] flex-col justify-center px-6 py-10">
         <div className="flex flex-col items-center text-center">
           <HorizonLogo size={56} variant="tile" />
           <h1 className="mt-4 text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
@@ -209,8 +209,8 @@ export function CommandChatView(props: CommandChatViewProps) {
                   }}
                   className={`pressable flex flex-col items-start rounded-[11px] border p-3.5 text-left transition-[border-color,background-color] duration-150 ${
                     active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)]/55"
-                      : "border-[var(--border)] bg-[var(--bg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-subtle)]/60"
+                      ? "glass-accent border-[var(--accent)]"
+                      : "glass-panel border-[var(--border-chrome)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-panel-strong)]"
                   }`}
                 >
                   <span
@@ -232,7 +232,7 @@ export function CommandChatView(props: CommandChatViewProps) {
           {suggestions.length > 0 ? (
             <ul
               aria-label="Live suggestions"
-              className="mt-4 divide-y divide-[var(--border)] border-y border-[var(--border)]"
+              className="glass-list mt-4 divide-y divide-[var(--border-subtle)]"
             >
               {suggestions.map((item) => (
                 <li key={item.id}>
@@ -258,8 +258,8 @@ export function CommandChatView(props: CommandChatViewProps) {
 
   // Active Thread State
   return (
-    <div className="flex min-h-[calc(100vh-64px)] flex-col">
-      <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-3 border-b border-[var(--border)] px-6 py-3">
+    <div className="flex min-h-[calc(100vh-48px)] flex-col">
+      <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-6 py-3">
         <div className="flex min-w-0 items-center gap-2 text-[13px]">
           <HorizonLogo size={20} />
           <span className="truncate font-medium text-[var(--ink)]">
@@ -284,14 +284,14 @@ export function CommandChatView(props: CommandChatViewProps) {
           if (msg.role === "user") {
             return (
               <div key={msg.id} className="flex flex-col items-end gap-1.5">
-                <div className="max-w-[85%] rounded-[12px] bg-[var(--surface-subtle)] px-4 py-2.5 text-[13.5px] leading-[1.55] text-[var(--ink)]">
+                <div className="glass-panel-strong max-w-[85%] rounded-[12px] border border-[var(--border-chrome)] px-4 py-2.5 text-[13.5px] leading-[1.55] text-[var(--ink)]">
                   <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                   {msg.attachmentNames && msg.attachmentNames.length > 0 ? (
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {msg.attachmentNames.map((name) => (
                         <span
                           key={name}
-                          className="inline-flex items-center gap-1 rounded-[5px] border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11.5px] text-[var(--ink-secondary)]"
+                          className="inline-flex items-center gap-1 rounded-[5px] border border-[var(--border-chrome)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[11.5px] text-[var(--ink-secondary)]"
                         >
                           <FileText aria-hidden="true" className="h-3 w-3 text-[var(--muted)]" />
                           {name}
@@ -307,11 +307,7 @@ export function CommandChatView(props: CommandChatViewProps) {
 
           if (msg.role === "error") {
             return (
-              <div
-                key={msg.id}
-                role="alert"
-                className="border-y border-[var(--border)] py-3.5 text-[13px]"
-              >
+              <div key={msg.id} role="alert" className="glass-list py-3.5 text-[13px]">
                 <div className="flex items-start gap-2.5">
                   <AlertCircle
                     aria-hidden="true"
@@ -326,7 +322,7 @@ export function CommandChatView(props: CommandChatViewProps) {
                             key={ref.route}
                             type="button"
                             onClick={() => props.onNavigateHash(ref.route)}
-                            className="pressable inline-flex items-center gap-1 rounded-[7px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--surface-hover)]"
+                            className="pressable inline-flex items-center gap-1 rounded-[7px] border border-[var(--border-chrome)] bg-[var(--surface-panel-strong)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--surface-hover)]"
                           >
                             {ref.label}
                             <ArrowUpRight
@@ -344,13 +340,13 @@ export function CommandChatView(props: CommandChatViewProps) {
           }
 
           return (
-            <article key={msg.id} className="space-y-3">
+            <article key={msg.id} className="glass-sheet space-y-3">
               <ChatMarkdown content={msg.content} />
 
               {msg.executedActions && msg.executedActions.length > 0 ? (
                 <ul
                   aria-label="Execution receipts"
-                  className="divide-y divide-[var(--border)] border-y border-[var(--border)]"
+                  className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]"
                 >
                   {msg.executedActions.map((receipt, i) => (
                     <li
@@ -400,7 +396,7 @@ export function CommandChatView(props: CommandChatViewProps) {
                       key={`${msg.id}-ref-${ref.route}`}
                       type="button"
                       onClick={() => props.onNavigateHash(ref.route)}
-                      className="pressable inline-flex items-center gap-1 rounded-[7px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                      className="pressable inline-flex items-center gap-1 rounded-[7px] border border-[var(--border-chrome)] bg-[var(--surface-panel-strong)] px-2.5 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
                     >
                       <span>{ref.label}</span>
                       <ArrowUpRight aria-hidden="true" className="h-3 w-3 text-[var(--muted)]" />
@@ -438,7 +434,7 @@ export function CommandChatView(props: CommandChatViewProps) {
         <div ref={scrollEndRef} />
       </div>
 
-      <div className="sticky bottom-0 z-[var(--z-sticky)] border-t border-[var(--border)] bg-[var(--bg)]/95 px-6 pt-3 pb-4 backdrop-blur-sm">
+      <div className="glass-topbar sticky bottom-0 z-[var(--z-sticky)] border-t border-[var(--border-subtle)] px-6 pt-3 pb-4">
         <div className="mx-auto w-full max-w-[780px]">
           <ChatComposer
             compact

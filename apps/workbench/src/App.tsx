@@ -1030,8 +1030,9 @@ export function App() {
 
   return (
     <div
-      className={`relative flex min-h-screen text-[var(--ink)] lg:gap-2.5 lg:p-2.5 ${
-        backdrop === "none" ? "bg-[var(--sidebar)]" : ""
+      data-backdrop={backdrop}
+      className={`relative flex min-h-screen w-full text-[var(--ink)] ${
+        backdrop === "none" ? "bg-[var(--bg)]" : ""
       }`}
     >
       <AmbientBackdrop preset={backdrop} />
@@ -1049,7 +1050,11 @@ export function App() {
         host={live ? new URL(API_BASE || location.origin).host : null}
       />
 
-      <div className="relative z-10 flex min-w-0 flex-1 flex-col bg-[var(--bg)] lg:rounded-[12px] lg:border lg:border-[var(--border)]">
+      <div
+        className={`relative z-10 flex min-w-0 flex-1 flex-col ${
+          backdrop === "none" ? "bg-[var(--bg)]" : "bg-transparent"
+        }`}
+      >
         <TopBar
           crumbs={crumbs}
           members={state.orgMembers}

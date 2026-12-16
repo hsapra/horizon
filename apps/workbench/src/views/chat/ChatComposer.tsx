@@ -143,9 +143,9 @@ export function ChatComposer(props: ChatComposerProps) {
 
   return (
     <div className="w-full">
-      <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
+      <div className="glass-panel rounded-[12px] border border-[var(--border-chrome)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
         {attachments.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] px-3.5 py-2">
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3.5 py-2">
             {attachments.map((file) => (
               <span
                 key={file.name}

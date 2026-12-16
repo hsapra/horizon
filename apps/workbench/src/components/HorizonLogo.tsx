@@ -18,7 +18,7 @@ export function HorizonLogo({ size = 24, variant = "mark", className = "" }: Hor
     return (
       <span
         style={{ width: size, height: size, borderRadius: radius }}
-        className={`inline-flex shrink-0 items-center justify-center border border-[var(--border)] bg-[var(--bg)] ${className}`}
+        className={`glass-panel inline-flex shrink-0 items-center justify-center border border-[var(--border-chrome)] ${className}`}
       >
         <img
           src={horizonMark}

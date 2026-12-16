@@ -61,102 +61,104 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
         title="Workspace settings"
         description="Set up once for the whole org. Crews run on the default sandbox and share these models and connectors unless a crew overrides them."
       />
-      <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-[var(--border)] py-2.5 text-[13px]">
-        <span className="flex min-w-0 flex-1 items-center gap-2 text-[var(--ink-secondary)]">
-          <StatusDot tone={props.connection === "live" ? "live" : "idle"} />
-          {props.connection === "live" ? (
-            <>
-              Connected to{" "}
-              <code className="font-mono-code text-[12px] text-[var(--ink)]">
-                {props.apiBase || location.origin}
-              </code>
-            </>
-          ) : props.connection === "probing" ? (
-            "Looking for the control plane…"
-          ) : (
-            <>
-              Preview mode. Run{" "}
-              <code className="font-mono-code text-[12px] text-[var(--ink)]">horizon start</code> to
-              sync.
-            </>
-          )}
-        </span>
-        <button
-          type="button"
-          onClick={props.onRerunSetup}
-          className="text-[var(--ink)] hover:underline"
-        >
-          Run setup again
-        </button>
-        <button
-          type="button"
-          onClick={props.onPreviewInvite}
-          disabled={props.connection !== "live"}
-          className="text-[var(--ink)] hover:underline disabled:text-[var(--muted)] disabled:no-underline"
-        >
-          Preview teammate invite
-        </button>
-      </div>
+      <div className="glass-sheet mt-5">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-[var(--border)] py-2.5 text-[13px]">
+          <span className="flex min-w-0 flex-1 items-center gap-2 text-[var(--ink-secondary)]">
+            <StatusDot tone={props.connection === "live" ? "live" : "idle"} />
+            {props.connection === "live" ? (
+              <>
+                Connected to{" "}
+                <code className="font-mono-code text-[12px] text-[var(--ink)]">
+                  {props.apiBase || location.origin}
+                </code>
+              </>
+            ) : props.connection === "probing" ? (
+              "Looking for the control plane…"
+            ) : (
+              <>
+                Preview mode. Run{" "}
+                <code className="font-mono-code text-[12px] text-[var(--ink)]">horizon start</code>{" "}
+                to sync.
+              </>
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={props.onRerunSetup}
+            className="text-[var(--ink)] hover:underline"
+          >
+            Run setup again
+          </button>
+          <button
+            type="button"
+            onClick={props.onPreviewInvite}
+            disabled={props.connection !== "live"}
+            className="text-[var(--ink)] hover:underline disabled:text-[var(--muted)] disabled:no-underline"
+          >
+            Preview teammate invite
+          </button>
+        </div>
 
-      <AppearanceRow backdrop={backdrop} onChange={setBackdrop} />
+        <AppearanceRow backdrop={backdrop} onChange={setBackdrop} />
 
-      <div className="mt-6">
-        <Tabs
-          label="Workspace settings sections"
-          active={tab}
-          onChange={setTab}
-          tabs={[
-            { id: "sandboxes", label: "Sandboxes", count: props.pools.length },
-            { id: "models", label: "Models" },
-            { id: "access", label: "Connectors & team" },
-          ]}
-        />
-      </div>
-      <div className="mt-8">
-        {tab === "sandboxes" ? (
-          <PoolBoard
-            crews={props.crews}
-            pools={props.pools}
-            defaultPoolId={props.defaultPoolId}
-            providers={host.providers}
-            api={props.api}
-            offline={offline}
-            controlPlaneUrl={props.controlPlaneUrl}
-            onAssign={props.onAssign}
-            onSetDefault={props.onSetDefault}
-            onPoolAdded={props.onPoolAdded}
+        <div className="mt-6">
+          <Tabs
+            label="Workspace settings sections"
+            active={tab}
+            onChange={setTab}
+            tabs={[
+              { id: "sandboxes", label: "Sandboxes", count: props.pools.length },
+              { id: "models", label: "Models" },
+              { id: "access", label: "Connectors & team" },
+            ]}
           />
-        ) : null}
-        {tab === "models" ? (
-          <ModelsPanel
-            routes={props.routes}
-            rows={host.rows}
-            doctor={host.doctor}
-            api={props.api}
-            offline={offline}
-            onRecheck={host.recheck}
-            onVerified={host.verify}
-          />
-        ) : null}
-        {tab === "access" ? (
-          <AccessPanel
-            crews={props.crews}
-            members={props.members}
-            orgTeams={props.orgTeams}
-            activeUserId={props.activeUserId}
-            activeUserRole={props.activeUserRole}
-            api={props.api}
-            offline={offline}
-            doctor={host.doctor}
-            team={props.orgTeams[0] ?? props.members[0]?.team ?? "general"}
-            orgUrl={props.controlPlaneUrl}
-            onMemberAdded={props.onMemberAdded}
-            onMemberUpdated={props.onMemberUpdated}
-            onMemberRemoved={props.onMemberRemoved}
-            onMembersImported={props.onMembersImported}
-            onTeamsChanged={props.onTeamsChanged}
-          />
-        ) : null}
+        </div>
+        <div className="mt-8">
+          {tab === "sandboxes" ? (
+            <PoolBoard
+              crews={props.crews}
+              pools={props.pools}
+              defaultPoolId={props.defaultPoolId}
+              providers={host.providers}
+              api={props.api}
+              offline={offline}
+              controlPlaneUrl={props.controlPlaneUrl}
+              onAssign={props.onAssign}
+              onSetDefault={props.onSetDefault}
+              onPoolAdded={props.onPoolAdded}
+            />
+          ) : null}
+          {tab === "models" ? (
+            <ModelsPanel
+              routes={props.routes}
+              rows={host.rows}
+              doctor={host.doctor}
+              api={props.api}
+              offline={offline}
+              onRecheck={host.recheck}
+              onVerified={host.verify}
+            />
+          ) : null}
+          {tab === "access" ? (
+            <AccessPanel
+              crews={props.crews}
+              members={props.members}
+              orgTeams={props.orgTeams}
+              activeUserId={props.activeUserId}
+              activeUserRole={props.activeUserRole}
+              api={props.api}
+              offline={offline}
+              doctor={host.doctor}
+              team={props.orgTeams[0] ?? props.members[0]?.team ?? "general"}
+              orgUrl={props.controlPlaneUrl}
+              onMemberAdded={props.onMemberAdded}
+              onMemberUpdated={props.onMemberUpdated}
+              onMemberRemoved={props.onMemberRemoved}
+              onMembersImported={props.onMembersImported}
+              onTeamsChanged={props.onTeamsChanged}
+            />
+          ) : null}
+        </div>
       </div>
     </div>
   );
@@ -177,7 +179,7 @@ function AppearanceRow({
       <div>
         <div className="text-[13px] font-medium text-[var(--ink)]">Appearance</div>
         <div className="text-[12px] text-[var(--muted)]">
-          Canvas backdrop framing the desktop workspace
+          Watercolor canvas molded seamlessly behind the desktop workspace
         </div>
       </div>
       <fieldset
@@ -194,8 +196,8 @@ function AppearanceRow({
               onClick={() => onChange(opt.id)}
               className={`pressable inline-flex items-center gap-2 rounded-[9px] border p-1 pr-2.5 text-[12.5px] transition-[border-color,background-color] duration-150 ${
                 active
-                  ? "border-[var(--accent)] bg-[var(--accent-soft)]/55 font-medium text-[var(--ink)]"
-                  : "border-[var(--border)] bg-[var(--bg)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]"
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                  : "border-[var(--border)] bg-[var(--surface-panel-strong)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]"
               }`}
             >
               {opt.src ? (

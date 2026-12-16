@@ -145,7 +145,7 @@ export function ComposerBar({
   const unconnectedSurfaces = ALL_SURFACES.filter((s) => !connectedIds.has(s.id));
 
   return (
-    <div ref={wrapRef} className="relative sticky bottom-0 bg-[var(--bg)] pt-2 pb-6">
+    <div ref={wrapRef} className="sticky bottom-0 pt-2 pb-6">
       {popover === "models" ? (
         <ModelPickerPopover
           providers={providers}
@@ -225,7 +225,7 @@ export function ComposerBar({
       ) : null}
 
       <form
-        className="rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg)] shadow-[var(--shadow-pop)] transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
+        className="glass-panel-strong rounded-[12px] border border-[var(--border-chrome)] transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
         onSubmit={(e) => {
           e.preventDefault();
           onSubmit();

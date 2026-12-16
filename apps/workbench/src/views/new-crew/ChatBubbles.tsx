@@ -5,7 +5,7 @@ import { LiveSpinner } from "../../components/LiveSpinner";
 export function UserBubble({ text }: { readonly text: string }) {
   return (
     <div className="flex justify-end">
-      <p className="max-w-[80%] rounded-[16px] rounded-br-[6px] bg-[var(--surface-active)] px-3.5 py-2 text-[14px] leading-[1.5] text-[var(--ink)]">
+      <p className="glass-panel-strong max-w-[80%] rounded-[12px] border border-[var(--border-chrome)] px-3.5 py-2 text-[14px] leading-[1.5] text-[var(--ink)]">
         {text}
       </p>
     </div>
@@ -13,7 +13,11 @@ export function UserBubble({ text }: { readonly text: string }) {
 }
 
 export function CrewBubble({ children }: { readonly children: ReactNode }) {
-  return <div className="max-w-[90%] text-[14px] leading-[1.55] text-[var(--ink)]">{children}</div>;
+  return (
+    <div className="glass-sheet max-w-[90%] text-[14px] leading-[1.55] text-[var(--ink)]">
+      {children}
+    </div>
+  );
 }
 
 export function ProgressBubble({
@@ -45,7 +49,7 @@ export function ProgressBubble({
 
 export function CardBubble({ children }: { readonly children: ReactNode }) {
   return (
-    <div className="rounded-[12px] border border-[var(--border)] bg-[var(--bg)] p-4">
+    <div className="glass-panel rounded-[12px] border border-[var(--border-chrome)] p-4">
       {children}
     </div>
   );

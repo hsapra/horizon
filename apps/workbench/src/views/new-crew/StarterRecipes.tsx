@@ -210,7 +210,7 @@ export function StarterRecipes({
             <button
               type="button"
               onClick={() => onPick(recipe.goal)}
-              className="group flex h-full w-full flex-col gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--bg)] p-3 text-left transition-[border-color] duration-150 hover:border-[var(--border-strong)]"
+              className="glass-panel group flex h-full w-full flex-col gap-2 rounded-[10px] border border-[var(--border-chrome)] p-3 text-left transition-[border-color,background-color] duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-panel-strong)]"
             >
               <span className="flex items-center gap-1" aria-hidden="true">
                 {recipe.chain.map((step, i) => (

@@ -18,8 +18,9 @@ export interface OAuthAccountEntry {
   readonly id: string;
   readonly email: string;
   readonly label?: string;
-  readonly scope: "service" | "personal";
+  readonly scope: "service" | "team" | "personal";
   readonly ownerUserId?: string;
+  readonly teamId?: string;
   readonly bundle: OAuthTokenBundle;
 }
 
@@ -94,9 +95,12 @@ export function parseOAuthAccountPool(raw: string): OAuthAccountPool | null {
           id,
           email,
           ...(typeof rec.label === "string" && rec.label.trim() ? { label: rec.label.trim() } : {}),
-          scope: rec.scope === "personal" ? "personal" : "service",
+          scope: rec.scope === "personal" ? "personal" : rec.scope === "team" ? "team" : "service",
           ...(typeof rec.ownerUserId === "string" && rec.ownerUserId.trim()
             ? { ownerUserId: rec.ownerUserId.trim() }
+            : {}),
+          ...(typeof rec.teamId === "string" && rec.teamId.trim()
+            ? { teamId: rec.teamId.trim() }
             : {}),
           bundle,
         });

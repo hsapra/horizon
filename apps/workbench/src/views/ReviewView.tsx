@@ -1,10 +1,18 @@
 import type { InboxItem, InboxResolutionInput, MetaProposal } from "@horizon/core";
-import { Inbox } from "lucide-react";
+import { ArrowUpRight, Inbox, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "../components/Button";
 import { DiffReview, parseDiff } from "../components/DiffReview";
+import { LiveSpinner } from "../components/LiveSpinner";
 
 type Filter = "open" | "approvals" | "questions" | "cleared";
+type AssigneeFilter = "all" | "mine";
+
+export interface InboxResolveResult {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly executedSummary?: string;
+}
 
 const FILTERS: readonly { readonly id: Filter; readonly label: string }[] = [
   { id: "open", label: "Open" },
@@ -13,7 +21,29 @@ const FILTERS: readonly { readonly id: Filter; readonly label: string }[] = [
   { id: "cleared", label: "Cleared" },
 ];
 
-function matches(item: InboxItem, filter: Filter): boolean {
+const URL_SPLIT_RE = /(https?:\/\/[^\s)<>]+)/g;
+
+function renderTextWithLinks(text: string) {
+  const parts = text.split(URL_SPLIT_RE);
+  return parts.map((part, idx) =>
+    /^https?:\/\//.test(part) ? (
+      <a
+        // biome-ignore lint/suspicious/noArrayIndexKey: deterministic tokenized parts of a static string
+        key={idx}
+        href={part}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-[var(--ink)] underline underline-offset-2 hover:text-[var(--accent)]"
+      >
+        {part}
+      </a>
+    ) : (
+      part
+    ),
+  );
+}
+
+function matchesCategory(item: InboxItem, filter: Filter): boolean {
   if (filter === "cleared") {
     return item.status === "resolved";
   }
@@ -26,17 +56,74 @@ function matches(item: InboxItem, filter: Filter): boolean {
   return filter === "questions" ? item.category === "known_unknown" : true;
 }
 
+function matchesAssignee(
+  item: InboxItem,
+  assigneeFilter: AssigneeFilter,
+  activeUserName?: string,
+  activeUserTeams?: readonly string[],
+): boolean {
+  if (assigneeFilter === "all") {
+    return true;
+  }
+  const assigned = item.assignedTo.trim().toLowerCase();
+  const role = item.assignedRole.trim().toLowerCase();
+  const nameLower = activeUserName?.trim().toLowerCase();
+  if (nameLower && (assigned === nameLower || assigned.includes(nameLower))) {
+    return true;
+  }
+  for (const team of activeUserTeams ?? []) {
+    const t = team.trim().toLowerCase();
+    if (t && (assigned.includes(t) || role.includes(t))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesQuery(item: InboxItem, needle: string): boolean {
+  if (!needle) {
+    return true;
+  }
+  return (
+    item.title.toLowerCase().includes(needle) ||
+    item.crewName.toLowerCase().includes(needle) ||
+    item.summary.toLowerCase().includes(needle) ||
+    item.contextEntity.toLowerCase().includes(needle) ||
+    item.assignedTo.toLowerCase().includes(needle)
+  );
+}
+
 interface ReviewViewProps {
   readonly items: readonly InboxItem[];
   readonly proposals: readonly MetaProposal[];
   readonly selectedId: string | null;
+  readonly activeUserName?: string;
+  readonly activeUserTeams?: readonly string[];
   readonly onSelect: (itemId: string) => void;
-  readonly onResolve: (input: InboxResolutionInput) => void;
+  readonly onOpenCrew?: (crewId: string) => void;
+  readonly onResolve: (input: InboxResolutionInput) => Promise<InboxResolveResult>;
 }
 
-export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }: ReviewViewProps) {
+export function ReviewView({
+  items,
+  proposals,
+  selectedId,
+  activeUserName,
+  activeUserTeams,
+  onSelect,
+  onOpenCrew,
+  onResolve,
+}: ReviewViewProps) {
   const [filter, setFilter] = useState<Filter>("open");
-  const visible = items.filter((i) => matches(i, filter));
+  const [assigneeFilter, setAssigneeFilter] = useState<AssigneeFilter>("all");
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const scopedItems = items.filter(
+    (i) =>
+      matchesAssignee(i, assigneeFilter, activeUserName, activeUserTeams) &&
+      matchesQuery(i, needle),
+  );
+  const visible = scopedItems.filter((i) => matchesCategory(i, filter));
   const current = visible.find((i) => i.id === selectedId) ?? visible[0];
   const index = current ? visible.indexOf(current) : -1;
 
@@ -58,12 +145,13 @@ export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }
     return () => document.removeEventListener("keydown", onKey);
   }, [visible, index, onSelect]);
 
-  function resolve(input: InboxResolutionInput) {
+  async function resolve(input: InboxResolutionInput): Promise<InboxResolveResult> {
     const next = visible[index + 1] ?? visible[index - 1];
-    onResolve(input);
-    if (next) {
+    const result = await onResolve(input);
+    if (result.ok && next) {
       onSelect(next.id);
     }
+    return result;
   }
 
   function skip() {
@@ -79,12 +167,57 @@ export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }
         aria-label="Messages"
         className="flex w-[360px] shrink-0 flex-col border-r border-[var(--border)]"
       >
-        <div className="flex items-center justify-between px-4 pt-4">
+        <div className="flex items-center justify-between gap-2 px-4 pt-4">
           <h1 className="text-[15px] font-semibold">Inbox</h1>
-          <span className="text-[11.5px] text-[var(--muted)]">
-            <kbd className="font-mono-code">j</kbd> / <kbd className="font-mono-code">k</kbd> to
-            move
-          </span>
+          <div className="flex items-center gap-2">
+            {activeUserName ? (
+              <fieldset
+                aria-label="Assignee filter"
+                className="m-0 inline-flex rounded-[6px] border border-[var(--border)] p-0.5 text-[11.5px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={assigneeFilter === "all"}
+                  onClick={() => setAssigneeFilter("all")}
+                  className={`rounded-[4px] px-2 py-0.5 transition-colors duration-150 ${
+                    assigneeFilter === "all"
+                      ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                      : "text-[var(--muted)] hover:text-[var(--ink)]"
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={assigneeFilter === "mine"}
+                  onClick={() => setAssigneeFilter("mine")}
+                  className={`rounded-[4px] px-2 py-0.5 transition-colors duration-150 ${
+                    assigneeFilter === "mine"
+                      ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                      : "text-[var(--muted)] hover:text-[var(--ink)]"
+                  }`}
+                >
+                  Mine
+                </button>
+              </fieldset>
+            ) : null}
+            <span className="text-[11.5px] text-[var(--muted)]">
+              <kbd className="font-mono-code">j</kbd>/<kbd className="font-mono-code">k</kbd>
+            </span>
+          </div>
+        </div>
+        <div className="px-4 pt-2.5">
+          <label className="flex h-7 items-center gap-2 rounded-[7px] border border-[var(--border)] px-2.5 text-[12.5px] focus-within:border-[var(--accent)]">
+            <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter messages"
+              aria-label="Filter inbox messages"
+              className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--muted)]"
+            />
+          </label>
         </div>
         <div
           role="tablist"
@@ -106,7 +239,7 @@ export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }
             >
               {f.label}
               <span className="tabular-nums ml-1 font-normal text-[var(--muted)]">
-                {items.filter((i) => matches(i, f.id)).length}
+                {scopedItems.filter((i) => matchesCategory(i, f.id)).length}
               </span>
             </button>
           ))}
@@ -160,14 +293,21 @@ export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }
                   proposals.find((p) => current.contextEntity.includes(p.targetPath)))
                 : undefined
             }
+            onOpenCrew={onOpenCrew}
             onResolve={resolve}
             onSkip={skip}
           />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center">
             <Inbox aria-hidden="true" className="h-5 w-5 text-[var(--muted)]" strokeWidth={1.75} />
-            <p className="text-[14px] font-medium text-[var(--ink)]">Inbox zero</p>
-            <p className="text-[13px] text-[var(--muted)]">Crews are running cleanly.</p>
+            <p className="text-[14px] font-medium text-[var(--ink)]">
+              {needle || assigneeFilter === "mine" ? "No matching messages" : "Inbox zero"}
+            </p>
+            <p className="text-[13px] text-[var(--muted)]">
+              {needle || assigneeFilter === "mine"
+                ? "Try clearing your filter or switching to All."
+                : "Crews are running cleanly."}
+            </p>
           </div>
         )}
       </section>
@@ -178,20 +318,32 @@ export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }
 function Message({
   item,
   patch,
+  onOpenCrew,
   onResolve,
   onSkip,
 }: {
   readonly item: InboxItem;
   readonly patch: MetaProposal | undefined;
-  readonly onResolve: (input: InboxResolutionInput) => void;
+  readonly onOpenCrew?: (crewId: string) => void;
+  readonly onResolve: (input: InboxResolutionInput) => Promise<InboxResolveResult>;
   readonly onSkip: () => void;
 }) {
   const question = item.category === "known_unknown";
   const [reply, setReply] = useState(question ? "" : item.proposedAction);
-  const [saveRule, setSaveRule] = useState(true);
+  const [saveRule, setSaveRule] = useState(question);
+  const [submitting, setSubmitting] = useState<"approve" | "reject" | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
   const edited = !question && reply.trim() !== item.proposedAction;
 
-  function send(declined: boolean) {
+  async function send(declined: boolean) {
+    if (submitting) {
+      return;
+    }
+    if (!declined && question && !reply.trim()) {
+      return;
+    }
+    setResolveError(null);
+    setSubmitting(declined ? "reject" : "approve");
     const text = reply.trim();
     const note = declined
       ? `Declined${text && text !== item.proposedAction ? `: ${text}` : ""}`
@@ -200,20 +352,39 @@ function Message({
         : edited
           ? `Approved with edits: ${text}`
           : `Approved: ${item.proposedAction}`;
-    onResolve({
-      itemId: item.id,
-      decision: declined ? "reject" : "approve",
-      resolutionNote: note,
-      crystallizeToMemory: saveRule,
-      addToEvalSuite: saveRule,
-    });
+    try {
+      const result = await onResolve({
+        itemId: item.id,
+        decision: declined ? "reject" : "approve",
+        resolutionNote: note,
+        crystallizeToMemory: saveRule,
+        addToEvalSuite: saveRule,
+      });
+      if (!result.ok) {
+        setResolveError(result.error ?? "Couldn't complete this action. Check details and retry.");
+      }
+    } finally {
+      setSubmitting(null);
+    }
   }
 
   return (
     <article className="mx-auto max-w-[720px] px-8 pt-7 pb-10">
-      <h2 className="text-[19px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
-        {item.title}
-      </h2>
+      <div className="flex items-start justify-between gap-4">
+        <h2 className="text-[19px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
+          {item.title}
+        </h2>
+        {onOpenCrew ? (
+          <button
+            type="button"
+            onClick={() => onOpenCrew(item.crewId)}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] border border-[var(--border)] px-2.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+          >
+            Open crew
+            <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
+          </button>
+        ) : null}
+      </div>
       <p className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] text-[var(--muted)]">
         <span>
           From <span className="text-[var(--ink)]">{item.crewName}</span>
@@ -266,49 +437,87 @@ function Message({
       </div>
 
       {item.status === "resolved" ? (
-        <p className="mt-8 border-t border-[var(--border)] pt-4 text-[13px] text-[var(--ink-secondary)]">
-          Cleared · {item.resolutionNote}
+        <p className="mt-8 border-t border-[var(--border)] pt-4 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+          Cleared · {renderTextWithLinks(item.resolutionNote ?? "")}
         </p>
       ) : (
         <form
           className="mt-8 border-t border-[var(--border)] pt-5"
           onSubmit={(e) => {
             e.preventDefault();
-            send(false);
+            void send(false);
           }}
         >
           <label className="block">
             <span className="sr-only">{question ? "Your answer" : "Reply or edit the action"}</span>
             <textarea
               value={reply}
+              disabled={submitting !== null}
               onChange={(e) => setReply(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void send(false);
+                }
+              }}
               rows={4}
               placeholder={
                 question
                   ? "Answer in plain English. The crew follows it from now on."
                   : "Edit what the crew should do"
               }
-              className="w-full resize-y rounded-[10px] border border-[var(--border)] px-3 py-2.5 text-[14px] leading-[1.55] outline-none transition-[border-color] duration-150 placeholder:text-[var(--faint)] focus:border-[var(--accent)]"
+              className="w-full resize-y rounded-[10px] border border-[var(--border)] px-3 py-2.5 text-[14px] leading-[1.55] outline-none transition-[border-color] duration-150 placeholder:text-[var(--faint)] focus:border-[var(--accent)] disabled:opacity-60"
             />
           </label>
+          {resolveError ? (
+            <p role="alert" className="mt-3 text-[13px] text-[var(--danger)]">
+              {resolveError}
+            </p>
+          ) : null}
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <label className="mr-auto flex cursor-pointer items-center gap-2 text-[13px] text-[var(--ink-secondary)]">
               <input
                 type="checkbox"
                 checked={saveRule}
+                disabled={submitting !== null}
                 onChange={(e) => setSaveRule(e.target.checked)}
                 className="h-3.5 w-3.5 accent-[var(--accent)]"
               />
               Save as guardrail / playbook rule
             </label>
-            <Button variant="ghost" onClick={onSkip}>
+            <Button variant="ghost" disabled={submitting !== null} onClick={onSkip}>
               Skip
             </Button>
-            <Button onClick={() => send(true)}>Decline</Button>
-            <Button variant="primary" type="submit" disabled={question && !reply.trim()}>
-              {question ? "Send reply" : "Approve & send"}
+            <Button disabled={submitting !== null} onClick={() => void send(true)}>
+              {submitting === "reject" ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <LiveSpinner size={12} />
+                  Saving…
+                </span>
+              ) : (
+                "Decline"
+              )}
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              disabled={submitting !== null || (question && !reply.trim())}
+            >
+              {submitting === "approve" ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <LiveSpinner size={12} />
+                  {question ? "Saving…" : "Executing…"}
+                </span>
+              ) : question ? (
+                "Send reply"
+              ) : (
+                "Approve & send"
+              )}
             </Button>
           </div>
+          <p className="mt-2 text-right text-[11.5px] text-[var(--muted)]">
+            Press <kbd className="font-mono-code">⌘Enter</kbd> to send
+          </p>
         </form>
       )}
     </article>

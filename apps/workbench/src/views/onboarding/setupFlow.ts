@@ -329,6 +329,7 @@ export interface InviteClaims {
   readonly role: InviteRole;
   readonly team: string;
   readonly expMs: number;
+  readonly name?: string;
 }
 
 export function decodeInvite(token: string): InviteClaims | null {
@@ -340,7 +341,14 @@ export function decodeInvite(token: string): InviteClaims | null {
     if (!claims.role || !(claims.role in ROLE_LABEL) || typeof claims.expMs !== "number") {
       return null;
     }
-    return { role: claims.role, team: claims.team ?? "general", expMs: claims.expMs };
+    return {
+      role: claims.role,
+      team: claims.team ?? "general",
+      expMs: claims.expMs,
+      ...(typeof claims.name === "string" && claims.name.trim()
+        ? { name: claims.name.trim() }
+        : {}),
+    };
   } catch {
     return null;
   }

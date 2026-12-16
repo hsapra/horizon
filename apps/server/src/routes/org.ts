@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { promoteMetaPatch, resolveInboxItem } from "@horizon/core";
+import { type OrgMember, memberTeams, promoteMetaPatch, resolveInboxItem } from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
 import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
 import { crewSlug, materializePromotedHarnessPatch } from "../daemon-helpers.js";
+import { type SessionRole, teamSlug } from "../sessions.js";
 import {
   type InvitePayload,
   type RouteContext,
@@ -11,6 +12,52 @@ import {
   requireRole,
   sendJson,
 } from "./context.js";
+
+function roleLabelFor(role: SessionRole): string {
+  return role === "admin" ? "Org Admin" : role === "builder" ? "Crew Builder" : "Team Member";
+}
+
+function roleFromLabel(label: string): SessionRole {
+  const lower = label.trim().toLowerCase();
+  if (lower.includes("admin") || lower.includes("owner")) {
+    return "admin";
+  }
+  if (lower.includes("builder")) {
+    return "builder";
+  }
+  return "member";
+}
+
+function parseSessionRole(raw: unknown): SessionRole | null {
+  if (raw === "admin" || raw === "builder" || raw === "member") {
+    return raw;
+  }
+  return null;
+}
+
+function deduplicateTeams(rawTeams: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of rawTeams) {
+    const clean = t.trim();
+    const slug = teamSlug(clean);
+    if (!clean || !slug || seen.has(slug)) {
+      continue;
+    }
+    seen.add(slug);
+    out.push(clean);
+  }
+  return out;
+}
+
+function ensureOrgTeams(ctx: RouteContext, incoming: readonly string[]): readonly string[] {
+  const meta = ctx.getOrgMeta();
+  const merged = deduplicateTeams([...meta.teams, ...incoming]);
+  if (merged.length !== meta.teams.length) {
+    ctx.setOrgMeta({ ...meta, teams: merged });
+  }
+  return merged;
+}
 
 function resolveWikiCaller(
   ctx: RouteContext,
@@ -96,6 +143,11 @@ export async function handlePublicOrgRoutes(
     return true;
   }
 
+  if (method === "GET" && path === "/api/org/teams") {
+    sendJson(res, 200, { teams: ctx.getOrgMeta().teams });
+    return true;
+  }
+
   if (method === "POST" && path === "/api/auth/join") {
     const body = await readJson(req);
     const token = typeof body.token === "string" ? body.token : "";
@@ -114,34 +166,49 @@ export async function handlePublicOrgRoutes(
       return true;
     }
     ctx.usedInvites.add(payload.id);
-    const userId = `usr_${randomBytes(6).toString("hex")}`;
-    const cleanName = name || "Team Member";
+
+    const state = ctx.getState();
+    const existing = payload.memberId
+      ? state.orgMembers.find((m) => m.id === payload.memberId)
+      : undefined;
+    const userId = existing?.id ?? `usr_${randomBytes(6).toString("hex")}`;
+    const cleanName = name || existing?.name || payload.name || "Team Member";
+    const finalTeams = deduplicateTeams([payload.team, ...(existing ? memberTeams(existing) : [])]);
+    const primaryTeam = finalTeams[0] ?? payload.team ?? "general";
+    ensureOrgTeams(ctx, finalTeams);
+
+    const roleLabel = roleLabelFor(payload.role);
+    const nextMember: OrgMember = existing
+      ? {
+          ...existing,
+          name: cleanName,
+          role: roleLabel,
+          team: primaryTeam,
+          ...(finalTeams.length > 1 ? { teams: finalTeams } : { teams: finalTeams }),
+        }
+      : {
+          id: userId,
+          name: cleanName,
+          role: roleLabel,
+          team: primaryTeam,
+          teams: finalTeams,
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        };
+
+    const nextMembers = existing
+      ? state.orgMembers.map((m) => (m.id === userId ? nextMember : m))
+      : [...state.orgMembers, nextMember];
+
+    ctx.setState({
+      ...state,
+      orgMembers: nextMembers,
+    });
     const sessionToken = ctx.sessionStore.issue({
       userId,
       name: cleanName,
       role: payload.role,
-      teams: [payload.team],
-    });
-    const roleLabel =
-      payload.role === "admin"
-        ? "Org Admin"
-        : payload.role === "builder"
-          ? "Crew Builder"
-          : "Team Member";
-    const state = ctx.getState();
-    ctx.setState({
-      ...state,
-      orgMembers: [
-        ...state.orgMembers,
-        {
-          id: userId,
-          name: cleanName,
-          role: roleLabel,
-          team: payload.team,
-          personalConnectors: [],
-          subSessionPolicy: "Private sub-session",
-        },
-      ],
+      teams: finalTeams,
     });
     ctx.persist();
     sendJson(res, 200, {
@@ -151,7 +218,8 @@ export async function handlePublicOrgRoutes(
         userId,
         name: cleanName,
         role: payload.role,
-        team: payload.team,
+        team: primaryTeam,
+        teams: finalTeams,
       },
     });
     return true;
@@ -251,16 +319,22 @@ export async function handleMutatingOrgRoutes(
       };
     }
 
+    const executedSummary = executedWrite ? formatExternalResult(executedWrite.result) : undefined;
+    const finalResolutionNote =
+      executedSummary && !resolutionNote.includes(executedSummary)
+        ? `${resolutionNote} — ${executedSummary}`
+        : resolutionNote;
+
     state = resolveInboxItem(state, {
       itemId,
-      resolutionNote,
+      resolutionNote: finalResolutionNote,
       crystallizeToMemory,
       addToEvalSuite,
     });
 
     if (executedWrite && state.decisionLedger[0]) {
       const top = state.decisionLedger[0];
-      const extLabel = formatExternalResult(executedWrite.result);
+      const extLabel = executedSummary ?? formatExternalResult(executedWrite.result);
       state = {
         ...state,
         decisionLedger: [
@@ -318,6 +392,7 @@ export async function handleMutatingOrgRoutes(
     sendJson(res, 200, {
       ok: true,
       ...(executedWrite ? { executedWrite } : {}),
+      ...(executedSummary ? { executedSummary } : {}),
     });
     return true;
   }
@@ -432,16 +507,203 @@ export async function handleMutatingOrgRoutes(
     return true;
   }
 
+  if (method === "POST" && path === "/api/org/teams") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+    const body = await readJson(req);
+    const rawName =
+      typeof body.name === "string"
+        ? body.name.trim()
+        : typeof body.team === "string"
+          ? body.team.trim()
+          : "";
+    if (!rawName || !teamSlug(rawName)) {
+      sendJson(res, 400, { error: "team_name_required" });
+      return true;
+    }
+    const teams = ensureOrgTeams(ctx, [rawName]);
+    ctx.persist();
+    sendJson(res, 201, { ok: true, teams });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/org/members") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+    const body = await readJson(req);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      sendJson(res, 400, { error: "name_required" });
+      return true;
+    }
+    const role = parseSessionRole(body.role) ?? "member";
+    const rawPrimary =
+      typeof body.team === "string" && body.team.trim()
+        ? body.team.trim()
+        : (ctx.getOrgMeta().teams[0] ?? "general");
+    const extraTeams = Array.isArray(body.teams)
+      ? body.teams.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      : [];
+    const allTeams = deduplicateTeams([rawPrimary, ...extraTeams]);
+    const primaryTeam = allTeams[0] ?? "general";
+    const orgTeams = ensureOrgTeams(ctx, allTeams);
+
+    const memberId = `usr_${randomBytes(6).toString("hex")}`;
+    const member: OrgMember = {
+      id: memberId,
+      name,
+      role: roleLabelFor(role),
+      team: primaryTeam,
+      teams: allTeams,
+      personalConnectors: [],
+      subSessionPolicy: "Private sub-session",
+    };
+    const state = ctx.getState();
+    ctx.setState({ ...state, orgMembers: [...state.orgMembers, member] });
+
+    const ttlMs = typeof body.ttlMs === "number" && body.ttlMs > 0 ? body.ttlMs : 86_400_000;
+    const payload: InvitePayload = {
+      id: `inv_${randomBytes(8).toString("hex")}`,
+      role,
+      team: primaryTeam,
+      memberId,
+      name,
+      expMs: ctx.nowMs() + ttlMs,
+    };
+    const token = ctx.signInvite(payload);
+    ctx.persist();
+    sendJson(res, 201, {
+      ok: true,
+      member,
+      teams: orgTeams,
+      invite: { token, joinPath: `/join/${token}`, expiresAtMs: payload.expMs },
+    });
+    return true;
+  }
+
+  const memberMatch = /^\/api\/org\/members\/([^/]+)$/.exec(path);
+  if (method === "PATCH" && memberMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+    const memberId = decodeURIComponent(memberMatch[1]);
+    const state = ctx.getState();
+    const existing = state.orgMembers.find((m) => m.id === memberId);
+    if (!existing) {
+      sendJson(res, 404, { error: "member_not_found" });
+      return true;
+    }
+    const body = await readJson(req);
+    const nextRole =
+      body.role !== undefined ? parseSessionRole(body.role) : roleFromLabel(existing.role);
+    if (!nextRole) {
+      sendJson(res, 400, { error: "invalid_role" });
+      return true;
+    }
+    const currentRole = roleFromLabel(existing.role);
+    if (currentRole === "admin" && nextRole !== "admin") {
+      const otherAdmins = state.orgMembers.filter(
+        (m) => m.id !== memberId && roleFromLabel(m.role) === "admin",
+      );
+      if (otherAdmins.length === 0) {
+        sendJson(res, 400, { error: "cannot_demote_last_admin" });
+        return true;
+      }
+    }
+
+    const existingTeams = memberTeams(existing);
+    let nextTeams: string[];
+    if (Array.isArray(body.teams)) {
+      const fromArray = body.teams.filter(
+        (t): t is string => typeof t === "string" && t.trim().length > 0,
+      );
+      const explicitPrimary =
+        typeof body.team === "string" && body.team.trim() ? [body.team.trim()] : [];
+      nextTeams = deduplicateTeams([...explicitPrimary, ...fromArray]);
+    } else if (typeof body.team === "string" && body.team.trim()) {
+      const newPrimary = body.team.trim();
+      const rest = existingTeams.filter(
+        (t) => teamSlug(t) !== teamSlug(existing.team) && teamSlug(t) !== teamSlug(newPrimary),
+      );
+      nextTeams = deduplicateTeams([newPrimary, ...rest]);
+    } else {
+      nextTeams = [...existingTeams];
+    }
+    if (nextTeams.length === 0) {
+      nextTeams = [ctx.getOrgMeta().teams[0] ?? "general"];
+    }
+    const primaryTeam = nextTeams[0] ?? existing.team;
+    const orgTeams = ensureOrgTeams(ctx, nextTeams);
+    const nextName =
+      typeof body.name === "string" && body.name.trim() ? body.name.trim() : existing.name;
+
+    const updatedMember: OrgMember = {
+      ...existing,
+      name: nextName,
+      role: roleLabelFor(nextRole),
+      team: primaryTeam,
+      teams: nextTeams,
+    };
+
+    ctx.setState({
+      ...state,
+      orgMembers: state.orgMembers.map((m) => (m.id === memberId ? updatedMember : m)),
+    });
+    ctx.sessionStore.updateUser(memberId, {
+      role: nextRole,
+      teams: nextTeams,
+      name: nextName,
+    });
+    ctx.persist();
+    sendJson(res, 200, { ok: true, member: updatedMember, teams: orgTeams });
+    return true;
+  }
+
+  if (method === "DELETE" && memberMatch?.[1]) {
+    const caller = requireRole(ctx, req, res, ["admin"]);
+    if (!caller) {
+      return true;
+    }
+    const memberId = decodeURIComponent(memberMatch[1]);
+    if (memberId === caller.userId) {
+      sendJson(res, 400, { error: "cannot_delete_self" });
+      return true;
+    }
+    const state = ctx.getState();
+    const existing = state.orgMembers.find((m) => m.id === memberId);
+    if (!existing) {
+      sendJson(res, 404, { error: "member_not_found" });
+      return true;
+    }
+    if (roleFromLabel(existing.role) === "admin") {
+      const otherAdmins = state.orgMembers.filter(
+        (m) => m.id !== memberId && roleFromLabel(m.role) === "admin",
+      );
+      if (otherAdmins.length === 0) {
+        sendJson(res, 400, { error: "cannot_delete_last_admin" });
+        return true;
+      }
+    }
+    ctx.setState({
+      ...state,
+      orgMembers: state.orgMembers.filter((m) => m.id !== memberId),
+    });
+    ctx.sessionStore.revokeUser(memberId);
+    ctx.persist();
+    sendJson(res, 200, { ok: true, removedId: memberId });
+    return true;
+  }
+
   if (method === "POST" && path === "/api/auth/invite") {
     if (!requireRole(ctx, req, res, ["admin"])) {
       return true;
     }
     const body = await readJson(req);
-    const role =
-      body.role === "admin" || body.role === "builder" || body.role === "member"
-        ? body.role
-        : "member";
+    const role = parseSessionRole(body.role) ?? "member";
     const team = typeof body.team === "string" && body.team.trim() ? body.team.trim() : "general";
+    ensureOrgTeams(ctx, [team]);
     const ttlMs = typeof body.ttlMs === "number" && body.ttlMs > 0 ? body.ttlMs : 86_400_000;
     const payload: InvitePayload = {
       id: `inv_${randomBytes(8).toString("hex")}`,
@@ -450,6 +712,7 @@ export async function handleMutatingOrgRoutes(
       expMs: ctx.nowMs() + ttlMs,
     };
     const token = ctx.signInvite(payload);
+    ctx.persist();
     sendJson(res, 201, { token, joinPath: `/join/${token}`, expiresAtMs: payload.expMs });
     return true;
   }

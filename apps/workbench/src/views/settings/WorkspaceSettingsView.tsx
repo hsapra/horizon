@@ -1,6 +1,6 @@
 import type { Crew, ModelRoute, OrgMember, SandboxPool } from "@horizon/core";
 import { useState } from "react";
-import type { ControlPlane } from "../../api/controlPlane";
+import type { ControlPlane, InviteRole } from "../../api/controlPlane";
 import { PageHeader } from "../../components/PageHeader";
 import { StatusDot } from "../../components/StatusDot";
 import { Tabs } from "../../components/Tabs";
@@ -18,11 +18,18 @@ interface WorkspaceSettingsViewProps {
   readonly defaultPoolId: string;
   readonly routes: readonly ModelRoute[];
   readonly members: readonly OrgMember[];
+  readonly orgTeams: readonly string[];
   readonly activeUserId?: string;
+  readonly activeUserRole?: InviteRole;
+  readonly activeUserTeams?: readonly string[];
   readonly controlPlaneUrl: string;
   readonly onAssign: (crewId: string, poolId: string) => void;
   readonly onSetDefault: (poolId: string) => void;
   readonly onPoolAdded: (pool: SandboxPool) => void;
+  readonly onMemberAdded?: (member: OrgMember, teams: readonly string[]) => void;
+  readonly onMemberUpdated?: (member: OrgMember, teams: readonly string[]) => void;
+  readonly onMemberRemoved?: (memberId: string) => void;
+  readonly onTeamsChanged?: (teams: readonly string[]) => void;
   readonly api: ControlPlane;
   readonly connection: Connection;
   readonly apiBase: string;
@@ -118,12 +125,19 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
           <AccessPanel
             crews={props.crews}
             members={props.members}
+            orgTeams={props.orgTeams}
             activeUserId={props.activeUserId}
+            activeUserRole={props.activeUserRole}
+            activeUserTeams={props.activeUserTeams}
             api={props.api}
             offline={offline}
             doctor={host.doctor}
-            team={props.members[0]?.team ?? "general"}
+            team={props.orgTeams[0] ?? props.members[0]?.team ?? "general"}
             orgUrl={props.controlPlaneUrl}
+            onMemberAdded={props.onMemberAdded}
+            onMemberUpdated={props.onMemberUpdated}
+            onMemberRemoved={props.onMemberRemoved}
+            onTeamsChanged={props.onTeamsChanged}
           />
         ) : null}
       </div>

@@ -2,9 +2,11 @@ import { Check, Copy, ExternalLink } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
   ConnectorId,
+  ConnectorScope,
   ConnectorStatusEntry,
   ControlPlane,
   Doctor,
+  InviteRole,
 } from "../../api/controlPlane";
 import { ProviderLogo } from "../../components/ProviderLogo";
 import { CheckLine, useCheck } from "./CheckLine";
@@ -223,6 +225,11 @@ export function ConnectorsAndMcpPanel({
   controlPlaneUrl,
   activeUserId,
   activeUserName,
+  activeUserRole = "admin",
+  availableTeams = [],
+  defaultScope,
+  hideOrgScope = false,
+  hideMcp = false,
 }: {
   readonly api: ControlPlane;
   readonly offline: boolean;
@@ -230,31 +237,179 @@ export function ConnectorsAndMcpPanel({
   readonly controlPlaneUrl?: string;
   readonly activeUserId?: string;
   readonly activeUserName?: string;
+  readonly activeUserRole?: InviteRole;
+  readonly availableTeams?: readonly string[];
+  readonly defaultScope?: ConnectorScope;
+  readonly hideOrgScope?: boolean;
+  readonly hideMcp?: boolean;
 }) {
+  const isAdmin = activeUserRole === "admin";
+  const hasTeams = availableTeams.length > 0;
+  const initialScope: ConnectorScope =
+    defaultScope ?? (isAdmin && !hideOrgScope ? "service" : hasTeams ? "team" : "personal");
+  const [scope, setScope] = useState<ConnectorScope>(initialScope);
+  const [selectedTeam, setSelectedTeam] = useState<string>(availableTeams[0] ?? "");
   const [status, setStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>({});
+  const [scopeError, setScopeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (availableTeams.length > 0 && !availableTeams.includes(selectedTeam)) {
+      setSelectedTeam(availableTeams[0] ?? "");
+    }
+  }, [availableTeams, selectedTeam]);
+
+  const effectiveScope: ConnectorScope =
+    scope === "team" && selectedTeam
+      ? "team"
+      : scope === "service" && !hideOrgScope
+        ? "service"
+        : "personal";
+  const activeTeamId = effectiveScope === "team" ? selectedTeam : undefined;
+  const canEditScope = effectiveScope !== "service" || isAdmin;
 
   useEffect(() => {
     if (offline) {
       return;
     }
     let cancelled = false;
-    void api.getConnectorStatus().then((result) => {
-      if (!cancelled && result.ok) {
-        setStatus(result.data.connected);
-      }
-    });
+    setScopeError(null);
+    void api
+      .getConnectorStatus({
+        scope: effectiveScope,
+        ...(activeTeamId ? { teamId: activeTeamId } : {}),
+      })
+      .then((result) => {
+        if (cancelled) {
+          return;
+        }
+        if (result.ok) {
+          setStatus(result.data.connected);
+        } else {
+          setStatus({});
+          setScopeError(
+            result.error === "team_access_denied"
+              ? `You don't have access to ${activeTeamId}'s team connectors.`
+              : (result.message ?? null),
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [api, offline]);
+  }, [api, offline, effectiveScope, activeTeamId]);
+
+  const scopeOpts = {
+    scope: effectiveScope,
+    ...(activeTeamId ? { teamId: activeTeamId } : {}),
+  };
+
+  async function handleDisconnect(id: ConnectorId) {
+    const res = await api.disconnectConnector(id, scopeOpts);
+    if (res.ok) {
+      setStatus((prev) => ({ ...prev, [id]: { connected: false } }));
+    }
+  }
 
   return (
     <>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] py-3">
+        <div
+          role="tablist"
+          aria-label="Connector scope"
+          className="inline-flex flex-wrap items-center rounded-[7px] border border-[var(--border)] p-0.5 text-[12px]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveScope === "personal"}
+            onClick={() => setScope("personal")}
+            className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+              effectiveScope === "personal"
+                ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                : "text-[var(--muted)] hover:text-[var(--ink)]"
+            }`}
+          >
+            Personal{activeUserName ? ` · ${activeUserName}` : ""}
+          </button>
+          {hasTeams ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveScope === "team"}
+              onClick={() => setScope("team")}
+              className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+                effectiveScope === "team"
+                  ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                  : "text-[var(--muted)] hover:text-[var(--ink)]"
+              }`}
+            >
+              Team{selectedTeam ? ` · ${selectedTeam}` : ""}
+            </button>
+          ) : null}
+          {!hideOrgScope ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveScope === "service"}
+              onClick={() => setScope("service")}
+              className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+                effectiveScope === "service"
+                  ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                  : "text-[var(--muted)] hover:text-[var(--ink)]"
+              }`}
+            >
+              Org shared
+            </button>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
+          {effectiveScope === "team" && availableTeams.length > 1 ? (
+            <label className="inline-flex items-center gap-1.5">
+              <span>Team</span>
+              <select
+                aria-label="Connector team"
+                value={selectedTeam}
+                onChange={(e) => setSelectedTeam(e.target.value)}
+                className={`${INPUT} h-7 py-0 text-[12px]`}
+              >
+                {availableTeams.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <span>
+              {effectiveScope === "personal"
+                ? "Private to your sub-session"
+                : effectiveScope === "team"
+                  ? `Accessible only to ${selectedTeam} members and ${selectedTeam} crews`
+                  : isAdmin
+                    ? "Shared across org crews"
+                    : "Org-wide service accounts (managed by admins)"}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {scopeError ? (
+        <p
+          role="alert"
+          className="border-b border-[var(--border)] py-2.5 text-[12.5px] text-[var(--danger)]"
+        >
+          {scopeError}
+        </p>
+      ) : null}
+
       <OAuthConnectorsBand
         api={api}
         offline={offline}
         activeUserId={activeUserId}
         activeUserName={activeUserName}
+        scope={effectiveScope}
+        {...(activeTeamId ? { teamId: activeTeamId } : {})}
+        canManageOrgConfig={isAdmin}
         onConnected={(ids, account) =>
           setStatus((prev) => {
             const next = { ...prev };
@@ -268,13 +423,15 @@ export function ConnectorsAndMcpPanel({
       <Band title="Surfaces">
         {SURFACES.map((s) => (
           <SurfaceRow
-            key={s.id}
+            key={`${effectiveScope}:${activeTeamId ?? ""}:${s.id}`}
             surface={s}
             api={api}
-            offline={offline}
+            offline={offline || !canEditScope}
             doctor={doctor}
             controlPlaneUrl={controlPlaneUrl}
             entry={status[s.id]}
+            scopeOpts={scopeOpts}
+            onDisconnect={() => void handleDisconnect(s.id)}
             onConnected={(account) =>
               setStatus((prev) => ({
                 ...prev,
@@ -287,13 +444,15 @@ export function ConnectorsAndMcpPanel({
       <Band title="Observability & analytics">
         {OBSERVABILITY.map((s) => (
           <SurfaceRow
-            key={s.id}
+            key={`${effectiveScope}:${activeTeamId ?? ""}:${s.id}`}
             surface={s}
             api={api}
-            offline={offline}
+            offline={offline || !canEditScope}
             doctor={doctor}
             controlPlaneUrl={controlPlaneUrl}
             entry={status[s.id]}
+            scopeOpts={scopeOpts}
+            onDisconnect={() => void handleDisconnect(s.id)}
             onConnected={(account) =>
               setStatus((prev) => ({
                 ...prev,
@@ -306,13 +465,15 @@ export function ConnectorsAndMcpPanel({
       <Band title="Business & knowledge">
         {BUSINESS.map((s) => (
           <SurfaceRow
-            key={s.id}
+            key={`${effectiveScope}:${activeTeamId ?? ""}:${s.id}`}
             surface={s}
             api={api}
-            offline={offline}
+            offline={offline || !canEditScope}
             doctor={doctor}
             controlPlaneUrl={controlPlaneUrl}
             entry={status[s.id]}
+            scopeOpts={scopeOpts}
+            onDisconnect={() => void handleDisconnect(s.id)}
             onConnected={(account) =>
               setStatus((prev) => ({
                 ...prev,
@@ -322,7 +483,7 @@ export function ConnectorsAndMcpPanel({
           />
         ))}
       </Band>
-      <McpPanel api={api} offline={offline} />
+      {!hideMcp ? <McpPanel api={api} offline={offline} /> : null}
     </>
   );
 }
@@ -334,7 +495,9 @@ function SurfaceRow({
   doctor,
   controlPlaneUrl,
   entry,
+  scopeOpts,
   onConnected,
+  onDisconnect,
 }: {
   readonly surface: (typeof SURFACES)[number];
   readonly api: ControlPlane;
@@ -342,7 +505,9 @@ function SurfaceRow({
   readonly doctor?: Doctor | null | undefined;
   readonly controlPlaneUrl?: string | undefined;
   readonly entry?: ConnectorStatusEntry | undefined;
+  readonly scopeOpts: { readonly scope: ConnectorScope; readonly teamId?: string };
   readonly onConnected: (account?: string) => void;
+  readonly onDisconnect: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [secret, setSecret] = useState("");
@@ -363,18 +528,27 @@ function SurfaceRow({
         detail={surface.detail}
         trailing={
           connected ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] text-[var(--ink-secondary)]">
+            <span className="inline-flex shrink-0 items-center gap-2 text-[12.5px] text-[var(--ink-secondary)]">
               {account ? <span>{account}</span> : null}
               <Ready />
+              {!offline ? (
+                <button
+                  type="button"
+                  onClick={onDisconnect}
+                  className="text-[12px] text-[var(--muted)] hover:text-[var(--danger)] hover:underline"
+                >
+                  Disconnect
+                </button>
+              ) : null}
             </span>
           ) : (
             <div className="flex shrink-0 items-center gap-1.5">
               {ghCli ? (
                 <RowButton
-                  disabled={check.kind === "running"}
+                  disabled={offline || check.kind === "running"}
                   onClick={() =>
                     runCheck(async () => {
-                      const result = await api.connectGitHubCli();
+                      const result = await api.connectGitHubCli(scopeOpts);
                       if (result.ok && result.data.healthy) {
                         onConnected(result.data.account ?? ghLogin);
                       }
@@ -385,7 +559,7 @@ function SurfaceRow({
                   {ghLogin ? `Use gh CLI (${ghLogin})` : "Use gh CLI"}
                 </RowButton>
               ) : null}
-              <RowButton aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+              <RowButton disabled={offline} aria-expanded={open} onClick={() => setOpen((v) => !v)}>
                 Connect
               </RowButton>
             </div>
@@ -400,8 +574,10 @@ function SurfaceRow({
               onSubmit={(e) => {
                 e.preventDefault();
                 runCheck(async () => {
-                  const result = await api.testConnector(surface.id, secret);
+                  const result = await api.testConnector(surface.id, secret, scopeOpts);
                   if (result.ok && result.data.healthy) {
+                    setSecret("");
+                    setOpen(false);
                     onConnected(result.data.account);
                   }
                   return result;

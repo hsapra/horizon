@@ -14,7 +14,12 @@ import type { OrgModelConfig } from "../llm-adapter.js";
 import type { OAuthManager } from "../oauth.js";
 import type { OrgConnectorId, PersistedOrgMeta } from "../persistence.js";
 import type { SandboxManager } from "../sandbox-manager.js";
-import type { AuthenticatedSession, SessionRole, SessionStore } from "../sessions.js";
+import {
+  type AuthenticatedSession,
+  type SessionRole,
+  type SessionStore,
+  teamSlug,
+} from "../sessions.js";
 import type { EncryptedHostVault } from "../vault.js";
 import type { WikiLibrarian } from "../wiki-librarian.js";
 
@@ -25,6 +30,8 @@ export interface InvitePayload {
   readonly role: "admin" | "builder" | "member";
   readonly team: string;
   readonly expMs: number;
+  readonly memberId?: string;
+  readonly name?: string;
 }
 
 export interface RouteContext {
@@ -64,6 +71,18 @@ export interface RouteContext {
   setOrgModel(next: OrgModelConfig): void;
   getConnectorAccounts(): Partial<Record<OrgConnectorId, string>>;
   setConnectorAccount(connector: OrgConnectorId, account: string | undefined): void;
+  getTeamConnectorAccounts(teamIdOrSlug: string): Partial<Record<OrgConnectorId, string>>;
+  setTeamConnectorAccount(
+    teamIdOrSlug: string,
+    connector: OrgConnectorId,
+    account: string | undefined,
+  ): void;
+  getPersonalConnectorAccounts(userId: string): Partial<Record<OrgConnectorId, string>>;
+  setPersonalConnectorAccount(
+    userId: string,
+    connector: OrgConnectorId,
+    account: string | undefined,
+  ): void;
   getSandboxPoolConfig(poolId: string, providerId?: string): Record<string, string>;
   setSandboxPoolConfig(poolId: string, config: Record<string, string>): void;
   getControlPlaneUrl(): string;
@@ -204,6 +223,45 @@ export function requireRole(
   return session;
 }
 
+/**
+ * Enforces strict server-side Team ACL on a route.
+ * Only members belonging to `teamId` (case/slug-normalized) or org admins are allowed.
+ */
+export function requireTeamAccess(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  teamId: string,
+): AuthenticatedSession | null {
+  const cleanTeam = teamId.trim();
+  const targetSlug = teamSlug(cleanTeam);
+  if (!targetSlug) {
+    sendJson(res, 400, { error: "team_required" });
+    return null;
+  }
+  const session = ctx.resolveCaller(req);
+  if (!session) {
+    if (ctx.requireAuth) {
+      sendJson(res, 401, { error: "unauthorized" });
+      return null;
+    }
+    const firstMember = ctx.getState().orgMembers[0];
+    return {
+      userId: firstMember?.id ?? "usr_admin",
+      name: ctx.getOrgMeta().adminName ?? firstMember?.name ?? "Org Admin",
+      role: "admin",
+      teams: ctx.getOrgMeta().teams,
+      createdAtMs: ctx.nowMs(),
+    };
+  }
+  const allowed = session.role === "admin" || session.teams.some((t) => teamSlug(t) === targetSlug);
+  if (!allowed) {
+    sendJson(res, 403, { error: "team_access_denied", teamId: cleanTeam });
+    return null;
+  }
+  return session;
+}
+
 export function applyCorsHeaders(
   req: IncomingMessage,
   res: ServerResponse,
@@ -225,7 +283,7 @@ export function applyCorsHeaders(
     "access-control-allow-headers",
     "authorization,content-type,x-horizon-user,x-horizon-teams",
   );
-  res.setHeader("access-control-allow-methods", "GET,POST,PUT,PATCH,OPTIONS");
+  res.setHeader("access-control-allow-methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
 }
 
 export function sendJson(res: ServerResponse, status: number, payload: unknown): void {

@@ -9,6 +9,7 @@ import type {
   HarnessArtifact,
   HorizonWorkbenchState,
   InboxResolutionInput,
+  OrgMember,
   RefiningScenario,
   Responsibility,
   SandboxPool,
@@ -28,6 +29,8 @@ export const API_BASE: string = resolveApiBase(
 export type ApiError =
   | "offline"
   | "unauthorized"
+  | "forbidden"
+  | "team_access_denied"
   | "not_found"
   | "conflict"
   | "invalid_invite"
@@ -60,6 +63,15 @@ export interface JoinSession {
   readonly name: string;
   readonly role: InviteRole;
   readonly team: string;
+  readonly teams?: readonly string[];
+}
+
+export interface AuthenticatedSession {
+  readonly userId: string;
+  readonly name: string;
+  readonly role: InviteRole;
+  readonly teams: readonly string[];
+  readonly createdAtMs: number;
 }
 
 export interface WikiPageSummary {
@@ -204,12 +216,15 @@ export type ConnectorId =
   | "stripe"
   | "resend";
 
+export type ConnectorScope = "service" | "team" | "personal";
+
 export interface OAuthConnectedAccount {
   readonly id: string;
   readonly email: string;
   readonly label?: string;
-  readonly scope: "service" | "personal";
+  readonly scope: ConnectorScope;
   readonly ownerUserId?: string;
+  readonly teamId?: string;
   readonly services: readonly ConnectorId[];
   readonly isDefault: boolean;
   readonly hasRefreshToken: boolean;
@@ -220,8 +235,9 @@ export interface OAuthProviderStatus {
   readonly displayName: string;
   readonly description: string;
   readonly logoId: ProviderLogoId;
-  readonly scope: "service" | "personal";
+  readonly scope: ConnectorScope;
   readonly ownerUserId?: string;
+  readonly teamId?: string;
   readonly services: readonly {
     readonly connectorId: ConnectorId;
     readonly label: string;
@@ -351,7 +367,12 @@ export interface WebhookConfigResponse {
   };
 }
 
-const KNOWN_ERRORS: readonly ApiError[] = ["invalid_invite", "invite_expired", "invite_used"];
+const KNOWN_ERRORS: readonly ApiError[] = [
+  "invalid_invite",
+  "invite_expired",
+  "invite_used",
+  "team_access_denied",
+];
 
 export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof fetch = fetch) {
   let token: string | null = null;
@@ -385,8 +406,8 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     const message = rawMsg;
     const known = KNOWN_ERRORS.find((e) => e === code);
     const byStatus =
-      ({ 401: "unauthorized", 404: "not_found", 409: "conflict" } as const)[
-        res.status as 401 | 404 | 409
+      ({ 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict" } as const)[
+        res.status as 401 | 403 | 404 | 409
       ] ?? null;
     return {
       ok: false,
@@ -478,7 +499,51 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         permission,
       }),
     resolveInbox: ({ itemId, ...rest }: InboxResolutionInput) =>
-      post(`/api/inbox/${encodeURIComponent(itemId)}/resolve`, rest),
+      post<{
+        readonly ok: true;
+        readonly executedSummary?: string;
+        readonly executedWrite?: {
+          readonly tool: string;
+          readonly result: unknown;
+          readonly alreadyExecuted: boolean;
+        };
+      }>(`/api/inbox/${encodeURIComponent(itemId)}/resolve`, rest),
+    getMe: () => call<{ readonly session: AuthenticatedSession }>("/api/auth/me"),
+    listTeams: () => call<{ readonly teams: readonly string[] }>("/api/org/teams"),
+    createTeam: (name: string) =>
+      post<{ readonly ok: true; readonly teams: readonly string[] }>("/api/org/teams", { name }),
+    addMember: (input: {
+      readonly name: string;
+      readonly role: InviteRole;
+      readonly team: string;
+      readonly teams?: readonly string[];
+      readonly ttlMs?: number;
+    }) =>
+      post<{
+        readonly ok: true;
+        readonly member: OrgMember;
+        readonly teams: readonly string[];
+        readonly invite: Invite;
+      }>("/api/org/members", input),
+    updateMember: (
+      memberId: string,
+      input: {
+        readonly team?: string;
+        readonly teams?: readonly string[];
+        readonly role?: InviteRole;
+        readonly name?: string;
+      },
+    ) =>
+      patch<{
+        readonly ok: true;
+        readonly member: OrgMember;
+        readonly teams: readonly string[];
+      }>(`/api/org/members/${encodeURIComponent(memberId)}`, input),
+    removeMember: (memberId: string) =>
+      call<{ readonly ok: true; readonly removedId: string }>(
+        `/api/org/members/${encodeURIComponent(memberId)}`,
+        { method: "DELETE" },
+      ),
     invite: (role: InviteRole, team: string, ttlMs = 86_400_000) =>
       post<Invite>("/api/auth/invite", { role, team, ttlMs }),
     async join(invite: string, name: string): Promise<ApiResult<JoinSession>> {
@@ -554,16 +619,62 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       readonly monthlyCapUsd?: number;
       readonly wikiModel?: ModelSelection | null;
     }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
-    getConnectorStatus: () =>
-      call<{ readonly connected: Record<ConnectorId, ConnectorStatusEntry> }>(
-        "/api/connectors/status",
-      ),
-    connectGitHubCli: () =>
-      post<CheckResult>("/api/connectors/test", { connector: "github", mode: "cli" }),
-    testConnector: (connector: ConnectorId, secret: string) =>
-      post<CheckResult>("/api/connectors/test", { connector, token: secret }),
-    listOAuthProviders: (scope: "service" | "personal" = "service", userId?: string) => {
-      const qs = new URLSearchParams({ scope, ...(userId ? { userId } : {}) });
+    getConnectorStatus: (opts?: { readonly scope?: ConnectorScope; readonly teamId?: string }) => {
+      if (!opts?.scope || opts.scope === "service") {
+        return call<{ readonly connected: Record<ConnectorId, ConnectorStatusEntry> }>(
+          "/api/connectors/status",
+        );
+      }
+      const qs = new URLSearchParams({
+        scope: opts.scope,
+        ...(opts.teamId ? { teamId: opts.teamId } : {}),
+      });
+      return call<{
+        readonly scope?: ConnectorScope;
+        readonly teamId?: string;
+        readonly userId?: string;
+        readonly connected: Record<ConnectorId, ConnectorStatusEntry>;
+      }>(`/api/connectors/status?${qs.toString()}`);
+    },
+    connectGitHubCli: (opts?: { readonly scope?: ConnectorScope; readonly teamId?: string }) =>
+      post<CheckResult>("/api/connectors/test", {
+        connector: "github",
+        mode: "cli",
+        ...(opts?.scope && opts.scope !== "service" ? { scope: opts.scope } : {}),
+        ...(opts?.teamId ? { teamId: opts.teamId } : {}),
+      }),
+    testConnector: (
+      connector: ConnectorId,
+      secret: string,
+      opts?: { readonly scope?: ConnectorScope; readonly teamId?: string },
+    ) =>
+      post<CheckResult>("/api/connectors/test", {
+        connector,
+        token: secret,
+        ...(opts?.scope && opts.scope !== "service" ? { scope: opts.scope } : {}),
+        ...(opts?.teamId ? { teamId: opts.teamId } : {}),
+      }),
+    disconnectConnector: (
+      connector: ConnectorId,
+      opts?: { readonly scope?: ConnectorScope; readonly teamId?: string },
+    ) =>
+      post<{
+        readonly ok: true;
+        readonly disconnected: boolean;
+        readonly connector: ConnectorId;
+        readonly scope: ConnectorScope;
+        readonly teamId?: string;
+      }>("/api/connectors/disconnect", {
+        connector,
+        ...(opts?.scope && opts.scope !== "service" ? { scope: opts.scope } : {}),
+        ...(opts?.teamId ? { teamId: opts.teamId } : {}),
+      }),
+    listOAuthProviders: (scope: ConnectorScope = "service", userId?: string, teamId?: string) => {
+      const qs = new URLSearchParams({
+        scope,
+        ...(userId ? { userId } : {}),
+        ...(teamId ? { teamId } : {}),
+      });
       return call<{
         readonly providers: readonly OAuthProviderStatus[];
         readonly gmailPoller: GmailPollerStatus;
@@ -579,8 +690,9 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       providerId: string,
       opts?: {
         readonly services?: readonly ConnectorId[];
-        readonly scope?: "service" | "personal";
+        readonly scope?: ConnectorScope;
         readonly userId?: string;
+        readonly teamId?: string;
         readonly label?: string;
       },
     ) =>
@@ -595,8 +707,9 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       providerId: string,
       input: {
         readonly accountId: string;
-        readonly scope?: "service" | "personal";
+        readonly scope?: ConnectorScope;
         readonly userId?: string;
+        readonly teamId?: string;
       },
     ) =>
       post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
@@ -608,8 +721,9 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       input: {
         readonly accountId: string;
         readonly label: string;
-        readonly scope?: "service" | "personal";
+        readonly scope?: ConnectorScope;
         readonly userId?: string;
+        readonly teamId?: string;
       },
     ) =>
       patch<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
@@ -619,8 +733,9 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     disconnectOAuth: (
       providerId: string,
       opts?: {
-        readonly scope?: "service" | "personal";
+        readonly scope?: ConnectorScope;
         readonly userId?: string;
+        readonly teamId?: string;
         readonly accountId?: string;
       },
     ) =>
@@ -733,6 +848,7 @@ export function mergeServerState(
     defaultSandboxPoolId: server.defaultSandboxPoolId,
     modelRoutes: server.modelRoutes,
     inbox: server.inbox,
+    orgMembers: server.orgMembers,
     proceduralMemory: server.proceduralMemory,
     decisionLedger: server.decisionLedger,
   };

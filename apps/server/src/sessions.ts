@@ -23,6 +23,18 @@ export interface SessionStoreOptions {
   readonly nowMs?: () => number;
 }
 
+export function normalizeTeam(team: string): string {
+  return team.trim().toLowerCase();
+}
+
+export function teamSlug(team: string): string {
+  return team
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
 export interface SessionStore {
   issue(input: {
     readonly userId: string;
@@ -32,7 +44,16 @@ export interface SessionStore {
   }): string;
   resolveToken(rawToken: string | null | undefined): AuthenticatedSession | null;
   resolveRequest(req: IncomingMessage, queryToken?: string | null): AuthenticatedSession | null;
+  updateUser(
+    userId: string,
+    patch: {
+      readonly role?: SessionRole;
+      readonly teams?: readonly string[];
+      readonly name?: string;
+    },
+  ): number;
   revoke(rawToken: string): boolean;
+  revokeUser(userId: string): number;
   count(): number;
 }
 
@@ -139,6 +160,26 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       return resolveToken(extractRequestToken(req, queryToken));
     },
 
+    updateUser(userId, patch) {
+      let updated = 0;
+      for (const [tok, sess] of sessions.entries()) {
+        if (sess.userId !== userId) {
+          continue;
+        }
+        sessions.set(tok, {
+          ...sess,
+          ...(patch.role ? { role: patch.role } : {}),
+          ...(patch.teams ? { teams: [...patch.teams] } : {}),
+          ...(patch.name ? { name: patch.name } : {}),
+        });
+        updated += 1;
+      }
+      if (updated > 0) {
+        flush();
+      }
+      return updated;
+    },
+
     revoke(rawToken) {
       const candidate = rawToken.trim();
       for (const tok of sessions.keys()) {
@@ -149,6 +190,20 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         }
       }
       return false;
+    },
+
+    revokeUser(userId) {
+      let removed = 0;
+      for (const [tok, sess] of sessions.entries()) {
+        if (sess.userId === userId) {
+          sessions.delete(tok);
+          removed += 1;
+        }
+      }
+      if (removed > 0) {
+        flush();
+      }
+      return removed;
     },
 
     count: () => sessions.size,
@@ -176,9 +231,11 @@ export function filterStateForCaller(
 }
 
 /**
- * Enforces per-user isolation on live SSE Global Event Bus streams:
- * personal events (`targetScope: "personal/<userId>"` or `payload.scope === "personal"`)
- * are delivered strictly to their owning user's SSE connections.
+ * Enforces per-user and per-team isolation on live SSE Global Event Bus streams:
+ * - personal events (`targetScope: "personal/<userId>"` or `payload.scope === "personal"`)
+ *   are delivered strictly to their owning user's SSE connections.
+ * - team events (`targetScope: "team/<teamSlug>"` or `payload.scope === "team"`)
+ *   are delivered strictly to members of that team and org admins.
  */
 export function isBusEventVisibleToCaller(
   evt: BusEvent,
@@ -197,11 +254,35 @@ export function isBusEventVisibleToCaller(
       ? payload.ownerUserId.trim()
       : undefined;
   const ownerUserId = personalOwnerFromScope || personalOwnerFromPayload;
-  if (!ownerUserId) {
-    return true;
+  if (ownerUserId) {
+    if (!caller) {
+      return !requireAuth;
+    }
+    return caller.userId === ownerUserId;
   }
-  if (!caller) {
-    return !requireAuth;
+
+  const teamFromScope = evt.targetScope.startsWith("team/")
+    ? evt.targetScope.slice("team/".length).split("/")[0]?.trim()
+    : undefined;
+  const teamFromPayload =
+    payload?.scope === "team"
+      ? typeof payload.teamSlug === "string" && payload.teamSlug.trim()
+        ? payload.teamSlug.trim()
+        : typeof payload.teamId === "string" && payload.teamId.trim()
+          ? payload.teamId.trim()
+          : undefined
+      : undefined;
+  const rawTeamTarget = teamFromScope || teamFromPayload;
+  if (rawTeamTarget) {
+    if (!caller) {
+      return !requireAuth;
+    }
+    if (caller.role === "admin") {
+      return true;
+    }
+    const targetSlug = teamSlug(rawTeamTarget);
+    return caller.teams.some((t) => teamSlug(t) === targetSlug);
   }
-  return caller.userId === ownerUserId;
+
+  return true;
 }

@@ -1,4 +1,5 @@
-import { Globe, UserPlus } from "lucide-react";
+import type { OrgMember } from "@horizon/core";
+import { Globe, Plus, UserPlus } from "lucide-react";
 import { useEffect, useReducer, useState } from "react";
 import type { ControlPlane, InviteRole } from "../../api/controlPlane";
 import { CopyField } from "../../components/CopyField";
@@ -21,21 +22,78 @@ export function InviteRow({
   api,
   offline,
   team,
+  teams,
   orgUrl,
+  onTeamAdded,
+  onMemberAdded,
 }: {
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly team: string;
+  readonly teams?: readonly string[];
   readonly orgUrl?: string;
+  readonly onTeamAdded?: (teams: readonly string[]) => void;
+  readonly onMemberAdded?: (member: OrgMember, teams: readonly string[]) => void;
 }) {
+  const teamOptions = teams && teams.length > 0 ? teams : [team];
+  const [selectedTeam, setSelectedTeam] = useState(teamOptions[0] ?? team);
   const [role, setRole] = useState<InviteRole>("member");
+  const [memberName, setMemberName] = useState("");
+  const [addingTeam, setAddingTeam] = useState(false);
+  const [newTeamName, setNewTeamName] = useState("");
+  const [teamBusy, setTeamBusy] = useState(false);
+  const [teamError, setTeamError] = useState<string | null>(null);
+  const [addedMemberName, setAddedMemberName] = useState<string | null>(null);
   const [invite, dispatch] = useReducer(inviteReducer, { kind: "idle" });
   const effectiveBase = orgUrl?.trim() || `${location.origin}${location.pathname}`;
   const localOnly = isLocalOnlyUrl(effectiveBase);
 
+  useEffect(() => {
+    if (teamOptions.length > 0 && !teamOptions.includes(selectedTeam)) {
+      setSelectedTeam(teamOptions[0] ?? team);
+    }
+  }, [teamOptions, selectedTeam, team]);
+
+  async function handleCreateTeam() {
+    const clean = newTeamName.trim();
+    if (!clean) {
+      return;
+    }
+    setTeamBusy(true);
+    setTeamError(null);
+    const res = await api.createTeam(clean);
+    setTeamBusy(false);
+    if (res.ok) {
+      onTeamAdded?.(res.data.teams);
+      setSelectedTeam(clean);
+      setNewTeamName("");
+      setAddingTeam(false);
+    } else {
+      setTeamError(res.message ?? "Could not add team.");
+    }
+  }
+
   async function create() {
     dispatch({ type: "create" });
-    const result = await api.invite(role, team);
+    setAddedMemberName(null);
+    const cleanName = memberName.trim();
+    if (cleanName) {
+      const result = await api.addMember({
+        name: cleanName,
+        role,
+        team: selectedTeam,
+      });
+      if (result.ok) {
+        onMemberAdded?.(result.data.member, result.data.teams);
+        setAddedMemberName(result.data.member.name);
+        setMemberName("");
+        dispatch({ type: "created", invite: result.data.invite });
+      } else {
+        dispatch({ type: "failed", error: result.error });
+      }
+      return;
+    }
+    const result = await api.invite(role, selectedTeam);
     dispatch(
       result.ok
         ? { type: "created", invite: result.data }
@@ -47,57 +105,134 @@ export function InviteRow({
     <div>
       <Row
         icon={<UserPlus className="h-4 w-4" />}
-        name="Invite a teammate"
+        name="Add or invite a teammate"
         detail={
           localOnly
-            ? "Single-use link (set a Tailscale or Cloudflare URL above for remote teammates)"
-            : "Creates a single-use link for teammates to join in their browser"
-        }
-        trailing={
-          <span className="flex shrink-0 items-center gap-2">
-            <select
-              aria-label="Role"
-              value={role}
-              onChange={(e) => {
-                setRole(e.target.value as InviteRole);
-                dispatch({ type: "reset" });
-              }}
-              className={`${INPUT} pr-1`}
-            >
-              {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
-                <option key={r} value={r}>
-                  {ROLE_LABEL[r]}
-                </option>
-              ))}
-            </select>
-            <RowButton
-              disabled={offline || invite.kind === "creating"}
-              onClick={() => void create()}
-            >
-              Generate invite link
-            </RowButton>
-          </span>
+            ? "Assign a team and role (set a Tailscale or Cloudflare URL above for remote invite links)"
+            : "Add someone directly to a team or generate a single-use browser invite link"
         }
       />
-      {invite.kind === "ready" ? (
-        <Panel>
-          <CopyField value={inviteUrlFor(effectiveBase, invite.invite.token)} label="invite link" />
-          <p className="tabular-nums text-[12px] text-[var(--muted)]">
-            Single use · {ROLE_LABEL[role]} · expires{" "}
-            {new Date(invite.invite.expiresAtMs).toLocaleString()}
-          </p>
-          <p className="text-[12px] text-[var(--muted)]">
-            {localOnly
-              ? "This link points to 127.0.0.1 (this machine only). Set a Tailscale or Cloudflare URL in Org URL above so teammates on other laptops can open it."
-              : "Send this link to your teammate. Opening it in their browser creates their own scoped session."}
-          </p>
-        </Panel>
-      ) : null}
-      {invite.kind === "error" ? (
-        <Panel>
+      <Panel>
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void create();
+          }}
+        >
+          <input
+            type="text"
+            aria-label="Teammate name (optional)"
+            value={memberName}
+            onChange={(e) => {
+              setMemberName(e.target.value);
+              dispatch({ type: "reset" });
+            }}
+            placeholder="Name (optional — adds teammate right away)"
+            className={`${INPUT} min-w-[220px] flex-1`}
+          />
+          <select
+            aria-label="Team"
+            value={selectedTeam}
+            onChange={(e) => {
+              setSelectedTeam(e.target.value);
+              dispatch({ type: "reset" });
+            }}
+            className={`${INPUT} pr-1`}
+          >
+            {teamOptions.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Role"
+            value={role}
+            onChange={(e) => {
+              setRole(e.target.value as InviteRole);
+              dispatch({ type: "reset" });
+            }}
+            className={`${INPUT} pr-1`}
+          >
+            {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
+              <option key={r} value={r}>
+                {ROLE_LABEL[r]}
+              </option>
+            ))}
+          </select>
+          <RowButton type="submit" disabled={offline || invite.kind === "creating"}>
+            {memberName.trim() ? "Add & create link" : "Generate invite link"}
+          </RowButton>
+          {!offline ? (
+            <button
+              type="button"
+              onClick={() => {
+                setAddingTeam((v) => !v);
+                setTeamError(null);
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-[7px] px-2 text-[12px] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+            >
+              <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+              New team
+            </button>
+          ) : null}
+        </form>
+
+        {addingTeam ? (
+          <div className="flex flex-wrap items-center gap-2 pt-2">
+            <input
+              type="text"
+              aria-label="New team name"
+              value={newTeamName}
+              onChange={(e) => setNewTeamName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleCreateTeam();
+                }
+              }}
+              placeholder="Team name (e.g. Support, Design)"
+              className={`${INPUT} w-60`}
+            />
+            <RowButton
+              disabled={offline || teamBusy || !newTeamName.trim()}
+              onClick={() => void handleCreateTeam()}
+            >
+              {teamBusy ? "Adding…" : "Add team"}
+            </RowButton>
+            {teamError ? (
+              <span className="text-[12px] text-[var(--danger)]">{teamError}</span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {invite.kind === "ready" ? (
+          <div className="space-y-2 border-t border-[var(--border)] pt-3">
+            {addedMemberName ? (
+              <p className="text-[12.5px] font-medium text-[var(--ink)]">
+                Added {addedMemberName} to {selectedTeam}. Share their invite link to sign in:
+              </p>
+            ) : null}
+            <CopyField
+              value={inviteUrlFor(effectiveBase, invite.invite.token)}
+              label="invite link"
+            />
+            <p className="tabular-nums text-[12px] text-[var(--muted)]">
+              Single use · {selectedTeam} · {ROLE_LABEL[role]} · expires{" "}
+              {new Date(invite.invite.expiresAtMs).toLocaleString()}
+            </p>
+            <p className="text-[12px] text-[var(--muted)]">
+              {localOnly
+                ? "This link points to 127.0.0.1 (this machine only). Set a Tailscale or Cloudflare URL in Org URL above so teammates on other laptops can open it."
+                : "Send this link to your teammate. Opening it in their browser creates their own scoped session."}
+            </p>
+          </div>
+        ) : null}
+        {invite.kind === "error" ? (
           <p className="text-[12.5px] text-[var(--danger)]">{joinErrorCopy(invite.error)}</p>
-        </Panel>
-      ) : null}
+        ) : null}
+      </Panel>
     </div>
   );
 }

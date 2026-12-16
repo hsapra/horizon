@@ -4,6 +4,7 @@ import {
   type CrewPlan,
   type HorizonWorkbenchState,
   type InboxResolutionInput,
+  type OrgMember,
   type SandboxPool,
   addGuardrail,
   addNudge,
@@ -14,6 +15,7 @@ import {
   createInitialWorkbenchState,
   evaluateInterCrewBoundary,
   launchCrew,
+  memberTeams,
   modePatch,
   removeGuardrail,
   removeNudge,
@@ -32,6 +34,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import {
   API_BASE,
+  type InviteRole,
   type JoinSession,
   createControlPlane,
   mergeServerState,
@@ -47,7 +50,7 @@ import {
   routeFromHash,
 } from "./shell/route";
 import { KnowledgeView } from "./views/KnowledgeView";
-import { ReviewView } from "./views/ReviewView";
+import { type InboxResolveResult, ReviewView } from "./views/ReviewView";
 import { ThreadView } from "./views/ThreadView";
 import { ActivityView } from "./views/activity/ActivityView";
 import { type CrewActions, CrewView } from "./views/crew/CrewView";
@@ -88,6 +91,9 @@ export function App() {
   const [state, setState] = useState<HorizonWorkbenchState>(() => createInitialWorkbenchState());
   const [route, setRoute] = useState<Route>(() => routeFromHash(location.hash) ?? { kind: "home" });
   const [userId, setUserId] = useState("usr-1");
+  const [orgTeams, setOrgTeams] = useState<readonly string[]>([]);
+  const [authenticatedRole, setAuthenticatedRole] = useState<InviteRole>("admin");
+  const [authenticatedTeams, setAuthenticatedTeams] = useState<readonly string[]>([]);
   const [reviewId, setReviewId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -110,17 +116,28 @@ export function App() {
     let cancelled = false;
     void (async () => {
       const found = await api.probe();
-      const hydrated = found ? await api.getState() : null;
-      const org = found ? await api.getOrg() : null;
+      const [hydrated, org, me] = found
+        ? await Promise.all([api.getState(), api.getOrg(), api.getMe()])
+        : [null, null, null];
       if (cancelled) {
         return;
       }
       setConnection(found ? "live" : "offline");
-      if (org?.ok && !org.data.initialized) {
-        setRoute((prev) => (prev.kind === "join" ? prev : { kind: "setup" }));
+      if (org?.ok) {
+        setOrgTeams(org.data.teams);
+        if (!org.data.initialized) {
+          setRoute((prev) => (prev.kind === "join" ? prev : { kind: "setup" }));
+        }
+      }
+      if (me?.ok) {
+        setAuthenticatedRole(me.data.session.role);
+        setAuthenticatedTeams(me.data.session.teams);
       }
       if (hydrated?.ok) {
         setState(hydrated.data);
+        if (me?.ok && me.data.session.userId) {
+          setUserId(me.data.session.userId);
+        }
         stop = api.subscribe((evt) => {
           setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
           if (evt.topic === "wiki.page.updated") {
@@ -246,29 +263,43 @@ export function App() {
     go({ kind: "inbox" });
   }
 
-  function handleResolve(input: InboxResolutionInput) {
-    const previous = state;
-    setState((prev) => resolveInboxItem(prev, input));
+  async function handleResolve(input: InboxResolutionInput): Promise<InboxResolveResult> {
     if (!live) {
+      setState((prev) => resolveInboxItem(prev, input));
       notify(
         input.crystallizeToMemory
           ? "Resolved and saved to procedural memory."
           : "Resolved and recorded in the decision ledger.",
       );
-      return;
+      return { ok: true };
     }
-    void api.resolveInbox(input).then((r) => {
-      if (!r.ok) {
-        setState(previous);
-        notify(r.message ?? "Couldn't save to the control plane.");
-        return;
-      }
-      notify(
-        input.crystallizeToMemory
+    const r = await api.resolveInbox(input);
+    if (!r.ok) {
+      const errMsg =
+        r.message ??
+        (r.error === "forbidden"
+          ? "You don't have permission to resolve this item."
+          : "Couldn't save to the control plane.");
+      notify(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const latest = await api.getState();
+    if (latest.ok) {
+      setState((prev) => mergeServerState(prev, latest.data));
+    } else {
+      setState((prev) => resolveInboxItem(prev, input));
+    }
+    notify(
+      r.data.executedSummary
+        ? `Executed: ${r.data.executedSummary}`
+        : input.crystallizeToMemory
           ? "Resolved and saved to procedural memory."
           : "Resolved and recorded in the decision ledger.",
-      );
-    });
+    );
+    return {
+      ok: true,
+      ...(r.data.executedSummary ? { executedSummary: r.data.executedSummary } : {}),
+    };
   }
 
   function handleAssign(crewId: string, poolId: string) {
@@ -636,22 +667,81 @@ export function App() {
       } else {
         notify("Couldn't save the organization. Showing what the control plane has.");
       }
-      const server = await api.getState();
+      const [server, orgRes, me] = await Promise.all([api.getState(), api.getOrg(), api.getMe()]);
+      if (orgRes.ok) {
+        setOrgTeams(orgRes.data.teams);
+      }
+      if (me.ok) {
+        setAuthenticatedRole(me.data.session.role);
+        setAuthenticatedTeams(me.data.session.teams);
+      }
       if (server.ok) {
         setState(server.data);
+        if (me.ok && me.data.session.userId) {
+          setUserId(me.data.session.userId);
+        }
       }
       return;
     }
+    setOrgTeams(org.teams);
     setState((prev) => applyOrgSetup(prev, org));
     setUserId("usr-admin");
   }
 
-  function handleJoined(session: JoinSession, tools: readonly string[]) {
+  async function handleJoined(session: JoinSession) {
     saveSession(api.getToken());
-    setState((prev) => joinMember(prev, session, tools));
-    setUserId(session.userId);
+    const [server, me, orgRes] = live
+      ? await Promise.all([api.getState(), api.getMe(), api.getOrg()])
+      : [null, null, null];
+    if (orgRes?.ok) {
+      setOrgTeams(orgRes.data.teams);
+    }
+    if (me?.ok) {
+      setAuthenticatedRole(me.data.session.role);
+      setAuthenticatedTeams(me.data.session.teams);
+    } else {
+      setAuthenticatedRole(session.role);
+      setAuthenticatedTeams(session.teams ?? [session.team]);
+    }
+    if (server?.ok) {
+      setState(server.data);
+    } else {
+      setState((prev) => joinMember(prev, session, []));
+    }
+    setUserId(me?.ok ? me.data.session.userId : session.userId);
     go({ kind: "home" });
     notify(`Welcome, ${session.name}.`);
+  }
+
+  function handleMemberAdded(member: OrgMember, teams: readonly string[]) {
+    setOrgTeams(teams);
+    setState((prev) => ({
+      ...prev,
+      orgMembers: prev.orgMembers.some((m) => m.id === member.id)
+        ? prev.orgMembers.map((m) => (m.id === member.id ? member : m))
+        : [...prev.orgMembers, member],
+    }));
+    notify(`Added ${member.name} to ${member.team}.`);
+  }
+
+  function handleMemberUpdated(member: OrgMember, teams: readonly string[]) {
+    setOrgTeams(teams);
+    setState((prev) => ({
+      ...prev,
+      orgMembers: prev.orgMembers.map((m) => (m.id === member.id ? member : m)),
+    }));
+    if (member.id === userId) {
+      setAuthenticatedTeams(memberTeams(member));
+    }
+    notify(`Updated ${member.name}.`);
+  }
+
+  function handleMemberRemoved(memberId: string) {
+    setState((prev) => ({
+      ...prev,
+      orgMembers: prev.orgMembers.filter((m) => m.id !== memberId),
+    }));
+    notify("Teammate removed.");
   }
 
   async function handlePlanGoal(goal: string): Promise<CrewPlan | null> {
@@ -680,9 +770,23 @@ export function App() {
 
   if (route.kind === "join") {
     return (
-      <JoinView token={route.token} orgName={state.orgName} api={api} onJoined={handleJoined} />
+      <JoinView
+        token={route.token}
+        orgName={state.orgName}
+        api={api}
+        onTokenReady={saveSession}
+        onJoined={handleJoined}
+      />
     );
   }
+
+  const activeMember = state.orgMembers.find((m) => m.id === userId) ?? state.orgMembers[0];
+  const effectiveActiveTeams =
+    authenticatedTeams.length > 0
+      ? authenticatedTeams
+      : activeMember
+        ? memberTeams(activeMember)
+        : [];
 
   return (
     <div className="flex min-h-screen bg-[var(--bg)] text-[var(--ink)]">
@@ -721,7 +825,10 @@ export function App() {
               items={state.inbox}
               proposals={state.metaProposals}
               selectedId={reviewId}
+              activeUserName={activeMember?.name}
+              activeUserTeams={effectiveActiveTeams}
               onSelect={setReviewId}
+              onOpenCrew={(crewId) => openCrew(crewId)}
               onResolve={handleResolve}
             />
           ) : null}
@@ -750,11 +857,18 @@ export function App() {
               defaultPoolId={state.defaultSandboxPoolId}
               routes={state.modelRoutes}
               members={state.orgMembers}
+              orgTeams={orgTeams}
               activeUserId={userId}
+              activeUserRole={authenticatedRole}
+              activeUserTeams={effectiveActiveTeams}
               controlPlaneUrl={state.hostAppliance.tailscaleUrl}
               onAssign={handleAssign}
               onSetDefault={handleSetDefault}
               onPoolAdded={handlePoolAdded}
+              onMemberAdded={handleMemberAdded}
+              onMemberUpdated={handleMemberUpdated}
+              onMemberRemoved={handleMemberRemoved}
+              onTeamsChanged={setOrgTeams}
               api={api}
               connection={connection}
               apiBase={API_BASE}

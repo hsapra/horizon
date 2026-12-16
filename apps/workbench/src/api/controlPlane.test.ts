@@ -385,4 +385,94 @@ describe("control plane client", () => {
     expect(calls[4]?.url).toBe("http://cp/api/crews/crew%2Frevenue/meta-loop");
     expect(calls[4]?.init?.method).toBe("POST");
   });
+
+  it("supports getMe, team & member CRUD, and team-scoped connectors", async () => {
+    const replies = [
+      json(200, {
+        session: {
+          userId: "usr_alice",
+          name: "Alice",
+          role: "member",
+          teams: ["Sales"],
+          createdAtMs: 1,
+        },
+      }),
+      json(201, { ok: true, teams: ["Engineering", "Sales", "Support"] }),
+      json(201, {
+        ok: true,
+        member: {
+          id: "usr_carol",
+          name: "Carol",
+          role: "Team Member",
+          team: "Support",
+          teams: ["Support"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+        teams: ["Engineering", "Sales", "Support"],
+        invite: { token: "tok_carol", joinPath: "/join/tok_carol", expiresAtMs: 99 },
+      }),
+      json(200, {
+        ok: true,
+        member: {
+          id: "usr_carol",
+          name: "Carol",
+          role: "Crew Builder",
+          team: "Sales",
+          teams: ["Sales"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+        teams: ["Engineering", "Sales", "Support"],
+      }),
+      json(200, { ok: true, removedId: "usr_carol" }),
+      json(200, {
+        scope: "team",
+        teamId: "Sales",
+        connected: { github: { connected: true, account: "@sales-bot" } },
+      }),
+      json(403, { error: "team_access_denied", teamId: "Engineering" }),
+      json(200, {
+        ok: true,
+        disconnected: true,
+        connector: "github",
+        scope: "team",
+        teamId: "Sales",
+      }),
+    ];
+    const { calls, fetchImpl } = fakeFetch(() => replies.shift() ?? json(500, {}));
+    const api = createControlPlane("http://cp", fetchImpl);
+
+    const me = await api.getMe();
+    expect(me.ok && me.data.session.userId).toBe("usr_alice");
+    expect(calls[0]?.url).toBe("http://cp/api/auth/me");
+
+    const team = await api.createTeam("Support");
+    expect(team.ok && team.data.teams).toContain("Support");
+    expect(calls[1]?.url).toBe("http://cp/api/org/teams");
+
+    const added = await api.addMember({ name: "Carol", role: "member", team: "Support" });
+    expect(added.ok && added.data.member.id).toBe("usr_carol");
+    expect(calls[2]?.url).toBe("http://cp/api/org/members");
+
+    const updated = await api.updateMember("usr_carol", { team: "Sales", role: "builder" });
+    expect(updated.ok && updated.data.member.team).toBe("Sales");
+    expect(calls[3]?.url).toBe("http://cp/api/org/members/usr_carol");
+    expect(calls[3]?.init?.method).toBe("PATCH");
+
+    const removed = await api.removeMember("usr_carol");
+    expect(removed.ok && removed.data.removedId).toBe("usr_carol");
+    expect(calls[4]?.init?.method).toBe("DELETE");
+
+    const salesStatus = await api.getConnectorStatus({ scope: "team", teamId: "Sales" });
+    expect(salesStatus.ok && salesStatus.data.connected.github.account).toBe("@sales-bot");
+    expect(calls[5]?.url).toBe("http://cp/api/connectors/status?scope=team&teamId=Sales");
+
+    const denied = await api.getConnectorStatus({ scope: "team", teamId: "Engineering" });
+    expect(!denied.ok && denied.error).toBe("team_access_denied");
+
+    const disc = await api.disconnectConnector("github", { scope: "team", teamId: "Sales" });
+    expect(disc.ok && disc.data.disconnected).toBe(true);
+    expect(calls[7]?.url).toBe("http://cp/api/connectors/disconnect");
+  });
 });

@@ -52,6 +52,7 @@ import {
   extractRequestToken,
   filterStateForCaller,
   isBusEventVisibleToCaller,
+  teamSlug,
 } from "./sessions.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
 import { type WikiLibrarian, createWikiLibrarian } from "./wiki-librarian.js";
@@ -115,6 +116,12 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   let connectorAccounts: Partial<Record<OrgConnectorId, string>> = {
     ...(persisted?.connectorAccounts ?? {}),
   };
+  let teamConnectorAccounts: Record<string, Partial<Record<OrgConnectorId, string>>> = {
+    ...(persisted?.teamConnectorAccounts ?? {}),
+  };
+  let personalConnectorAccounts: Record<string, Partial<Record<OrgConnectorId, string>>> = {
+    ...(persisted?.personalConnectorAccounts ?? {}),
+  };
   let sandboxPoolConfigs: Record<string, Record<string, string>> = {
     ...(persisted?.sandboxPoolConfigs ?? {}),
   };
@@ -138,6 +145,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         mcpServers,
         orgModel,
         connectorAccounts,
+        teamConnectorAccounts,
+        personalConnectorAccounts,
         sandboxPoolConfigs,
         ...(publicUrlOverride ? { publicUrl: publicUrlOverride } : {}),
         requireSignedWebhooks,
@@ -262,7 +271,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   });
 
   const activeRunsByCrew = new Map<string, Set<string>>();
-  const sseClients = new Map<ServerResponse, AuthenticatedSession | null>();
+  const sseClients = new Map<
+    ServerResponse,
+    { readonly rawToken: string | null; readonly fallbackSession: AuthenticatedSession | null }
+  >();
   const inviteSigner = createInviteSigner(randomBytes(32));
   const usedInvites = new Set<string>();
   const persistedAdminToken = secretVault.getNamed("control-plane:admin-token");
@@ -315,12 +327,25 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
   bus.subscribe("*", (evt) => {
     const frame = `event: bus\ndata: ${JSON.stringify(evt)}\n\n`;
-    for (const [res, clientSession] of sseClients.entries()) {
+    for (const [res, client] of sseClients.entries()) {
       if (res.destroyed || res.writableEnded) {
         sseClients.delete(res);
         continue;
       }
-      if (!isBusEventVisibleToCaller(evt, clientSession, Boolean(options.requireAuth))) {
+      const liveSession = client.rawToken
+        ? sessionStore.resolveToken(client.rawToken)
+        : client.fallbackSession;
+      if (client.rawToken && !liveSession && Boolean(options.requireAuth)) {
+        // Session was revoked while SSE stream was open.
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+        sseClients.delete(res);
+        continue;
+      }
+      if (!isBusEventVisibleToCaller(evt, liveSession, Boolean(options.requireAuth))) {
         continue;
       }
       try {
@@ -376,9 +401,52 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     },
     getConnectorAccounts: () => connectorAccounts,
     setConnectorAccount: (connector, account) => {
-      connectorAccounts = account
-        ? { ...connectorAccounts, [connector]: account }
-        : { ...connectorAccounts };
+      if (account) {
+        connectorAccounts = { ...connectorAccounts, [connector]: account };
+      } else {
+        const { [connector]: _removed, ...rest } = connectorAccounts;
+        connectorAccounts = rest;
+      }
+    },
+    getTeamConnectorAccounts: (teamIdOrSlug) => {
+      const slug = teamSlug(teamIdOrSlug);
+      return slug ? (teamConnectorAccounts[slug] ?? {}) : {};
+    },
+    setTeamConnectorAccount: (teamIdOrSlug, connector, account) => {
+      const slug = teamSlug(teamIdOrSlug);
+      if (!slug) {
+        return;
+      }
+      const prev = teamConnectorAccounts[slug] ?? {};
+      if (account) {
+        teamConnectorAccounts = {
+          ...teamConnectorAccounts,
+          [slug]: { ...prev, [connector]: account },
+        };
+      } else {
+        const { [connector]: _removed, ...rest } = prev;
+        teamConnectorAccounts = { ...teamConnectorAccounts, [slug]: rest };
+      }
+    },
+    getPersonalConnectorAccounts: (userId) => {
+      const clean = userId.trim();
+      return clean ? (personalConnectorAccounts[clean] ?? {}) : {};
+    },
+    setPersonalConnectorAccount: (userId, connector, account) => {
+      const clean = userId.trim();
+      if (!clean) {
+        return;
+      }
+      const prev = personalConnectorAccounts[clean] ?? {};
+      if (account) {
+        personalConnectorAccounts = {
+          ...personalConnectorAccounts,
+          [clean]: { ...prev, [connector]: account },
+        };
+      } else {
+        const { [connector]: _removed, ...rest } = prev;
+        personalConnectorAccounts = { ...personalConnectorAccounts, [clean]: rest };
+      }
     },
     getSandboxPoolConfig,
     setSandboxPoolConfig: (poolId, config) => {
@@ -448,6 +516,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       const queryToken = path === "/api/events" ? url.searchParams.get("token") : null;
       const caller = resolveCaller(req, queryToken);
+      const oauthScope = url.searchParams.get("scope");
       const isBootstrapPublic =
         path === "/api/org" ||
         path === "/api/org/setup" ||
@@ -456,7 +525,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         path === "/api/sandboxes/providers" ||
         (method === "GET" &&
           path === "/api/oauth/providers" &&
-          url.searchParams.get("scope") !== "personal");
+          oauthScope !== "personal" &&
+          oauthScope !== "team");
       if (options.requireAuth && !isBootstrapPublic && !caller) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
@@ -492,7 +562,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
           connection: "keep-alive",
         });
         res.write(": connected\n\n");
-        sseClients.set(res, caller);
+        const rawTok = extractRequestToken(req, queryToken);
+        sseClients.set(res, { rawToken: rawTok, fallbackSession: caller });
         const dropClient = () => sseClients.delete(res);
         req.on("close", dropClient);
         res.on("error", dropClient);
@@ -503,7 +574,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       if (
         (await handleWebhookAdminRoutes(ctx, req, res, method, path)) ||
         (await handlePublicOAuthRoutes(ctx, req, res, method, path, url)) ||
-        (await handlePublicSetupRoutes(ctx, req, res, method, path)) ||
+        (await handlePublicSetupRoutes(ctx, req, res, method, path, url)) ||
         (await handlePublicCrewRoutes(ctx, req, res, method, path)) ||
         (await handlePublicOrgRoutes(ctx, req, res, method, path, url))
       ) {

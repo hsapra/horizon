@@ -3,6 +3,7 @@ import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core
 import type { InboundCrewTrigger } from "./crew-runner.js";
 import type { CrewDaemon } from "./daemon.js";
 import type { ConnectedConnectorAccountRef, OAuthManager } from "./oauth.js";
+import { teamSlug } from "./sessions.js";
 
 const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 const PUSH_SUPPRESS_MS = 10 * 60 * 1_000;
@@ -75,7 +76,7 @@ function getHeader(
 }
 
 function accountCursorKey(acct: ConnectedConnectorAccountRef): string {
-  return `${acct.scope}:${acct.ownerUserId ?? "org"}:${acct.id}`;
+  return `${acct.scope}:${acct.ownerUserId ?? (acct.teamId ? teamSlug(acct.teamId) : "org")}:${acct.id}`;
 }
 
 /**
@@ -102,7 +103,7 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
     overrideStartHistoryId?: string,
   ): Promise<{ readonly newMessages: number; readonly historyId: string | null }> {
     const token = await options.oauthManager
-      .getValidAccessToken("gmail", acct.scope, acct.ownerUserId, acct.id)
+      .getValidAccessToken("gmail", acct.scope, acct.ownerUserId, acct.id, acct.teamId)
       .catch(() => null);
     if (!token) {
       return { newMessages: 0, historyId: null };
@@ -193,8 +194,16 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
       return { newMessages: 0, historyId: nextHid };
     }
 
-    // Only shared org accounts wake shared org crews automatically; personal accounts stay scoped to their owner.
-    const matchedCrews = acct.scope === "service" ? matchGmailCrews(options.getState()) : [];
+    // Shared org accounts wake matching org crews; team accounts wake matching crews in that team;
+    // personal accounts stay scoped to their owner.
+    const matchedCrews =
+      acct.scope === "service"
+        ? matchGmailCrews(options.getState())
+        : acct.scope === "team" && acct.teamId
+          ? matchGmailCrews(options.getState()).filter((c) =>
+              c.access.sharedTeams.some((t) => teamSlug(t) === teamSlug(acct.teamId ?? "")),
+            )
+          : [];
     let emitted = 0;
 
     for (const msgId of addedIds) {
@@ -226,12 +235,17 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
         topic: "webhook.gmail",
         sourcePrincipal: `gmail/${acct.email}/${from}`,
         targetScope:
-          acct.scope === "personal" ? `personal/${acct.ownerUserId ?? "user"}` : entityKey,
+          acct.scope === "personal"
+            ? `personal/${acct.ownerUserId ?? "user"}`
+            : acct.scope === "team" && acct.teamId
+              ? `team/${teamSlug(acct.teamId)}`
+              : entityKey,
         payload: {
           account: acct.email,
           ...(acct.label ? { accountLabel: acct.label } : {}),
           scope: acct.scope,
           ...(acct.ownerUserId ? { ownerUserId: acct.ownerUserId } : {}),
+          ...(acct.teamId ? { teamId: acct.teamId, teamSlug: teamSlug(acct.teamId) } : {}),
           messageId: meta.id,
           threadId: meta.threadId,
           from,

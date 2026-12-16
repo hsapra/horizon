@@ -112,6 +112,7 @@ export type OutcomeSignalKind =
   | "inbox_rejected"
   | "steering_correction"
   | "pr_merged"
+  | "pr_closed_unmerged"
   | "pr_review_feedback"
   | "measured_outcome";
 
@@ -126,6 +127,10 @@ export interface OutcomeLogEntry {
   readonly entityKey?: string;
   readonly backlogItemId?: string;
   readonly prUrl?: string;
+  /** Crew harness version active when this real-world outcome occurred. */
+  readonly harnessVersion?: string;
+  /** Persistent agent ID (`fleet.json`) attributed to this outcome when known. */
+  readonly agentId?: string;
 }
 
 function normalizeKey(text: string): string {
@@ -990,6 +995,8 @@ export function recordOutcomeEntry(
     ...(entry.entityKey ? { entityKey: entry.entityKey.trim().slice(0, 120) } : {}),
     ...(entry.backlogItemId ? { backlogItemId: entry.backlogItemId.trim().slice(0, 80) } : {}),
     ...(entry.prUrl ? { prUrl: entry.prUrl.trim().slice(0, 300) } : {}),
+    ...(entry.harnessVersion ? { harnessVersion: entry.harnessVersion.trim().slice(0, 60) } : {}),
+    ...(entry.agentId ? { agentId: entry.agentId.trim().slice(0, 80) } : {}),
   };
   appendFileSync(join(crewDir, "OUTCOMES.jsonl"), `${JSON.stringify(full)}\n`, "utf8");
   return full;

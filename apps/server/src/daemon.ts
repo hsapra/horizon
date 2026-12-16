@@ -5,8 +5,10 @@ import {
   type DecisionRecord,
   type FleetProgram,
   type HorizonWorkbenchState,
+  type ReplayCase,
   type SessionRecord,
   type TraceEvent,
+  checkRealityWatchdog,
   crewStatus,
   memberTeams,
   resolveFleetRoute,
@@ -23,7 +25,7 @@ import {
 } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { maybeCompactCrewContext } from "./context-compactor.js";
-import { readBacklog } from "./crew-backlog.js";
+import { readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { type InboundCrewTrigger, type PendingToolWrite, executeCrewRun } from "./crew-runner.js";
 import {
   applyEmpiricalCrewMetrics,
@@ -31,6 +33,7 @@ import {
   crewSlug,
   loadCrewHarnessFiles,
   recordModelRouteSpend,
+  rollbackMaterializedHarnessPatch,
   syncAgentSpecToFleet,
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
@@ -1340,7 +1343,118 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           // Non-blocking Inbox: pending `approval` items stay parked in the outbox while the
           // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
           // itself explicitly declared all remaining work blocked (`needs_human_input`).
-          const latestCrew = nextCrews.find((c) => c.id === crewId) ?? activeCrew;
+          let latestCrew = nextCrews.find((c) => c.id === crewId) ?? activeCrew;
+
+          // Automatic Post-Promotion Live Reality Watchdog (ADR 0004):
+          // monitors >=3 live post-promotion runs on the active harnessVersion; if live primary
+          // KPI drops or failure/negative-outcome counter-metric spikes, automatically reverts
+          // both disk harness files and crew.harnessVersion and pins a golden rollback ReplayCase.
+          if (!isDryRun) {
+            const watchdogState = options.getState();
+            const latestPromoted = watchdogState.metaProposals.find(
+              (p) =>
+                p.crewId === crewId &&
+                p.status === "promoted" &&
+                p.candidateVersion === latestCrew.harnessVersion &&
+                p.gateDecision?.evaluatedAtMs !== undefined,
+            );
+            const promotedAtMs = latestPromoted?.gateDecision?.evaluatedAtMs;
+            if (latestPromoted?.candidateVersion && promotedAtMs !== undefined) {
+              const postPromoSessions = allSessions.filter(
+                (s) =>
+                  s.mode === "live" &&
+                  s.configVersion === latestPromoted.candidateVersion &&
+                  s.startedAtMs >= promotedAtMs,
+              );
+              if (postPromoSessions.length >= 3) {
+                const scoreOf = (s: SessionRecord): number =>
+                  s.outcome?.primaryScore ?? (s.outcome?.passed ? 0.85 : 0.25);
+                const avgLiveScore =
+                  postPromoSessions.reduce((sum, s) => sum + scoreOf(s), 0) /
+                  postPromoSessions.length;
+                const sessionCounter = Math.max(
+                  ...postPromoSessions.map(
+                    (s) => s.outcome?.counterMetric ?? (s.outcome?.passed === false ? 0.5 : 0),
+                  ),
+                );
+                const versionOutcomes = readOutcomeLog(crewDir, 60).filter(
+                  (o) => o.harnessVersion === latestPromoted.candidateVersion,
+                );
+                const negativeOutcomeCount = versionOutcomes.filter(
+                  (o) =>
+                    o.kind === "pr_closed_unmerged" ||
+                    o.kind === "inbox_rejected" ||
+                    o.kind === "steering_correction",
+                ).length;
+                const observedCounterMetric = Math.max(
+                  sessionCounter,
+                  negativeOutcomeCount / postPromoSessions.length,
+                );
+                const failingSession = [...postPromoSessions].sort(
+                  (a, b) => scoreOf(a) - scoreOf(b),
+                )[0];
+                const minPrimaryScore = latestPromoted.replayVerdict
+                  ? Math.max(
+                      0.55,
+                      Math.min(0.85, latestPromoted.replayVerdict.avgPrimaryScore - 0.15),
+                    )
+                  : 0.6;
+                const watchdogVerdict = checkRealityWatchdog(
+                  {
+                    activeVersion: latestPromoted.candidateVersion,
+                    previousVersion: latestPromoted.baseVersion ?? "v1.0.0",
+                    observedPrimaryScore: avgLiveScore,
+                    observedCounterMetric,
+                    ...(failingSession ? { failingSession } : {}),
+                  },
+                  { minPrimaryScore, maxCounterMetric: 0.25 },
+                );
+                if (watchdogVerdict.status === "rollback") {
+                  const rolled = rollbackMaterializedHarnessPatch({
+                    state: watchdogState,
+                    proposalId: latestPromoted.id,
+                    dataDir: options.dataDir,
+                    orgModel: modelConfig,
+                  });
+                  const goldenCase: ReplayCase = {
+                    id: watchdogVerdict.newGoldenCaseId,
+                    crewId,
+                    role: "target",
+                    title: `Watchdog rollback: ${latestPromoted.title}`,
+                    sourceSessionId: failingSession?.sessionId ?? runOut.session.sessionId,
+                    forkEventSeq: 1,
+                    origin: "watchdog_rollback",
+                    expectedOutcome: `Prevent live regression that rolled back ${latestPromoted.targetPath}: ${watchdogVerdict.reason}`,
+                    baselinePassed: false,
+                  };
+                  const nextStateWithGolden: HorizonWorkbenchState = {
+                    ...rolled.nextState,
+                    replayCases: [
+                      goldenCase,
+                      ...(rolled.nextState.replayCases ?? []).filter(
+                        (rc) => rc.id !== goldenCase.id,
+                      ),
+                    ],
+                  };
+                  options.setState(nextStateWithGolden);
+                  latestCrew = nextStateWithGolden.crews.find((c) => c.id === crewId) ?? latestCrew;
+                  await options.bus.publish({
+                    topic: "meta.watchdog.rollback",
+                    sourcePrincipal: "watchdog/reality",
+                    targetScope: crewId,
+                    payload: {
+                      proposalId: latestPromoted.id,
+                      activeVersion: latestPromoted.candidateVersion,
+                      revertToVersion: watchdogVerdict.revertToVersion,
+                      reason: watchdogVerdict.reason,
+                      revertedPaths: rolled.revertedPaths,
+                      newGoldenCaseId: watchdogVerdict.newGoldenCaseId,
+                    },
+                  });
+                }
+              }
+            }
+          }
           // Post-cycle automatic context compaction (runs cleanly outside the hot LLM turn loop;
           // archives raw files before compacting and never blocks or fails the crew tick).
           if (!isDryRun) {

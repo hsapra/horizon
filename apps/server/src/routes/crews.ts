@@ -22,14 +22,13 @@ import {
   normalizeChannelList,
   normalizeCollaboratorIds,
   removeNudge,
-  rollbackMetaPatch,
   updateCrewSettings,
 } from "@horizon/core";
 import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
 import { recordOutcomeEntry } from "../crew-backlog.js";
 import { answerCrewChat } from "../crew-chat.js";
 import { planCrewWithModel, refineCrewPlanWithModel } from "../crew-planner.js";
-import { crewSlug } from "../daemon-helpers.js";
+import { crewSlug, rollbackMaterializedHarnessPatch } from "../daemon-helpers.js";
 import { ensureCrewFleetTopology, syncCrewFleetFromTopology } from "../fleet-topology-store.js";
 import { trimClean } from "../runner-helpers.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
@@ -120,11 +119,13 @@ async function applyLiveSteeringNudge(
     body: clean,
     reason,
   });
+  const crewObj = ctx.getState().crews.find((c) => c.id === crewId);
   recordOutcomeEntry(join(ctx.dataDir, "crews", crewSlug(crewId)), {
     atMs: ctx.nowMs(),
     kind: "steering_correction",
     summary: clean,
     actor: reason,
+    ...(crewObj?.harnessVersion ? { harnessVersion: crewObj.harnessVersion } : {}),
   });
   const liveApplied = ctx.daemon.getLiveRunSnapshot(crewId) !== null;
   await ctx.bus.publish({
@@ -610,7 +611,12 @@ export async function handleMutatingCrewRoutes(
       state = assignCrewToSandbox(state, crewId, body.sandboxPoolId.trim());
     }
     if (typeof body.rollbackProposalId === "string" && body.rollbackProposalId.trim()) {
-      state = rollbackMetaPatch(state, body.rollbackProposalId.trim());
+      state = rollbackMaterializedHarnessPatch({
+        state,
+        proposalId: body.rollbackProposalId.trim(),
+        dataDir: ctx.dataDir,
+        orgModel: ctx.getOrgModel(),
+      }).nextState;
     }
 
     const guardrails = extractStringArray(body.guardrails);
@@ -1001,7 +1007,12 @@ export async function handleMutatingCrewRoutes(
         (p) => p.crewId === crewId && p.status === "promoted",
       );
       if (latestPromoted) {
-        state = rollbackMetaPatch(state, latestPromoted.id);
+        state = rollbackMaterializedHarnessPatch({
+          state,
+          proposalId: latestPromoted.id,
+          dataDir: ctx.dataDir,
+          orgModel: ctx.getOrgModel(),
+        }).nextState;
       }
       const goldenCase: ReplayCase = {
         id: verdict.newGoldenCaseId,

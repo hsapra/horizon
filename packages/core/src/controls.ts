@@ -510,12 +510,20 @@ export function rollbackMetaPatch(
   }
   return {
     ...state,
+    crews: state.crews.map((crew) =>
+      crew.id === proposal.crewId &&
+      proposal.baseVersion &&
+      (!proposal.candidateVersion || crew.harnessVersion === proposal.candidateVersion)
+        ? { ...crew, harnessVersion: proposal.baseVersion }
+        : crew,
+    ),
     metaProposals: state.metaProposals.map((p) =>
       p.id === proposalId ? { ...p, status: "rolled_back" as const } : p,
     ),
     busEvents: [
       busEvent("meta.patch.rolled_back", proposal.crewId, `Rolled back "${proposal.title}"`, {
         proposalId,
+        ...(proposal.baseVersion ? { revertToVersion: proposal.baseVersion } : {}),
       }),
       ...state.busEvents,
     ],

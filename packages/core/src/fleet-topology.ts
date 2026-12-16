@@ -472,6 +472,7 @@ export function serializeFleetTopology(topology: FleetTopology): string {
 export function diffFleetTopologyWritePermissions(
   prev: FleetTopology | null,
   next: FleetTopology,
+  isWriteTool: (tool: string) => boolean = isExternalWriteTool,
 ): readonly string[] {
   const prevById = new Map((prev?.agents ?? []).map((a) => [a.id, a]));
   const expansions: string[] = [];
@@ -486,7 +487,7 @@ export function diffFleetTopologyWritePermissions(
       if (priorSet.has(tool)) {
         continue;
       }
-      if (tool === "*" || tool.endsWith(".*") || isExternalWriteTool(tool)) {
+      if (tool === "*" || tool.endsWith(".*") || isWriteTool(tool)) {
         expansions.push(`${agent.id}:${tool}`);
       }
     }

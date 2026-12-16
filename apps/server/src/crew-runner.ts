@@ -1499,7 +1499,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     (o) => o.kind === "pr_merged" || o.kind === "inbox_approved" || o.kind === "measured_outcome",
   ).length;
   const negativeFeedbackCount = recentOutcomes.filter(
-    (o) => o.kind === "inbox_rejected" || o.kind === "steering_correction",
+    (o) =>
+      o.kind === "inbox_rejected" ||
+      o.kind === "steering_correction" ||
+      o.kind === "pr_closed_unmerged",
   ).length;
 
   const scoreSignals = extractRunScoreSignalsFromEvents({

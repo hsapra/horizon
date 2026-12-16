@@ -1,4 +1,4 @@
-import type { SessionRecord, TraceEvent } from "@horizon/core";
+import type { FleetTopology, SessionRecord, TraceEvent } from "@horizon/core";
 import {
   Check,
   ChevronDown,
@@ -16,6 +16,7 @@ interface TraceViewerProps {
   readonly sessions: readonly SessionRecord[];
   readonly loading: boolean;
   readonly onRefresh: () => void;
+  readonly fleetTopology?: FleetTopology;
   readonly initialSessionId?: string;
 }
 
@@ -137,7 +138,13 @@ function prettyBlock(value: unknown): string {
   }
 }
 
-export function TraceViewer({ sessions, loading, onRefresh, initialSessionId }: TraceViewerProps) {
+export function TraceViewer({
+  sessions,
+  loading,
+  onRefresh,
+  fleetTopology,
+  initialSessionId,
+}: TraceViewerProps) {
   const ordered = useMemo(() => [...sessions].reverse().slice(0, 20), [sessions]);
   const [expanded, setExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -226,6 +233,7 @@ export function TraceViewer({ sessions, loading, onRefresh, initialSessionId }: 
     <div className="space-y-4">
       <FleetGraph
         session={selectedSession ?? null}
+        {...(fleetTopology ? { fleetTopology } : {})}
         selectedFilter={agentFilter}
         onSelectFilter={handleSelectAgent}
       />

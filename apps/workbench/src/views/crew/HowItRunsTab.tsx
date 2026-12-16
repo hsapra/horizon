@@ -2,6 +2,8 @@ import {
   type Crew,
   type HarnessArtifact,
   type MetaProposal,
+  type PatchTargetKind,
+  type ReplayCase,
   type ReplayVerdict,
   type SessionRecord,
   crewCodeShare,
@@ -13,12 +15,26 @@ import { DiffReview, parseDiff } from "../../components/DiffReview";
 import { ExpandableText } from "../../components/ExpandableText";
 import { LineChart } from "../../components/LineChart";
 import { FilesPanel } from "./FilesPanel";
+import { PersistentFleetPanel } from "./PersistentFleetPanel";
 import { TraceViewer } from "./TraceViewer";
+
+const TARGET_SURFACE_LABELS: Partial<Record<PatchTargetKind, string>> = {
+  fleet_topology: "Fleet structure",
+  agent: "Agent spec",
+  script: "Autonomous code",
+  skill: "Skill",
+  routine: "Routine",
+  eval: "Regression eval",
+  hard_policy: "Guardrail policy",
+  budget_cap: "Budget cap",
+  connector_scope: "Connector access",
+};
 
 interface HowItRunsTabProps {
   readonly crew: Crew;
   readonly artifacts: readonly HarnessArtifact[];
   readonly proposals: readonly MetaProposal[];
+  readonly replayCases?: readonly ReplayCase[];
   readonly onRollbackPatch: (proposalId: string) => void;
   readonly onRollbackCanary: (canaryId: string) => void;
   readonly onRunMetaLoop: () => void | Promise<void>;
@@ -75,6 +91,7 @@ export function HowItRunsTab({
   crew,
   artifacts,
   proposals,
+  replayCases = [],
   onRollbackPatch,
   onRollbackCanary,
   onRunMetaLoop,
@@ -83,13 +100,21 @@ export function HowItRunsTab({
   traceRevision = 0,
 }: HowItRunsTabProps) {
   const [showFiles, setShowFiles] = useState(false);
+  const [focusFilePath, setFocusFilePath] = useState<string | null>(null);
   const [sessions, setSessions] = useState<readonly SessionRecord[]>([]);
   const [loadingTraces, setLoadingTraces] = useState(false);
   const [expandedProposalId, setExpandedProposalId] = useState<string | null>(null);
   const [optimizing, setOptimizing] = useState(false);
+  const filesSectionRef = useRef<HTMLElement | null>(null);
   const loadSessionsRef = useRef(onLoadSessions);
   loadSessionsRef.current = onLoadSessions;
   const hasSessionLoader = Boolean(onLoadSessions);
+
+  function openHarnessFile(path: string) {
+    setFocusFilePath(path);
+    setShowFiles(true);
+    filesSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
 
   const loadTraces = useCallback(async (silent = false) => {
     const loader = loadSessionsRef.current;
@@ -127,6 +152,7 @@ export function HowItRunsTab({
             .map((s) => s.startedAtMs)
         : undefined;
   const historyLabels = formatHistoryLabels(history.length, historyTimestamps);
+  const watchdogGuards = replayCases.filter((c) => c.origin === "watchdog_rollback");
   const improvements = [
     ...proposals
       .filter(
@@ -138,15 +164,28 @@ export function HowItRunsTab({
       )
       .map((p) => {
         const replay = replaySummary(p.replayVerdict);
+        const surface = p.targetKind ? TARGET_SURFACE_LABELS[p.targetKind] : undefined;
+        const versionDelta =
+          p.baseVersion && p.candidateVersion
+            ? p.status === "rolled_back"
+              ? `${p.candidateVersion} → ${p.baseVersion}`
+              : `${p.baseVersion} → ${p.candidateVersion}`
+            : undefined;
+        const detailParts = [
+          surface,
+          versionDelta,
+          replay ? `${p.metaAgentName} · ${p.metricImpact} · ${replay}` : p.metricImpact,
+        ].filter((part): part is string => Boolean(part));
         return {
           id: p.id,
           title: p.title,
           rationale: p.rationale,
-          detail: replay ? `${p.metaAgentName} · ${p.metricImpact} · ${replay}` : p.metricImpact,
+          detail: detailParts.join(" · "),
           rolledBack: p.status === "rolled_back",
           needsReview: p.status === "needs_review",
           revised: p.status === "dismissed",
           targetPath: p.targetPath,
+          companionPaths: (p.companionFiles ?? []).map((f) => f.path),
           diffPreview: p.diffPreview,
           verdict: p.replayVerdict,
           rollback: () => onRollbackPatch(p.id),
@@ -161,6 +200,7 @@ export function HowItRunsTab({
       needsReview: false,
       revised: false,
       targetPath: undefined as string | undefined,
+      companionPaths: [] as readonly string[],
       diffPreview: undefined as string | undefined,
       verdict: undefined as ReplayVerdict | undefined,
       rollback: () => onRollbackCanary(c.id),
@@ -201,6 +241,8 @@ export function HowItRunsTab({
           />
         </ol>
       </section>
+
+      <PersistentFleetPanel crew={crew} onOpenFile={openHarnessFile} />
 
       <section aria-labelledby="improve-heading">
         <div className="flex items-center justify-between gap-4">
@@ -302,6 +344,21 @@ export function HowItRunsTab({
                         lines={parseDiff(item.diffPreview)}
                       />
                     ) : null}
+                    {item.companionPaths.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--muted)]">
+                        <span>Companion files:</span>
+                        {item.companionPaths.map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => openHarnessFile(p)}
+                            className="font-mono-code text-[11.5px] text-[var(--ink-secondary)] hover:underline"
+                          >
+                            {p}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
                     {item.verdict ? (
                       <div className="tabular-nums space-y-1 text-[12px] text-[var(--muted)]">
                         {item.verdict.cases.map((c) => (
@@ -329,6 +386,32 @@ export function HowItRunsTab({
             <li className="py-2.5 text-[12.5px] text-[var(--muted)]">No changes yet.</li>
           ) : null}
         </ul>
+        {watchdogGuards.length > 0 ? (
+          <div className="mt-5">
+            <h3 className="text-[12.5px] font-semibold text-[var(--ink)]">
+              Watchdog regression guards
+              <span className="tabular-nums ml-1.5 font-normal text-[var(--muted)]">
+                {watchdogGuards.length}
+              </span>
+            </h3>
+            <p className="mt-0.5 text-[12px] text-[var(--muted)]">
+              Live regressions automatically rolled back and pinned so future Meta-Loop replays must
+              pass them before promoting.
+            </p>
+            <ul className="mt-2 divide-y divide-[var(--border)] border-y border-[var(--border)]">
+              {watchdogGuards.map((rc) => (
+                <li key={rc.id} className="py-2">
+                  <div className="text-[12.5px] font-medium text-[var(--ink)]">{rc.title}</div>
+                  <ExpandableText
+                    text={rc.expectedOutcome}
+                    maxLines={2}
+                    className="mt-0.5 text-[12px] leading-snug text-[var(--muted)]"
+                  />
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
       </section>
 
       {onLoadSessions ? (
@@ -344,13 +427,14 @@ export function HowItRunsTab({
               sessions={sessions}
               loading={loadingTraces}
               onRefresh={() => void loadTraces()}
+              {...(fleet?.topology ? { fleetTopology: fleet.topology } : {})}
               {...(initialSessionId ? { initialSessionId } : {})}
             />
           </div>
         </section>
       ) : null}
 
-      <section>
+      <section ref={filesSectionRef}>
         <button
           type="button"
           aria-expanded={showFiles}
@@ -366,7 +450,7 @@ export function HowItRunsTab({
         </button>
         {showFiles ? (
           <div className="mt-3">
-            <FilesPanel artifacts={artifacts} />
+            <FilesPanel artifacts={artifacts} focusPath={focusFilePath} />
           </div>
         ) : null}
       </section>

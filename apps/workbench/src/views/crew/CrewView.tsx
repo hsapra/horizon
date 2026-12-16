@@ -150,6 +150,7 @@ export function CrewView({
             crew={crew}
             artifacts={state.artifacts.filter((a) => a.crewId === crew.id)}
             proposals={state.metaProposals.filter((p) => p.crewId === crew.id)}
+            replayCases={(state.replayCases ?? []).filter((c) => c.crewId === crew.id)}
             onRollbackPatch={actions.onRollbackPatch}
             onRollbackCanary={actions.onRollbackCanary}
             onRunMetaLoop={actions.onRunMetaLoop}

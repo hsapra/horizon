@@ -248,6 +248,14 @@ export interface MockHoldoutReport {
   readonly measuredAtMs: number;
 }
 
+export interface TrajectorySummary {
+  readonly simulatedDays: number;
+  readonly totalCycles: number;
+  readonly clockJumps: number;
+  readonly scheduledEventsFired: number;
+  readonly programRunsAtZeroCost: number;
+}
+
 export interface ReplayVerdict {
   readonly proposalId: string;
   readonly configVersion: string;
@@ -263,6 +271,7 @@ export interface ReplayVerdict {
   readonly maxCounterMetric: number;
   readonly inferredFieldRatio: number;
   readonly holdout?: MockHoldoutReport;
+  readonly trajectorySummary?: TrajectorySummary;
 }
 
 export type PromotionGateOutcome = "promote" | "revise" | "route_to_inbox";

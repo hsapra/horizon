@@ -169,6 +169,8 @@ export interface BuiltInToolContext {
   readonly dataDir: string;
   readonly goalHeadline: string;
   readonly isReplay: boolean;
+  /** True when replay runs inside an isolated per-trial temp workspace (`crewDir` is a temp dir, never live `dataDir`). */
+  readonly hasReplayWorkspace?: boolean;
   readonly currentPlan: string;
   readonly currentMemory: string;
   readonly learnedRules?: readonly string[];
@@ -343,6 +345,7 @@ export async function executeBuiltInTool(
   step: { readonly tool: string; readonly args: Record<string, unknown>; readonly reason: string },
 ): Promise<BuiltInToolOutcome> {
   const { tool, args } = step;
+  const canUseWorkspaceDisk = !ctx.isReplay || Boolean(ctx.hasReplayWorkspace);
 
   // --- Sandbox workstation tools (live only; replay routes via replayTransport) ---
   if (!ctx.isReplay && ctx.sandboxManager) {
@@ -733,7 +736,7 @@ export async function executeBuiltInTool(
           : undefined;
       const resumeOwner = rec.resumeOwner === true;
       const savedOwner =
-        !ctx.isReplay && entityKey ? readPersistentOwnerState(ctx.crewDir, entityKey) : null;
+        canUseWorkspaceDisk && entityKey ? readPersistentOwnerState(ctx.crewDir, entityKey) : null;
       const requestedRole =
         rawRole || (resumeOwner && savedOwner?.ownerRole ? savedOwner.ownerRole : "");
       if (!requestedRole || !rawTask) {
@@ -798,7 +801,7 @@ export async function executeBuiltInTool(
       // and append an explicit pointer rather than discarding the tail.
       let task = rawTask;
       if (rawTask.length > MAX_INLINE_TASK_CHARS) {
-        if (!ctx.isReplay) {
+        if (canUseWorkspaceDisk) {
           const specDir = join(ctx.crewDir, "entities");
           mkdirSync(specDir, { recursive: true });
           const specName = `${(entityKey ?? role)
@@ -1007,7 +1010,7 @@ export async function executeBuiltInTool(
 
   // --- Authoritative Durable Work Queue (domain-agnostic; supports `work.*` and legacy `backlog.*`) ---
   if (tool === "work.list" || tool === "backlog.list") {
-    const items = ctx.isReplay ? [] : readBacklog(ctx.crewDir);
+    const items = canUseWorkspaceDisk ? readBacklog(ctx.crewDir) : [];
     const statusFilter =
       typeof args.status === "string" && isValidBacklogStatus(args.status)
         ? args.status
@@ -1055,7 +1058,7 @@ export async function executeBuiltInTool(
           : undefined;
     const hasPriorArt =
       typeof args.existingPriorArt === "string" && args.existingPriorArt.trim().length > 0;
-    if (ctx.isReplay) {
+    if (!canUseWorkspaceDisk) {
       if (ctx.deliveryTelemetry) {
         ctx.deliveryTelemetry.backlogUpdates += 1;
         if (hasPriorArt) {
@@ -1147,7 +1150,7 @@ export async function executeBuiltInTool(
         observation: { ok: false, error: "work.recordAttempt requires id and summary" },
       };
     }
-    if (ctx.isReplay) {
+    if (!canUseWorkspaceDisk) {
       return {
         handled: true,
         effect: "write",
@@ -1251,7 +1254,7 @@ export async function executeBuiltInTool(
               (x): x is string => typeof x === "string" && x.trim().length > 0,
             )
           : undefined;
-    if (ctx.isReplay) {
+    if (!canUseWorkspaceDisk) {
       return {
         handled: true,
         effect: "write",
@@ -1269,7 +1272,7 @@ export async function executeBuiltInTool(
       },
       ctx.nowMs(),
     );
-    if (outcome.ok && measuredOutcome) {
+    if (!ctx.isReplay && outcome.ok && measuredOutcome) {
       recordOutcomeEntry(ctx.crewDir, {
         atMs: ctx.nowMs(),
         kind: "measured_outcome",
@@ -1296,7 +1299,7 @@ export async function executeBuiltInTool(
     const changedScopes = Array.isArray(args.changedScopes)
       ? args.changedScopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
       : undefined;
-    if (ctx.isReplay) {
+    if (!canUseWorkspaceDisk) {
       return {
         handled: true,
         effect: "read",
@@ -1564,7 +1567,7 @@ export async function executeBuiltInTool(
   // --- Persistent workspace plan, memory, and harness files ---
   if (tool === "crew.updatePlan") {
     const planText = typeof args.plan === "string" ? args.plan.trim() : "";
-    if (!ctx.isReplay && planText) {
+    if (canUseWorkspaceDisk && planText) {
       mkdirSync(ctx.crewDir, { recursive: true });
       writeFileSync(join(ctx.crewDir, "PLAN.md"), planText, "utf8");
     }
@@ -1593,9 +1596,9 @@ export async function executeBuiltInTool(
       id: fallbackSlug,
       memoryPath: `memory/agents/${fallbackSlug}.md`,
     };
-    const chars = ctx.isReplay
-      ? content.length
-      : writeAgentCraftMemory(ctx.crewDir, targetAgent, content, modeArg);
+    const chars = canUseWorkspaceDisk
+      ? writeAgentCraftMemory(ctx.crewDir, targetAgent, content, modeArg)
+      : content.length;
     return {
       handled: true,
       effect: "write",
@@ -1618,7 +1621,9 @@ export async function executeBuiltInTool(
         observation: { saved: false, error: "crew.updateMemory requires non-empty content" },
       };
     }
-    const chars = ctx.isReplay ? content.length : writeCrewMemory(ctx.crewDir, content, modeArg);
+    const chars = canUseWorkspaceDisk
+      ? writeCrewMemory(ctx.crewDir, content, modeArg)
+      : content.length;
     return {
       handled: true,
       effect: "write",
@@ -1627,12 +1632,15 @@ export async function executeBuiltInTool(
     };
   }
   if (tool === "workspace.listFiles") {
+    const files = ctx.isReplay
+      ? ctx.hasReplayWorkspace
+        ? [...new Set([...ctx.harnessFiles.map((f) => f.path), ...listWorkspaceFiles(ctx.crewDir)])]
+        : ctx.harnessFiles.map((f) => f.path)
+      : listWorkspaceFiles(ctx.crewDir);
     return {
       handled: true,
       effect: "read",
-      observation: {
-        files: ctx.isReplay ? ctx.harnessFiles.map((f) => f.path) : listWorkspaceFiles(ctx.crewDir),
-      },
+      observation: { files },
     };
   }
   if (tool === "workspace.readFile") {
@@ -1640,12 +1648,30 @@ export async function executeBuiltInTool(
     const safeRel = reqPath.replace(/\\/g, "/").replace(/^\/+/, "");
     if (ctx.isReplay) {
       const hit = ctx.harnessFiles.find((f) => f.path === safeRel);
+      if (hit) {
+        return {
+          handled: true,
+          effect: "read",
+          observation: { path: hit.path, content: boundHeadTail(hit.content, 16_000, hit.path) },
+        };
+      }
+      if (ctx.hasReplayWorkspace && safeRel && !safeRel.includes("..")) {
+        const full = join(ctx.crewDir, safeRel);
+        if (existsSync(full)) {
+          return {
+            handled: true,
+            effect: "read",
+            observation: {
+              path: safeRel,
+              content: boundHeadTail(readFileSync(full, "utf8"), 16_000, safeRel),
+            },
+          };
+        }
+      }
       return {
         handled: true,
         effect: "read",
-        observation: hit
-          ? { path: hit.path, content: boundHeadTail(hit.content, 16_000, hit.path) }
-          : { error: "not_found" },
+        observation: { error: "not_found" },
       };
     }
     if (safeRel && !safeRel.includes("..")) {
@@ -1695,7 +1721,7 @@ export async function executeBuiltInTool(
     if (!explicitHarnessKind) {
       // Ordinary workspace file (notes/, drafts/, reports/, data/, etc.): write directly
       // without silently redirecting into skills/ or promoting into permanent harness prompts.
-      if (!ctx.isReplay) {
+      if (canUseWorkspaceDisk) {
         const full = join(ctx.crewDir, safeRel);
         mkdirSync(dirname(full), { recursive: true });
         writeFileSync(full, content, "utf8");

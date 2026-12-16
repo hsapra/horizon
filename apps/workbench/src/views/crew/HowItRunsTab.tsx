@@ -63,6 +63,31 @@ function formatHistoryLabels(
   });
 }
 
+export function formatTrajectorySummary(verdict: ReplayVerdict | undefined): string | null {
+  const ts = verdict?.trajectorySummary;
+  if (!ts || (ts.totalCycles <= 1 && ts.simulatedDays <= 0)) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (ts.simulatedDays > 0) {
+    parts.push(`Simulated ${Number(ts.simulatedDays.toFixed(1))}d`);
+  } else {
+    parts.push("Simulated");
+  }
+  parts.push(`${ts.totalCycles} ${ts.totalCycles === 1 ? "cycle" : "cycles"}`);
+  if (ts.scheduledEventsFired > 0) {
+    parts.push(
+      `${ts.scheduledEventsFired} ${ts.scheduledEventsFired === 1 ? "world event" : "world events"}`,
+    );
+  }
+  if (ts.programRunsAtZeroCost > 0) {
+    parts.push(
+      `${ts.programRunsAtZeroCost} $0 ${ts.programRunsAtZeroCost === 1 ? "program run" : "program runs"}`,
+    );
+  }
+  return parts.join(" · ");
+}
+
 function replaySummary(verdict: ReplayVerdict | undefined): string | null {
   if (!verdict) {
     return null;
@@ -295,6 +320,7 @@ export function HowItRunsTab({
         <ul className="mt-4 divide-y divide-[var(--border)] border-y border-[var(--border)]">
           {improvements.map((item) => {
             const open = expandedProposalId === item.id;
+            const trajectoryLine = formatTrajectorySummary(item.verdict);
             return (
               <li key={item.id} className="py-2.5">
                 <div className="flex items-start gap-4">
@@ -329,7 +355,7 @@ export function HowItRunsTab({
                     </Button>
                   )}
                 </div>
-                {open && (item.rationale || item.diffPreview) ? (
+                {open && (item.rationale || item.diffPreview || item.verdict) ? (
                   <div className="mt-3 space-y-2.5">
                     {item.rationale ? (
                       <ExpandableText
@@ -361,6 +387,9 @@ export function HowItRunsTab({
                     ) : null}
                     {item.verdict ? (
                       <div className="tabular-nums space-y-1 text-[12px] text-[var(--muted)]">
+                        {trajectoryLine ? (
+                          <div className="text-[var(--ink-secondary)]">{trajectoryLine}</div>
+                        ) : null}
                         {item.verdict.cases.map((c) => (
                           <div key={c.caseId} className="flex items-center justify-between gap-4">
                             <span

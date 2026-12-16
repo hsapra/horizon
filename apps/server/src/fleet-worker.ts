@@ -549,6 +549,7 @@ export async function runDelegatedWorker(
 ): Promise<DelegatedWorkerResult> {
   const model = ctx.fleetModels[spec.tier];
   const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
+  const canUseWorkspaceDisk = !ctx.isReplay || Boolean(ctx.hasReplayWorkspace);
   const spawnSeq = preallocated?.spawnSeq ?? ctx.nextSeq();
   const workerId = preallocated?.workerId ?? `w_${depth}_${spawnSeq}`;
   const parentId = ctx.parentWorkerId ?? "lead";
@@ -611,9 +612,9 @@ export async function runDelegatedWorker(
   ].join("\n");
 
   const entityHistory =
-    !ctx.isReplay && spec.entityKey ? readEntityMemory(ctx.crewDir, spec.entityKey) : "";
+    canUseWorkspaceDisk && spec.entityKey ? readEntityMemory(ctx.crewDir, spec.entityKey) : "";
   const agentCraftMemory =
-    !ctx.isReplay && spec.persistentAgent
+    canUseWorkspaceDisk && spec.persistentAgent
       ? readAgentCraftMemory(ctx.crewDir, spec.persistentAgent)
       : "";
   const boundSkillBlocks = (spec.persistentAgent?.boundSkills ?? [])
@@ -623,20 +624,20 @@ export async function runDelegatedWorker(
     })
     .filter(Boolean);
   const existingOwnerState =
-    !ctx.isReplay && spec.entityKey && spec.mode !== "verify"
+    canUseWorkspaceDisk && spec.entityKey && spec.mode !== "verify"
       ? readPersistentOwnerState(ctx.crewDir, spec.entityKey)
       : null;
   const ownerResumeBrief = existingOwnerState
     ? formatPersistentOwnerResumeBrief(existingOwnerState)
     : "";
-  const evidenceDigest = !ctx.isReplay
+  const evidenceDigest = canUseWorkspaceDisk
     ? formatEvidenceLedgerDigest(ctx.crewDir, spec.entityKey, 8)
     : "";
-  const currentRevisionFingerprint = !ctx.isReplay
+  const currentRevisionFingerprint = canUseWorkspaceDisk
     ? computeWorkspaceFingerprint(ctx.crewDir)
     : undefined;
   let verifierFreshnessNote = "";
-  if (!ctx.isReplay && spec.mode === "verify" && spec.entityKey) {
+  if (canUseWorkspaceDisk && spec.mode === "verify" && spec.entityKey) {
     const matchedItem = readBacklog(ctx.crewDir).find(
       (i) => i.id === spec.entityKey || i.entityKey === spec.entityKey,
     );
@@ -665,11 +666,13 @@ export async function runDelegatedWorker(
 
   // Re-read authoritative workspace state at delegation time so subagents spawned
   // mid-run inherit live plan, memory, and backlog updates instead of stale Turn-0 snapshots.
-  const freshPlan = !ctx.isReplay ? readCrewPlan(ctx.crewDir) || ctx.currentPlan : ctx.currentPlan;
-  const freshMemory = !ctx.isReplay
+  const freshPlan = canUseWorkspaceDisk
+    ? readCrewPlan(ctx.crewDir) || ctx.currentPlan
+    : ctx.currentPlan;
+  const freshMemory = canUseWorkspaceDisk
     ? readCrewMemory(ctx.crewDir) || ctx.currentMemory
     : ctx.currentMemory;
-  const freshBacklogDigest = !ctx.isReplay
+  const freshBacklogDigest = canUseWorkspaceDisk
     ? formatBacklogDigest(readBacklog(ctx.crewDir))
     : (ctx.backlogSummary ?? "");
 
@@ -1042,7 +1045,7 @@ export async function runDelegatedWorker(
         ? "exhausted"
         : "completed";
 
-  if (!ctx.isReplay && spec.entityKey && !exitedMalformed) {
+  if (canUseWorkspaceDisk && spec.entityKey && !exitedMalformed) {
     const finishNow = ctx.nowMs();
     const stamp = new Date(finishNow).toISOString().slice(0, 19);
     const endRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
@@ -1074,7 +1077,7 @@ export async function runDelegatedWorker(
           verifier: spec.role,
           verdict: finalVerdict,
           summary: finalOutput.slice(0, 400),
-          provenance: "recorded",
+          provenance: ctx.isReplay ? "replayed" : "recorded",
           revisionFingerprint: endRevisionFingerprint,
           ...(spec.changedScopes && spec.changedScopes.length > 0
             ? { verifiedScopes: spec.changedScopes }

@@ -11,6 +11,7 @@ import {
   type ReplayForkMetadata,
   type ReplayVerdict,
   type SessionRecord,
+  type TrajectorySummary,
   checkRealityWatchdog,
   evaluatePromotionGate,
 } from "@horizon/core";
@@ -19,6 +20,7 @@ import {
   type PerToolMock,
   type PersonaSpec,
   type WorldModelAgent,
+  type WorldScheduler,
   type WorldSnapshot,
   createCounterfactualWorld,
 } from "./world.js";
@@ -34,8 +36,11 @@ export type {
   ReplayCaseOrigin,
   ReplayCaseRole,
   ReplayVerdict,
+  TrajectorySummary,
 };
 export { checkRealityWatchdog, evaluatePromotionGate };
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface SimTask {
   readonly id: string;
@@ -71,6 +76,7 @@ function buildWorldForTask(
   fork?: ReplayForkMetadata,
   extra?: {
     readonly toolMock?: PerToolMock;
+    readonly worldScheduler?: WorldScheduler;
     readonly recordedSessions?: readonly SessionRecord[];
   },
 ): CounterfactualWorld {
@@ -81,6 +87,7 @@ function buildWorldForTask(
     ...(task.personas ? { personas: task.personas } : {}),
     ...(worldAgent ? { worldAgent } : {}),
     ...(extra?.toolMock ? { toolMock: extra.toolMock } : {}),
+    ...(extra?.worldScheduler ? { worldScheduler: extra.worldScheduler } : {}),
     ...(extra?.recordedSessions ? { recordedSessions: extra.recordedSessions } : {}),
     ...(fork ? { fork } : {}),
   });
@@ -144,6 +151,12 @@ export async function evaluatePassK(
   };
 }
 
+export interface ControlArmTrialResult {
+  readonly costUsd: number;
+  readonly totalCycles?: number;
+  readonly programRunsAtZeroCost?: number;
+}
+
 export interface ControlArmEvalOptions {
   readonly proposalId: string;
   readonly configVersion: string;
@@ -151,18 +164,19 @@ export interface ControlArmEvalOptions {
   readonly runsPerCase?: number;
   readonly worldAgent?: WorldModelAgent;
   readonly toolMock?: PerToolMock;
+  readonly worldScheduler?: WorldScheduler;
   readonly recordedSessions?: readonly SessionRecord[];
   readonly holdout?: MockHoldoutReport;
   readonly runControl: (
     world: CounterfactualWorld,
     task: SimTask,
     runIndex: number,
-  ) => Promise<{ readonly costUsd: number }>;
+  ) => Promise<ControlArmTrialResult>;
   readonly runCandidate: (
     world: CounterfactualWorld,
     task: SimTask,
     runIndex: number,
-  ) => Promise<{ readonly costUsd: number }>;
+  ) => Promise<ControlArmTrialResult>;
 }
 
 /**
@@ -190,6 +204,11 @@ export async function evaluateWithControlArm(
   let ctrlCostSum = 0;
   let maxCounterMetric = 0;
   let inferredSum = 0;
+  let maxSimulatedDays = 0;
+  let totalCyclesSum = 0;
+  let clockJumpsSum = 0;
+  let scheduledEventsFiredSum = 0;
+  let programRunsAtZeroCostSum = 0;
   const totalTrials = Math.max(1, options.tasks.length * n);
 
   for (const task of options.tasks) {
@@ -210,6 +229,7 @@ export async function evaluateWithControlArm(
       };
       const worldExtra = {
         ...(options.toolMock ? { toolMock: options.toolMock } : {}),
+        ...(options.worldScheduler ? { worldScheduler: options.worldScheduler } : {}),
         ...(options.recordedSessions ? { recordedSessions: options.recordedSessions } : {}),
       };
       const ctrlWorld = buildWorldForTask(
@@ -253,6 +273,15 @@ export async function evaluateWithControlArm(
       caseInferredSum += candSnap.inferredFieldRatio;
       inferredSum += candSnap.inferredFieldRatio;
       sampleSessionIds.push(candSnap.session.sessionId);
+
+      const trialSimDays = Math.max(0, candSnap.nowMs - task.startMs) / DAY_MS;
+      maxSimulatedDays = Math.max(maxSimulatedDays, trialSimDays);
+      totalCyclesSum += candRes.totalCycles ?? 1;
+      clockJumpsSum += candSnap.session.events.filter((e) => e.kind === "clock_advance").length;
+      scheduledEventsFiredSum += candSnap.session.events.filter(
+        (e) => e.kind === "inbound_trigger",
+      ).length;
+      programRunsAtZeroCostSum += candRes.programRunsAtZeroCost ?? 0;
     }
 
     if (role === "target") {
@@ -278,6 +307,17 @@ export async function evaluateWithControlArm(
     });
   }
 
+  const trajectorySummary: TrajectorySummary | undefined =
+    options.tasks.length > 0
+      ? {
+          simulatedDays: Number(maxSimulatedDays.toFixed(2)),
+          totalCycles: totalCyclesSum,
+          clockJumps: clockJumpsSum,
+          scheduledEventsFired: scheduledEventsFiredSum,
+          programRunsAtZeroCost: programRunsAtZeroCostSum,
+        }
+      : undefined;
+
   return {
     proposalId: options.proposalId,
     configVersion: options.configVersion,
@@ -293,6 +333,7 @@ export async function evaluateWithControlArm(
     maxCounterMetric,
     inferredFieldRatio: inferredSum / totalTrials,
     ...(options.holdout ? { holdout: options.holdout } : {}),
+    ...(trajectorySummary ? { trajectorySummary } : {}),
   };
 }
 

@@ -1,6 +1,7 @@
 import type {
   Clock,
   FieldProvenanceEntry,
+  FleetTriggerKind,
   MockAnswer,
   MockResolutionTier,
   ReplayForkMetadata,
@@ -26,6 +27,7 @@ export interface ScheduledWorldEvent {
   readonly topic: string;
   readonly actor: string;
   readonly payload: Record<string, unknown>;
+  readonly triggerKind?: FleetTriggerKind;
 }
 
 export interface VirtualWrite {
@@ -80,6 +82,14 @@ export interface WorldScheduler {
     readonly personas: readonly PersonaSpec[];
     readonly historyEvents: readonly TraceEvent[];
   }): Promise<WorldSchedulerDecision>;
+  scheduleAmbientEvents?(input: {
+    readonly nowMs: number;
+    readonly horizonDays: number;
+    readonly overlay: Readonly<Record<string, unknown>>;
+    readonly personas: readonly PersonaSpec[];
+    readonly recordedSessions: readonly SessionRecord[];
+    readonly cycleIndex?: number;
+  }): Promise<WorldSchedulerDecision>;
 }
 
 /** Backward-compatible combined adapter (prefer `toolMock` + `worldScheduler`). */
@@ -121,6 +131,7 @@ export interface CounterfactualWorld {
   scheduleEvent(event: ScheduledWorldEvent): void;
   advanceThinking(ms: number): void;
   advanceTime(deltaMs: number): readonly ScheduledWorldEvent[];
+  peekNextEventAtMs(): number | null;
   jumpToNextEvent(): readonly ScheduledWorldEvent[];
   callTool(input: {
     readonly tool: string;
@@ -209,7 +220,7 @@ export function createCounterfactualWorld(
         seq: nextSeq(),
         atMs: evt.atMs,
         kind: "inbound_trigger",
-        triggerKind: "event",
+        triggerKind: evt.triggerKind ?? "event",
         actor: evt.actor,
         topic: evt.topic,
         payload: structuredClone(evt.payload),
@@ -511,6 +522,7 @@ export function createCounterfactualWorld(
       for (const evt of decision.scheduled) {
         pendingEvents.push({
           atMs: evt.dueAtMs,
+          triggerKind: evt.triggerKind,
           topic: evt.topic,
           actor: evt.actor,
           payload: evt.payload,
@@ -546,6 +558,12 @@ export function createCounterfactualWorld(
       }
       recordClockJump(clockMs + deltaMs, "idle_jump");
       return drainDueEvents();
+    },
+    peekNextEventAtMs() {
+      if (pendingEvents.length === 0) {
+        return null;
+      }
+      return Math.min(...pendingEvents.map((e) => e.atMs));
     },
     jumpToNextEvent() {
       if (pendingEvents.length === 0) {

@@ -91,21 +91,72 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     expect(boundedMem).toContain("Confirmed root cause at worker.ts:412");
     expect(boundedMem).toContain("workspace.readFile");
 
-    // Post-cycle automatic compaction triggers on ANY new active steering (including purely qualitative
-    // direction changes with zero numbers) via SHA-256 steering-fingerprint, AND size > 16,000 (MEMORY.md),
-    // archiving both raw files before rewriting into the 2 canonical sections.
+    // Post-cycle automatic semantic compaction is strictly LLM-driven (never mutates files offline
+    // or stamps a bogus fingerprint when no model is available, so live runs retry cleanly).
     const crew = makeTestCrew({
       nudges: ["Focus on enterprise accounts and stop targeting SMB onboarding flows."],
     });
-    const compacted = await maybeCompactCrewContext({
+    const offlineSkipped = await maybeCompactCrewContext({
       crew,
       crewDir,
       nowMs: Date.parse("2026-12-16T17:00:00.000Z"),
     });
+    expect(offlineSkipped.compactedFiles).toEqual([]);
+    expect(offlineSkipped.usedModel).toBe(false);
+    expect(readFileSync(join(crewDir, "PLAN.md"), "utf8")).toBe(planText);
 
+    // With a live model configured, semantic compaction receives active steering + BACKLOG.json
+    // + OUTCOMES.jsonl, archives raw files only after valid LLM output, and stamps fingerprint.
+    upsertBacklogItem(
+      crewDir,
+      {
+        title: "SMB onboarding email wizard",
+        status: "rejected",
+        decisionReason: "Deprioritized in favor of enterprise focus",
+      },
+      Date.parse("2026-12-16T16:50:00.000Z"),
+    );
+    const compactPrompts: string[] = [];
+    const compactFetch: typeof fetch = async (_url, init) => {
+      const msgs = parseChatMessages(init);
+      const userPrompt = msgs[1]?.content ?? "";
+      compactPrompts.push(userPrompt);
+      if (userPrompt.includes("Current PLAN.md")) {
+        return openAiResponse(
+          [
+            "## Settled State & Reconciled Decisions",
+            "- Focus on enterprise accounts; stopped targeting SMB onboarding flows.",
+            "",
+            "## Recent Findings & Active Next Steps",
+            "- [ ] Ship retry queue instrumentation PR",
+          ].join("\n"),
+        );
+      }
+      return openAiResponse(
+        [
+          "## Settled State & Reconciled Decisions",
+          "- Reconciled historical memory under enterprise focus.",
+          "",
+          "## Recent Findings & Active Next Steps",
+          "- Confirmed root cause at worker.ts:412",
+        ].join("\n"),
+      );
+    };
+
+    const compacted = await maybeCompactCrewContext({
+      crew,
+      crewDir,
+      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
+      apiKey: "sk-test-compact",
+      fetchImpl: compactFetch,
+      nowMs: Date.parse("2026-12-16T17:00:00.000Z"),
+    });
+
+    expect(compacted.usedModel).toBe(true);
     expect(compacted.compactedFiles).toContain("PLAN.md");
     expect(compacted.compactedFiles).toContain("MEMORY.md");
     expect(compacted.archivedPaths).toHaveLength(2);
+    expect(compactPrompts[0]).toContain("SMB onboarding email wizard");
     for (const rel of compacted.archivedPaths) {
       expect(rel.startsWith("archive/")).toBe(true);
       expect(existsSync(join(crewDir, rel))).toBe(true);
@@ -125,13 +176,18 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     expect(compactedMemory).toContain("## Recent Findings & Active Next Steps");
     expect(compactedMemory).toContain("Confirmed root cause at worker.ts:412");
 
-    // Second pass with unchanged steering and compact file sizes is a no-op (no redundant re-compaction).
+    // Second pass with unchanged steering and compact file sizes is a no-op (no redundant LLM call).
+    const callsBefore = compactPrompts.length;
     const secondPass = await maybeCompactCrewContext({
       crew,
       crewDir,
+      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
+      apiKey: "sk-test-compact",
+      fetchImpl: compactFetch,
       nowMs: Date.parse("2026-12-16T17:05:00.000Z"),
     });
     expect(secondPass.compactedFiles).toEqual([]);
+    expect(compactPrompts.length).toBe(callsBefore);
   });
 
   it("injects Authoritative Operating Brief (all active nudges + learned rulings with precedence) into BOTH Lead and workers, and preserves >2,200 char worker handoffs", async () => {

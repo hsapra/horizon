@@ -210,7 +210,7 @@ function buildSystemPrompt(params: {
     ...sandboxToolLines,
     "- web.search (read) — Search the public internet for docs, API references, and error fixes | args: { query: string, maxResults?: number }",
     "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
-    '- fleet.delegate (read) — PRIMARY EXECUTION ENGINE: spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or persistent agents/*.md spec, up to depth 3). Set `async: true` to launch workers in the background without blocking so you can act as soon as the first ones finish while slower workers keep running. Pass `entityKey` (e.g. "branch/fix-auth", "pr/12", "account/acme") so Horizon automatically loads & persists `entities/<key>.md` across cycles. Modes: "manager" (workstream lead that spawns child managers/specialists and can author agents/*.md roles), "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail) | args: { specialists: [{ role: string, mode?: "manager"|"read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }',
+    '- fleet.delegate (read) — OPTIONAL DELEGATION ENGINE: assign ONE persistent owner (`mode: "coder"`) per deliverable/WorkItem (with `entityKey` + `resumeOwner: true` to resume the SAME owner on follow-ups or verification failures instead of spawning step-by-step micro-agents), or spawn parallel workers ONLY for genuinely independent deliverables or a fresh-context independent `mode: "verify"` review. Pre-dispatch validation rejects assignments requiring tools unavailable for the chosen mode. Modes: "coder" (persistent end-to-end deliverable owner with full workspace/repoSync/program tools), "verify" (independent incremental verifier returning pass/fail), "read_only" (targeted parallel research), "manager" (OPTIONAL coordinator ONLY for multiple independent parallel deliverables) | args: { specialists: [{ role?: string, mode?: "coder"|"verify"|"read_only"|"manager", tier?: "lead"|"specialist"|"fast", entityKey?: string, resumeOwner?: boolean, requiredTools?: string[], changedScopes?: string[], task: string, maxSteps?: number }], async?: boolean }',
     '- fleet.await (read) — Collect background workers launched with `async: true`. `mode: "any"` (default) returns immediately as soon as the next worker finishes so you can act on it while others keep running; `mode: "all"` waits for all active workers | args: { mode?: "any"|"all", workerIds?: string[] }',
     "- fleet.extendTurns (read) — Adaptively extend this cycle's turn budget (up to +8 steps per extension, max 2 extensions, ceiling 30 steps) when actively closing out unmet goal work or waiting on finishing workers (gated by live daily budget & real tool progress) | args: { extraSteps: number, reason: string }",
     "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
@@ -223,6 +223,7 @@ function buildSystemPrompt(params: {
     '- work.recordAttempt (write workspace) — Log what this session tried on a WorkItem so future sessions never repeat failed approaches | args: { id, summary, outcome: "succeeded"|"failed"|"inconclusive", actor? }',
     "- work.recordDelivery (write workspace) — Record an external live delivery receipt on a WorkItem (rejected during replay/simulation; live execution only; marks item `delivered` when verification gate is satisfied unless `markDelivered: false`) | args: { id, kind, target?, summary, url?, confirmedBy?, markDelivered? }",
     "- work.recordOutcome (write workspace) — Record measured real-world outcome, delivery URL, or human feedback on a WorkItem | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
+    "- work.getEvidence (read) — Inspect recorded execution/check receipts, persistent owner state, and incremental verification freshness for an entity/WorkItem (REUSE passing receipts at unchanged revisions instead of re-running commands) | args: { entityKey?: string, workItemId?: string, changedScopes?: string[] }",
     "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
@@ -242,14 +243,14 @@ function buildSystemPrompt(params: {
       : []),
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
     `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
-    "DELEGATE-FIRST ORCHESTRATION (Director -> Managers -> Specialists -> Independent Verifier, up to depth 3):",
-    "- YOU ARE THE ORCHESTRATOR, NOT A SOLO GRIND WORKER: Your Durable Work Queue (`BACKLOG.json`), `PLAN.md`, and `MEMORY.md` are ALREADY preloaded in your Turn-1 Authoritative Operating Brief below — do NOT waste Turn 1 calling `work.list` unless you need to filter by a specific status or refresh mid-run. Delegate execution via `fleet.delegate` instead of running long sequential loops in your own context.",
-    "- SPAWN `manager` workers for compound workstreams (they decompose further, spawn depth-2/3 `read_only`, `coder`, and `verify` specialists, and can persist recurring role blueprints under `agents/<role>.md`).",
-    "- SPAWN 2-6 parallel workers whenever multiple work items, subsystems, or accounts can progress concurrently.",
-    "- MULTI-WORKSTREAM PARALLELISM & RECONCILIATION: When a goal or steering spans multiple independent work items or pillars, launch parallel `manager` or specialist workstreams simultaneously instead of serializing independent items. Reconcile findings back into the Durable Work Queue (`work.upsert`) and Org Wiki.",
-    '- ALWAYS attach `entityKey` (prefer the `WorkItem` ID `wi_...` or entity identifier) when delegating work so workers inherit persistent `entities/<key>.md` state and `mode: "verify"` workers automatically record live runtime verification receipts.',
-    "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) and reusable deterministic programs (`software/<name>.py` or `scripts/<name>.py`) whenever recurring work appears so future cycles become faster and cheaper.",
-    "- ALWAYS spawn a fresh-context `verify` worker (or independent verification check) before marking a WorkItem `delivered`; proceed only on verdict `pass`.",
+    "PERSISTENT OWNERSHIP & OPTIONAL DELEGATION (eliminate redundant coordination & cold restarts):",
+    "- ONE PERSISTENT OWNER PER DELIVERABLE: Keep a single deliverable/WorkItem with ONE persistent owner (`entityKey` matching the WorkItem ID or deliverable key) from inspection through implementation, automated checks, fixups, and delivery prep. NEVER spawn a chain of step-scoped agents (no separate author -> editor -> blocker -> rebaser agents for one feature).",
+    '- DELEGATION IS OPTIONAL, NOT MANDATORY: Handle straightforward single-deliverable checks, synthesis, and external connector writes yourself. Delegate ONLY when work is genuinely independent (parallel separate deliverables) OR when running a fresh-context independent `mode: "verify"` review.',
+    '- NO DEFAULT MANAGER LAYERS: Do NOT wrap a single deliverable in a `mode: "manager"` worker. Use `manager` ONLY when coordinating genuinely separate parallel deliverables.',
+    "- RESUME THE EXISTING OWNER ON FAILURE: If an independent `verify` check returns `fail` or follow-up work arrives on an existing `entityKey`, resume the SAME persistent owner (`fleet.delegate` with `entityKey` and `resumeOwner: true`) so it fixes the exact findings with its prior context intact.",
+    "- REUSE RECORDED EVIDENCE & VERIFY INCREMENTALLY: Check `work.getEvidence` / recorded check receipts before re-running commands or tests. Passing checks at an unchanged revision are automatically reused by the runtime; when minor edits occur, pass `changedScopes` so verification focuses ONLY on affected components.",
+    "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) and reusable autonomous `$0` software (`software/<name>.py` + `program.register`) whenever recurring work appears so future cycles run independently without LLM overhead.",
+    "- ALWAYS run an independent `verify` check (or confirm fresh passing verification via `work.getEvidence`) before marking a WorkItem `delivered`; proceed only on verdict `pass`.",
     ...(params.verifierAgentSpec?.prompt
       ? [
           `- Active Independent Verifier policy (agents/verifier.md) is enforced automatically on every \`mode: "verify"\` worker: ${params.verifierAgentSpec.role}.`,
@@ -594,7 +595,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let totalCostUsd = 0;
   let finalStep: Extract<RunnerStep, { type: "final" }> | null = null;
   let consecutiveParseFailures = 0;
-  let sequentialDirectReads = 0;
   let hitDailyBudgetMidRun = false;
   let pausedMidRun = false;
   let memorySavedThisRun = false;
@@ -861,7 +861,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         effect: "read",
         scope: "service",
         args: step.args,
-        result: boundJsonValue(observation),
+        result: boundJsonValue(observation, 40, 4_000),
         durationMs: Math.max(0, input.nowMs() - stepAtMs),
         provenance: [{ path: "/", kind: "recorded" }],
       });
@@ -948,7 +948,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         scope: "service",
         args: step.args,
       });
-      observation = boundJsonValue(res.value);
+      observation = boundJsonValue(res.value, 60, 8_000);
     } else {
       const entry = liveTools.get(step.tool);
       if (!entry) {
@@ -1150,7 +1150,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               });
               if (invoked.ok) {
                 deliveryTelemetry.externalDeliveries += 1;
-                observation = boundJsonValue(invoked.result);
+                observation = boundJsonValue(invoked.result, 40, 6_000);
                 input.store.saveOutbox({
                   idempotencyKey: crossSessionIdempotencyKey,
                   runId: input.runId,
@@ -1194,37 +1194,27 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       durationMs: Math.max(0, toolFinishedAt - stepAtMs),
       provenance: [{ path: "/", kind: "recorded" }],
     });
-    if (step.tool === "fleet.delegate" || effect === "write") {
-      sequentialDirectReads = 0;
-    } else {
-      sequentialDirectReads += 1;
-    }
     const remainingSteps = currentMaxSteps - (stepIdx + 1);
     const liveCapForTag = getCurrentDailyCap();
     const budgetTag =
       !isReplay && liveCapForTag > 0
         ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${liveCapForTag.toFixed(0)} daily budget`
         : "";
-    const delegationHint =
-      !isReplay &&
-      remainingSteps > 3 &&
-      sequentialDirectReads > 0 &&
-      sequentialDirectReads % 3 === 0
-        ? " [Orchestrator nudge: 3+ direct tool calls in your own context — delegate remaining investigation, coding, or verification to parallel manager/specialist workers via fleet.delegate (with entityKey) to keep Lead context focused.]"
-        : "";
-    const hasDeliveryCheckpoint =
+    const checkpointObj =
       typeof observation === "object" &&
       observation !== null &&
-      "_deliveryCheckpoint" in (observation as Record<string, unknown>);
-    const deliveryCheckpointHint = hasDeliveryCheckpoint
-      ? ' [DELIVERY CHECKPOINT: 4+ read_only workers ran with 0 coder workers — stop expanding discovery, bootstrap/start dev env via sandbox.devEnv if needed, spawn a "coder" worker in an isolated sandbox.worktree, and verify with a fresh "verify" worker.]'
+      "_deliveryCheckpoint" in (observation as Record<string, unknown>)
+        ? ((observation as Record<string, unknown>)._deliveryCheckpoint as { guidance?: string })
+        : undefined;
+    const deliveryCheckpointHint = checkpointObj?.guidance
+      ? ` [ACTION CHECKPOINT: ${checkpointObj.guidance}]`
       : "";
     const stepHint =
       remainingSteps === 0
         ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
         : remainingSteps <= 2
           ? ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write, call fleet.extendTurns if actively finishing an unmet goal, or return final JSON.]`
-          : ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag}]${delegationHint}${deliveryCheckpointHint}`;
+          : ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag}]${deliveryCheckpointHint}`;
     const drainedBg = workerPool.drainCompleted();
     const activeBg = workerPool.activeHandles();
     const bgNotice =

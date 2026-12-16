@@ -79,6 +79,10 @@ export interface WorkVerificationReceipt {
   readonly summary: string;
   readonly provenance: EvidenceProvenance;
   readonly recordedAt: string;
+  /** Deterministic revision/content fingerprint at the time verification ran (enables incremental re-verification). */
+  readonly revisionFingerprint?: string;
+  /** Specific scopes/components verified (e.g. paths, check names, brief sections). */
+  readonly verifiedScopes?: readonly string[];
 }
 
 export interface WorkItem {
@@ -119,6 +123,8 @@ export interface WorkItem {
   readonly prUrl?: string;
   readonly humanFeedback?: readonly string[];
   readonly entityKey?: string;
+  /** Single persistent owner role assigned end-to-end to this deliverable. */
+  readonly ownerRole?: string;
   /** Priority 1 (low) to 5 (critical); default 3. */
   readonly priority?: number;
   readonly updatedAt: string;
@@ -336,6 +342,84 @@ const STAGE_RANK: Readonly<Record<WorkItemStatus, number>> = {
  * prioritizes finishing in-flight work (`verifying` -> `executing` -> `ready`) before
  * starting fresh discovery, then orders by explicit priority (5..1) and recency.
  */
+export interface VerificationFreshnessReport {
+  readonly status: "fresh" | "partial_stale" | "stale" | "unverified";
+  readonly latestPass?: WorkVerificationReceipt;
+  readonly reusableScopes: readonly string[];
+  readonly staleScopes: readonly string[];
+  readonly reason: string;
+}
+
+/**
+ * Pure incremental verification check: determines whether a previous live verification pass
+ * still holds for the current revision fingerprint, or which specific scopes were invalidated.
+ */
+export function evaluateVerificationFreshness(
+  receipts: readonly WorkVerificationReceipt[],
+  input: {
+    readonly currentRevisionFingerprint?: string;
+    readonly changedScopes?: readonly string[];
+  },
+): VerificationFreshnessReport {
+  const live = receipts.filter((r) => r.provenance === "recorded");
+  const latest = live.at(-1);
+  if (!latest) {
+    return {
+      status: "unverified",
+      reusableScopes: [],
+      staleScopes: input.changedScopes ? [...input.changedScopes] : [],
+      reason: "No live independent verification receipt recorded yet.",
+    };
+  }
+  if (latest.verdict !== "pass") {
+    return {
+      status: "stale",
+      reusableScopes: [],
+      staleScopes: input.changedScopes ? [...input.changedScopes] : [],
+      reason: `Latest live verification failed (${latest.verifier}): ${latest.summary}`,
+    };
+  }
+  if (
+    input.currentRevisionFingerprint &&
+    latest.revisionFingerprint &&
+    input.currentRevisionFingerprint === latest.revisionFingerprint
+  ) {
+    return {
+      status: "fresh",
+      latestPass: latest,
+      reusableScopes: latest.verifiedScopes ? [...latest.verifiedScopes] : ["all"],
+      staleScopes: [],
+      reason: `Verification from ${latest.verifier} still matches unchanged revision ${latest.revisionFingerprint.slice(0, 12)}.`,
+    };
+  }
+  const changed = (input.changedScopes ?? []).map((s) => s.trim()).filter(Boolean);
+  const priorScopes = (latest.verifiedScopes ?? []).map((s) => s.trim()).filter(Boolean);
+  if (changed.length > 0 && priorScopes.length > 0) {
+    const changedSet = new Set(changed);
+    const reusableScopes = priorScopes.filter((s) => !changedSet.has(s));
+    const staleScopes = changed;
+    if (reusableScopes.length > 0) {
+      return {
+        status: "partial_stale",
+        latestPass: latest,
+        reusableScopes,
+        staleScopes,
+        reason: `Only ${staleScopes.join(", ")} changed since passing verification; ${reusableScopes.join(", ")} remain valid and do not need full re-verification.`,
+      };
+    }
+  }
+  return {
+    status: "stale",
+    latestPass: latest,
+    reusableScopes: [],
+    staleScopes: changed,
+    reason:
+      input.currentRevisionFingerprint && latest.revisionFingerprint
+        ? `Revision changed (${latest.revisionFingerprint.slice(0, 12)} -> ${input.currentRevisionFingerprint.slice(0, 12)}); re-verify affected changes.`
+        : "Revision fingerprint unavailable; verify current state.",
+  };
+}
+
 export function selectActionableWorkItems(
   items: readonly WorkItem[],
   limit = 5,

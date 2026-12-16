@@ -383,6 +383,7 @@ export async function runTraceReplayedMetaLoop(
   const runsPerCase = live ? 1 : 2;
   const assignee = currentSnapshot.orgMembers[0];
 
+  let totalMetaCostUsd = 0;
   const executeArm = async (
     world: Parameters<Parameters<typeof evaluateWithControlArm>[0]["runCandidate"]>[0],
     task: SimTask,
@@ -436,6 +437,7 @@ export async function runTraceReplayedMetaLoop(
     world.setState("runScore", passed ? baseScore : Math.min(baseScore, 0.42));
     // Live runs report actual measured LLM token cost for both arms (never fabricated savings);
     // offline unit tests without a live LLM model a compiled script replacing the stub turn.
+    totalMetaCostUsd += out.costUsd;
     const costUsd = live
       ? out.costUsd
       : synth.targetKind === "script" && arm === "candidate"
@@ -457,6 +459,9 @@ export async function runTraceReplayedMetaLoop(
     runControl: (w, t) => executeArm(w, t, "control"),
     runCandidate: (w, t) => executeArm(w, t, "candidate"),
   });
+  if (totalMetaCostUsd > 0) {
+    input.store.recordSpend(input.crew.id, totalMetaCostUsd, input.nowMs, "meta_loop");
+  }
 
   const patch: HarnessPatch = {
     id: proposalId,

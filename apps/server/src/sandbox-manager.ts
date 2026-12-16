@@ -81,6 +81,8 @@ export interface SandboxExecInput {
   readonly command: string;
   readonly cwd?: string;
   readonly timeoutSec?: number;
+  /** Optional stdout character cap (default 8,000; up to 512,000 for raw file hydration). */
+  readonly maxStdoutChars?: number;
 }
 
 export interface SandboxExecOutput {
@@ -371,9 +373,13 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
       const t0 = Date.now();
       const res = await lease.driver.exec(lease.handle, ["sh", "-c", wrapped], timeoutMs);
+      const stdoutLimit =
+        typeof input.maxStdoutChars === "number" && Number.isFinite(input.maxStdoutChars)
+          ? Math.min(512_000, Math.max(1_000, Math.floor(input.maxStdoutChars)))
+          : 8_000;
       return {
         exitCode: res.exitCode,
-        stdout: boundOutput(res.stdout, 8_000),
+        stdout: boundOutput(res.stdout, stdoutLimit),
         stderr: boundOutput(res.stderr, 4_000),
         timedOut: res.timedOut,
         durationMs: Date.now() - t0,

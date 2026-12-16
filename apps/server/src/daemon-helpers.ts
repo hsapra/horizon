@@ -283,8 +283,9 @@ function updateMetricFromTraces(
   return {
     ...withoutSeries,
     current: "—",
-    delta: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · waiting for first measured reading`,
-    status: stats.passRatePct >= 80 ? "on_track" : "watch",
+    delta: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · unmeasured (waiting for first grounded reading)`,
+    // Unmeasured business KPIs must NEVER be marked "on_track" from execution pass rate alone.
+    status: "watch",
     seriesNotes: runNotes,
     seriesSessionIds: runIds,
   };
@@ -320,10 +321,14 @@ export function applyEmpiricalCrewMetrics(
   latestSummary: string,
   nextStep?: string,
   spentDate?: string,
+  authoritativeSpentTodayUsd?: number,
 ): Crew {
   const baseSpent =
     spentDate && crew.spentDate && crew.spentDate !== spentDate ? 0 : (crew.spentTodayUsd ?? 0);
-  const spentTodayUsd = Number((baseSpent + costUsd).toFixed(4));
+  const spentTodayUsd =
+    typeof authoritativeSpentTodayUsd === "number" && Number.isFinite(authoritativeSpentTodayUsd)
+      ? Number(authoritativeSpentTodayUsd.toFixed(4))
+      : Number((baseSpent + costUsd).toFixed(4));
   const stats = summarizeEmpiricalSessions(sessions);
   const updatedResponsibilities = crew.responsibilities.map((r, idx) => ({
     ...r,

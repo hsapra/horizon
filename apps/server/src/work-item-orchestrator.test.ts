@@ -144,14 +144,26 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
     const leadSystemPrompts: string[] = [];
     const leadObservations: string[] = [];
     let leadTurn = 0;
+    let verifierTurn = 0;
     let workItemId = "";
 
     const mockFetch: typeof fetch = async (_url, init) => {
       const msgs = parseMessages(init);
       const sys = msgs[0]?.content ?? "";
 
-      // Independent verification worker branch
+      // Independent verification worker branch: executes a real read tool before returning pass
       if (sys.includes("specialized worker in a Horizon crew fleet")) {
+        verifierTurn += 1;
+        if (verifierTurn === 1) {
+          return openAiJson(
+            JSON.stringify({
+              type: "tool_call",
+              tool: "work.getEvidence",
+              reason: "Inspect durable work item and recorded evidence before signing off",
+              args: { entityKey: workItemId },
+            }),
+          );
+        }
         return openAiJson(
           JSON.stringify({
             type: "final",

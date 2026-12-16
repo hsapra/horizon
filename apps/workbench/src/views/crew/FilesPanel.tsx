@@ -1,6 +1,6 @@
 import type { ArtifactKind, HarnessArtifact } from "@horizon/core";
 import { Check, Copy, FileCode2, FileText, Folder, Maximize2, Minimize2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
 
 const FOLDERS: readonly { readonly kind: ArtifactKind; readonly name: string }[] = [
@@ -31,6 +31,19 @@ export function FilesPanel({
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [viewerExpanded, setViewerExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!focusPath) {
+      return;
+    }
+    const match = artifacts.find((a) => a.path === focusPath);
+    if (match) {
+      setSelectedId(match.id);
+    }
+  }, [artifacts, focusPath]);
+
+  const rootConfigFiles = artifacts.filter((a) => a.path === "fleet.json" || !a.path.includes("/"));
+  const rootConfigIds = new Set(rootConfigFiles.map((f) => f.id));
   const selected =
     artifacts.find((a) => a.id === selectedId) ??
     artifacts.find((a) => a.path === focusPath) ??
@@ -47,8 +60,35 @@ export function FilesPanel({
           aria-label="Harness files"
           className="border-b border-[var(--border)] bg-[var(--surface-subtle)] p-2 lg:max-h-[70vh] lg:overflow-y-auto lg:border-r lg:border-b-0"
         >
+          {rootConfigFiles.length > 0 ? (
+            <div className="mb-1 border-b border-[var(--border)] pb-1.5">
+              {rootConfigFiles.map((file) => {
+                const active = file.id === selected?.id;
+                const Icon = file.path.endsWith(".md") ? FileText : FileCode2;
+                return (
+                  <button
+                    key={file.id}
+                    type="button"
+                    title={file.path}
+                    aria-current={active ? "true" : undefined}
+                    onClick={() => setSelectedId(file.id)}
+                    className={`font-mono-code flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] transition-colors duration-150 ${
+                      active
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                        : "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+                    }`}
+                  >
+                    <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+                    <span className="min-w-0 flex-1 truncate">{fileName(file.path)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
           {FOLDERS.map((folder) => {
-            const files = artifacts.filter((a) => a.kind === folder.kind);
+            const files = artifacts.filter(
+              (a) => a.kind === folder.kind && !rootConfigIds.has(a.id),
+            );
             return (
               <div key={folder.kind} className="py-0.5">
                 <div className="flex h-7 items-center gap-2 px-2 text-[12.5px] text-[var(--ink-secondary)]">

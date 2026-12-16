@@ -1,4 +1,4 @@
-import type { SessionRecord, TraceEvent } from "@horizon/core";
+import type { FleetTopology, SessionRecord, TraceEvent } from "@horizon/core";
 import { ChevronDown, ChevronRight, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
@@ -78,7 +78,25 @@ interface MutableNode {
   children: MutableNode[];
 }
 
-export function buildDelegationTree(session: SessionRecord): AgentNode {
+function resolveRootRoleLabel(session: SessionRecord, fleetTopology?: FleetTopology): string {
+  if (!session.activeAgentId) {
+    return "Lead Orchestrator";
+  }
+  const matched = fleetTopology?.agents.find((a) => a.id === session.activeAgentId);
+  if (matched?.name) {
+    return matched.name;
+  }
+  return session.activeAgentId
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+export function buildDelegationTree(
+  session: SessionRecord,
+  fleetTopology?: FleetTopology,
+): AgentNode {
   const hasDecision = session.events.some((e) => e.kind === "decision");
   const isLiveRun = !hasDecision && Boolean(session.outcome?.summary?.startsWith("Running live"));
 
@@ -92,7 +110,7 @@ export function buildDelegationTree(session: SessionRecord): AgentNode {
   const leadNode: MutableNode = {
     id: "lead",
     parentId: null,
-    role: "Lead Orchestrator",
+    role: resolveRootRoleLabel(session, fleetTopology),
     mode: "lead",
     depth: 0,
     model: leadModel.replace(" · wrap-up", ""),
@@ -444,11 +462,17 @@ const DEPTH_LABELS = [
 
 interface FleetGraphProps {
   readonly session: SessionRecord | null;
+  readonly fleetTopology?: FleetTopology;
   readonly selectedFilter: AgentTraceFilter | null;
   readonly onSelectFilter: (filter: AgentTraceFilter | null) => void;
 }
 
-export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGraphProps) {
+export function FleetGraph({
+  session,
+  fleetTopology,
+  selectedFilter,
+  onSelectFilter,
+}: FleetGraphProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [containerWidth, setContainerWidth] = useState(0);
@@ -469,7 +493,10 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
     return () => observer.disconnect();
   }, []);
 
-  const tree = useMemo(() => (session ? buildDelegationTree(session) : null), [session]);
+  const tree = useMemo(
+    () => (session ? buildDelegationTree(session, fleetTopology) : null),
+    [session, fleetTopology],
+  );
   const layout = useMemo(
     () => (tree ? layoutHorizontalTree(tree, collapsed, containerWidth) : null),
     [tree, collapsed, containerWidth],

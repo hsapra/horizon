@@ -140,6 +140,38 @@ describe("buildDelegationTree", () => {
     expect(root.children[0]?.activity.length).toBeGreaterThan(200);
     expect(root.children[0]?.activity).toBe(legacyOutput);
   });
+
+  it("labels the root node from session.activeAgentId using persistent fleetTopology display name", () => {
+    const routedSession: SessionRecord = {
+      ...makeSession([]),
+      activeAgentId: "signal-scout",
+    };
+    const rootWithTopology = buildDelegationTree(routedSession, {
+      version: 1,
+      strictRoster: true,
+      agents: [
+        {
+          id: "signal-scout",
+          name: "Signal Scout",
+          role: "Observe incoming telemetry",
+          specPath: "agents/signal-scout.md",
+          mode: "read_only",
+          modelTier: "specialist",
+          allowedTools: [],
+          boundSkills: [],
+          memoryPath: "memory/agents/signal-scout.md",
+          maxSteps: 8,
+          status: "active",
+        },
+      ],
+      routes: [],
+    });
+    expect(rootWithTopology.id).toBe("lead");
+    expect(rootWithTopology.role).toBe("Signal Scout");
+
+    const rootFallback = buildDelegationTree(routedSession);
+    expect(rootFallback.role).toBe("Signal Scout");
+  });
 });
 
 describe("eventMatchesAgent", () => {

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { sanitizeEntityKey } from "./runner-helpers.js";
 
 export interface PersistentOwnerState {
   readonly entityKey: string;
@@ -20,17 +21,8 @@ export interface PersistentOwnerState {
   readonly updatedAt: string;
 }
 
-function slugifyEntityKey(entityKey: string): string {
-  return entityKey
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 80);
-}
-
 function ownerStatePath(crewDir: string, entityKey: string): string {
-  return join(crewDir, "entities", `${slugifyEntityKey(entityKey)}.owner.json`);
+  return join(crewDir, "entities", `${sanitizeEntityKey(entityKey)}.owner.json`);
 }
 
 export function readPersistentOwnerState(

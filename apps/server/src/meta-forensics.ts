@@ -3,12 +3,19 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { promisify } from "node:util";
-import type { Crew, HorizonWorkbenchState, MetaAgentKind, SessionRecord } from "@horizon/core";
+import {
+  type Crew,
+  type HorizonWorkbenchState,
+  type MetaAgentKind,
+  type SessionRecord,
+  isExternalWriteTool,
+} from "@horizon/core";
 import type { FeedbackMatchInput } from "@horizon/meta";
 import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import type { OrgWiki } from "@horizon/wiki";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { crewSlug, loadCrewHarnessFiles } from "./daemon-helpers.js";
+import { deriveExternalWriteIdentity } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 const execFileAsync = promisify(execFile);
@@ -211,22 +218,10 @@ export function mineRecurringToolPatterns(sessions: readonly SessionRecord[]): T
           readToolsInSession.add(evt.tool);
           toolTotalCalls.set(evt.tool, (toolTotalCalls.get(evt.tool) ?? 0) + 1);
         }
-      } else if (
-        evt.effect === "write" &&
-        !evt.tool.startsWith("sandbox.") &&
-        !evt.tool.startsWith("crew.") &&
-        !evt.tool.startsWith("workspace.") &&
-        !evt.tool.startsWith("backlog.") &&
-        !evt.tool.startsWith("work.") &&
-        !evt.tool.startsWith("program.") &&
-        !evt.tool.startsWith("wiki.")
-      ) {
+      } else if (evt.effect === "write" && isExternalWriteTool(evt.tool)) {
         hasExternalWrite = true;
-        const targetSig =
-          evt.tool === "github.createPullRequest"
-            ? `${String(evt.args.owner ?? "")}/${String(evt.args.repo ?? "")}:${String(evt.args.head ?? evt.args.branch ?? "")}`
-            : JSON.stringify(evt.args);
-        const key = `${evt.tool}::${targetSig}`;
+        const { logicalOpKey, identityArgs } = deriveExternalWriteIdentity(evt.tool, evt.args);
+        const key = `${evt.tool}::${logicalOpKey}::${JSON.stringify(identityArgs)}`;
         if (seenExternalWriteKeys.has(key)) {
           duplicateExternalWrites += 1;
         } else {

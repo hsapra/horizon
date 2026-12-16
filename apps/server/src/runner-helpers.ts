@@ -269,6 +269,43 @@ export function sanitizeEntityKey(raw: string): string {
     .slice(0, 96);
 }
 
+/**
+ * Derives a stable cross-session logical identity and normalized argument payload for an
+ * external write call from structured target fields (no per-vendor branching required).
+ */
+export function deriveExternalWriteIdentity(
+  tool: string,
+  args: Record<string, unknown>,
+): {
+  readonly logicalOpKey: string;
+  readonly identityArgs: Record<string, unknown>;
+} {
+  if (typeof args.logicalOpKey === "string" && args.logicalOpKey.trim()) {
+    return { logicalOpKey: args.logicalOpKey.trim(), identityArgs: args };
+  }
+  const hasRepoBranchTarget =
+    typeof args.owner === "string" &&
+    typeof args.repo === "string" &&
+    (typeof args.head === "string" || typeof args.branch === "string");
+  if (hasRepoBranchTarget) {
+    const head = String(args.head ?? args.branch ?? "");
+    const base = String(args.base ?? "main");
+    return {
+      logicalOpKey: `repo:${args.owner}/${args.repo}:${head}->${base}`,
+      identityArgs: {
+        owner: args.owner,
+        repo: args.repo,
+        head,
+        base,
+      },
+    };
+  }
+  return {
+    logicalOpKey: `write:${tool}`,
+    identityArgs: args,
+  };
+}
+
 export function readEntityMemory(crewDir: string, entityKey: string, maxChars = 4_800): string {
   const slug = sanitizeEntityKey(entityKey);
   if (!slug) {

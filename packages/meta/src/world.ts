@@ -304,22 +304,20 @@ export function createCounterfactualWorld(
       });
     }
     const rawKey = `${tool}:${JSON.stringify(args)}`;
-    const cassetteHit = Object.prototype.hasOwnProperty.call(cassettes, rawKey)
+    const exactCassetteHit = Object.prototype.hasOwnProperty.call(cassettes, rawKey)
       ? cassettes[rawKey]
       : Object.prototype.hasOwnProperty.call(cassettes, key)
         ? cassettes[key]
-        : Object.prototype.hasOwnProperty.call(cassettes, tool)
-          ? cassettes[tool]
-          : undefined;
-    if (cassetteHit !== undefined) {
+        : undefined;
+    if (exactCassetteHit !== undefined) {
       return finishRead({
         tool,
         scope,
         args,
         source: "cassette",
         tier: "exact_recorded",
-        value: cassetteHit,
-        provenance: buildFieldProvenance(cassetteHit, "recorded"),
+        value: exactCassetteHit,
+        provenance: buildFieldProvenance(exactCassetteHit, "recorded"),
         cacheKey: key,
         writeBack: true,
       });
@@ -397,6 +395,23 @@ export function createCounterfactualWorld(
         }),
         cacheKey: key,
         ...(entityKey ? { entityKey } : {}),
+        writeBack: true,
+      });
+    }
+
+    // Optional tool-name-only cassette fallback (args did NOT match any exact recording):
+    // NEVER classify as exact_recorded or recorded provenance.
+    if (Object.prototype.hasOwnProperty.call(cassettes, tool)) {
+      const toolFallback = cassettes[tool];
+      return finishRead({
+        tool,
+        scope,
+        args,
+        source: "cassette_tool_fallback",
+        tier: "inferred",
+        value: toolFallback,
+        provenance: buildFieldProvenance(toolFallback, "inferred", { confidence: 0.5 }),
+        cacheKey: key,
         writeBack: true,
       });
     }

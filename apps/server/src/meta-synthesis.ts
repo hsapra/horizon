@@ -100,6 +100,7 @@ export async function synthesizePatch(
                 '2. If a failure is caused strictly by a missing external connector/token or there is no genuinely valuable upgrade to make right now, return {"skip": true, "reason": "one clear sentence"} instead of inventing a low-value workaround.',
                 "3. Never duplicate an existing harness file or a previously rejected/open Meta-Proposal — refine an existing path if improving it, or target the next highest-leverage harness surface.",
                 "4. Every Python file (`scripts/` or `evals/`) must be complete, syntactically valid, self-contained stdlib-only (plus `horizon_rpc` for Code-Mode connector scripts), and immediately runnable via `sandbox.runCode`.",
+                "5. NEVER encode temporary runtime conditions — specific calendar dates/days, temporary stop-work windows, daily or monthly budget-cap pauses, or transient outages — into permanent `routines/`, `skills/`, or `agents/` files. Permanent operating instructions must remain valid across future dates and normal operating cycles.",
                 "Output strictly ONE valid JSON object with no markdown prose outside JSON.",
               ].join("\n"),
             },
@@ -122,6 +123,7 @@ export async function synthesizePatch(
           allowLiveCli: input.allowLiveCli,
           ...(apiKey ? { apiKey } : {}),
           modelOverride: frontierModel,
+          expectJson: true,
         },
       );
       resContent = res.content;

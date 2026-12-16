@@ -1,4 +1,5 @@
 import type { CapabilityDescriptor, Crew } from "@horizon/core";
+import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 
 export interface ExternalCapabilityToolSummary {
   readonly name: string;
@@ -24,18 +25,10 @@ function namespaceOf(toolName: string): string {
   return dot > 0 ? toolName.slice(0, dot) : toolName;
 }
 
-function titleCaseNamespace(ns: string): string {
-  if (ns === "github") {
-    return "GitHub";
-  }
-  if (ns === "gmail") {
-    return "Gmail";
-  }
-  if (ns === "gcal") {
-    return "Google Calendar";
-  }
-  if (ns === "posthog") {
-    return "PostHog";
+function labelForNamespace(ns: string): string {
+  const registered = DEFAULT_CONNECTOR_REGISTRY.get(ns);
+  if (registered) {
+    return registered.displayName;
   }
   if (ns === "mcp") {
     return "MCP Tools";
@@ -84,7 +77,7 @@ export function buildCrewCapabilityRegistry(
   }
 
   for (const [ns, bucket] of byNamespace.entries()) {
-    const label = titleCaseNamespace(ns);
+    const label = labelForNamespace(ns);
     if (bucket.reads.length > 0) {
       capabilities.push({
         id: `ext.${ns}.read`,
@@ -97,19 +90,15 @@ export function buildCrewCapabilityRegistry(
       });
     }
     if (bucket.writes.length > 0) {
-      const prereqs =
-        ns === "github"
-          ? [
-              "Sandbox has zero git/API tokens; sync via sandbox.repoSync and submit remote changes through host proxy tools",
-            ]
-          : ["All external writes pass the host Action Firewall and respect crew guardrails"];
       capabilities.push({
         id: `ext.${ns}.write`,
         label: `${label} (actions)`,
         category: "interact",
         tools: bucket.writes,
         readiness: "ready",
-        prerequisites: prereqs,
+        prerequisites: [
+          "All external writes route through the host Action Firewall and respect crew guardrails (sandboxes hold zero raw credentials)",
+        ],
         sideEffects: "external_write",
         verifyWith:
           bucket.reads.length > 0

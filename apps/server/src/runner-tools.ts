@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
   AgentHarnessSpec,
   ArtifactKind,
@@ -1560,16 +1560,40 @@ export async function executeBuiltInTool(
           ? args.code
           : "";
     const summary = typeof args.summary === "string" ? args.summary : step.reason;
-    const artifactKind: Exclude<ArtifactKind, "trace"> = rawPath.startsWith("agents/")
-      ? "agent"
-      : rawPath.startsWith("routines/")
-        ? "routine"
-        : rawPath.startsWith("evals/")
-          ? "eval"
-          : rawPath.startsWith("skills/") || rawPath.endsWith(".md")
-            ? "skill"
-            : "script";
-    const canonical = canonicalHarnessPath(artifactKind, rawPath);
+    const safeRel = rawPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!safeRel || safeRel.includes("..")) {
+      return { handled: true, effect: "write", observation: { error: "invalid_path" } };
+    }
+    const explicitHarnessKind: Exclude<ArtifactKind, "trace"> | null =
+      tool === "crew.writeScript"
+        ? "script"
+        : safeRel.startsWith("agents/")
+          ? "agent"
+          : safeRel.startsWith("routines/")
+            ? "routine"
+            : safeRel.startsWith("evals/")
+              ? "eval"
+              : safeRel.startsWith("skills/")
+                ? "skill"
+                : safeRel.startsWith("scripts/") || safeRel.startsWith("software/")
+                  ? "script"
+                  : null;
+    if (!explicitHarnessKind) {
+      // Ordinary workspace file (notes/, drafts/, reports/, data/, etc.): write directly
+      // without silently redirecting into skills/ or promoting into permanent harness prompts.
+      if (!ctx.isReplay) {
+        const full = join(ctx.crewDir, safeRel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content, "utf8");
+      }
+      return {
+        handled: true,
+        effect: "write",
+        observation: { path: safeRel, kind: "workspace_file", promotedToHarness: false },
+      };
+    }
+    const artifactKind = explicitHarnessKind;
+    const canonical = canonicalHarnessPath(artifactKind, safeRel);
     let ranInSandbox = false;
     let stdout = "";
     if (!ctx.isReplay) {

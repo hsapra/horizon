@@ -116,6 +116,7 @@ export type TraceEvent =
       readonly depth: number;
       readonly model: string;
       readonly status: "running" | "completed" | "failed";
+      readonly completionStatus?: "completed" | "malformed" | "exhausted" | "failed";
       readonly taskPreview?: string;
       readonly summary?: string;
       readonly verdict?: "pass" | "fail";

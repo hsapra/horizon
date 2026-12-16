@@ -30,6 +30,7 @@ import { createBackgroundWorkerPool } from "./fleet-worker.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import {
+  LEAD_STEP_JSON_SCHEMA,
   type OrgModelConfig,
   boundJsonValue,
   invokeOrgModel,
@@ -60,6 +61,7 @@ import {
   type RunnerStep,
   appendUserNotice,
   buildModelMessages,
+  deriveExternalWriteIdentity,
   describeWriteTarget,
   discoverRepoSkills,
   extractNextStepFromPlan,
@@ -233,7 +235,7 @@ function buildSystemPrompt(params: {
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
     "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
-    "- workspace.writeFile (write workspace) — Write reusable code/specs under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
+    "- workspace.writeFile (write workspace) — Write workspace notes/drafts/reports to their requested relative path (e.g. notes/, drafts/, reports/), OR explicitly promote reusable harness files under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
     '- program.register (write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
   ];
 
@@ -769,6 +771,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         allowLiveCli: input.allowLiveCli,
         ...(apiKey ? { apiKey } : {}),
         modelOverride: leadModel,
+        expectJson: true,
+        jsonSchema: LEAD_STEP_JSON_SCHEMA,
       },
     );
     const llmFinishedAt = input.nowMs();
@@ -1011,25 +1015,15 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         } else {
           // Cross-session logical idempotency key (omits ephemeral runId/stepIdx so crew restarts
           // never duplicate an external write that already succeeded in a prior session).
-          const logicalOpKey =
-            typeof writeArgs.logicalOpKey === "string" && writeArgs.logicalOpKey.trim()
-              ? writeArgs.logicalOpKey.trim()
-              : entry.def.name === "github.createPullRequest"
-                ? `pr:${String(writeArgs.owner ?? "")}/${String(writeArgs.repo ?? "")}:${String(writeArgs.head ?? writeArgs.branch ?? "")}->${String(writeArgs.base ?? "main")}`
-                : `write:${entry.def.name}`;
+          const { logicalOpKey, identityArgs } = deriveExternalWriteIdentity(
+            entry.def.name,
+            writeArgs,
+          );
           const crossSessionIdempotencyKey = canonicalIdempotencyKey({
             crewId: input.crew.id,
             logicalOpKey,
             actionType: entry.def.name,
-            args:
-              entry.def.name === "github.createPullRequest"
-                ? {
-                    owner: writeArgs.owner ?? "",
-                    repo: writeArgs.repo ?? "",
-                    head: writeArgs.head ?? writeArgs.branch ?? "",
-                    base: writeArgs.base ?? "main",
-                  }
-                : writeArgs,
+            args: identityArgs,
           });
           const priorOutbox = input.store.getOutbox(crossSessionIdempotencyKey);
           if (priorOutbox?.status === "sent") {

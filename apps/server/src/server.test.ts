@@ -733,7 +733,9 @@ describe("@horizon/server live control plane integration", () => {
                   type: "final",
                   status: "progressed",
                   action: "Triage issue #42",
-                  summary: "Read open issues and queued triage comment for Inbox approval.",
+                  summary: reqBody.includes("# Eval Synthesizer")
+                    ? "Always mention reproduction steps on acme/app #42 bug comments when running github.commentIssue."
+                    : "Read open issues and queued triage comment for Inbox approval.",
                   kpiReadings: [
                     {
                       label: "Weekly sourced accounts",
@@ -2525,6 +2527,7 @@ describe("@horizon/server live control plane integration", () => {
       tier: "specialist";
       model: string;
       stepsUsed: number;
+      completionStatus: "completed";
       toolCalls: number;
       costUsd: number;
       output: string;
@@ -2541,6 +2544,7 @@ describe("@horizon/server live control plane integration", () => {
         tier: "fast",
         model: "haiku",
         stepsUsed: 2,
+        completionStatus: "completed",
         toolCalls: 2,
         costUsd: 0.01,
         output: "Fast audit finished",
@@ -2562,6 +2566,7 @@ describe("@horizon/server live control plane integration", () => {
       tier: "specialist",
       model: "sonnet",
       stepsUsed: 4,
+      completionStatus: "completed",
       toolCalls: 3,
       costUsd: 0.04,
       output: "Slow audit finished",

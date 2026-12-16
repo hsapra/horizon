@@ -36,10 +36,6 @@ export function verifyProgramVersionHash(
   return { ok: true, hash: actualHash };
 }
 
-export function isAutonomousProgram(script: FleetProgram): boolean {
-  return script.kind === "program" || Boolean(script.triggers?.some((t) => t.kind !== "manual"));
-}
-
 /**
  * Selects crew-authored FleetPrograms that are due to run right now based on
  * structured schedule intervals, inbound event topics, or active WorkItem stages.

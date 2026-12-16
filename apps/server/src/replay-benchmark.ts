@@ -4,10 +4,12 @@ import {
   type WorkVerificationReceipt,
   computeRunOutcomeScore,
   extractRunScoreSignalsFromEvents,
+  isExternalWriteTool,
   validateWorkItemTransition,
 } from "@horizon/core";
 import { canonicalIdempotencyKey } from "@horizon/runtime";
 import { type MinedSoftwareCandidate, mineRecurringToolPatterns } from "./meta-forensics.js";
+import { deriveExternalWriteIdentity } from "./runner-helpers.js";
 
 export interface CounterfactualBenchmarkReport {
   readonly totalSessions: number;
@@ -139,36 +141,16 @@ export function evaluateRecordedSessionsCounterfactual(
     }
 
     for (const evt of toolCalls) {
-      const isExternalWrite =
-        evt.effect === "write" &&
-        !evt.tool.startsWith("sandbox.") &&
-        !evt.tool.startsWith("crew.") &&
-        !evt.tool.startsWith("workspace.") &&
-        !evt.tool.startsWith("backlog.") &&
-        !evt.tool.startsWith("work.") &&
-        !evt.tool.startsWith("program.") &&
-        !evt.tool.startsWith("wiki.");
-      if (!isExternalWrite) {
+      if (evt.effect !== "write" || !isExternalWriteTool(evt.tool)) {
         continue;
       }
 
-      const logicalOpKey =
-        evt.tool === "github.createPullRequest"
-          ? `pr:${String(evt.args.owner ?? "")}/${String(evt.args.repo ?? "")}:${String(evt.args.head ?? evt.args.branch ?? "")}->${String(evt.args.base ?? "main")}`
-          : `write:${evt.tool}`;
+      const { logicalOpKey, identityArgs } = deriveExternalWriteIdentity(evt.tool, evt.args);
       const idemKey = canonicalIdempotencyKey({
         crewId: s.crewId,
         logicalOpKey,
         actionType: evt.tool,
-        args:
-          evt.tool === "github.createPullRequest"
-            ? {
-                owner: evt.args.owner ?? "",
-                repo: evt.args.repo ?? "",
-                head: evt.args.head ?? evt.args.branch ?? "",
-                base: evt.args.base ?? "main",
-              }
-            : evt.args,
+        args: identityArgs,
       });
       if (crossSessionOutbox.has(idemKey)) {
         duplicateWritesBlocked += 1;

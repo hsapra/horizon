@@ -61,6 +61,7 @@ import {
   type RunnerStep,
   appendUserNotice,
   buildModelMessages,
+  deriveExternalWriteIdentity,
   describeWriteTarget,
   discoverRepoSkills,
   extractNextStepFromPlan,
@@ -1014,25 +1015,15 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         } else {
           // Cross-session logical idempotency key (omits ephemeral runId/stepIdx so crew restarts
           // never duplicate an external write that already succeeded in a prior session).
-          const logicalOpKey =
-            typeof writeArgs.logicalOpKey === "string" && writeArgs.logicalOpKey.trim()
-              ? writeArgs.logicalOpKey.trim()
-              : entry.def.name === "github.createPullRequest"
-                ? `pr:${String(writeArgs.owner ?? "")}/${String(writeArgs.repo ?? "")}:${String(writeArgs.head ?? writeArgs.branch ?? "")}->${String(writeArgs.base ?? "main")}`
-                : `write:${entry.def.name}`;
+          const { logicalOpKey, identityArgs } = deriveExternalWriteIdentity(
+            entry.def.name,
+            writeArgs,
+          );
           const crossSessionIdempotencyKey = canonicalIdempotencyKey({
             crewId: input.crew.id,
             logicalOpKey,
             actionType: entry.def.name,
-            args:
-              entry.def.name === "github.createPullRequest"
-                ? {
-                    owner: writeArgs.owner ?? "",
-                    repo: writeArgs.repo ?? "",
-                    head: writeArgs.head ?? writeArgs.branch ?? "",
-                    base: writeArgs.base ?? "main",
-                  }
-                : writeArgs,
+            args: identityArgs,
           });
           const priorOutbox = input.store.getOutbox(crossSessionIdempotencyKey);
           if (priorOutbox?.status === "sent") {

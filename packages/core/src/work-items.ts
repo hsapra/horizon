@@ -37,12 +37,12 @@ export const CLOSED_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<Wo
   "delivered",
 ]);
 
-export const REOPEN_GATED_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
+const REOPEN_GATED_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
   "already_covered",
   "rejected",
 ]);
 
-export const ACTIVE_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
+const ACTIVE_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
   "discovered",
   "investigating",
   "ready",
@@ -51,8 +51,13 @@ export const ACTIVE_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<Wo
   "measuring",
 ]);
 
-export const NON_ACTIONABLE_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> =
-  new Set<WorkItemStatus>(["completed", "rejected", "already_covered", "blocked", "waiting"]);
+const NON_ACTIONABLE_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
+  "completed",
+  "rejected",
+  "already_covered",
+  "blocked",
+  "waiting",
+]);
 
 export type EvidenceProvenance = "recorded" | "replayed";
 

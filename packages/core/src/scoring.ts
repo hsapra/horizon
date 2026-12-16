@@ -207,6 +207,21 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
   };
 }
 
+const INTERNAL_TOOL_PREFIXES = [
+  "sandbox.",
+  "crew.",
+  "workspace.",
+  "backlog.",
+  "work.",
+  "program.",
+  "wiki.",
+] as const;
+
+/** True when a write tool targets an external system rather than internal crew workspace state. */
+export function isExternalWriteTool(tool: string): boolean {
+  return !INTERNAL_TOOL_PREFIXES.some((prefix) => tool.startsWith(prefix));
+}
+
 function isErrorObject(val: unknown): boolean {
   return (
     typeof val === "object" &&
@@ -313,16 +328,7 @@ export function extractRunScoreSignalsFromEvents(params: {
       coderEdits += 1;
     } else if (evt.tool === "sandbox.browser") {
       browserChecks += 1;
-    } else if (
-      evt.effect === "write" &&
-      !evt.tool.startsWith("sandbox.") &&
-      !evt.tool.startsWith("crew.") &&
-      !evt.tool.startsWith("workspace.") &&
-      !evt.tool.startsWith("backlog.") &&
-      !evt.tool.startsWith("work.") &&
-      !evt.tool.startsWith("program.") &&
-      !evt.tool.startsWith("wiki.")
-    ) {
+    } else if (evt.effect === "write" && isExternalWriteTool(evt.tool)) {
       // External deliverable (e.g. github.createPullRequest, slack.postMessage, gmail.sendEmail).
       // Only count live recorded writes (skip dry_run_drafted, queued_for_inbox,
       // uncertain_reconcile, deduped_already_executed, or replayed mocks).

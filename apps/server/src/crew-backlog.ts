@@ -4,7 +4,6 @@ import {
   CLOSED_WORK_ITEM_STATUSES,
   type EvidenceProvenance,
   type LegacyWorkItemStatus,
-  VALID_WORK_ITEM_STATUSES,
   type WorkCompletionPolicy,
   type WorkDeliveryReceipt,
   type WorkItem,
@@ -20,7 +19,6 @@ import {
 
 export type BacklogStatus = WorkItemStatus;
 export type BacklogItem = WorkItem;
-export const VALID_BACKLOG_STATUSES: ReadonlySet<WorkItemStatus> = VALID_WORK_ITEM_STATUSES;
 
 export interface UpsertBacklogItemInput {
   readonly id?: string;

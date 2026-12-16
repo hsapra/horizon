@@ -1,4 +1,5 @@
 import { type AgentHarnessSpec, crewMode, evaluateVerificationFreshness } from "@horizon/core";
+import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import { formatBacklogDigest, readBacklog, recordWorkVerification } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { computeWorkspaceFingerprint, formatEvidenceLedgerDigest } from "./evidence-ledger.js";
@@ -269,7 +270,7 @@ export function isToolAllowedForWorker(
   return false;
 }
 
-const KNOWN_HORIZON_TOOL_IDS = [
+const BUILTIN_TOOL_IDS = [
   "sandbox.status",
   "sandbox.repoSync",
   "sandbox.fs",
@@ -298,12 +299,37 @@ const KNOWN_HORIZON_TOOL_IDS = [
   "wiki.ingest",
   "web.search",
   "web.fetch",
-  "github.createPullRequest",
-  "github.commentOnIssue",
-  "github.mergePullRequest",
-  "slack.postMessage",
-  "gmail.sendEmail",
 ] as const;
+
+let cachedCanonicalToolIds: ReadonlySet<string> | null = null;
+function getCanonicalToolIds(): ReadonlySet<string> {
+  if (!cachedCanonicalToolIds) {
+    const ids = new Set<string>(BUILTIN_TOOL_IDS);
+    for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
+      for (const tool of plugin.createTools()) {
+        ids.add(tool.name);
+      }
+    }
+    cachedCanonicalToolIds = ids;
+  }
+  return cachedCanonicalToolIds;
+}
+
+function extractReferencedToolIds(taskText: string): readonly string[] {
+  const canonical = getCanonicalToolIds();
+  const found = new Set<string>();
+  const matches = taskText.matchAll(/\b([a-z][a-z0-9_-]*\.[a-zA-Z][a-zA-Z0-9_.-]*)\b/g);
+  for (const m of matches) {
+    const token = m[1];
+    if (!token) {
+      continue;
+    }
+    if (canonical.has(token) || token.startsWith("mcp.")) {
+      found.add(token);
+    }
+  }
+  return [...found];
+}
 
 export interface WorkerAssignmentValidation {
   readonly ok: boolean;
@@ -327,11 +353,9 @@ export function validateWorkerAssignment(input: {
   const requested = new Set<string>(
     (spec.requiredTools ?? []).map((t) => t.trim()).filter(Boolean),
   );
-  // Also validate exact canonical Horizon tool IDs explicitly named in the task assignment.
-  for (const toolId of KNOWN_HORIZON_TOOL_IDS) {
-    if (spec.task.includes(toolId)) {
-      requested.add(toolId);
-    }
+  // Also validate exact canonical tool IDs (`<namespace>.<method>`) referenced in the assignment.
+  for (const toolId of extractReferencedToolIds(spec.task)) {
+    requested.add(toolId);
   }
   if (requested.size === 0) {
     return { ok: true, disallowedTools: [] };

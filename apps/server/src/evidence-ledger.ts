@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { sanitizeEntityKey } from "./runner-helpers.js";
 
 export interface ExecutionCheckReceipt {
   readonly id: string;
@@ -24,18 +25,10 @@ export interface ExecutionCheckReceipt {
 const MAX_LEDGER_ENTRIES = 80;
 const MAX_OUTPUT_TAIL_CHARS = 6_000;
 
-function sanitizeEntitySlug(entityKey: string): string {
-  return entityKey
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 80);
-}
-
 function ledgerPath(crewDir: string, entityKey?: string): string {
-  if (entityKey?.trim()) {
-    return join(crewDir, "entities", `${sanitizeEntitySlug(entityKey)}.checks.json`);
+  const slug = entityKey?.trim() ? sanitizeEntityKey(entityKey) : "";
+  if (slug) {
+    return join(crewDir, "entities", `${slug}.checks.json`);
   }
   return join(crewDir, "CHECKS_LEDGER.json");
 }

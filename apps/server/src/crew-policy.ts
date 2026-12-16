@@ -101,7 +101,12 @@ export function buildAuthoritativeCrewBrief(input: AuthoritativeBriefInput): str
   ];
 
   if (backlogSummary) {
-    sections.push("", "### 4. Structured Backlog Snapshot (BACKLOG.json)", backlogSummary);
+    sections.push(
+      "",
+      "### 4. Durable Work Queue (Authoritative State — BACKLOG.json)",
+      "The Durable Work Queue is the authoritative record of work items, tried approaches, verification receipts, and delivery receipts across sessions. `PLAN.md` and `MEMORY.md` below are secondary readable summaries.",
+      backlogSummary,
+    );
   }
 
   const section5Parts: string[] = [];

@@ -754,7 +754,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
       const ghOutcomes = readOutcomeLog(ghCrewDir, 20);
       expect(ghOutcomes.some((o) => o.kind === "pr_merged")).toBe(true);
       const ghBacklog = readBacklog(ghCrewDir);
-      expect(ghBacklog.find((b) => b.prUrl?.includes("/pull/88"))?.status).toBe("shipped");
+      expect(ghBacklog.find((b) => b.prUrl?.includes("/pull/88"))?.status).toBe("delivered");
     }
 
     const outcomes = readOutcomeLog(crewDir, 20);

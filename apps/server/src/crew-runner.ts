@@ -4,6 +4,7 @@ import type {
   AgentHarnessSpec,
   Crew,
   CrewStatus,
+  FleetProgram,
   FleetTriggerKind,
   HarnessArtifact,
   InboxItem,
@@ -19,7 +20,7 @@ import {
   parseAgentHarnessSpec,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
-import type { RuntimeStore } from "@horizon/runtime";
+import { type RuntimeStore, canonicalIdempotencyKey } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { buildCrewCapabilityRegistry } from "./capability-registry.js";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
@@ -159,6 +160,7 @@ export interface CrewRunOutput {
   readonly costUsd: number;
   readonly nextCheckSeconds: number;
   readonly authoredArtifacts: readonly HarnessArtifact[];
+  readonly registeredPrograms?: readonly FleetProgram[];
   readonly createdInboxItems: readonly InboxItem[];
   readonly plane: "script" | "agent";
   readonly nextStep?: string;
@@ -226,6 +228,7 @@ function buildSystemPrompt(params: {
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
     "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
     "- workspace.writeFile (write workspace) — Write reusable code/specs under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
+    '- program.register (write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
   ];
 
   return [
@@ -581,6 +584,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       ? input.secretVault.getNamed(`llm:${input.orgModel.provider}`)
       : undefined;
   const authoredArtifacts: HarnessArtifact[] = [];
+  const registeredPrograms: FleetProgram[] = [];
   const createdInboxItems: InboxItem[] = [];
   const spawnedSpecialists: {
     readonly role: string;
@@ -916,6 +920,14 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         },
         recordEvent: pushEvent,
         recordArtifact: (art) => authoredArtifacts.push(art),
+        recordProgram: (prog) => {
+          const idx = registeredPrograms.findIndex((p) => p.path === prog.path);
+          if (idx >= 0) {
+            registeredPrograms[idx] = prog;
+          } else {
+            registeredPrograms.push(prog);
+          }
+        },
         recordSpecialist: (entry) => spawnedSpecialists.push(entry),
       },
       step,
@@ -976,134 +988,192 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         if (isDryRun) {
           observation = { status: "dry_run_drafted", tool: entry.def.name, args: writeArgs };
         } else {
-          let pausedBy: string | null = null;
-          if (input.crew.autonomy === "propose") {
-            pausedBy = "Propose mode requires approval before external writes";
-          } else if (mode === "guarded") {
-            const gate = await evaluateWriteGuardrails({
-              crewName: input.crew.name,
-              crewGoal: goalHeadline,
-              guardrails: input.crew.guardrails ?? [],
-              ...(input.learnedRules && input.learnedRules.length > 0
-                ? { learnedRules: input.learnedRules }
-                : {}),
-              tool: entry.def.name,
-              args: writeArgs,
-              reason: step.reason,
-              recentEvidence: collectRecentVerificationEvidence(events),
-              orgModel: input.orgModel,
-              ...(input.crew.modelTier ? { modelTier: input.crew.modelTier } : {}),
-              ...(apiKey ? { apiKey } : {}),
-              fetchImpl: input.fetchImpl,
-              allowLiveCli: input.allowLiveCli,
-            });
-            if (gate.decision === "require_approval") {
-              pausedBy = gate.trippedGuardrail ?? gate.reason;
-            }
-          }
-
-          if (pausedBy) {
-            const itemId = `inb_write_${slug}_${stepAtMs}_${stepIdx}`;
-            const idempotencyKey = `outbox_${itemId}`;
-            input.pendingWrites.set(itemId, {
-              itemId,
-              idempotencyKey,
-              runId: input.runId,
-              crewId: input.crew.id,
-              tool: entry.def.name,
-              args: writeArgs,
-              createdAtMs: stepAtMs,
-            });
-            input.store.saveOutbox({
-              idempotencyKey,
-              runId: input.runId,
-              stepKey: itemId,
-              actionType: entry.def.name,
-              idempotent: true,
-              status: "pending",
-              updatedAt: stepAtMs,
-            });
-            const lowerRule = pausedBy.toLowerCase();
-            const taggedOwner = (input.orgMembers ?? []).find((m) => {
-              const full = m.name.trim().toLowerCase();
-              const first = full.split(/\s+/)[0] ?? "";
-              return (
-                (full && lowerRule.includes(`@${full}`)) ||
-                (first.length >= 2 && lowerRule.includes(`@${first}`))
-              );
-            });
-            const targetAssignee = taggedOwner ?? input.assignee;
-            const target = describeWriteTarget(entry.def.name, writeArgs);
-            const brief = await composeInboxBrief({
-              category: "approval",
-              crewName: input.crew.name,
-              crewGoal: goalHeadline,
-              rawTitle: `Approve ${entry.def.name} on ${target}`,
-              rawContext: step.reason,
-              pausedBy,
-              toolCall: { tool: entry.def.name, args: writeArgs },
-              orgModel: input.orgModel,
-              ...(apiKey ? { apiKey } : {}),
-              fetchImpl: input.fetchImpl,
-              allowLiveCli: input.allowLiveCli,
-            });
-            createdInboxItems.push({
-              id: itemId,
-              crewId: input.crew.id,
-              crewName: input.crew.name,
-              category: "approval",
-              assignedTo: targetAssignee.name,
-              assignedRole: targetAssignee.role,
-              title: brief.title,
-              summary: brief.summary,
-              contextEntity: target,
-              proposedAction: brief.proposedAction,
-              confidence: 0.85,
-              createdAt: "just now",
-              status: "open",
-              pausedBy,
-              sourceSessionId: input.runId,
-              sourceEventSeq: eventSeq,
-              ...(brief.previewDiff ? { previewDiff: brief.previewDiff } : {}),
-            });
-            deliveryTelemetry.externalDeliveries += 1;
+          // Cross-session logical idempotency key (omits ephemeral runId/stepIdx so crew restarts
+          // never duplicate an external write that already succeeded in a prior session).
+          const logicalOpKey =
+            typeof writeArgs.logicalOpKey === "string" && writeArgs.logicalOpKey.trim()
+              ? writeArgs.logicalOpKey.trim()
+              : entry.def.name === "github.createPullRequest"
+                ? `pr:${String(writeArgs.owner ?? "")}/${String(writeArgs.repo ?? "")}:${String(writeArgs.head ?? writeArgs.branch ?? "")}->${String(writeArgs.base ?? "main")}`
+                : `write:${entry.def.name}`;
+          const crossSessionIdempotencyKey = canonicalIdempotencyKey({
+            crewId: input.crew.id,
+            logicalOpKey,
+            actionType: entry.def.name,
+            args:
+              entry.def.name === "github.createPullRequest"
+                ? {
+                    owner: writeArgs.owner ?? "",
+                    repo: writeArgs.repo ?? "",
+                    head: writeArgs.head ?? writeArgs.branch ?? "",
+                    base: writeArgs.base ?? "main",
+                  }
+                : writeArgs,
+          });
+          const priorOutbox = input.store.getOutbox(crossSessionIdempotencyKey);
+          if (priorOutbox?.status === "sent") {
             observation = {
-              status: "queued_for_inbox",
-              inboxItemId: itemId,
+              status: "deduped_already_executed",
+              idempotencyKey: crossSessionIdempotencyKey,
               tool: entry.def.name,
-              pausedBy,
+              cachedResult: priorOutbox.result,
             };
-          } else if (
-            getCurrentDailyCap() > 0 &&
-            spentBeforeRun + totalCostUsd >= getCurrentDailyCap()
-          ) {
-            observation = { error: "daily_budget_exceeded", tool: entry.def.name };
+          } else if (priorOutbox?.status === "uncertain_reconcile") {
+            observation = {
+              status: "uncertain_reconcile",
+              idempotencyKey: crossSessionIdempotencyKey,
+              tool: entry.def.name,
+              error: priorOutbox.error ?? "Prior attempt had uncertain delivery status",
+            };
           } else {
-            const invoked = await invokeLiveTool({
-              def: entry.def,
-              runId: input.runId,
-              crew: input.crew,
-              crewId: input.crew.id,
-              args: writeArgs,
-              secretVault: input.secretVault,
-              nowSec: Math.floor(stepAtMs / 1000),
-              teamIds: input.crew.access.sharedTeams,
-            });
-            if (invoked.ok) {
-              deliveryTelemetry.externalDeliveries += 1;
-              observation = boundJsonValue(invoked.result);
+            let pausedBy: string | null = null;
+            if (input.crew.autonomy === "propose") {
+              pausedBy = "Propose mode requires approval before external writes";
+            } else if (mode === "guarded") {
+              const gate = await evaluateWriteGuardrails({
+                crewName: input.crew.name,
+                crewGoal: goalHeadline,
+                guardrails: input.crew.guardrails ?? [],
+                ...(input.learnedRules && input.learnedRules.length > 0
+                  ? { learnedRules: input.learnedRules }
+                  : {}),
+                tool: entry.def.name,
+                args: writeArgs,
+                reason: step.reason,
+                recentEvidence: collectRecentVerificationEvidence(events),
+                orgModel: input.orgModel,
+                ...(input.crew.modelTier ? { modelTier: input.crew.modelTier } : {}),
+                ...(apiKey ? { apiKey } : {}),
+                fetchImpl: input.fetchImpl,
+                allowLiveCli: input.allowLiveCli,
+              });
+              if (gate.decision === "require_approval") {
+                pausedBy = gate.trippedGuardrail ?? gate.reason;
+              }
+            }
+
+            if (pausedBy) {
+              const itemId = `inb_write_${slug}_${stepAtMs}_${stepIdx}`;
+              const idempotencyKey = crossSessionIdempotencyKey;
+              input.pendingWrites.set(itemId, {
+                itemId,
+                idempotencyKey,
+                runId: input.runId,
+                crewId: input.crew.id,
+                tool: entry.def.name,
+                args: writeArgs,
+                createdAtMs: stepAtMs,
+              });
               input.store.saveOutbox({
-                idempotencyKey: `outbox_${input.runId}_${stepIdx}`,
+                idempotencyKey,
+                runId: input.runId,
+                stepKey: itemId,
+                actionType: entry.def.name,
+                idempotent: true,
+                status: "pending",
+                updatedAt: stepAtMs,
+              });
+              const lowerRule = pausedBy.toLowerCase();
+              const taggedOwner = (input.orgMembers ?? []).find((m) => {
+                const full = m.name.trim().toLowerCase();
+                const first = full.split(/\s+/)[0] ?? "";
+                return (
+                  (full && lowerRule.includes(`@${full}`)) ||
+                  (first.length >= 2 && lowerRule.includes(`@${first}`))
+                );
+              });
+              const targetAssignee = taggedOwner ?? input.assignee;
+              const target = describeWriteTarget(entry.def.name, writeArgs);
+              const brief = await composeInboxBrief({
+                category: "approval",
+                crewName: input.crew.name,
+                crewGoal: goalHeadline,
+                rawTitle: `Approve ${entry.def.name} on ${target}`,
+                rawContext: step.reason,
+                pausedBy,
+                toolCall: { tool: entry.def.name, args: writeArgs },
+                orgModel: input.orgModel,
+                ...(apiKey ? { apiKey } : {}),
+                fetchImpl: input.fetchImpl,
+                allowLiveCli: input.allowLiveCli,
+              });
+              createdInboxItems.push({
+                id: itemId,
+                crewId: input.crew.id,
+                crewName: input.crew.name,
+                category: "approval",
+                assignedTo: targetAssignee.name,
+                assignedRole: targetAssignee.role,
+                title: brief.title,
+                summary: brief.summary,
+                contextEntity: target,
+                proposedAction: brief.proposedAction,
+                confidence: 0.85,
+                createdAt: "just now",
+                status: "open",
+                pausedBy,
+                sourceSessionId: input.runId,
+                sourceEventSeq: eventSeq,
+                ...(brief.previewDiff ? { previewDiff: brief.previewDiff } : {}),
+              });
+              deliveryTelemetry.externalDeliveries += 1;
+              observation = {
+                status: "queued_for_inbox",
+                inboxItemId: itemId,
+                tool: entry.def.name,
+                pausedBy,
+              };
+            } else if (
+              getCurrentDailyCap() > 0 &&
+              spentBeforeRun + totalCostUsd >= getCurrentDailyCap()
+            ) {
+              observation = { error: "daily_budget_exceeded", tool: entry.def.name };
+            } else {
+              input.store.saveOutbox({
+                idempotencyKey: crossSessionIdempotencyKey,
                 runId: input.runId,
                 stepKey: `step_${stepIdx}`,
                 actionType: entry.def.name,
                 idempotent: true,
-                status: "sent",
-                result: observation,
+                status: "pending",
                 updatedAt: stepAtMs,
               });
-            } else {
-              observation = { error: invoked.error };
+              const invoked = await invokeLiveTool({
+                def: entry.def,
+                runId: input.runId,
+                crew: input.crew,
+                crewId: input.crew.id,
+                args: writeArgs,
+                secretVault: input.secretVault,
+                nowSec: Math.floor(stepAtMs / 1000),
+                teamIds: input.crew.access.sharedTeams,
+              });
+              if (invoked.ok) {
+                deliveryTelemetry.externalDeliveries += 1;
+                observation = boundJsonValue(invoked.result);
+                input.store.saveOutbox({
+                  idempotencyKey: crossSessionIdempotencyKey,
+                  runId: input.runId,
+                  stepKey: `step_${stepIdx}`,
+                  actionType: entry.def.name,
+                  idempotent: true,
+                  status: "sent",
+                  result: observation,
+                  updatedAt: stepAtMs,
+                });
+              } else {
+                observation = { error: invoked.error };
+                input.store.saveOutbox({
+                  idempotencyKey: crossSessionIdempotencyKey,
+                  runId: input.runId,
+                  stepKey: `step_${stepIdx}`,
+                  actionType: entry.def.name,
+                  idempotent: true,
+                  status: "retryable",
+                  error: invoked.error,
+                  updatedAt: stepAtMs,
+                });
+              }
             }
           }
         }
@@ -1387,6 +1457,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     costUsd: Number(totalCostUsd.toFixed(6)),
     nextCheckSeconds,
     authoredArtifacts,
+    ...(registeredPrograms.length > 0 ? { registeredPrograms } : {}),
     createdInboxItems,
     plane,
     ...(nextStep ? { nextStep } : {}),

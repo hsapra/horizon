@@ -1,5 +1,13 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Crew, SandboxPool } from "@horizon/core";
@@ -96,6 +104,10 @@ export interface SandboxRunCodeInput {
   readonly args?: readonly string[];
   readonly input?: Record<string, unknown>;
   readonly timeoutSec?: number;
+  /** Optional explicit tool allowlist pinned to this program version. */
+  readonly pinnedAllowedTools?: readonly string[];
+  /** Optional SHA-256 digest checked fail-closed before granting pinned Code-Mode tokens. */
+  readonly expectedVersionHash?: string;
 }
 
 export interface SandboxWorktreeInput {
@@ -615,6 +627,19 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       if (!existsSync(hostTarget)) {
         return { error: `Code file not found: ${input.path}` };
       }
+      if (input.expectedVersionHash) {
+        const actualHash = createHash("sha256")
+          .update(readFileSync(hostTarget, "utf8"))
+          .digest("hex");
+        if (actualHash !== input.expectedVersionHash) {
+          return {
+            error: "program_version_hash_mismatch",
+            expectedVersionHash: input.expectedVersionHash,
+            actualVersionHash: actualHash,
+            path: input.path,
+          };
+        }
+      }
       const rel = relative(root, hostTarget);
       const baseDir = lease.isolation === "container" ? "/workspace" : root;
       const execTarget = join(baseDir, rel);
@@ -646,7 +671,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const timeoutMs = timeoutSec * 1000;
       const t0 = Date.now();
       const codeModeSession = options.codeModeBridge
-        ? await options.codeModeBridge.prepareRun(crew, { relPath: rel, timeoutSec })
+        ? await options.codeModeBridge.prepareRun(crew, {
+            relPath: rel,
+            timeoutSec,
+            ...(input.pinnedAllowedTools ? { pinnedAllowedTools: input.pinnedAllowedTools } : {}),
+          })
         : null;
       const codeModeEnv = codeModeSession
         ? {

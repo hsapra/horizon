@@ -5,6 +5,12 @@ import type { OutboxStatus, RuntimeStore } from "./store.js";
 
 export interface OutboxActionInput<TResult = unknown> {
   readonly stepKey: string;
+  /**
+   * Stable cross-session logical operation identity (e.g. "pr:owner/repo:branch" or "work:wi_123:deliver").
+   * When provided, deduplication spans across distinct `runId` sessions so crew restarts never
+   * repeat an already-sent external side effect.
+   */
+  readonly logicalOpKey?: string;
   readonly actionType: string;
   readonly args: Record<string, unknown>;
   /** True if upstream supports safe retry with the idempotency key (e.g. Stripe/CRM upsert). */
@@ -41,12 +47,29 @@ export interface DurableRunSpec {
 
 export function canonicalIdempotencyKey(parts: {
   readonly crewId: string;
-  readonly runId: string;
-  readonly stepKey: string;
+  readonly runId?: string;
+  readonly stepKey?: string;
+  readonly logicalOpKey?: string;
   readonly actionType: string;
   readonly args: Record<string, unknown>;
 }): string {
-  const canonical = stableStringify(parts);
+  // When logicalOpKey is present, omit ephemeral runId/stepKey so deduplication
+  // survives across crew restarts and separate sessions.
+  const payload = parts.logicalOpKey
+    ? {
+        crewId: parts.crewId,
+        logicalOpKey: parts.logicalOpKey,
+        actionType: parts.actionType,
+        args: parts.args,
+      }
+    : {
+        crewId: parts.crewId,
+        runId: parts.runId ?? "",
+        stepKey: parts.stepKey ?? "",
+        actionType: parts.actionType,
+        args: parts.args,
+      };
+  const canonical = stableStringify(payload);
   return createHash("sha256").update(canonical).digest("hex");
 }
 
@@ -84,6 +107,7 @@ export function runDurable<T>(
           crewId: spec.crewId,
           runId: spec.runId,
           stepKey: input.stepKey,
+          ...(input.logicalOpKey ? { logicalOpKey: input.logicalOpKey } : {}),
           actionType: input.actionType,
           args: input.args,
         });

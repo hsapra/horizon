@@ -3,16 +3,24 @@ import { join } from "node:path";
 import type { GlobalEventBus } from "@horizon/bus";
 import {
   type DecisionRecord,
+  type FleetProgram,
   type HorizonWorkbenchState,
   type SessionRecord,
   type TraceEvent,
   crewStatus,
   memberTeams,
+  selectActionableWorkItems,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
-import { EntityMailbox, type RuntimeStore } from "@horizon/runtime";
+import {
+  EntityMailbox,
+  type RuntimeStore,
+  createGoalReconciler,
+  runDurable,
+} from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { maybeCompactCrewContext } from "./context-compactor.js";
+import { readBacklog } from "./crew-backlog.js";
 import { type InboundCrewTrigger, type PendingToolWrite, executeCrewRun } from "./crew-runner.js";
 import {
   applyEmpiricalCrewMetrics,
@@ -29,6 +37,7 @@ import {
   resolveFleetModels,
 } from "./llm-adapter.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
+import { executeFleetProgram, selectDuePrograms } from "./program-runner.js";
 import { DEFAULT_CHECKPOINT_STEPS } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import { postCrewUpdateToSlack, postInboxItemToSlack } from "./slack-bridge.js";
@@ -384,612 +393,858 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     return promise;
   }
 
+  function mergeProgramIntoCrewScripts(
+    scripts: readonly FleetProgram[],
+    incoming: FleetProgram,
+  ): readonly FleetProgram[] {
+    const idx = scripts.findIndex((s) => s.path === incoming.path || s.id === incoming.id);
+    if (idx < 0) {
+      return [...scripts, incoming];
+    }
+    const prev = scripts[idx];
+    const merged: FleetProgram = {
+      ...prev,
+      ...incoming,
+      runsLast7d: Math.max(prev?.runsLast7d ?? 0, incoming.runsLast7d),
+      ...(incoming.health
+        ? { health: incoming.health }
+        : prev?.health
+          ? { health: prev.health }
+          : {}),
+    };
+    return scripts.map((s, i) => (i === idx ? merged : s));
+  }
+
   async function tickCrew(
     crewId: string,
     trigger?: InboundCrewTrigger,
   ): Promise<SessionRecord | null> {
-    return mailbox.enqueue(crewId, async () => {
-      const state = options.getState();
-      const crew = state.crews.find((c) => c.id === crewId);
-      if (!crew || crewStatus(crew) === "paused") {
-        return null;
-      }
-
-      const now = options.nowMs();
-      const todayKey = new Date(now).toISOString().slice(0, 10);
-      const latestSessionDay = listPersistedSessions(crewId).at(-1)?.startedAtMs;
-      const latestSessionDate =
-        typeof latestSessionDay === "number"
-          ? new Date(latestSessionDay).toISOString().slice(0, 10)
-          : undefined;
-      const lastDay = crew.spentDate ?? crewSpendDate.get(crewId) ?? latestSessionDate;
-      let activeCrew = crew;
-      if (lastDay && lastDay !== todayKey && (crew.spentTodayUsd ?? 0) > 0) {
-        activeCrew = { ...crew, spentTodayUsd: 0, spentDate: todayKey };
-        options.setState({
-          ...state,
-          crews: state.crews.map((c) => (c.id === crewId ? activeCrew : c)),
-        });
-      } else if (!crew.spentDate) {
-        activeCrew = { ...crew, spentDate: todayKey };
-      }
-      crewSpendDate.set(crewId, todayKey);
-
-      const dailyCap = activeCrew.dailyBudgetUsd ?? 25;
-      const spentToday = activeCrew.spentTodayUsd ?? 0;
-      if (dailyCap > 0 && spentToday >= dailyCap) {
-        const capNote = `Paused for today — reached $${dailyCap.toFixed(0)}/day spend cap (resets tomorrow)`;
-        if (activeCrew.goal && activeCrew.goal.nextStep !== capNote) {
-          options.setState({
-            ...options.getState(),
-            crews: options
-              .getState()
-              .crews.map((c) =>
-                c.id === crewId && c.goal ? { ...c, goal: { ...c.goal, nextStep: capNote } } : c,
-              ),
-          });
+    const dispatchRunId = `dispatch_${crewSlug(crewId)}_${options.nowMs()}_${totalTicks + 1}`;
+    return runDurable(
+      options.store,
+      mailbox,
+      {
+        runId: dispatchRunId,
+        crewId,
+        entityKey: crewId,
+        nowMs: options.nowMs,
+      },
+      async (durableCtx) => {
+        const state = options.getState();
+        const crew = state.crews.find((c) => c.id === crewId);
+        if (!crew || crewStatus(crew) === "paused") {
+          return null;
         }
-        await options.bus.publish({
-          topic: "crew.budget.paused",
-          sourcePrincipal: crewId,
-          targetScope: crewId,
-          payload: { spentToday, dailyCap },
-        });
-        return null;
-      }
 
-      totalTicks += 1;
-      const runId = `sess_${crewSlug(crewId)}_${now}_${totalTicks}`;
-      const workId = `${crewId}/wn_live_${totalTicks}`;
-      const isDryRun = crewStatus(crew) === "dry_run";
+        const now = options.nowMs();
+        const todayKey = new Date(now).toISOString().slice(0, 10);
+        const latestSessionDay = listPersistedSessions(crewId).at(-1)?.startedAtMs;
+        const latestSessionDate =
+          typeof latestSessionDay === "number"
+            ? new Date(latestSessionDay).toISOString().slice(0, 10)
+            : undefined;
+        const lastDay = crew.spentDate ?? crewSpendDate.get(crewId) ?? latestSessionDate;
+        let activeCrew = crew;
+        if (lastDay && lastDay !== todayKey && (crew.spentTodayUsd ?? 0) > 0) {
+          activeCrew = { ...crew, spentTodayUsd: 0, spentDate: todayKey };
+          options.setState({
+            ...state,
+            crews: state.crews.map((c) => (c.id === crewId ? activeCrew : c)),
+          });
+        } else if (!crew.spentDate) {
+          activeCrew = { ...crew, spentDate: todayKey };
+        }
+        crewSpendDate.set(crewId, todayKey);
 
-      const initialLabel = isDryRun
-        ? `Dry-run check: ${crew.name}`
-        : `Starting cycle for ${crew.name}`;
-      options.setState({
-        ...state,
-        workingNow: [
-          {
-            id: workId,
-            crewId,
-            kind: "crew-task",
-            label: initialLabel,
-            startedSecondsAgo: 0,
-            startedAtMs: now,
-            plane: "agent",
-          },
-          ...state.workingNow.filter((w) => w.id !== workId),
-        ],
-      });
-      await options.bus.publish({
-        topic: "crew.run.started",
-        sourcePrincipal: crewId,
-        targetScope: crewId,
-        payload: {
-          sessionId: runId,
-          dryRun: isDryRun,
-          ...(trigger ? { trigger: trigger.topic } : {}),
-        },
-      });
+        const dailyCap = activeCrew.dailyBudgetUsd ?? 25;
+        const spentToday = activeCrew.spentTodayUsd ?? 0;
+        if (dailyCap > 0 && spentToday >= dailyCap) {
+          const capNote = `Paused for today — reached $${dailyCap.toFixed(0)}/day spend cap (resets tomorrow)`;
+          if (activeCrew.goal && activeCrew.goal.nextStep !== capNote) {
+            options.setState({
+              ...options.getState(),
+              crews: options
+                .getState()
+                .crews.map((c) =>
+                  c.id === crewId && c.goal ? { ...c, goal: { ...c.goal, nextStep: capNote } } : c,
+                ),
+            });
+          }
+          await options.bus.publish({
+            topic: "crew.budget.paused",
+            sourcePrincipal: crewId,
+            targetScope: crewId,
+            payload: { spentToday, dailyCap },
+          });
+          return null;
+        }
 
-      const modelConfig = options.getOrgModel();
-      const guardrailText = (crew.guardrails ?? []).join(" ").toLowerCase();
-      const taggedMember = state.orgMembers.find((m) => {
-        const full = m.name.trim().toLowerCase();
-        const first = full.split(/\s+/)[0] ?? "";
-        return (
-          (full && guardrailText.includes(`@${full}`)) ||
-          (first.length >= 2 && guardrailText.includes(`@${first}`))
-        );
-      });
-      const ownerMember = crew.ownerId
-        ? state.orgMembers.find((m) => m.id === crew.ownerId)
-        : undefined;
-      const collaboratorMembers = (crew.collaboratorIds ?? [])
-        .map((id) => state.orgMembers.find((m) => m.id === id))
-        .filter((m): m is NonNullable<typeof m> => Boolean(m));
-      const assigneeMember =
-        taggedMember ?? ownerMember ?? collaboratorMembers[0] ?? state.orgMembers[0];
-      const crewTeamContext = {
-        ...(ownerMember
-          ? {
-              owner: {
-                name: ownerMember.name,
-                role: ownerMember.role,
-                teams: memberTeams(ownerMember),
-              },
-            }
-          : {}),
-        collaborators: collaboratorMembers.map((m) => ({
-          name: m.name,
-          role: m.role,
-          teams: memberTeams(m),
-        })),
-        channels: crew.channels ?? [],
-        authorizedTeams: activeCrew.access.sharedTeams,
-      };
-      const harnessFiles = loadCrewHarnessFiles(options.dataDir, crewId, state.artifacts);
-      const pendingInboxItems = state.inbox
-        .filter((i) => i.crewId === crewId && i.status === "open")
-        .map((i) => ({
-          category: i.category,
-          title: i.title,
-          contextEntity: i.contextEntity,
-        }));
-      const learnedRules = [
-        ...state.proceduralMemory
-          .filter((r) => r.crewName === crew.name || r.scope === "shared-org")
-          .map((r) => r.rule),
-        ...state.inbox
-          .filter((i) => i.crewId === crewId && i.status === "resolved" && i.resolutionNote)
-          .map((i) => `${i.title}: ${i.resolutionNote}`),
-      ].slice(0, 12);
-      let runOut: Awaited<ReturnType<typeof executeCrewRun>>;
-      liveSessions.set(crewId, {
-        sessionId: runId,
-        crewId,
-        configVersion: activeCrew.harnessVersion,
-        startedAtMs: now,
-        events: [],
-      });
-      activeRunSnapshots.set(crewId, {
-        runId,
-        crewId,
-        startedAtMs: now,
-        currentStep: 0,
-        maxSteps: DEFAULT_CHECKPOINT_STEPS,
-        lastProgressLabel: initialLabel,
-        recentEvents: [],
-        workers: new Map(),
-      });
-      try {
-        runOut = await executeCrewRun({
-          runId,
-          crew: activeCrew,
-          assignee: {
-            name: assigneeMember?.name ?? "Org Admin",
-            role: assigneeMember?.role ?? "Org Admin",
-          },
-          orgMembers: state.orgMembers.map((m) => ({ name: m.name, role: m.role })),
-          crewTeamContext,
-          dataDir: options.dataDir,
-          nowMs: options.nowMs,
-          store: options.store,
-          wiki: options.wiki,
-          ...(options.wikiLibrarian ? { wikiLibrarian: options.wikiLibrarian } : {}),
-          secretVault: options.secretVault,
-          ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
-          mcpServers: options.getMcpServers(),
-          orgModel: modelConfig,
-          fetchImpl,
-          allowLiveCli: options.allowLiveCli ?? false,
-          pendingWrites: options.pendingWrites,
-          harnessFiles,
-          learnedRules,
-          ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
-          getLiveNudges: () => options.getState().crews.find((c) => c.id === crewId)?.nudges ?? [],
-          getCrewStatus: () => {
-            const latest = options.getState().crews.find((c) => c.id === crewId);
-            return latest ? crewStatus(latest) : "paused";
-          },
-          getLiveDailyBudgetUsd: () => {
-            const latest = options.getState().crews.find((c) => c.id === crewId);
-            return latest?.dailyBudgetUsd ?? activeCrew.dailyBudgetUsd ?? 25;
-          },
-          onTraceEvent: (evt) => {
-            liveSessions.get(crewId)?.events.push(evt);
-            const snap = activeRunSnapshots.get(crewId);
-            if (snap) {
-              snap.recentEvents.push(evt);
-              if (snap.recentEvents.length > 25) {
-                snap.recentEvents.splice(0, snap.recentEvents.length - 25);
-              }
-              if (evt.kind === "worker_status") {
-                const prev = snap.workers.get(evt.workerId);
-                snap.workers.set(evt.workerId, {
-                  workerId: evt.workerId,
-                  role: evt.role,
-                  mode: evt.mode,
-                  depth: evt.depth,
-                  model: evt.model,
-                  status: evt.status,
-                  ...(evt.taskPreview
-                    ? { taskPreview: evt.taskPreview }
-                    : prev?.taskPreview
-                      ? { taskPreview: prev.taskPreview }
-                      : {}),
-                  ...(evt.summary
-                    ? { summary: evt.summary }
-                    : prev?.summary
-                      ? { summary: prev.summary }
-                      : {}),
-                  ...(evt.verdict
-                    ? { verdict: evt.verdict }
-                    : prev?.verdict
-                      ? { verdict: prev.verdict }
-                      : {}),
-                  updatedAtMs: evt.atMs,
+        const crewDir = join(options.dataDir, "crews", crewSlug(crewId));
+        const isDryRun = crewStatus(activeCrew) === "dry_run";
+        const backlogItems = readBacklog(crewDir);
+        const actionableItems = selectActionableWorkItems(backlogItems, 8);
+
+        // --- Hybrid Dispatcher Phase A: Run due $0-LLM autonomous FleetPrograms FIRST ---
+        let effectiveTrigger = trigger;
+        if (options.sandboxManager && !isDryRun) {
+          const duePrograms = selectDuePrograms({
+            crew: activeCrew,
+            nowMs: now,
+            ...(trigger ? { trigger } : {}),
+            activeWorkItems: actionableItems,
+          });
+          if (duePrograms.length > 0) {
+            const programEvents: TraceEvent[] = [];
+            let progSeq = 0;
+            const escalations: {
+              readonly path: string;
+              readonly summary: string;
+              readonly workItemId?: string;
+            }[] = [];
+            let updatedScripts = activeCrew.fleet?.scripts ?? [];
+
+            for (const prog of duePrograms) {
+              progSeq += 1;
+              const outcome = await executeFleetProgram({
+                crew: activeCrew,
+                crewDir,
+                program: prog,
+                sandboxManager: options.sandboxManager,
+                nowMs: options.nowMs,
+                seq: progSeq,
+                ...(trigger ? { trigger } : {}),
+                activeWorkItems: actionableItems,
+              });
+              programEvents.push(outcome.traceEvent);
+              updatedScripts = mergeProgramIntoCrewScripts(updatedScripts, outcome.updatedProgram);
+              await options.bus.publish({
+                topic: "crew.program.executed",
+                sourcePrincipal: crewId,
+                targetScope: crewId,
+                payload: {
+                  programId: outcome.programId,
+                  path: outcome.path,
+                  status: outcome.status,
+                  escalateToAgent: outcome.escalateToAgent,
+                  durationMs: outcome.durationMs,
+                  ...(outcome.escalatedWorkItemId
+                    ? { workItemId: outcome.escalatedWorkItemId }
+                    : {}),
+                },
+              });
+              if (outcome.escalateToAgent) {
+                escalations.push({
+                  path: outcome.path,
+                  summary: outcome.summary,
+                  ...(outcome.escalatedWorkItemId
+                    ? { workItemId: outcome.escalatedWorkItemId }
+                    : {}),
                 });
               }
             }
-          },
-          onProgress: (label) => {
-            const snap = activeRunSnapshots.get(crewId);
-            if (snap) {
-              snap.lastProgressLabel = label;
-              const stepMatch = /^Step\s+(\d+)\/(\d+)/.exec(label);
-              if (stepMatch?.[1] && stepMatch[2]) {
-                snap.currentStep = Number(stepMatch[1]);
-                snap.maxSteps = Number(stepMatch[2]);
-              }
+
+            if (activeCrew.fleet) {
+              activeCrew = {
+                ...activeCrew,
+                fleet: { ...activeCrew.fleet, scripts: updatedScripts },
+              };
+              const cur = options.getState();
+              options.setState({
+                ...cur,
+                crews: cur.crews.map((c) => (c.id === crewId ? activeCrew : c)),
+              });
             }
-            const cur = options.getState();
-            options.setState({
-              ...cur,
-              workingNow: cur.workingNow.map((w) => (w.id === workId ? { ...w, label } : w)),
-            });
-            void options.bus.publish({
-              topic: "crew.run.progress",
+
+            if (escalations.length > 0) {
+              const firstEsc = escalations[0];
+              effectiveTrigger = {
+                triggerKind: "event",
+                actor: firstEsc?.path ?? "fleet-program",
+                topic: "program.needs_judgment",
+                payload: {
+                  escalations,
+                  ...(trigger ? { originalTrigger: trigger } : {}),
+                },
+                feedbackText: escalations
+                  .map(
+                    (e) =>
+                      `Autonomous program ${e.path} requested judgment${e.workItemId ? ` (WorkItem ${e.workItemId})` : ""}: ${e.summary}`,
+                  )
+                  .join("\n"),
+                ...(firstEsc?.workItemId ? { entityKey: firstEsc.workItemId } : {}),
+              };
+              if (firstEsc?.workItemId) {
+                await options.bus.publish({
+                  topic: "crew.program.escalated",
+                  sourcePrincipal: crewId,
+                  targetScope: crewId,
+                  payload: { workItemId: firstEsc.workItemId, summary: firstEsc.summary },
+                });
+              }
+            } else if (
+              !trigger &&
+              actionableItems.length === 0 &&
+              (activeCrew.nudges ?? []).length === 0
+            ) {
+              totalTicks += 1;
+              const progSessionId = `prog_${crewSlug(crewId)}_${now}_${totalTicks}`;
+              const finishedAt = options.nowMs();
+              const summary = `Executed ${duePrograms.length} autonomous program${duePrograms.length === 1 ? "" : "s"} ($0 LLM): ${duePrograms.map((p) => p.path).join(", ")}`;
+              programEvents.push({
+                seq: progSeq + 1,
+                atMs: finishedAt,
+                kind: "decision",
+                plane: "script",
+                summary,
+                outcome: "completed_autonomous_program",
+              });
+              const progSession: SessionRecord = {
+                sessionId: progSessionId,
+                crewId,
+                configVersion: activeCrew.harnessVersion,
+                startedAtMs: now,
+                mode: "live",
+                scope: "service",
+                events: programEvents,
+                outcome: {
+                  passed: true,
+                  primaryScore: 0.9,
+                  counterMetric: 0,
+                  summary,
+                },
+              };
+              appendSession(crewId, progSession);
+              totalSessionsRecorded += 1;
+              const allSessions = listPersistedSessions(crewId);
+              const latestState = options.getState();
+              const nextCrews = latestState.crews.map((c) =>
+                c.id === crewId
+                  ? applyEmpiricalCrewMetrics(
+                      activeCrew,
+                      allSessions,
+                      0,
+                      summary,
+                      c.goal?.nextStep,
+                      todayKey,
+                    )
+                  : c,
+              );
+              options.setState({ ...latestState, crews: nextCrews });
+              if (running && crewStatus(activeCrew) !== "paused") {
+                scheduleCrewNext(crewId, tickIntervalMs);
+              }
+              return progSession;
+            }
+          }
+        }
+
+        // --- Hybrid Dispatcher Phase B: Durable GoalReconciler idle-skip gate ($0 LLM when idle) ---
+        if (!effectiveTrigger) {
+          const refreshedActionable = selectActionableWorkItems(readBacklog(crewDir), 8);
+          const hasPendingNudges = (activeCrew.nudges ?? []).some((n) => n.trim().length > 0);
+          const reconciler = createGoalReconciler({
+            crewId,
+            dailyBudgetUsd: dailyCap > 0 ? dailyCap : Number.MAX_SAFE_INTEGER,
+            store: options.store,
+            nowMs: options.nowMs,
+            async observeGoals() {
+              const goalProgress = activeCrew.goal?.progress ?? 0;
+              return [
+                { goalId: "actionable-work-items", current: 0, target: refreshedActionable.length },
+                { goalId: "pending-nudges", current: 0, target: hasPendingNudges ? 1 : 0 },
+                { goalId: "primary-goal", current: goalProgress, target: 1 },
+              ];
+            },
+            async dispatchWork() {
+              // Execution dispatched durably below
+            },
+          });
+          const reconcileReport = await reconciler.tick();
+          if (reconcileReport.status === "on_target") {
+            await options.bus.publish({
+              topic: "crew.dispatch.skipped_idle",
               sourcePrincipal: crewId,
               targetScope: crewId,
-              payload: { sessionId: runId, label },
+              payload: { reason: "goal_on_target_no_actionable_work" },
             });
-          },
-          ...(trigger ? { trigger } : {}),
-        });
-      } catch (err) {
-        liveSessions.delete(crewId);
-        activeRunSnapshots.delete(crewId);
-        const cur = options.getState();
-        const reason = err instanceof Error ? err.message : String(err);
-        const failures = (consecutiveModelFailures.get(crewId) ?? 0) + 1;
-        consecutiveModelFailures.set(crewId, failures);
-        const backoffMs = Math.min(15 * 60_000, 120_000 * 2 ** Math.min(3, failures - 1));
+            if (running && crewStatus(activeCrew) !== "paused") {
+              scheduleCrewNext(crewId, tickIntervalMs);
+            }
+            return null;
+          }
+        }
+
+        totalTicks += 1;
+        const runId = `sess_${crewSlug(crewId)}_${now}_${totalTicks}`;
+        const workId = `${crewId}/wn_live_${totalTicks}`;
+
+        const initialLabel = isDryRun
+          ? `Dry-run check: ${crew.name}`
+          : `Starting cycle for ${crew.name}`;
         options.setState({
-          ...cur,
-          workingNow: cur.workingNow.filter((w) => w.id !== workId),
-          crews: cur.crews.map((c) =>
-            c.id === crewId && c.goal
-              ? {
-                  ...c,
-                  goal: {
-                    ...c.goal,
-                    nextStep: `Waiting to retry — model temporarily unavailable (${Math.round(backoffMs / 60_000)}m backoff)`,
-                  },
-                }
-              : c,
-          ),
+          ...options.getState(),
+          workingNow: [
+            {
+              id: workId,
+              crewId,
+              kind: "crew-task",
+              label: initialLabel,
+              startedSecondsAgo: 0,
+              startedAtMs: now,
+              plane: "agent",
+            },
+            ...options.getState().workingNow.filter((w) => w.id !== workId),
+          ],
         });
         await options.bus.publish({
-          topic: "crew.run.backoff",
+          topic: "crew.run.started",
           sourcePrincipal: crewId,
           targetScope: crewId,
           payload: {
-            reason,
-            isModelUnavailable: err instanceof LiveModelUnavailableError,
-            retryInMs: backoffMs,
+            sessionId: runId,
+            dryRun: isDryRun,
+            ...(effectiveTrigger ? { trigger: effectiveTrigger.topic } : {}),
           },
         });
-        if (running && crewStatus(activeCrew) !== "paused") {
-          scheduleCrewNext(crewId, backoffMs);
-        }
-        return null;
-      }
-      liveSessions.delete(crewId);
-      activeRunSnapshots.delete(crewId);
-      consecutiveModelFailures.delete(crewId);
 
-      appendSession(crewId, runOut.session);
-      totalSessionsRecorded += 1;
-      const finishedAt = options.nowMs();
-      options.store.recordSpend(crewId, runOut.costUsd, finishedAt);
-
-      const allSessions = listPersistedSessions(crewId);
-      const latestState = options.getState();
-      const nextCrews = latestState.crews.map((c) => {
-        if (c.id !== crewId) {
-          return c;
-        }
-        let updated = applyEmpiricalCrewMetrics(
-          c,
-          allSessions,
-          runOut.costUsd,
-          runOut.overallProgress ?? runOut.summary,
-          runOut.nextStep,
-          todayKey,
-        );
-        const fleetModelsForSync = resolveFleetModels(modelConfig, updated.modelTier ?? "balanced");
-        for (const art of runOut.authoredArtifacts) {
-          if (art.kind === "script") {
-            updated = attachScriptToFleet(updated, art, `${crewId}/s_${art.path}`);
-          } else if (art.kind === "agent") {
-            updated = syncAgentSpecToFleet(updated, art.path, art.content, fleetModelsForSync);
+        const modelConfig = options.getOrgModel();
+        const guardrailText = (crew.guardrails ?? []).join(" ").toLowerCase();
+        const taggedMember = state.orgMembers.find((m) => {
+          const full = m.name.trim().toLowerCase();
+          const first = full.split(/\s+/)[0] ?? "";
+          return (
+            (full && guardrailText.includes(`@${full}`)) ||
+            (first.length >= 2 && guardrailText.includes(`@${first}`))
+          );
+        });
+        const ownerMember = crew.ownerId
+          ? state.orgMembers.find((m) => m.id === crew.ownerId)
+          : undefined;
+        const collaboratorMembers = (crew.collaboratorIds ?? [])
+          .map((id) => state.orgMembers.find((m) => m.id === id))
+          .filter((m): m is NonNullable<typeof m> => Boolean(m));
+        const assigneeMember =
+          taggedMember ?? ownerMember ?? collaboratorMembers[0] ?? state.orgMembers[0];
+        const crewTeamContext = {
+          ...(ownerMember
+            ? {
+                owner: {
+                  name: ownerMember.name,
+                  role: ownerMember.role,
+                  teams: memberTeams(ownerMember),
+                },
+              }
+            : {}),
+          collaborators: collaboratorMembers.map((m) => ({
+            name: m.name,
+            role: m.role,
+            teams: memberTeams(m),
+          })),
+          channels: crew.channels ?? [],
+          authorizedTeams: activeCrew.access.sharedTeams,
+        };
+        const harnessFiles = loadCrewHarnessFiles(options.dataDir, crewId, state.artifacts);
+        const pendingInboxItems = state.inbox
+          .filter((i) => i.crewId === crewId && i.status === "open")
+          .map((i) => ({
+            category: i.category,
+            title: i.title,
+            contextEntity: i.contextEntity,
+          }));
+        const learnedRules = [
+          ...state.proceduralMemory
+            .filter((r) => r.crewName === crew.name || r.scope === "shared-org")
+            .map((r) => r.rule),
+          ...state.inbox
+            .filter((i) => i.crewId === crewId && i.status === "resolved" && i.resolutionNote)
+            .map((i) => `${i.title}: ${i.resolutionNote}`),
+        ].slice(0, 12);
+        let runOut: Awaited<ReturnType<typeof executeCrewRun>>;
+        liveSessions.set(crewId, {
+          sessionId: runId,
+          crewId,
+          configVersion: activeCrew.harnessVersion,
+          startedAtMs: now,
+          events: [],
+        });
+        activeRunSnapshots.set(crewId, {
+          runId,
+          crewId,
+          startedAtMs: now,
+          currentStep: 0,
+          maxSteps: DEFAULT_CHECKPOINT_STEPS,
+          lastProgressLabel: initialLabel,
+          recentEvents: [],
+          workers: new Map(),
+        });
+        try {
+          runOut = await durableCtx.step("execute_crew_cycle", () =>
+            executeCrewRun({
+              runId,
+              crew: activeCrew,
+              assignee: {
+                name: assigneeMember?.name ?? "Org Admin",
+                role: assigneeMember?.role ?? "Org Admin",
+              },
+              orgMembers: state.orgMembers.map((m) => ({ name: m.name, role: m.role })),
+              crewTeamContext,
+              dataDir: options.dataDir,
+              nowMs: options.nowMs,
+              store: options.store,
+              wiki: options.wiki,
+              ...(options.wikiLibrarian ? { wikiLibrarian: options.wikiLibrarian } : {}),
+              secretVault: options.secretVault,
+              ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
+              mcpServers: options.getMcpServers(),
+              orgModel: modelConfig,
+              fetchImpl,
+              allowLiveCli: options.allowLiveCli ?? false,
+              pendingWrites: options.pendingWrites,
+              harnessFiles,
+              learnedRules,
+              ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
+              getLiveNudges: () =>
+                options.getState().crews.find((c) => c.id === crewId)?.nudges ?? [],
+              getCrewStatus: () => {
+                const latest = options.getState().crews.find((c) => c.id === crewId);
+                return latest ? crewStatus(latest) : "paused";
+              },
+              getLiveDailyBudgetUsd: () => {
+                const latest = options.getState().crews.find((c) => c.id === crewId);
+                return latest?.dailyBudgetUsd ?? activeCrew.dailyBudgetUsd ?? 25;
+              },
+              onTraceEvent: (evt) => {
+                liveSessions.get(crewId)?.events.push(evt);
+                const snap = activeRunSnapshots.get(crewId);
+                if (snap) {
+                  snap.recentEvents.push(evt);
+                  if (snap.recentEvents.length > 25) {
+                    snap.recentEvents.splice(0, snap.recentEvents.length - 25);
+                  }
+                  if (evt.kind === "worker_status") {
+                    const prev = snap.workers.get(evt.workerId);
+                    snap.workers.set(evt.workerId, {
+                      workerId: evt.workerId,
+                      role: evt.role,
+                      mode: evt.mode,
+                      depth: evt.depth,
+                      model: evt.model,
+                      status: evt.status,
+                      ...(evt.taskPreview
+                        ? { taskPreview: evt.taskPreview }
+                        : prev?.taskPreview
+                          ? { taskPreview: prev.taskPreview }
+                          : {}),
+                      ...(evt.summary
+                        ? { summary: evt.summary }
+                        : prev?.summary
+                          ? { summary: prev.summary }
+                          : {}),
+                      ...(evt.verdict
+                        ? { verdict: evt.verdict }
+                        : prev?.verdict
+                          ? { verdict: prev.verdict }
+                          : {}),
+                      updatedAtMs: evt.atMs,
+                    });
+                  }
+                }
+              },
+              onProgress: (label) => {
+                const snap = activeRunSnapshots.get(crewId);
+                if (snap) {
+                  snap.lastProgressLabel = label;
+                  const stepMatch = /^Step\s+(\d+)\/(\d+)/.exec(label);
+                  if (stepMatch?.[1] && stepMatch[2]) {
+                    snap.currentStep = Number(stepMatch[1]);
+                    snap.maxSteps = Number(stepMatch[2]);
+                  }
+                }
+                const cur = options.getState();
+                options.setState({
+                  ...cur,
+                  workingNow: cur.workingNow.map((w) => (w.id === workId ? { ...w, label } : w)),
+                });
+                void options.bus.publish({
+                  topic: "crew.run.progress",
+                  sourcePrincipal: crewId,
+                  targetScope: crewId,
+                  payload: { sessionId: runId, label },
+                });
+              },
+              ...(effectiveTrigger ? { trigger: effectiveTrigger } : {}),
+            }),
+          );
+        } catch (err) {
+          liveSessions.delete(crewId);
+          activeRunSnapshots.delete(crewId);
+          const cur = options.getState();
+          const reason = err instanceof Error ? err.message : String(err);
+          const failures = (consecutiveModelFailures.get(crewId) ?? 0) + 1;
+          consecutiveModelFailures.set(crewId, failures);
+          const backoffMs = Math.min(15 * 60_000, 120_000 * 2 ** Math.min(3, failures - 1));
+          options.setState({
+            ...cur,
+            workingNow: cur.workingNow.filter((w) => w.id !== workId),
+            crews: cur.crews.map((c) =>
+              c.id === crewId && c.goal
+                ? {
+                    ...c,
+                    goal: {
+                      ...c.goal,
+                      nextStep: `Waiting to retry — model temporarily unavailable (${Math.round(backoffMs / 60_000)}m backoff)`,
+                    },
+                  }
+                : c,
+            ),
+          });
+          await options.bus.publish({
+            topic: "crew.run.backoff",
+            sourcePrincipal: crewId,
+            targetScope: crewId,
+            payload: {
+              reason,
+              isModelUnavailable: err instanceof LiveModelUnavailableError,
+              retryInMs: backoffMs,
+            },
+          });
+          if (running && crewStatus(activeCrew) !== "paused") {
+            scheduleCrewNext(crewId, backoffMs);
           }
+          return null;
         }
-        if (runOut.spawnedSpecialists && runOut.spawnedSpecialists.length > 0 && updated.fleet) {
-          const existingNames = new Set(updated.fleet.agents.map((a) => a.name.toLowerCase()));
-          const addedAgents: {
-            readonly id: string;
-            readonly name: string;
-            readonly role: string;
-            readonly model: string;
-            readonly costPerRunUsd: number;
-          }[] = [];
-          for (const [idx, s] of runOut.spawnedSpecialists.entries()) {
-            const key = s.role.toLowerCase();
-            if (existingNames.has(key)) {
-              continue;
+        liveSessions.delete(crewId);
+        activeRunSnapshots.delete(crewId);
+        consecutiveModelFailures.delete(crewId);
+
+        appendSession(crewId, runOut.session);
+        totalSessionsRecorded += 1;
+        const finishedAt = options.nowMs();
+        options.store.recordSpend(crewId, runOut.costUsd, finishedAt);
+
+        const allSessions = listPersistedSessions(crewId);
+        const latestState = options.getState();
+        const nextCrews = latestState.crews.map((c) => {
+          if (c.id !== crewId) {
+            return c;
+          }
+          let updated = applyEmpiricalCrewMetrics(
+            c,
+            allSessions,
+            runOut.costUsd,
+            runOut.overallProgress ?? runOut.summary,
+            runOut.nextStep,
+            todayKey,
+          );
+          const fleetModelsForSync = resolveFleetModels(
+            modelConfig,
+            updated.modelTier ?? "balanced",
+          );
+          for (const art of runOut.authoredArtifacts) {
+            if (art.kind === "script") {
+              updated = attachScriptToFleet(updated, art, `${crewId}/s_${art.path}`);
+            } else if (art.kind === "agent") {
+              updated = syncAgentSpecToFleet(updated, art.path, art.content, fleetModelsForSync);
             }
-            existingNames.add(key);
-            addedAgents.push({
-              id: `${crewId}/dyn_${finishedAt}_${idx}`,
-              name: s.role,
-              role: "Dynamically spawned specialist",
-              model: s.model,
-              costPerRunUsd: Number(s.costUsd.toFixed(4)),
-            });
           }
-          if (addedAgents.length > 0) {
+          if (runOut.registeredPrograms && runOut.registeredPrograms.length > 0 && updated.fleet) {
+            let nextScripts = updated.fleet.scripts;
+            for (const prog of runOut.registeredPrograms) {
+              nextScripts = mergeProgramIntoCrewScripts(nextScripts, prog);
+            }
             updated = {
               ...updated,
-              fleet: {
-                ...updated.fleet,
-                agents: [...updated.fleet.agents, ...addedAgents].slice(0, 12),
-              },
+              fleet: { ...updated.fleet, scripts: nextScripts },
             };
           }
-        }
-        return updated;
-      });
-
-      let nextArtifacts = latestState.artifacts;
-      for (const art of runOut.authoredArtifacts) {
-        nextArtifacts = upsertCrewArtifact(nextArtifacts, art);
-      }
-
-      let mergedInbox = [...latestState.inbox];
-      const freshInboxItems: typeof runOut.createdInboxItems extends readonly (infer T)[]
-        ? T[]
-        : never = [];
-
-      for (const candidate of runOut.createdInboxItems) {
-        const normEntity = candidate.contextEntity.trim().toLowerCase();
-        const matchIdx = mergedInbox.findIndex((existing) => {
-          if (existing.crewId !== crewId || existing.status !== "open") {
-            return false;
-          }
-          if (candidate.category === "known_unknown" && existing.category === "known_unknown") {
-            return true;
-          }
-          if (existing.category !== candidate.category) {
-            return false;
-          }
-          if (normEntity && existing.contextEntity.trim().toLowerCase() === normEntity) {
-            return true;
-          }
-          return existing.title.trim().toLowerCase() === candidate.title.trim().toLowerCase();
-        });
-
-        if (matchIdx >= 0) {
-          const existing = mergedInbox[matchIdx];
-          if (existing) {
-            // Update the existing open Inbox item in place instead of piling up duplicates.
-            mergedInbox = mergedInbox.map((item, idx) =>
-              idx === matchIdx
-                ? {
-                    ...existing,
-                    title: candidate.title,
-                    summary: candidate.summary,
-                    proposedAction: candidate.proposedAction,
-                    createdAt: candidate.createdAt,
-                    ...(candidate.pausedBy ? { pausedBy: candidate.pausedBy } : {}),
-                    ...(candidate.sourceSessionId
-                      ? { sourceSessionId: candidate.sourceSessionId }
-                      : {}),
-                    ...(candidate.sourceEventSeq !== undefined
-                      ? { sourceEventSeq: candidate.sourceEventSeq }
-                      : {}),
-                    ...(candidate.previewDiff ? { previewDiff: candidate.previewDiff } : {}),
-                  }
-                : item,
-            );
-            const pending = options.pendingWrites.get(candidate.id);
-            if (pending) {
-              options.pendingWrites.delete(candidate.id);
-              options.pendingWrites.set(existing.id, { ...pending, itemId: existing.id });
+          if (runOut.spawnedSpecialists && runOut.spawnedSpecialists.length > 0 && updated.fleet) {
+            const existingNames = new Set(updated.fleet.agents.map((a) => a.name.toLowerCase()));
+            const addedAgents: {
+              readonly id: string;
+              readonly name: string;
+              readonly role: string;
+              readonly model: string;
+              readonly costPerRunUsd: number;
+            }[] = [];
+            for (const [idx, s] of runOut.spawnedSpecialists.entries()) {
+              const key = s.role.toLowerCase();
+              if (existingNames.has(key)) {
+                continue;
+              }
+              existingNames.add(key);
+              addedAgents.push({
+                id: `${crewId}/dyn_${finishedAt}_${idx}`,
+                name: s.role,
+                role: "Dynamically spawned specialist",
+                model: s.model,
+                costPerRunUsd: Number(s.costUsd.toFixed(4)),
+              });
+            }
+            if (addedAgents.length > 0) {
+              updated = {
+                ...updated,
+                fleet: {
+                  ...updated.fleet,
+                  agents: [...updated.fleet.agents, ...addedAgents].slice(0, 12),
+                },
+              };
             }
           }
-          continue;
+          return updated;
+        });
+
+        let nextArtifacts = latestState.artifacts;
+        for (const art of runOut.authoredArtifacts) {
+          nextArtifacts = upsertCrewArtifact(nextArtifacts, art);
         }
 
-        freshInboxItems.push(candidate);
-        mergedInbox = [candidate, ...mergedInbox];
-      }
+        let mergedInbox = [...latestState.inbox];
+        const freshInboxItems: typeof runOut.createdInboxItems extends readonly (infer T)[]
+          ? T[]
+          : never = [];
 
-      const slackBotToken = !isDryRun ? options.secretVault.getNamed("slack") : undefined;
-      if (slackBotToken && freshInboxItems.length > 0) {
-        const mirrored = new Map<
-          string,
-          { readonly channelId: string; readonly messageTs: string }
-        >();
-        for (const item of freshInboxItems) {
-          const posted = await postInboxItemToSlack({
-            botToken: slackBotToken,
-            item,
-            crew: activeCrew,
-            members: latestState.orgMembers,
-            fetchImpl,
-          }).catch(() => null);
-          if (posted) {
-            mirrored.set(item.id, posted);
+        for (const candidate of runOut.createdInboxItems) {
+          const normEntity = candidate.contextEntity.trim().toLowerCase();
+          const matchIdx = mergedInbox.findIndex((existing) => {
+            if (existing.crewId !== crewId || existing.status !== "open") {
+              return false;
+            }
+            if (candidate.category === "known_unknown" && existing.category === "known_unknown") {
+              return true;
+            }
+            if (existing.category !== candidate.category) {
+              return false;
+            }
+            if (normEntity && existing.contextEntity.trim().toLowerCase() === normEntity) {
+              return true;
+            }
+            return existing.title.trim().toLowerCase() === candidate.title.trim().toLowerCase();
+          });
+
+          if (matchIdx >= 0) {
+            const existing = mergedInbox[matchIdx];
+            if (existing) {
+              // Update the existing open Inbox item in place instead of piling up duplicates.
+              mergedInbox = mergedInbox.map((item, idx) =>
+                idx === matchIdx
+                  ? {
+                      ...existing,
+                      title: candidate.title,
+                      summary: candidate.summary,
+                      proposedAction: candidate.proposedAction,
+                      createdAt: candidate.createdAt,
+                      ...(candidate.pausedBy ? { pausedBy: candidate.pausedBy } : {}),
+                      ...(candidate.sourceSessionId
+                        ? { sourceSessionId: candidate.sourceSessionId }
+                        : {}),
+                      ...(candidate.sourceEventSeq !== undefined
+                        ? { sourceEventSeq: candidate.sourceEventSeq }
+                        : {}),
+                      ...(candidate.previewDiff ? { previewDiff: candidate.previewDiff } : {}),
+                    }
+                  : item,
+              );
+              const pending = options.pendingWrites.get(candidate.id);
+              if (pending) {
+                options.pendingWrites.delete(candidate.id);
+                options.pendingWrites.set(existing.id, { ...pending, itemId: existing.id });
+              }
+            }
+            continue;
+          }
+
+          freshInboxItems.push(candidate);
+          mergedInbox = [candidate, ...mergedInbox];
+        }
+
+        const slackBotToken = !isDryRun ? options.secretVault.getNamed("slack") : undefined;
+        if (slackBotToken && freshInboxItems.length > 0) {
+          const mirrored = new Map<
+            string,
+            { readonly channelId: string; readonly messageTs: string }
+          >();
+          for (const item of freshInboxItems) {
+            const posted = await postInboxItemToSlack({
+              botToken: slackBotToken,
+              item,
+              crew: activeCrew,
+              members: latestState.orgMembers,
+              fetchImpl,
+            }).catch(() => null);
+            if (posted) {
+              mirrored.set(item.id, posted);
+            }
+          }
+          if (mirrored.size > 0) {
+            mergedInbox = mergedInbox.map((item) => {
+              const loc = mirrored.get(item.id);
+              return loc
+                ? { ...item, slackChannelId: loc.channelId, slackMessageTs: loc.messageTs }
+                : item;
+            });
           }
         }
-        if (mirrored.size > 0) {
-          mergedInbox = mergedInbox.map((item) => {
-            const loc = mirrored.get(item.id);
-            return loc
-              ? { ...item, slackChannelId: loc.channelId, slackMessageTs: loc.messageTs }
-              : item;
+
+        const decision: DecisionRecord = {
+          id: `dec_${runId}`,
+          timestamp: new Date(finishedAt).toISOString().slice(11, 19),
+          crewName: crew.name,
+          entityName: crew.goal?.kpiLabel ?? crew.name,
+          actor: `${crew.name} (${modelConfig.provider})`,
+          executionPlane: runOut.plane === "script" ? "deterministic-script" : "cognitive-skill",
+          decision: runOut.action,
+          rationale: runOut.summary,
+          outcome: isDryRun
+            ? "Drafted without sending"
+            : freshInboxItems.length > 0
+              ? "Waiting on approval in Inbox"
+              : "Run recorded",
+        };
+
+        options.setState({
+          ...latestState,
+          crews: nextCrews,
+          artifacts: nextArtifacts,
+          inbox: mergedInbox,
+          modelRoutes: recordModelRouteSpend(latestState.modelRoutes, modelConfig, runOut.costUsd),
+          workingNow: latestState.workingNow.filter((w) => w.id !== workId),
+          decisionLedger: [decision, ...latestState.decisionLedger].slice(0, 80),
+        });
+
+        if (
+          slackBotToken &&
+          runOut.status === "progressed" &&
+          freshInboxItems.length === 0 &&
+          (activeCrew.channels?.length ?? 0) > 0
+        ) {
+          const prUrl = runOut.session.events
+            .filter((e) => e.kind === "tool_call")
+            .map((e) => {
+              const out =
+                e.result && typeof e.result === "object"
+                  ? (e.result as Record<string, unknown>)
+                  : undefined;
+              return typeof out?.url === "string" ? out.url : undefined;
+            })
+            .find((u): u is string => Boolean(u));
+          const hasExternalWrite = runOut.session.events.some(
+            (e) => e.kind === "tool_call" && e.effect === "write",
+          );
+          const hasExecutedTool = runOut.session.events.some((e) => e.kind === "tool_call");
+          const hasProgressUpdate = Boolean(runOut.overallProgress?.trim());
+          const normalizedAction = runOut.action.trim().toLowerCase();
+          const isIdleAction =
+            normalizedAction === "" || normalizedAction === "idle" || normalizedAction === "no_op";
+          if (
+            !isIdleAction &&
+            (prUrl ||
+              hasExternalWrite ||
+              runOut.authoredArtifacts.length > 0 ||
+              hasExecutedTool ||
+              hasProgressUpdate)
+          ) {
+            await postCrewUpdateToSlack({
+              botToken: slackBotToken,
+              crew: activeCrew,
+              headline: runOut.action,
+              detail: runOut.overallProgress ?? runOut.summary,
+              ...(prUrl ? { url: prUrl } : {}),
+              fetchImpl,
+            }).catch(() => []);
+          }
+        }
+
+        for (const item of freshInboxItems) {
+          await options.bus.publish({
+            topic: "inbox.item.created",
+            sourcePrincipal: crewId,
+            targetScope: "org",
+            payload: { itemId: item.id, category: item.category, title: item.title },
           });
         }
-      }
 
-      const decision: DecisionRecord = {
-        id: `dec_${runId}`,
-        timestamp: new Date(finishedAt).toISOString().slice(11, 19),
-        crewName: crew.name,
-        entityName: crew.goal?.kpiLabel ?? crew.name,
-        actor: `${crew.name} (${modelConfig.provider})`,
-        executionPlane: runOut.plane === "script" ? "deterministic-script" : "cognitive-skill",
-        decision: runOut.action,
-        rationale: runOut.summary,
-        outcome: isDryRun
-          ? "Drafted without sending"
-          : freshInboxItems.length > 0
-            ? "Waiting on approval in Inbox"
-            : "Run recorded",
-      };
-
-      options.setState({
-        ...latestState,
-        crews: nextCrews,
-        artifacts: nextArtifacts,
-        inbox: mergedInbox,
-        modelRoutes: recordModelRouteSpend(latestState.modelRoutes, modelConfig, runOut.costUsd),
-        workingNow: latestState.workingNow.filter((w) => w.id !== workId),
-        decisionLedger: [decision, ...latestState.decisionLedger].slice(0, 80),
-      });
-
-      if (
-        slackBotToken &&
-        runOut.status === "progressed" &&
-        freshInboxItems.length === 0 &&
-        (activeCrew.channels?.length ?? 0) > 0
-      ) {
-        const prUrl = runOut.session.events
-          .filter((e) => e.kind === "tool_call")
-          .map((e) => {
-            const out =
-              e.result && typeof e.result === "object"
-                ? (e.result as Record<string, unknown>)
-                : undefined;
-            return typeof out?.url === "string" ? out.url : undefined;
-          })
-          .find((u): u is string => Boolean(u));
-        const hasExternalWrite = runOut.session.events.some(
-          (e) => e.kind === "tool_call" && e.effect === "write",
-        );
-        const hasExecutedTool = runOut.session.events.some((e) => e.kind === "tool_call");
-        const hasProgressUpdate = Boolean(runOut.overallProgress?.trim());
-        const normalizedAction = runOut.action.trim().toLowerCase();
-        const isIdleAction =
-          normalizedAction === "" || normalizedAction === "idle" || normalizedAction === "no_op";
-        if (
-          !isIdleAction &&
-          (prUrl ||
-            hasExternalWrite ||
-            runOut.authoredArtifacts.length > 0 ||
-            hasExecutedTool ||
-            hasProgressUpdate)
-        ) {
-          await postCrewUpdateToSlack({
-            botToken: slackBotToken,
-            crew: activeCrew,
-            headline: runOut.action,
-            detail: runOut.overallProgress ?? runOut.summary,
-            ...(prUrl ? { url: prUrl } : {}),
-            fetchImpl,
-          }).catch(() => []);
-        }
-      }
-
-      for (const item of freshInboxItems) {
         await options.bus.publish({
-          topic: "inbox.item.created",
+          topic: "crew.kpi.updated",
           sourcePrincipal: crewId,
-          targetScope: "org",
-          payload: { itemId: item.id, category: item.category, title: item.title },
+          targetScope: crewId,
+          payload: {
+            sessionId: runId,
+            status: runOut.status,
+            runsCompleted: allSessions.length,
+            costUsd: runOut.costUsd,
+            summary: runOut.summary,
+          },
         });
-      }
+        if (
+          options.wikiLibrarian &&
+          !isDryRun &&
+          runOut.session.outcome?.passed &&
+          runOut.summary.length > 25 &&
+          options.allowLiveCli
+        ) {
+          options.wikiLibrarian.enqueueIngest({
+            title: `${crew.name}: ${runOut.action}`,
+            source: `crew:${crew.id}/${runId}`,
+            ownerCrew: crew.name,
+            content: [
+              `Crew goal: ${crew.goal?.headline ?? crew.summary}`,
+              `Action: ${runOut.action}`,
+              `Summary: ${runOut.summary}`,
+              ...(runOut.overallProgress ? [`Overall progress: ${runOut.overallProgress}`] : []),
+              ...(runOut.authoredArtifacts.length > 0
+                ? [`Authored files: ${runOut.authoredArtifacts.map((a) => a.path).join(", ")}`]
+                : []),
+            ].join("\n"),
+          });
+        }
+        // Non-blocking Inbox: pending `approval` items stay parked in the outbox while the
+        // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
+        // itself explicitly declared all remaining work blocked (`needs_human_input`).
+        const latestCrew = nextCrews.find((c) => c.id === crewId) ?? activeCrew;
+        // Post-cycle automatic context compaction (runs cleanly outside the hot LLM turn loop;
+        // archives raw files before compacting and never blocks or fails the crew tick).
+        if (!isDryRun) {
+          const apiKeyForCompact =
+            modelConfig.mode === "api_key"
+              ? options.secretVault.getNamed(`llm:${modelConfig.provider}`)
+              : undefined;
+          await maybeCompactCrewContext({
+            crew: latestCrew,
+            crewDir: join(options.dataDir, "crews", crewSlug(crewId)),
+            learnedRules,
+            orgModel: modelConfig,
+            ...(apiKeyForCompact ? { apiKey: apiKeyForCompact } : {}),
+            fetchImpl,
+            allowLiveCli: options.allowLiveCli ?? false,
+            nowMs: finishedAt,
+          }).catch(() => undefined);
+        }
+        const latestStatus = crewStatus(latestCrew);
+        const blockedOnAllWork = runOut.status === "needs_human_input";
+        if (blockedOnAllWork || latestStatus === "paused" || runOut.nextCheckSeconds > 15) {
+          await options.sandboxManager?.pauseIdle(crewId);
+        }
 
-      await options.bus.publish({
-        topic: "crew.kpi.updated",
-        sourcePrincipal: crewId,
-        targetScope: crewId,
-        payload: {
-          sessionId: runId,
-          status: runOut.status,
-          runsCompleted: allSessions.length,
-          costUsd: runOut.costUsd,
-          summary: runOut.summary,
-        },
-      });
-      if (
-        options.wikiLibrarian &&
-        !isDryRun &&
-        runOut.session.outcome?.passed &&
-        runOut.summary.length > 25 &&
-        options.allowLiveCli
-      ) {
-        options.wikiLibrarian.enqueueIngest({
-          title: `${crew.name}: ${runOut.action}`,
-          source: `crew:${crew.id}/${runId}`,
-          ownerCrew: crew.name,
-          content: [
-            `Crew goal: ${crew.goal?.headline ?? crew.summary}`,
-            `Action: ${runOut.action}`,
-            `Summary: ${runOut.summary}`,
-            ...(runOut.overallProgress ? [`Overall progress: ${runOut.overallProgress}`] : []),
-            ...(runOut.authoredArtifacts.length > 0
-              ? [`Authored files: ${runOut.authoredArtifacts.map((a) => a.path).join(", ")}`]
-              : []),
-          ].join("\n"),
-        });
-      }
-      // Non-blocking Inbox: pending `approval` items stay parked in the outbox while the
-      // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
-      // itself explicitly declared all remaining work blocked (`needs_human_input`).
-      const latestCrew = nextCrews.find((c) => c.id === crewId) ?? activeCrew;
-      // Post-cycle automatic context compaction (runs cleanly outside the hot LLM turn loop;
-      // archives raw files before compacting and never blocks or fails the crew tick).
-      if (!isDryRun) {
-        const apiKeyForCompact =
-          modelConfig.mode === "api_key"
-            ? options.secretVault.getNamed(`llm:${modelConfig.provider}`)
-            : undefined;
-        await maybeCompactCrewContext({
-          crew: latestCrew,
-          crewDir: join(options.dataDir, "crews", crewSlug(crewId)),
-          learnedRules,
-          orgModel: modelConfig,
-          ...(apiKeyForCompact ? { apiKey: apiKeyForCompact } : {}),
-          fetchImpl,
-          allowLiveCli: options.allowLiveCli ?? false,
-          nowMs: finishedAt,
-        }).catch(() => undefined);
-      }
-      const latestStatus = crewStatus(latestCrew);
-      const blockedOnAllWork = runOut.status === "needs_human_input";
-      if (blockedOnAllWork || latestStatus === "paused" || runOut.nextCheckSeconds > 15) {
-        await options.sandboxManager?.pauseIdle(crewId);
-      }
+        const lastMetaSessionCount = readLastMetaSessionCount(crewId, allSessions.length);
+        if (
+          allSessions.length - lastMetaSessionCount >= metaEvery &&
+          !activeMetaLoops.has(crewId)
+        ) {
+          // Launch Meta-Loop asynchronously outside the crew mailbox so normal crew ticks never stall.
+          void launchMetaLoop(crewId).catch(() => undefined);
+        }
 
-      const lastMetaSessionCount = readLastMetaSessionCount(crewId, allSessions.length);
-      if (allSessions.length - lastMetaSessionCount >= metaEvery && !activeMetaLoops.has(crewId)) {
-        // Launch Meta-Loop asynchronously outside the crew mailbox so normal crew ticks never stall.
-        void launchMetaLoop(crewId).catch(() => undefined);
-      }
+        if (running && latestStatus !== "paused" && !blockedOnAllWork) {
+          const nextDelayMs =
+            tickIntervalMs < 5_000
+              ? tickIntervalMs
+              : Math.min(tickIntervalMs, Math.max(5_000, runOut.nextCheckSeconds * 1000));
+          scheduleCrewNext(crewId, nextDelayMs);
+        }
 
-      if (running && latestStatus !== "paused" && !blockedOnAllWork) {
-        const nextDelayMs =
-          tickIntervalMs < 5_000
-            ? tickIntervalMs
-            : Math.min(tickIntervalMs, Math.max(5_000, runOut.nextCheckSeconds * 1000));
-        scheduleCrewNext(crewId, nextDelayMs);
-      }
-
-      return runOut.session;
-    });
+        return runOut.session;
+      },
+    );
   }
 
   return {

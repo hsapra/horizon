@@ -5,6 +5,7 @@ import type {
   ReplayVerdict,
   SessionRecord,
 } from "./replay.js";
+import type { WorkItemStatus } from "./work-items.js";
 
 export type AutonomyTier = "shadow" | "propose" | "guarded" | "autonomous";
 
@@ -77,11 +78,41 @@ export interface FleetTrigger {
   readonly label: string;
 }
 
+export type FleetProgramTrigger =
+  | { readonly kind: "schedule"; readonly intervalSec: number }
+  | { readonly kind: "event"; readonly topic: string }
+  | { readonly kind: "work_item_stage"; readonly stage: WorkItemStatus }
+  | { readonly kind: "manual" };
+
+export interface FleetProgramHealth {
+  readonly lastRunAtMs?: number;
+  readonly lastStatus?: "ok" | "needs_judgment" | "error";
+  readonly consecutiveFailures: number;
+  readonly totalRuns: number;
+  readonly totalEscalations: number;
+  readonly lastDurationMs?: number;
+  readonly lastError?: string;
+}
+
 export interface FleetScript {
   readonly id: string;
   readonly path: string;
   readonly runsLast7d: number;
+  /** Distinguishes independently executable FleetPrograms from legacy ad-hoc scripts. */
+  readonly kind?: "script" | "program";
+  readonly description?: string;
+  /** SHA-256 content digest tying pinnedAllowedTools to an exact audited code revision. */
+  readonly versionHash?: string;
+  /** Explicit allowlist of proxy tools this program revision may invoke via horizon_rpc. */
+  readonly pinnedAllowedTools?: readonly string[];
+  /** Autonomous dispatch triggers (schedule, bus event, work-item stage, or manual). */
+  readonly triggers?: readonly FleetProgramTrigger[];
+  readonly inputsSchema?: string;
+  readonly outputsSchema?: string;
+  readonly health?: FleetProgramHealth;
 }
+
+export type FleetProgram = FleetScript;
 
 export interface FleetAgent {
   readonly id: string;

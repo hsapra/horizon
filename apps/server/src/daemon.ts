@@ -866,10 +866,19 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         const hasExternalWrite = runOut.session.events.some(
           (e) => e.kind === "tool_call" && e.effect === "write",
         );
-        const meaningfulSummary =
-          runOut.summary.trim().length > 0 &&
-          !/^(?:no[- ]?op|nothing to do|idle|waiting)/i.test(runOut.summary.trim());
-        if (prUrl || hasExternalWrite || runOut.authoredArtifacts.length > 0 || meaningfulSummary) {
+        const hasExecutedTool = runOut.session.events.some((e) => e.kind === "tool_call");
+        const hasProgressUpdate = Boolean(runOut.overallProgress?.trim());
+        const normalizedAction = runOut.action.trim().toLowerCase();
+        const isIdleAction =
+          normalizedAction === "" || normalizedAction === "idle" || normalizedAction === "no_op";
+        if (
+          !isIdleAction &&
+          (prUrl ||
+            hasExternalWrite ||
+            runOut.authoredArtifacts.length > 0 ||
+            hasExecutedTool ||
+            hasProgressUpdate)
+        ) {
           await postCrewUpdateToSlack({
             botToken: slackBotToken,
             crew: activeCrew,

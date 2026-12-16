@@ -5,6 +5,7 @@ import {
   type Crew,
   type CrewAccessConfig,
   type CrewModelTier,
+  type CrewPlan,
   type CrewStatus,
   type HorizonWorkbenchState,
   type ReplayCase,
@@ -25,7 +26,7 @@ import {
 } from "@horizon/core";
 import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
 import { answerCrewChat } from "../crew-chat.js";
-import { planCrewWithModel } from "../crew-planner.js";
+import { planCrewWithModel, refineCrewPlanWithModel } from "../crew-planner.js";
 import { trimClean } from "../runner-helpers.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
@@ -376,6 +377,40 @@ export async function handleMutatingCrewRoutes(
       },
     });
     sendJson(res, 200, planned);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/crews/plan/refine") {
+    if (!requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      return true;
+    }
+    const body = await readJson(req);
+    const plan = body.plan as CrewPlan | undefined;
+    const message = typeof body.message === "string" ? body.message.trim() : "";
+    if (!plan || typeof plan.name !== "string" || typeof plan.goal !== "string") {
+      sendJson(res, 400, { error: "invalid_plan" });
+      return true;
+    }
+    if (!message) {
+      sendJson(res, 400, { error: "message_required" });
+      return true;
+    }
+    const orgModel = ctx.getOrgModel();
+    const apiKey =
+      orgModel.mode === "api_key"
+        ? ctx.secretVault.getNamed(`llm:${orgModel.provider}`)
+        : undefined;
+    const slackChannels = Array.isArray(body.slackChannels)
+      ? body.slackChannels.filter((c): c is string => typeof c === "string")
+      : undefined;
+    const refined = await refineCrewPlanWithModel(plan, message, orgModel, {
+      members: ctx.getState().orgMembers,
+      ...(slackChannels ? { slackChannels } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      fetchImpl: ctx.fetchImpl,
+      allowLiveCli: ctx.allowLiveCli,
+    });
+    sendJson(res, 200, refined);
     return true;
   }
 

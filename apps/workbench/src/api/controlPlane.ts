@@ -527,6 +527,11 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     ) => post<CrewChatResponse>(crewPath(crewId, "chat"), input),
     planCrew: (goal: string) =>
       post<{ plan: CrewPlan; source: "llm" | "fallback" }>("/api/crews/plan", { goal }),
+    refineCrewPlan: (plan: CrewPlan, message: string, slackChannels?: readonly string[]) =>
+      post<{ plan: CrewPlan; reply: string; source: "llm" | "fallback" }>(
+        "/api/crews/plan/refine",
+        { plan, message, ...(slackChannels ? { slackChannels } : {}) },
+      ),
     createCrew: (
       crew: Crew,
       extras?: {

@@ -77,116 +77,23 @@ const SURFACE_NAMES = {
   resend: "Resend",
 } as const;
 
-function findMentionedMembers(text: string, members: readonly OrgMember[]): readonly OrgMember[] {
-  const lower = text.toLowerCase();
-  const matched: OrgMember[] = [];
-  for (const m of members) {
-    const full = m.name.trim().toLowerCase();
-    const first = full.split(/\s+/)[0] ?? "";
-    const hasFull = full.length >= 2 && lower.includes(full);
-    const hasAtFirst = first.length >= 2 && lower.includes(`@${first}`);
-    const hasWordFirst =
-      first.length >= 3 &&
-      new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(lower);
-    if (hasFull || hasAtFirst || hasWordFirst) {
-      matched.push(m);
-    }
-  }
-  return matched;
-}
-
-function refinePlanFromMessage(
+function applyOfflineRefinement(
   plan: CrewPlan,
   message: string,
-  members: readonly OrgMember[],
 ): { readonly nextPlan: CrewPlan; readonly reply: string } {
   let next = plan;
-  const changes: string[] = [];
-
   const channels = extractChannels(message);
   for (const ch of channels) {
-    const updated = addPlanChannel(next, ch);
-    if (updated !== next) {
-      next = updated;
-      changes.push(`added ${ch}`);
-    }
+    next = addPlanChannel(next, ch);
   }
-
-  const lower = message.toLowerCase();
-  const mentioned = findMentionedMembers(message, members);
-  const isOwnerCommand = /\b(?:owner|owned by|assign.*owner|make\b.*\bowner)\b/i.test(message);
-  const isCollabCommand =
-    /\b(?:add|include|invite|collaborat|loop in|tag|cc|with)\b/i.test(message) &&
-    !/\b(?:never|don't|do not|before|without|require|ask|escalat|pause)\b/i.test(message);
-
-  if (isOwnerCommand && mentioned[0]) {
-    const updated = setPlanOwner(next, mentioned[0].id);
-    if (updated !== next) {
-      next = updated;
-      changes.push(`set ${mentioned[0].name} as owner`);
-    }
-  } else if (mentioned.length > 0 && isCollabCommand) {
-    for (const m of mentioned) {
-      if (m.id === next.ownerId || (next.collaboratorIds ?? []).includes(m.id)) {
-        continue;
-      }
-      const updated = togglePlanCollaborator(next, m.id);
-      if (updated !== next) {
-        next = updated;
-        changes.push(`added ${m.name} (${m.team})`);
-      }
-    }
+  const withRule = addPlanGuardrail(next, message);
+  if (withRule !== next) {
+    return { nextPlan: withRule, reply: "Added to guardrails (offline mode)." };
   }
-
-  const kpiMatch = /^(?:add\s+)?(?:kpi|key\s*result|metric|target)\s*[:—-]?\s*(.+)$/i.exec(message);
-  if (kpiMatch?.[1]) {
-    const raw = kpiMatch[1].trim();
-    const targetSplit =
-      /^(.+?)(?:\s+(?:to|at|of)\s+|\s*[:—-]\s*|\s+)([<>≤≥]?\s*\d[\w%.$/ -]*)$/i.exec(raw);
-    const label = targetSplit?.[1]?.trim() || raw;
-    const target = targetSplit?.[2]?.trim() || "Tracked";
-    const updated = addPlanKpi(next, label, target);
-    if (updated !== next) {
-      next = updated;
-      changes.push(`added key result “${label}”`);
-    }
+  if (next !== plan) {
+    return { nextPlan: next, reply: `Updated channels: ${channels.join(", ")}.` };
   }
-
-  const channelOnlyCommand =
-    channels.length > 0 &&
-    /^(?:add|post(?:\s+updates)?\s+(?:to|in)|send(?:\s+updates)?\s+to|notify|use)\b/i.test(
-      message,
-    ) &&
-    !/\b(?:never|don't|do not|before|without|require|ask|escalat|pause)\b/i.test(message);
-
-  if (
-    changes.length === 0 ||
-    (!isOwnerCommand && !isCollabCommand && !kpiMatch && !channelOnlyCommand)
-  ) {
-    const updated = addPlanGuardrail(next, message);
-    if (updated !== next) {
-      next = updated;
-      changes.push("added that guardrail");
-    }
-    for (const m of mentioned) {
-      if (m.id !== next.ownerId && !(next.collaboratorIds ?? []).includes(m.id)) {
-        const withCollab = togglePlanCollaborator(next, m.id);
-        if (withCollab !== next) {
-          next = withCollab;
-          changes.push(`added ${m.name} to collaborators`);
-        }
-      }
-    }
-  }
-
-  if (changes.length === 0 && lower.length > 0) {
-    return { nextPlan: next, reply: "Charter is already up to date with that." };
-  }
-  const summary = changes.join(" and ");
-  return {
-    nextPlan: next,
-    reply: `Updated the charter: ${summary}.`,
-  };
+  return { nextPlan: plan, reply: "Charter is already up to date with that." };
 }
 
 export function NewCrewChat({
@@ -335,16 +242,11 @@ export function NewCrewChat({
       drafted = draftCrewPlan(goal);
     }
 
-    // Seed default owner, any #channels mentioned in the prompt, and any explicitly mentioned teammates.
+    // Seed default owner and any literal #channels mentioned in the prompt.
     const defaultOwnerId = drafted.ownerId ?? activeUserId ?? members[0]?.id;
     let enriched: CrewPlan = defaultOwnerId ? setPlanOwner(drafted, defaultOwnerId) : drafted;
     for (const ch of extractChannels(goal)) {
       enriched = addPlanChannel(enriched, ch);
-    }
-    for (const m of findMentionedMembers(goal, members)) {
-      if (m.id !== enriched.ownerId) {
-        enriched = togglePlanCollaborator(enriched, m.id);
-      }
     }
 
     const base = enriched.name;
@@ -378,6 +280,36 @@ export function NewCrewChat({
     });
   }
 
+  async function refineFromMessage(currentPlan: CrewPlan, message: string) {
+    push({ kind: "user", text: message });
+    if (api && !offline) {
+      setBusy(true);
+      try {
+        const channelLabels = slackChannels.map((c) => `#${c.name}`);
+        const res = await api.refineCrewPlan(currentPlan, message, channelLabels);
+        if (res.ok) {
+          setPlan(res.data.plan);
+          if (res.data.plan.name && res.data.plan.name !== currentPlan.name) {
+            setName(res.data.plan.name);
+          }
+          if (
+            res.data.plan.dailyBudgetUsd !== undefined &&
+            res.data.plan.dailyBudgetUsd !== currentPlan.dailyBudgetUsd
+          ) {
+            setDailyBudgetUsd(res.data.plan.dailyBudgetUsd);
+          }
+          push({ kind: "crew", text: res.data.reply });
+          return;
+        }
+      } finally {
+        setBusy(false);
+      }
+    }
+    const { nextPlan, reply } = applyOfflineRefinement(currentPlan, message);
+    setPlan(nextPlan);
+    push({ kind: "crew", text: reply });
+  }
+
   function send(text: string) {
     const message = text.trim();
     if (!message || busy) {
@@ -388,10 +320,7 @@ export function NewCrewChat({
       void startFromGoal(message);
       return;
     }
-    push({ kind: "user", text: message });
-    const { nextPlan, reply } = refinePlanFromMessage(plan, message, members);
-    setPlan(nextPlan);
-    push({ kind: "crew", text: reply });
+    void refineFromMessage(plan, message);
   }
 
   function launchNow(mode: CrewMode) {

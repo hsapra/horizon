@@ -753,4 +753,108 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     expect(proactivePost?.body.channel).toBe("C_LEADS");
     expect(String(proactivePost?.body.text)).toContain("Enriched 12 inbound leads");
   });
+
+  it("refines a crew charter semantically via POST /api/crews/plan/refine with roster validation and zero regex parsing", async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      if (String(input).includes("/chat/completions")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    ownerId: "usr-2",
+                    collaboratorIds: ["usr-1", "nonexistent-member-id"],
+                    channels: ["#enterprise-leads"],
+                    kpis: [{ label: "First response time", target: "< 5m" }],
+                    guardrails: [
+                      { text: "Never email enterprise accounts without Sam", enabled: true },
+                    ],
+                    dailyBudgetUsd: 40,
+                    reply:
+                      "Assigned the crew to the new owner, switched to #enterprise-leads, and added the < 5m response KPI.",
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 180, completion_tokens: 90 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), "horizon-refine-charter-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: mockFetch,
+      skipCliProbes: true,
+      allowLiveCli: false,
+      autoStartDaemon: false,
+      enableEventPoller: false,
+    });
+    cleanups.push(() => cp.close());
+    const baseUrl = await cp.listen(0);
+
+    cp.secretVault.setNamed("llm:openai", "sk-test-refine");
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: authHeaders(cp.adminToken),
+      body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4.1" }),
+    });
+
+    const initialMembers = cp.getState().orgMembers;
+    const ownerTarget = initialMembers[1] ?? initialMembers[0];
+    const collabTarget = initialMembers[0];
+    expect(ownerTarget).toBeDefined();
+    expect(collabTarget).toBeDefined();
+
+    const refineRes = await fetch(`${baseUrl}/api/crews/plan/refine`, {
+      method: "POST",
+      headers: authHeaders(cp.adminToken),
+      body: JSON.stringify({
+        plan: {
+          name: "Lead Router",
+          domain: "revenue",
+          goal: "Route inbound leads",
+          ownerId: collabTarget?.id,
+          collaboratorIds: [],
+          channels: ["#old-alerts"],
+          kpis: [{ label: "Leads routed", target: "100%" }],
+          sources: ["Slack"],
+          trigger: { kind: "event", label: "Inbound lead" },
+          scripts: [],
+          agents: [],
+          guardrails: [],
+          scenarios: [],
+          dailyBudgetUsd: 25,
+        },
+        message: "Have usr-2 lead this, replace #old-alerts with #enterprise-leads, track < 5m",
+        slackChannels: ["#enterprise-leads", "#old-alerts"],
+      }),
+    });
+    expect(refineRes.status).toBe(200);
+    const refined = (await refineRes.json()) as {
+      source: string;
+      reply: string;
+      plan: {
+        ownerId?: string;
+        collaboratorIds?: readonly string[];
+        channels?: readonly string[];
+        kpis: readonly { label: string; target: string }[];
+        guardrails: readonly { text: string; enabled: boolean }[];
+        dailyBudgetUsd?: number;
+      };
+    };
+    expect(refined.source).toBe("llm");
+    expect(refined.plan.channels).toEqual(["#enterprise-leads"]);
+    // Invalid member IDs returned by a hallucinating model are strictly stripped against roster!
+    expect(refined.plan.collaboratorIds).not.toContain("nonexistent-member-id");
+    expect(refined.plan.kpis[0]).toEqual({ label: "First response time", target: "< 5m" });
+    expect(refined.plan.dailyBudgetUsd).toBe(40);
+  });
 });

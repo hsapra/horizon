@@ -424,7 +424,7 @@ export async function runDelegatedWorker(
     depth,
     model,
     status: "running",
-    taskPreview: spec.task.slice(0, 180),
+    taskPreview: spec.task.slice(0, 600),
   });
   ctx.onProgress?.(`Spawned ${spec.role} (${spec.mode})`);
 
@@ -494,8 +494,8 @@ export async function runDelegatedWorker(
       inputTokens: res.inputTokens,
       outputTokens: res.outputTokens,
       costUsd: res.actualCostUsd,
-      promptPreview: (messages.at(-1)?.content ?? spec.task).slice(0, 1_000),
-      responsePreview: res.content.slice(0, 1_800),
+      promptPreview: (messages.at(-1)?.content ?? spec.task).slice(0, 8_000),
+      responsePreview: res.content.slice(0, 12_000),
     });
 
     const action = parseWorkerAction(res.content);
@@ -632,7 +632,7 @@ export async function runDelegatedWorker(
     stepsUsed,
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
-    summary: finalOutput.slice(0, 220),
+    summary: finalOutput.slice(0, 1_200),
   });
   ctx.onProgress?.(`Finished ${spec.role} (${spec.mode})`);
 

@@ -3,6 +3,7 @@ import { Inbox } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "../components/Button";
 import { DiffReview, parseDiff } from "../components/DiffReview";
+import { ExpandableText } from "../components/ExpandableText";
 
 type Filter = "open" | "approvals" | "questions" | "cleared";
 
@@ -131,14 +132,17 @@ export function ReviewView({ items, proposals, selectedId, onSelect, onResolve }
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex items-baseline justify-between gap-2">
-                      <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
+                      <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--ink)]">
                         {item.crewName}
                       </span>
                       <span className="tabular-nums shrink-0 text-[11.5px] text-[var(--muted)]">
                         {item.createdAt.replace(" ago", "")}
                       </span>
                     </span>
-                    <span className="block truncate text-[13px] text-[var(--ink)]">
+                    <span
+                      title={item.title}
+                      className="mt-0.5 line-clamp-2 break-words text-[13px] leading-[1.4] text-[var(--ink)]"
+                    >
                       {item.title}
                     </span>
                   </span>
@@ -226,9 +230,12 @@ function Message({
         <span className="tabular-nums">{item.createdAt}</span>
       </p>
       {item.pausedBy ? (
-        <p className="mt-2 text-[12.5px] text-[var(--muted)]">
-          Paused by guardrail <span className="text-[var(--ink)]">{item.pausedBy}</span>
-        </p>
+        <div className="mt-2 flex flex-wrap items-baseline gap-x-1.5 text-[12.5px] leading-[1.5] text-[var(--muted)]">
+          <span className="shrink-0">Paused by guardrail</span>
+          <div className="min-w-0 flex-1">
+            <ExpandableText text={item.pausedBy} maxLines={3} className="text-[var(--ink)]" />
+          </div>
+        </div>
       ) : null}
 
       <div className="mt-6 space-y-4 text-[14px] leading-[1.6] text-[var(--ink)]">
@@ -266,9 +273,13 @@ function Message({
       </div>
 
       {item.status === "resolved" ? (
-        <p className="mt-8 border-t border-[var(--border)] pt-4 text-[13px] text-[var(--ink-secondary)]">
-          Cleared · {item.resolutionNote}
-        </p>
+        <div className="mt-8 border-t border-[var(--border)] pt-4 text-[13px] leading-[1.55] text-[var(--ink-secondary)]">
+          <ExpandableText
+            text={`Cleared · ${item.resolutionNote ?? "Resolved"}`}
+            maxLines={4}
+            className="text-[var(--ink-secondary)]"
+          />
+        </div>
       ) : (
         <form
           className="mt-8 border-t border-[var(--border)] pt-5"

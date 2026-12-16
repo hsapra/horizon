@@ -1,6 +1,7 @@
 import type { SessionRecord, TraceEvent } from "@horizon/core";
 import { ChevronDown, ChevronRight, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ExpandableText } from "../../components/ExpandableText";
 
 export interface AgentNode {
   readonly id: string; // "lead" or workerId
@@ -184,7 +185,7 @@ export function buildDelegationTree(session: SessionRecord): AgentNode {
           turns: typeof w.stepsUsed === "number" ? w.stepsUsed : 1,
           toolCalls: typeof w.toolCalls === "number" ? w.toolCalls : 0,
           costUsd: typeof w.costUsd === "number" ? w.costUsd : 0,
-          activity: typeof w.output === "string" ? w.output.slice(0, 180) : "Completed",
+          activity: typeof w.output === "string" ? w.output.slice(0, 1_200) : "Completed",
           children: [],
         });
       }
@@ -484,8 +485,12 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
   }
 
   const counts = countAllWorkers(tree);
-  const focusedNode =
-    (focusId ? layout.nodes.find((n) => n.node.id === focusId)?.node : null) ?? null;
+  const selectedNode =
+    (selectedFilter ? layout.nodes.find((n) => n.node.id === selectedFilter.id)?.node : null) ??
+    null;
+  const hoveredNode =
+    (hoveredId ? layout.nodes.find((n) => n.node.id === hoveredId)?.node : null) ?? null;
+  const inspectedNode = selectedNode ?? hoveredNode;
 
   function toggleCollapse(id: string) {
     setCollapsed((prev) => {
@@ -503,36 +508,36 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
 
   return (
     <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-4 py-3.5">
-      {/* Compact top header & legend */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-2.5">
-        <div className="min-w-0">
+      {/* Height-locked, non-wrapping top header & legend (hovering never shifts canvas below) */}
+      <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] pb-2.5">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h3 className="text-[12.5px] font-semibold text-[var(--ink)]">Delegation flow</h3>
-            <span className="tabular-nums text-[12px] text-[var(--muted)]">
+            <h3 className="shrink-0 text-[12.5px] font-semibold text-[var(--ink)]">
+              Delegation flow
+            </h3>
+            <span className="tabular-nums truncate text-[12px] text-[var(--muted)]">
               {counts.total === 0
                 ? "Lead only"
                 : `${counts.total} spawned${counts.running > 0 ? ` · ${counts.running} running` : ""}`}
             </span>
           </div>
-          <p className="mt-0.5 truncate text-[12px] text-[var(--muted)]">
-            {focusedNode
-              ? `${focusedNode.role} (${focusedNode.model}) — ${focusedNode.activity}`
-              : counts.total === 0
-                ? "Workers appear left-to-right here automatically as the Lead delegates."
-                : "Hover to trace lineage, click any agent to filter traces below."}
+          <p className="mt-0.5 h-5 truncate text-[12px] leading-5 text-[var(--muted)]">
+            {counts.total === 0
+              ? "Workers appear left-to-right here automatically as the Lead delegates."
+              : "Hover to trace lineage · click any agent to inspect & filter traces below."}
           </p>
         </div>
 
-        <div className="flex items-center gap-3 text-[11.5px] text-[var(--muted)]">
-          <span className="inline-flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-3 text-[11.5px] text-[var(--muted)]">
+          <span className="hidden items-center gap-1.5 sm:inline-flex">
             <span className="inline-block h-2 w-2 rounded-full bg-[var(--accent)]" />
             Running
           </span>
-          <span className="inline-flex items-center gap-1.5">
+          <span className="hidden items-center gap-1.5 sm:inline-flex">
             <span className="inline-block h-2 w-2 rounded-full bg-[var(--live)]" />
             Finished
           </span>
-          <span className="inline-flex items-center gap-1.5">
+          <span className="hidden items-center gap-1.5 sm:inline-flex">
             <span className="inline-block h-2 w-2 rounded-full bg-[var(--danger)]" />
             Failed
           </span>
@@ -540,10 +545,11 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
             <button
               type="button"
               onClick={() => onSelectFilter(null)}
-              className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--sidebar)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+              title={`Clear filter: ${selectedFilter.role}`}
+              className="inline-flex max-w-[180px] items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--sidebar)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--ink)] transition-colors duration-150 hover:bg-[var(--surface-hover)]"
             >
-              <span>{selectedFilter.role}</span>
-              <X className="h-3 w-3" />
+              <span className="truncate">{selectedFilter.role}</span>
+              <X className="h-3 w-3 shrink-0" />
             </button>
           ) : null}
         </div>
@@ -630,6 +636,7 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
                 <button
                   type="button"
                   aria-pressed={isSelected}
+                  title={`${node.role} · ${node.model}`}
                   onMouseEnter={() => setHoveredId(node.id)}
                   onMouseLeave={() => setHoveredId((cur) => (cur === node.id ? null : cur))}
                   onFocus={() => setHoveredId(node.id)}
@@ -651,7 +658,7 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
                     aria-label={isRunning ? "Running" : isFailed ? "Failed" : "Finished"}
                     className={`inline-block h-2 w-2 shrink-0 rounded-full ${
                       isRunning
-                        ? "pulse-running bg-[var(--accent)]"
+                        ? "bg-[var(--accent)]"
                         : isFailed
                           ? "bg-[var(--danger)]"
                           : "bg-[var(--live)]"
@@ -719,6 +726,71 @@ export function FleetGraph({ session, selectedFilter, onSelectFilter }: FleetGra
             );
           })}
         </div>
+      </div>
+
+      {/* Stable footer below canvas: inspecting or hovering an agent never shifts pills above */}
+      <div className="mt-2.5 min-h-[54px] border-t border-[var(--border)] pt-2.5">
+        {inspectedNode ? (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="text-[12.5px] font-semibold text-[var(--ink)]">
+                  {inspectedNode.role}
+                </span>
+                <span className="font-mono-code text-[11.5px] text-[var(--muted)]">
+                  {inspectedNode.model}
+                </span>
+                <span className="text-[11.5px] text-[var(--muted)]">
+                  · {MODE_SHORT[inspectedNode.mode]}
+                  {inspectedNode.verdict ? ` · ${inspectedNode.verdict}` : ""}
+                </span>
+              </div>
+              <div className="tabular-nums flex shrink-0 items-center gap-2 text-[11.5px] text-[var(--muted)]">
+                <span>
+                  {inspectedNode.turns} {inspectedNode.turns === 1 ? "turn" : "turns"} ·{" "}
+                  {inspectedNode.toolCalls} {inspectedNode.toolCalls === 1 ? "tool" : "tools"}
+                  {inspectedNode.costUsd > 0 ? ` · $${inspectedNode.costUsd.toFixed(4)}` : ""}
+                </span>
+                {selectedNode ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelectFilter(null)}
+                    className="font-medium text-[var(--ink-secondary)] underline-offset-2 hover:text-[var(--ink)] hover:underline"
+                  >
+                    Clear filter
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            {selectedNode ? (
+              <div className="space-y-1">
+                {selectedNode.taskPreview ? (
+                  <ExpandableText
+                    key={`${selectedNode.id}-task`}
+                    text={`Task: ${selectedNode.taskPreview}`}
+                    maxLines={2}
+                    className="text-[12px] leading-[1.45] text-[var(--muted)]"
+                  />
+                ) : null}
+                <ExpandableText
+                  key={`${selectedNode.id}-activity`}
+                  text={selectedNode.activity}
+                  maxLines={3}
+                  className="text-[12.5px] leading-[1.5] text-[var(--ink-secondary)]"
+                />
+              </div>
+            ) : (
+              <p className="line-clamp-2 text-[12px] leading-[1.45] text-[var(--ink-secondary)]">
+                {inspectedNode.activity}
+              </p>
+            )}
+          </div>
+        ) : (
+          <p className="text-[12px] leading-[1.45] text-[var(--muted)]">
+            Click any agent above to inspect its full task, latest activity, and filter its traces
+            below.
+          </p>
+        )}
       </div>
     </div>
   );

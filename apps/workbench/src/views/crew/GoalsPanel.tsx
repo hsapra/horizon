@@ -1,6 +1,7 @@
 import type { Crew, ResponsibilityMetric } from "@horizon/core";
 import { ChevronDown } from "lucide-react";
 import { useState } from "react";
+import { ExpandableText } from "../../components/ExpandableText";
 import { LineChart } from "../../components/LineChart";
 import { Sparkline } from "../../components/Sparkline";
 
@@ -63,6 +64,7 @@ export function GoalsPanel({ crew, onTarget, onInspectSession }: GoalsPanelProps
     {},
   );
   const rows = crew.responsibilities.flatMap((r) => r.metrics);
+  const anyRowHasChart = rows.some((m) => Boolean(m.series && m.series.length >= 2));
 
   return (
     <section aria-labelledby="goals-heading">
@@ -89,45 +91,49 @@ export function GoalsPanel({ crew, onTarget, onInspectSession }: GoalsPanelProps
           const selectedValue = metric.series?.[selectedIdx];
           return (
             <li key={metric.id} className="py-3">
-              <div className="flex items-center gap-4">
+              <div className="flex items-start justify-between gap-4">
                 <button
                   type="button"
                   aria-expanded={open}
                   disabled={!expandable}
                   onClick={() => setOpenId(open ? null : metric.id)}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+                  className="flex min-w-0 flex-1 items-start gap-2 pt-0.5 text-left disabled:cursor-default"
                 >
-                  <span className="min-w-0">
-                    <span className="block truncate text-[13px] text-[var(--ink)]">
-                      {metric.label}
-                    </span>
+                  <span className="min-w-0 flex-1 break-words text-[13px] leading-snug text-[var(--ink)]">
+                    {metric.label}
                   </span>
                   {expandable ? (
                     <ChevronDown
                       aria-hidden="true"
-                      className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-150 ${open ? "rotate-180" : ""}`}
+                      className={`mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-150 ${open ? "rotate-180" : ""}`}
                     />
                   ) : null}
                 </button>
-                {hasChart && metric.series && !open ? (
-                  <Sparkline
-                    series={metric.series}
-                    label={`${metric.label} trend`}
-                    width={88}
-                    height={24}
-                    className="h-6 w-[88px] shrink-0"
+                <div className="flex shrink-0 items-center gap-3">
+                  {anyRowHasChart ? (
+                    <div className="hidden h-6 w-[88px] shrink-0 items-center justify-end sm:flex">
+                      {hasChart && metric.series && !open ? (
+                        <Sparkline
+                          series={metric.series}
+                          label={`${metric.label} trend`}
+                          width={88}
+                          height={24}
+                          className="h-6 w-[88px] shrink-0"
+                        />
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <div className="tabular-nums min-w-[76px] shrink-0 text-right text-[16px] font-medium whitespace-nowrap text-[var(--ink)]">
+                    {metric.distribution
+                      ? `${metric.distribution[0]?.percent ?? 0}% ${metric.distribution[0]?.label.split(" (")[0] ?? ""}`
+                      : metric.current}
+                  </div>
+                  <TargetField
+                    value={metric.target}
+                    label={metric.label}
+                    onSave={(t) => onTarget(metric.id, t)}
                   />
-                ) : null}
-                <div className="tabular-nums min-w-[72px] shrink-0 text-right text-[16px] font-medium whitespace-nowrap text-[var(--ink)]">
-                  {metric.distribution
-                    ? `${metric.distribution[0]?.percent ?? 0}% ${metric.distribution[0]?.label.split(" (")[0] ?? ""}`
-                    : metric.current}
                 </div>
-                <TargetField
-                  value={metric.target}
-                  label={metric.label}
-                  onSave={(t) => onTarget(metric.id, t)}
-                />
               </div>
               {open ? (
                 <div className="mt-3 space-y-3">
@@ -192,13 +198,20 @@ export function GoalsPanel({ crew, onTarget, onInspectSession }: GoalsPanelProps
                           </button>
                         ) : null}
                       </div>
-                      <p className="mt-2 text-[13px] leading-[1.55] text-[var(--ink-secondary)]">
-                        <span className="tabular-nums font-medium text-[var(--ink)]">
-                          {labels[selectedIdx] ?? `Run ${selectedIdx + 1}`}
-                          {selectedValue !== undefined ? ` (${format(selectedValue)})` : ""}:{" "}
-                        </span>
-                        {selectedNote}
-                      </p>
+                      {selectedNote ? (
+                        <div className="mt-2 space-y-1 text-[13px] leading-[1.55]">
+                          <div className="tabular-nums font-medium text-[var(--ink)]">
+                            {labels[selectedIdx] ?? `Run ${selectedIdx + 1}`}
+                            {selectedValue !== undefined ? ` (${format(selectedValue)})` : ""}
+                          </div>
+                          <ExpandableText
+                            key={`${metric.id}-${selectedIdx}`}
+                            text={selectedNote}
+                            maxLines={4}
+                            className="text-[var(--ink-secondary)]"
+                          />
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>

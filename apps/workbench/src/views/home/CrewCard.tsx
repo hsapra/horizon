@@ -21,28 +21,37 @@ export function CrewCard({ crew, work, paused, onOpen, onOpenInboxItem }: CrewCa
   const stopped = crewStatus(crew) === "paused";
   const series = crew.responsibilities.flatMap((r) => r.metrics).find((m) => m.series)?.series;
   const waiting = paused[0];
+  const progressCopy =
+    crew.goal?.progressSummary ??
+    crew.responsibilities[0]?.latest?.headline ??
+    crew.goal?.headline ??
+    crew.summary;
 
   return (
-    <article className="relative flex flex-col rounded-[12px] border border-[var(--border)] bg-[var(--bg)] p-5 transition-[border-color] duration-150 hover:border-[var(--border-strong)] has-[.card-link:focus-visible]:ring-2 has-[.card-link:focus-visible]:ring-[var(--ring)]">
+    <article className="relative flex h-full flex-col rounded-[12px] border border-[var(--border)] bg-[var(--bg)] p-5 transition-[border-color] duration-150 hover:border-[var(--border-strong)] has-[.card-link:focus-visible]:ring-2 has-[.card-link:focus-visible]:ring-[var(--ring)]">
       <header className="flex items-center gap-3">
         <CrewEmblem crew={crew} size={28} />
         <h3 className="min-w-0 flex-1 truncate text-[14px] font-semibold">
           <button
             type="button"
+            title={crew.name}
             onClick={onOpen}
-            className="card-link text-left outline-none after:absolute after:inset-0 after:rounded-[12px] after:content-['']"
+            className="card-link max-w-full truncate text-left outline-none after:absolute after:inset-0 after:rounded-[12px] after:content-['']"
           >
             {crew.name}
           </button>
         </h3>
-        <span className="text-[12px] text-[var(--muted)]">
+        <span className="shrink-0 whitespace-nowrap text-[12px] text-[var(--muted)]">
           {stopped ? "Paused" : MODE_LABEL[crewMode(crew)]}
         </span>
       </header>
 
       {crew.goal ? (
         <div className="mt-4 flex items-end justify-between gap-4">
-          <div className="tabular-nums min-w-0 text-[13px] text-[var(--muted)]">
+          <div
+            title={`${crew.goal.currentLabel} / ${crew.goal.targetLabel} ${crew.goal.kpiLabel}`}
+            className="tabular-nums min-w-0 flex-1 line-clamp-2 text-[13px] leading-snug text-[var(--muted)]"
+          >
             <span className="text-[20px] font-medium tracking-[-0.02em] text-[var(--ink)]">
               {crew.goal.currentLabel}
             </span>{" "}
@@ -60,17 +69,21 @@ export function CrewCard({ crew, work, paused, onOpen, onOpenInboxItem }: CrewCa
         </div>
       ) : null}
 
-      <p className="mt-2.5 line-clamp-2 text-[12.5px] leading-[1.45] text-[var(--ink-secondary)]">
-        {crew.goal?.progressSummary ??
-          crew.responsibilities[0]?.latest?.headline ??
-          crew.goal?.headline ??
-          crew.summary}
+      <p
+        title={progressCopy}
+        className="mt-2.5 line-clamp-2 min-h-[36px] text-[12.5px] leading-[1.45] text-[var(--ink-secondary)]"
+      >
+        {progressCopy}
       </p>
 
-      <ul aria-label="Working on now" className={`mt-3 space-y-1 ${stopped ? "opacity-45" : ""}`}>
+      <ul
+        aria-label="Working on now"
+        className={`mt-3 min-h-[20px] space-y-1 ${stopped ? "opacity-45" : ""}`}
+      >
         {work.slice(0, 2).map((item) => (
           <li
             key={item.id}
+            title={item.label}
             className="flex items-start gap-2 text-[12.5px] text-[var(--ink-secondary)]"
           >
             {stopped ? (
@@ -81,28 +94,30 @@ export function CrewCard({ crew, work, paused, onOpen, onOpenInboxItem }: CrewCa
             ) : (
               <LiveSpinner />
             )}
-            <span className="min-w-0 truncate">{item.label}</span>
+            <span className="min-w-0 flex-1 truncate">{item.label}</span>
           </li>
         ))}
       </ul>
 
       {waiting ? (
-        <button
-          type="button"
-          onClick={() => onOpenInboxItem(waiting.id)}
-          title={waiting.title}
-          className="relative z-10 mt-3 flex w-full items-center gap-2 border-t border-[var(--border)] pt-3 text-left text-[12.5px] text-[var(--ink)] transition-colors duration-150 hover:text-[var(--ink-secondary)]"
-        >
-          <span
-            aria-hidden="true"
-            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
-          />
-          <span className="min-w-0 flex-1 truncate">
-            Waiting on {waiting.assignedTo.split(" ")[0]}
-            {paused.length > 1 ? ` · ${paused.length} items` : ""}
-          </span>
-          <span className="shrink-0 text-[var(--muted)]">Review</span>
-        </button>
+        <div className="mt-auto pt-3">
+          <button
+            type="button"
+            onClick={() => onOpenInboxItem(waiting.id)}
+            title={waiting.title}
+            className="relative z-10 flex w-full items-center gap-2 border-t border-[var(--border)] pt-3 text-left text-[12.5px] text-[var(--ink)] transition-colors duration-150 hover:text-[var(--ink-secondary)]"
+          >
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+            />
+            <span className="min-w-0 flex-1 truncate">
+              Waiting on {waiting.assignedTo.split(" ")[0]}
+              {paused.length > 1 ? ` · ${paused.length} items` : ""}
+            </span>
+            <span className="shrink-0 text-[var(--muted)]">Review</span>
+          </button>
+        </div>
       ) : null}
     </article>
   );

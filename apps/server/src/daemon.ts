@@ -12,6 +12,7 @@ import {
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import { EntityMailbox, type RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
+import { maybeCompactCrewContext } from "./context-compactor.js";
 import { type InboundCrewTrigger, type PendingToolWrite, executeCrewRun } from "./crew-runner.js";
 import {
   applyEmpiricalCrewMetrics,
@@ -564,6 +565,10 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             const latest = options.getState().crews.find((c) => c.id === crewId);
             return latest ? crewStatus(latest) : "paused";
           },
+          getLiveDailyBudgetUsd: () => {
+            const latest = options.getState().crews.find((c) => c.id === crewId);
+            return latest?.dailyBudgetUsd ?? activeCrew.dailyBudgetUsd ?? 25;
+          },
           onTraceEvent: (evt) => {
             liveSessions.get(crewId)?.events.push(evt);
             const snap = activeRunSnapshots.get(crewId);
@@ -937,6 +942,24 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
       // itself explicitly declared all remaining work blocked (`needs_human_input`).
       const latestCrew = nextCrews.find((c) => c.id === crewId) ?? activeCrew;
+      // Post-cycle automatic context compaction (runs cleanly outside the hot LLM turn loop;
+      // archives raw files before compacting and never blocks or fails the crew tick).
+      if (!isDryRun) {
+        const apiKeyForCompact =
+          modelConfig.mode === "api_key"
+            ? options.secretVault.getNamed(`llm:${modelConfig.provider}`)
+            : undefined;
+        await maybeCompactCrewContext({
+          crew: latestCrew,
+          crewDir: join(options.dataDir, "crews", crewSlug(crewId)),
+          learnedRules,
+          orgModel: modelConfig,
+          ...(apiKeyForCompact ? { apiKey: apiKeyForCompact } : {}),
+          fetchImpl,
+          allowLiveCli: options.allowLiveCli ?? false,
+          nowMs: finishedAt,
+        }).catch(() => undefined);
+      }
       const latestStatus = crewStatus(latestCrew);
       const blockedOnAllWork = runOut.status === "needs_human_input";
       if (blockedOnAllWork || latestStatus === "paused" || runOut.nextCheckSeconds > 15) {

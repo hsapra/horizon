@@ -1,10 +1,19 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  type Dirent,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { join, relative } from "node:path";
 
 export const DEFAULT_CHECKPOINT_STEPS = 15;
 const COMPACT_RECENT_MESSAGES = 14;
-const MAX_MEMORY_CHARS = 12_000;
-const MAX_ENTITY_MEMORY_CHARS = 6_000;
+export const MAX_MEMORY_CHARS = 32_000;
+export const MAX_ENTITY_MEMORY_CHARS = 12_000;
+const DEFAULT_CONTEXT_READ_CHARS = 24_000;
+const MAX_DISCOVERED_REPO_SKILLS = 20;
 const IGNORED_WORKSPACE_DIRS = new Set([
   "node_modules",
   ".git",
@@ -82,14 +91,149 @@ export function listWorkspaceFiles(baseDir: string, rootDir = baseDir, depth = 0
   return out.slice(0, 60);
 }
 
-export function readCrewPlan(crewDir: string): string {
-  const file = join(crewDir, "PLAN.md");
-  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 4_000) : "";
+export interface RepoSkillDescriptor {
+  readonly name: string;
+  readonly description: string;
+  readonly path: string;
 }
 
-export function readCrewMemory(crewDir: string): string {
+/**
+ * Preserves a full text file when within `maxChars`; when it exceeds `maxChars`,
+ * retains 40% head + 60% tail so the newest bottom entries (e.g. Next Steps / latest findings)
+ * are never silently truncated off, with an explicit pointer to `workspace.readFile`.
+ */
+export function boundHeadTail(text: string, maxChars: number, fileLabel: string): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const safeMax = Math.max(200, maxChars);
+  const headChars = Math.floor(safeMax * 0.4);
+  const tailChars = Math.floor(safeMax * 0.6);
+  const omitted = Math.max(0, text.length - headChars - tailChars);
+  const marker = `\n\n<!-- [${omitted} middle chars omitted from ${fileLabel}; inspect full file via workspace.readFile({ path: "${fileLabel}" })] -->\n\n`;
+  return `${text.slice(0, headChars)}${marker}${text.slice(-tailChars)}`;
+}
+
+export function readCrewPlan(crewDir: string, maxChars = DEFAULT_CONTEXT_READ_CHARS): string {
+  const file = join(crewDir, "PLAN.md");
+  return existsSync(file) ? boundHeadTail(readFileSync(file, "utf8"), maxChars, "PLAN.md") : "";
+}
+
+export function readCrewMemory(crewDir: string, maxChars = DEFAULT_CONTEXT_READ_CHARS): string {
   const file = join(crewDir, "MEMORY.md");
-  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 4_000) : "";
+  return existsSync(file) ? boundHeadTail(readFileSync(file, "utf8"), maxChars, "MEMORY.md") : "";
+}
+
+function parseSkillFrontmatter(
+  raw: string,
+  fallbackName: string,
+): { readonly name: string; readonly description: string } {
+  let name = fallbackName;
+  let description = "";
+  let body = raw;
+  const lines = raw.split(/\r?\n/);
+  if (lines[0]?.trim() === "---") {
+    const closeIdx = lines.findIndex((line, i) => i > 0 && line.trim() === "---");
+    if (closeIdx > 0) {
+      body = lines.slice(closeIdx + 1).join("\n");
+      for (const line of lines.slice(1, closeIdx)) {
+        const idx = line.indexOf(":");
+        if (idx <= 0) {
+          continue;
+        }
+        const key = line.slice(0, idx).trim().toLowerCase();
+        const rawVal = line.slice(idx + 1).trim();
+        const value =
+          (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+          (rawVal.startsWith("'") && rawVal.endsWith("'"))
+            ? rawVal.slice(1, -1).trim()
+            : rawVal;
+        if (!value) {
+          continue;
+        }
+        if (key === "name") {
+          name = value.slice(0, 80);
+        } else if (key === "description") {
+          description = value.slice(0, 220);
+        }
+      }
+    }
+  }
+  if (!description) {
+    const firstLine = body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0 && !l.startsWith("#") && !l.startsWith("---"));
+    description = firstLine ? trimClean(firstLine, 180) : `Repository skill (${fallbackName})`;
+  }
+  return { name, description };
+}
+
+/**
+ * Automatically discovers domain `SKILL.md` guides stored inside cloned repositories
+ * under `repos/<repo>/.agents/skills/<skill>`, `.claude/skills/<skill>`, and
+ * `.horizon/skills/<skill>` (bounded to 20 skills) so crews inherit repo-local conventions.
+ */
+export function discoverRepoSkills(crewDir: string): readonly RepoSkillDescriptor[] {
+  const reposDir = join(crewDir, "repos");
+  if (!existsSync(reposDir)) {
+    return [];
+  }
+  const skillRoots = [".agents/skills", ".claude/skills", ".horizon/skills"] as const;
+  const out: RepoSkillDescriptor[] = [];
+  const seenPaths = new Set<string>();
+  let repoEntries: Dirent[];
+  try {
+    repoEntries = readdirSync(reposDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const repoEntry of repoEntries) {
+    if (!repoEntry.isDirectory() || repoEntry.name.startsWith(".")) {
+      continue;
+    }
+    for (const rootRel of skillRoots) {
+      const skillsBase = join(reposDir, repoEntry.name, rootRel);
+      if (!existsSync(skillsBase)) {
+        continue;
+      }
+      let skillDirs: Dirent[];
+      try {
+        skillDirs = readdirSync(skillsBase, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const skillDir of skillDirs) {
+        if (!skillDir.isDirectory() || skillDir.name.startsWith(".")) {
+          continue;
+        }
+        const skillFile = join(skillsBase, skillDir.name, "SKILL.md");
+        if (!existsSync(skillFile)) {
+          continue;
+        }
+        const relPath = relative(crewDir, skillFile).replace(/\\/g, "/");
+        if (seenPaths.has(relPath)) {
+          continue;
+        }
+        seenPaths.add(relPath);
+        try {
+          const raw = readFileSync(skillFile, "utf8").slice(0, 4_000);
+          const meta = parseSkillFrontmatter(raw, skillDir.name);
+          out.push({
+            name: meta.name,
+            description: meta.description,
+            path: relPath,
+          });
+        } catch {
+          // Ignore unreadable skill file.
+        }
+        if (out.length >= MAX_DISCOVERED_REPO_SKILLS) {
+          return out;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 export function writeCrewMemory(
@@ -125,13 +269,15 @@ export function sanitizeEntityKey(raw: string): string {
     .slice(0, 96);
 }
 
-export function readEntityMemory(crewDir: string, entityKey: string): string {
+export function readEntityMemory(crewDir: string, entityKey: string, maxChars = 4_800): string {
   const slug = sanitizeEntityKey(entityKey);
   if (!slug) {
     return "";
   }
   const file = join(crewDir, "entities", `${slug}.md`);
-  return existsSync(file) ? readFileSync(file, "utf8").slice(0, 2_400) : "";
+  return existsSync(file)
+    ? boundHeadTail(readFileSync(file, "utf8"), maxChars, `entities/${slug}.md`)
+    : "";
 }
 
 export function listEntityMemorySummaries(

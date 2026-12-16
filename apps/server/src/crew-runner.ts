@@ -11,10 +11,17 @@ import type {
   ToolTransport,
   TraceEvent,
 } from "@horizon/core";
-import { crewMode, parseAgentHarnessSpec } from "@horizon/core";
+import {
+  computeRunOutcomeScore,
+  crewMode,
+  extractRunScoreSignalsFromEvents,
+  parseAgentHarnessSpec,
+} from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
+import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
+import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { createBackgroundWorkerPool } from "./fleet-worker.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
@@ -51,6 +58,7 @@ import {
   appendUserNotice,
   buildModelMessages,
   describeWriteTarget,
+  discoverRepoSkills,
   extractNextStepFromPlan,
   listWorkspaceFiles,
   parseRunnerStep,
@@ -135,6 +143,8 @@ export interface CrewRunInput {
   readonly getLiveNudges?: () => readonly string[];
   /** Live polling callback for crew status so pausing mid-run halts cleanly between turns. */
   readonly getCrewStatus?: () => CrewStatus;
+  /** Live polling callback for crew daily budget cap so mid-run budget changes propagate immediately to Lead & workers. */
+  readonly getLiveDailyBudgetUsd?: () => number;
   readonly maxSteps?: number;
 }
 
@@ -181,7 +191,7 @@ function buildSystemPrompt(params: {
         "- sandbox.exec (read) — Run terminal commands inside /workspace (tests, builds, linters, git diff) with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
         '- sandbox.browser (read) — Multi-runtime headless Chromium verification (Python or Node Playwright + system Chrome fallback): optionally boot a server, load a URL, persist auth sessions via `storageStateName`, inspect API/XHR `networkRequests` & `consoleErrors`, run steps (`click`|"fill"|"select"|"press"|"wait"|"waitForSelector"|"waitForUrl"|"assertText"|"eval"), capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, captureNetwork?: boolean, storageStateName?: string, headers?: object, viewport?: { width: number, height: number }, steps?: [...] }',
         '- sandbox.devEnv (read/write workspace) — Real persistent dev environment & PR preview lifecycle: `inspect` stack/browser/services/`.horizon/dev-env.json`, `bootstrap` deps + synthetic seed + sandbox-local Playwright (`installBrowser: true`), `start` persistent background services (frontend, API, workers) with TCP/HTTP readiness checks, check `status`, read `logs`, `stop` services, or `preview` to launch/discover + healthcheck a full-stack PR preview environment | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [{ id, name, command, cwd?, port?, healthUrl?, readinessTimeoutSec? }], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
-        "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
+        '- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace. Python scripts can `import horizon_rpc; horizon_rpc.call("posthog.queryHogQL", {"query": "...", "limit": 2000})` (or call any read-only connected connector/MCP tool, plus `horizon_rpc.list_tools()`) to join/aggregate multi-source data in Python and print compact aggregate JSON! | args: { path: string, args?: string[], input?: object, timeoutSec?: number }',
         '- sandbox.worktree (write workspace) — Create/list/remove isolated git worktrees under worktrees/<name> (optionally symlinking local caches via linkDirs) so parallel workstreams edit, build, and test on separate branches simultaneously | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
       ]
     : [];
@@ -192,11 +202,15 @@ function buildSystemPrompt(params: {
     "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
     '- fleet.delegate (read) — PRIMARY EXECUTION ENGINE: spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or persistent agents/*.md spec, up to depth 3). Set `async: true` to launch workers in the background without blocking so you can act as soon as the first ones finish while slower workers keep running. Pass `entityKey` (e.g. "branch/fix-auth", "pr/12", "account/acme") so Horizon automatically loads & persists `entities/<key>.md` across cycles. Modes: "manager" (workstream lead that spawns child managers/specialists and can author agents/*.md roles), "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail) | args: { specialists: [{ role: string, mode?: "manager"|"read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }',
     '- fleet.await (read) — Collect background workers launched with `async: true`. `mode: "any"` (default) returns immediately as soon as the next worker finishes so you can act on it while others keep running; `mode: "all"` waits for all active workers | args: { mode?: "any"|"all", workerIds?: string[] }',
+    "- fleet.extendTurns (read) — Adaptively extend this cycle's turn budget (up to +8 steps per extension, max 2 extensions, ceiling 30 steps) when actively closing out unmet goal work or waiting on finishing workers (gated by live daily budget & real tool progress) | args: { extraSteps: number, reason: string }",
     "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
     "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
     "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
     '- wiki.write (write) — Create/update a dense Markdown page directly in the Company LLM Wiki (include ## Summary, ## Key Facts, ## Invariants & Gotchas, ## Sources, and [[wikilinks]]) | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
     '- wiki.ingest (write) — Archive a raw discovery and have the Wiki Librarian hybrid-match and merge it into the right namespace/pages | args: { title: string, content: string, source?: string, namespaceHint?: "company"|"repos"|"systems"|"customers"|"decisions"|"playbooks" }',
+    '- backlog.list (read) — Read structured work/opportunity backlog (`BACKLOG.json`) | args: { status?: "discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected" }',
+    "- backlog.upsert (write workspace) — Create/update a structured backlog item with prior-art audit, evidence, and decision (enforces anti-reopen gate on closed items unless `newEvidence` or `newHypothesis` is provided) | args: { id?, title, status, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, newEvidence?, newHypothesis? }",
+    "- backlog.recordOutcome (write workspace) — Record PR URL, measured outcome, or human feedback on an existing backlog item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
     "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
@@ -241,7 +255,12 @@ function buildSystemPrompt(params: {
           ...params.specialistSpecs.map((s) => `- ${s.name} [${s.tier}]: ${s.role} (${s.path})`),
         ]
       : []),
-    "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has three memory layers: (1) PLAN.md (living roadmap), (2) MEMORY.md & notes/ (working scratchpad for findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (3) Org LLM Wiki (wiki.write/read/list for durable playbooks). Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
+    "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has four memory layers: (1) BACKLOG.json / BACKLOG.md (structured work items with prior-art audits & anti-reopen gate), (2) PLAN.md (living roadmap), (3) MEMORY.md & notes/ (working scratchpad for findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (4) Org LLM Wiki (wiki.write/read/list for durable playbooks). Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
+    "PRIOR-ART & DIRECT-EVIDENCE DISCIPLINE (Universal across all domains):",
+    "1. Check Repo Skills & `BACKLOG.json` first: Inspect any auto-discovered repo `SKILL.md` files and call `backlog.list` before starting investigation. Respect the anti-reopen gate on `already_covered`, `rejected`, or `shipped` items — never rediscover closed work without genuinely new evidence or a different hypothesis.",
+    "2. Audit Prior Art & Existing Mechanisms Before Proposing Anything New: Before proposing or building a new feature, script, or workflow, inspect existing code, configuration, feature flags, jobs, or playbooks and record `existingPriorArt` via `backlog.upsert`. If something already exists but is disabled or unreliable, diagnose *why* instead of duplicating it.",
+    "3. Use Executable Code-Mode Scripts (`sandbox.runCode` + `import horizon_rpc`) for multi-source data joins, cohort/funnel breakdowns, and large aggregations instead of running dozens of individual LLM tool queries.",
+    "4. Follow Authoritative Steering Precedence: Active human steering nudges and learned Inbox rulings ALWAYS override conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md — reconcile stale files immediately rather than perpetuating contradictions.",
     'AUTONOMY: Solve technical, library, and architecture questions yourself using web.search, web.fetch, sandbox.browser, and sandbox.exec. Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep shipping other unblocked work.',
     "GIT & PR WORKFLOW: The sandbox intentionally has zero git/API credentials — NEVER run `git push`, `git fetch`, or `git pull` inside `sandbox.exec` (they will fail). Use `sandbox.repoSync` to sync remote branches via host auth, commit verified changes to a local feature branch in `repos/<repo>`, then call `github.createPullRequest` (passing `files: [{ path, content }]` or referencing your committed branch) so the host proxy creates/updates the remote branch and opens the PR.",
     "",
@@ -317,6 +336,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
   const currentPlan = isReplay ? "" : readCrewPlan(crewDir);
   const currentMemory = isReplay ? "" : readCrewMemory(crewDir);
+  const backlogItems = isReplay ? [] : readBacklog(crewDir);
+  const backlogSummary = isReplay ? "" : formatBacklogDigest(backlogItems);
+  const repoSkills = isReplay ? [] : discoverRepoSkills(crewDir);
+  const initialNudges = (input.getLiveNudges?.() ?? input.crew.nudges ?? [])
+    .map((n) => n.trim())
+    .filter(Boolean);
   const wikiCaller = { teamIds: [...input.crew.access.sharedTeams] };
   const wikiIndex = input.wiki
     .listPages(wikiCaller)
@@ -445,28 +470,26 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     `- Authorized Team Connectors: ${authorizedTeamsList.join(", ") || "Org defaults"}`,
   ].join("\n");
 
+  const authoritativeBrief = buildAuthoritativeCrewBrief({
+    crew: input.crew,
+    goalHeadline,
+    autonomyMode: mode,
+    nudges: initialNudges,
+    ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
+    ...(backlogSummary ? { backlogDigest: backlogSummary } : {}),
+    ...(repoSkills.length > 0 ? { repoSkills } : {}),
+    currentPlan,
+    currentMemory,
+    maxContextChars: 24_000,
+  });
+
   const messages: { role: string; content: string }[] = [
     { role: "system", content: systemPrompt },
     {
       role: "user",
       content: [
-        `Crew: ${input.crew.name} (${input.crew.harnessVersion})`,
-        `Goal: ${goalHeadline}`,
+        authoritativeBrief,
         teamContextBlock,
-        ...(input.crew.responsibilities.flatMap((r) => r.metrics).length > 0
-          ? [
-              `Tracked KPIs: ${input.crew.responsibilities
-                .flatMap((r) => r.metrics)
-                .map((m) => `${m.label} (target ${m.target})`)
-                .join(" | ")}`,
-            ]
-          : []),
-        `Autonomy mode: ${mode}`,
-        `Guardrails: ${(input.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
-        `Active nudges: ${(input.crew.nudges ?? []).join(" | ") || "None"}`,
-        ...(input.learnedRules && input.learnedRules.length > 0
-          ? [`Learned rules & human Inbox answers (MUST follow): ${input.learnedRules.join(" | ")}`]
-          : []),
         ...(input.pendingInboxItems && input.pendingInboxItems.length > 0
           ? [
               `Open Inbox items already queued for human review (do NOT re-attempt these exact actions; continue all other unblocked work):\n${input.pendingInboxItems
@@ -487,10 +510,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               ...relevantWikiExcerpts,
             ]
           : []),
-        ...(currentPlan ? [`Current PLAN.md:\n${currentPlan}`] : []),
-        ...(currentMemory
-          ? [`Current MEMORY.md (persistent workspace scratchpad):\n${currentMemory}`]
-          : []),
         ...(input.trigger?.entityKey && !isReplay
           ? [
               `Active trigger entityKey: ${input.trigger.entityKey} (pass this entityKey when delegating work on this entity).`,
@@ -507,7 +526,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             ]
           : []),
         "Decide your next tool_call or finish with a final JSON response.",
-      ].join("\n"),
+      ].join("\n\n"),
     },
   ];
 
@@ -529,9 +548,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let hitDailyBudgetMidRun = false;
   let pausedMidRun = false;
   let memorySavedThisRun = false;
-  const seenNudges = new Set<string>(
-    (input.crew.nudges ?? []).map((n) => n.trim()).filter(Boolean),
-  );
+  const seenNudges = new Set<string>(initialNudges);
   const pollAndInjectLiveNudges = (): void => {
     if (isReplay || !input.getLiveNudges) {
       return;
@@ -561,7 +578,57 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
   };
   const toolAuditLog: string[] = [];
-  const dailyCap = input.crew.dailyBudgetUsd ?? 25;
+  const getCurrentDailyCap = (): number => {
+    const live =
+      !isReplay && input.getLiveDailyBudgetUsd ? input.getLiveDailyBudgetUsd() : undefined;
+    return typeof live === "number" && Number.isFinite(live) && live >= 0
+      ? live
+      : (input.crew.dailyBudgetUsd ?? 25);
+  };
+  let lastObservedDailyCap = getCurrentDailyCap();
+  const getLiveBudgetStatus = () => {
+    const dailyCapUsd = getCurrentDailyCap();
+    const spentTodayUsd = spentBeforeRun + totalCostUsd;
+    const remainingUsd =
+      dailyCapUsd > 0 ? Math.max(0, dailyCapUsd - spentTodayUsd) : Number.POSITIVE_INFINITY;
+    return { dailyCapUsd, spentTodayUsd, remainingUsd };
+  };
+  const pollAndInjectLiveBudget = (): void => {
+    if (isReplay || !input.getLiveDailyBudgetUsd) {
+      return;
+    }
+    const nextCap = getCurrentDailyCap();
+    if (nextCap === lastObservedDailyCap) {
+      return;
+    }
+    const prevCap = lastObservedDailyCap;
+    lastObservedDailyCap = nextCap;
+    const spentNow = spentBeforeRun + totalCostUsd;
+    const remainingNow = nextCap > 0 ? Math.max(0, nextCap - spentNow) : Number.POSITIVE_INFINITY;
+    const capLabel = nextCap > 0 ? `$${nextCap.toFixed(2)}/day` : "unlimited";
+    const remLabel = nextCap > 0 ? `$${remainingNow.toFixed(2)} remaining today` : "no daily cap";
+    pushEvent({
+      seq: nextSeq(),
+      atMs: input.nowMs(),
+      kind: "inbound_trigger",
+      triggerKind: "event",
+      actor: "human",
+      topic: "crew.budget.live_updated",
+      payload: {
+        previousDailyCapUsd: prevCap,
+        dailyCapUsd: nextCap,
+        spentTodayUsd: Number(spentNow.toFixed(4)),
+        ...(nextCap > 0 ? { remainingUsd: Number(remainingNow.toFixed(4)) } : {}),
+      },
+      scope: "service",
+      provenance: "recorded",
+    });
+    input.onProgress?.(`Budget updated to ${capLabel}`);
+    appendUserNotice(
+      messages,
+      `[LIVE BUDGET UPDATE]: Daily budget cap changed from $${prevCap.toFixed(2)} to ${capLabel} (${remLabel}). Adjust turn budget, delegation parallelism, and scope accordingly.`,
+    );
+  };
   const workerPool = createBackgroundWorkerPool();
   const deliveryTelemetry = createDeliveryTelemetry();
   const readOnlyEntries = new Map(
@@ -598,25 +665,35 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       : undefined;
   const spentBeforeRun = input.crew.spentTodayUsd ?? 0;
 
-  for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+  const MAX_LEAD_ADAPTIVE_STEPS = 30;
+  const MAX_LEAD_EXTENSIONS = 2;
+  const MAX_LEAD_STEPS_PER_EXTENSION = 8;
+  let currentMaxSteps = maxSteps;
+  let leadExtensionsUsed = 0;
+
+  for (let stepIdx = 0; stepIdx < currentMaxSteps; stepIdx += 1) {
     if (!isReplay && input.getCrewStatus?.() === "paused") {
       pausedMidRun = true;
       input.onProgress?.("Paused by user — saving checkpoint");
       break;
     }
-    if (!isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
+    pollAndInjectLiveBudget();
+    const activeDailyCap = getCurrentDailyCap();
+    if (!isReplay && activeDailyCap > 0 && spentBeforeRun + totalCostUsd >= activeDailyCap) {
       hitDailyBudgetMidRun = true;
       break;
     }
     pollAndInjectLiveNudges();
-    if (!isReplay && maxSteps >= 3 && stepIdx === maxSteps - 2) {
+    if (!isReplay && currentMaxSteps >= 3 && stepIdx === currentMaxSteps - 2) {
+      const canExtendLead =
+        leadExtensionsUsed < MAX_LEAD_EXTENSIONS && currentMaxSteps < MAX_LEAD_ADAPTIVE_STEPS;
       appendUserNotice(
         messages,
-        "Checkpoint approaching: wrap up any in-flight workers and emit a clean final JSON summary with updated overallProgress, nextMilestone, and PLAN.md so the next cycle resumes seamlessly.",
+        `Checkpoint approaching: wrap up any in-flight workers (${stepIdx + 1}/${currentMaxSteps}) and emit a clean final JSON summary with updated overallProgress, nextMilestone, and PLAN.md so the next cycle resumes seamlessly.${canExtendLead ? " If you are actively finishing an unmet goal step and have budget headroom, you may call fleet.extendTurns first." : ""}`,
       );
     }
     const llmStartedAt = input.nowMs();
-    input.onProgress?.(`Step ${stepIdx + 1}/${maxSteps} · Thinking (${leadModel})`);
+    input.onProgress?.(`Step ${stepIdx + 1}/${currentMaxSteps} · Thinking (${leadModel})`);
     const modelMessages = buildModelMessages(messages);
     const lastPrompt = modelMessages.at(-1)?.content ?? "";
     const llmRes = await invokeOrgModel(
@@ -646,7 +723,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
     const step = parseRunnerStep(llmRes.content);
     if (step.type === "final") {
-      if (step.parseFailed && consecutiveParseFailures < 2 && stepIdx + 1 < maxSteps) {
+      if (step.parseFailed && consecutiveParseFailures < 2 && stepIdx + 1 < currentMaxSteps) {
         consecutiveParseFailures += 1;
         messages.push({ role: "assistant", content: llmRes.content.slice(0, 600) });
         messages.push({
@@ -663,11 +740,87 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
     messages.push({ role: "assistant", content: llmRes.content });
     input.onProgress?.(
-      `Step ${stepIdx + 1}/${maxSteps} · ${step.tool} — ${trimClean(step.reason, 64)}`,
+      `Step ${stepIdx + 1}/${currentMaxSteps} · ${step.tool} — ${trimClean(step.reason, 64)}`,
     );
     const stepAtMs = input.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";
+
+    if (step.tool === "fleet.extendTurns") {
+      const requested = Math.floor(Number(step.args.extraSteps ?? 5));
+      const reason = typeof step.args.reason === "string" ? step.args.reason.trim() : "";
+      const budget = getLiveBudgetStatus();
+      const budgetHeadroomOk =
+        budget.dailyCapUsd === 0 || budget.spentTodayUsd < budget.dailyCapUsd * 0.92;
+      if (!reason) {
+        observation = {
+          granted: false,
+          reason: "fleet.extendTurns requires a concrete reason explaining what goal work remains.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (toolAuditLog.length === 0) {
+        observation = {
+          granted: false,
+          reason: "Execute at least one real tool call before requesting extra turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (
+        leadExtensionsUsed >= MAX_LEAD_EXTENSIONS ||
+        currentMaxSteps >= MAX_LEAD_ADAPTIVE_STEPS
+      ) {
+        observation = {
+          granted: false,
+          reason: `Lead adaptive turn ceiling reached (${currentMaxSteps}/${MAX_LEAD_ADAPTIVE_STEPS} steps, ${leadExtensionsUsed}/${MAX_LEAD_EXTENSIONS} extensions). Emit a clean checkpoint now.`,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (!budgetHeadroomOk) {
+        observation = {
+          granted: false,
+          reason: "Insufficient remaining daily budget headroom (< 8% left) to extend turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)),
+        };
+      } else {
+        const clamped = Math.max(
+          1,
+          Math.min(MAX_LEAD_STEPS_PER_EXTENSION, Number.isFinite(requested) ? requested : 5),
+        );
+        const added = Math.min(clamped, MAX_LEAD_ADAPTIVE_STEPS - currentMaxSteps);
+        currentMaxSteps += added;
+        leadExtensionsUsed += 1;
+        input.onProgress?.(
+          `Step ${stepIdx + 1}/${currentMaxSteps} · Extended turn budget (+${added})`,
+        );
+        observation = {
+          granted: true,
+          addedSteps: added,
+          newMaxSteps: currentMaxSteps,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          extensionsUsed: leadExtensionsUsed,
+          extensionsLeft: MAX_LEAD_EXTENSIONS - leadExtensionsUsed,
+          ...(budget.dailyCapUsd > 0
+            ? { remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)) }
+            : {}),
+        };
+      }
+      pushEvent({
+        seq: nextSeq(),
+        atMs: stepAtMs,
+        kind: "tool_call",
+        tool: step.tool,
+        effect: "read",
+        scope: "service",
+        args: step.args,
+        result: boundJsonValue(observation),
+        durationMs: Math.max(0, input.nowMs() - stepAtMs),
+        provenance: [{ path: "/", kind: "recorded" }],
+      });
+      messages.push({
+        role: "user",
+        content: `Tool result for ${step.tool}:\n${JSON.stringify(observation)}\n\nContinue toward your goal (${currentMaxSteps - stepIdx - 1} step(s) left).`,
+      });
+      continue;
+    }
 
     const builtIn = await executeBuiltInTool(
       {
@@ -680,6 +833,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         isReplay,
         currentPlan,
         currentMemory,
+        ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
+        ...(backlogSummary ? { backlogSummary } : {}),
+        ...(repoSkills.length > 0 ? { repoSkills } : {}),
         harnessFiles: input.harnessFiles ?? [],
         specialistSpecs,
         ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
@@ -699,8 +855,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         delegationDepth: 0,
         workerPool,
         deliveryTelemetry,
-        isBudgetExhausted: () =>
-          !isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap,
+        isBudgetExhausted: () => {
+          const cap = getCurrentDailyCap();
+          return !isReplay && cap > 0 && spentBeforeRun + totalCostUsd >= cap;
+        },
+        getLiveBudgetStatus,
         ...(input.getCrewStatus
           ? { isCrewPaused: () => !isReplay && input.getCrewStatus?.() === "paused" }
           : {}),
@@ -867,7 +1026,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               tool: entry.def.name,
               pausedBy,
             };
-          } else if (dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
+          } else if (
+            getCurrentDailyCap() > 0 &&
+            spentBeforeRun + totalCostUsd >= getCurrentDailyCap()
+          ) {
             observation = { error: "daily_budget_exceeded", tool: entry.def.name };
           } else {
             const invoked = await invokeLiveTool({
@@ -919,10 +1081,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     } else {
       sequentialDirectReads += 1;
     }
-    const remainingSteps = maxSteps - (stepIdx + 1);
+    const remainingSteps = currentMaxSteps - (stepIdx + 1);
+    const liveCapForTag = getCurrentDailyCap();
     const budgetTag =
-      !isReplay && dailyCap > 0
-        ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${dailyCap.toFixed(0)} daily budget`
+      !isReplay && liveCapForTag > 0
+        ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${liveCapForTag.toFixed(0)} daily budget`
         : "";
     const delegationHint =
       !isReplay &&
@@ -942,13 +1105,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       remainingSteps === 0
         ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
         : remainingSteps <= 2
-          ? ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write or return final JSON.]`
-          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]${delegationHint}${deliveryCheckpointHint}`;
+          ? ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write, call fleet.extendTurns if actively finishing an unmet goal, or return final JSON.]`
+          : ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag}]${delegationHint}${deliveryCheckpointHint}`;
     const drainedBg = workerPool.drainCompleted();
     const activeBg = workerPool.activeHandles();
     const bgNotice =
       drainedBg.length > 0
-        ? `\n[Background workers just completed (${drainedBg.length})]: ${JSON.stringify(boundJsonValue(drainedBg, 20, 4_000))}`
+        ? `\n[Background workers just completed (${drainedBg.length})]: ${JSON.stringify(boundJsonValue(drainedBg, 20, 6_000))}`
         : "";
     const activeBgTag =
       activeBg.length > 0
@@ -1021,7 +1184,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     const stamp = new Date(input.nowMs()).toISOString();
     const pauseReason = pausedMidRun
       ? "paused mid-run by user"
-      : `paused at $${dailyCap.toFixed(0)}/day budget cap`;
+      : `paused at $${getCurrentDailyCap().toFixed(0)}/day budget cap`;
     writeCrewMemory(
       crewDir,
       [
@@ -1048,7 +1211,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       : pausedMidRun
         ? "Paused mid-run by user; progress checkpointed."
         : hitDailyBudgetMidRun
-          ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
+          ? `Paused mid-run at $${getCurrentDailyCap().toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
           : createdInboxItems.length > 0
             ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
             : "Completed continuous crew cycle.");
@@ -1130,6 +1293,27 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const passed =
     Boolean(finalStep) && !finalStep?.parseFailed && status === "progressed" && !hadToolError;
 
+  const recentOutcomes = isReplay
+    ? []
+    : readOutcomeLog(crewDir, 12).filter((o) => finishedAt - o.atMs <= 7 * 24 * 60 * 60 * 1000);
+  const positiveFeedbackCount = recentOutcomes.filter(
+    (o) => o.kind === "pr_merged" || o.kind === "inbox_approved" || o.kind === "measured_outcome",
+  ).length;
+  const negativeFeedbackCount = recentOutcomes.filter(
+    (o) => o.kind === "inbox_rejected" || o.kind === "steering_correction",
+  ).length;
+
+  const scoreSignals = extractRunScoreSignalsFromEvents({
+    events,
+    validFinal: Boolean(finalStep && !finalStep.parseFailed),
+    status,
+    groundedKpiReadings: groundedReadings ? Object.keys(groundedReadings).length : 0,
+    authoredArtifactCount: authoredArtifacts.length,
+    positiveFeedbackCount,
+    negativeFeedbackCount,
+  });
+  const scoreResult = computeRunOutcomeScore(scoreSignals);
+
   return {
     session: {
       sessionId: input.runId,
@@ -1141,9 +1325,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       events,
       outcome: {
         passed,
-        primaryScore: passed ? 0.9 : 0.45,
+        primaryScore: scoreResult.score,
         counterMetric: 0,
         summary,
+        scoreBreakdown: scoreResult.breakdown,
+        scoreLabel: scoreResult.label,
         ...(groundedReadings ? { kpiReadings: groundedReadings } : {}),
       },
     },

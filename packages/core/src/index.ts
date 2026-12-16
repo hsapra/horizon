@@ -4,3 +4,4 @@ export * from "./types.js";
 export * from "./controls.js";
 export * from "./planner.js";
 export * from "./replay.js";
+export * from "./scoring.js";

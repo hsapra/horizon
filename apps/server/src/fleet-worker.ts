@@ -1,4 +1,5 @@
-import type { AgentHarnessSpec } from "@horizon/core";
+import { type AgentHarnessSpec, crewMode } from "@horizon/core";
+import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
 import {
   appendEntityMemory,
@@ -15,6 +16,9 @@ export const MAX_DELEGATION_DEPTH = 3;
 export const MAX_PARALLEL_WORKERS = 6;
 export const DEFAULT_WORKER_STEPS = 8;
 export const MAX_WORKER_STEPS = 16;
+export const MAX_WORKER_ADAPTIVE_STEPS = 28;
+const MAX_WORKER_TURN_EXTENSIONS = 2;
+const MAX_WORKER_STEPS_PER_EXTENSION = 6;
 
 export interface DelegatedWorkerSpec {
   readonly role: string;
@@ -34,6 +38,9 @@ export interface DelegatedWorkerResult {
   readonly tier: "lead" | "specialist" | "fast";
   readonly model: string;
   readonly stepsUsed: number;
+  readonly maxSteps?: number;
+  readonly hitStepLimit?: boolean;
+  readonly extensionsUsed?: number;
   readonly toolCalls: number;
   readonly costUsd: number;
   readonly entityKey?: string;
@@ -180,6 +187,9 @@ export function isToolAllowedForWorker(
     tool === "sandbox.status" ||
     tool === "sandbox.exec" ||
     tool === "sandbox.runCode" ||
+    tool === "backlog.list" ||
+    tool === "backlog.upsert" ||
+    tool === "backlog.recordOutcome" ||
     tool === "wiki.list" ||
     tool === "wiki.search" ||
     tool === "wiki.read" ||
@@ -222,6 +232,9 @@ export function isToolAllowedForWorker(
     const targetPath = typeof args.path === "string" ? args.path.trim().replace(/^\/+/, "") : "";
     return mode === "manager" && targetPath.startsWith("agents/");
   }
+  if (tool === "fleet.extendTurns") {
+    return true;
+  }
   if (tool === "fleet.delegate" || tool === "fleet.await") {
     return mode === "manager" && depth < MAX_DELEGATION_DEPTH;
   }
@@ -237,7 +250,7 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
         ? '- sandbox.fs — list, read, write, patch, search, delete inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, query?: string }'
         : '- sandbox.fs (read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
       "- sandbox.exec — Run commands/tests/git diff inside /workspace | args: { command: string, cwd?: string, timeoutSec?: number }",
-      "- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[] }",
+      '- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace (Python scripts can `import horizon_rpc; horizon_rpc.call("tool.name", {...})` for read-only Code-Mode multi-source joins/aggregations and print compact JSON!) | args: { path: string, args?: string[], input?: object, timeoutSec?: number }',
       '- sandbox.worktree — Create/list/remove isolated git worktrees under worktrees/<name> so parallel workers never collide on branches | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
     );
     if (mode === "coder") {
@@ -260,6 +273,10 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
     }
   }
   lines.push(
+    "- fleet.extendTurns — Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
+    '- backlog.list — Read structured work/opportunity backlog (`BACKLOG.json`) | args: { status?: "discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected" }',
+    "- backlog.upsert — Create/update a structured backlog item with prior-art audit & evidence (enforces anti-reopen gate on closed items unless `newEvidence` or `newHypothesis` is provided) | args: { id?, title, status, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, newEvidence?, newHypothesis? }",
+    "- backlog.recordOutcome — Record PR URL, measured outcome, or feedback on a backlog item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
     "- wiki.search / wiki.read / wiki.list — Query Company LLM Wiki | args: { query?: string, path?: string }",
     "- web.search / web.fetch — Public web docs & references | args: { query?: string, url?: string }",
     "- workspace.listFiles / workspace.readFile — Read crew workspace files | args: { path?: string }",
@@ -371,6 +388,7 @@ export async function runDelegatedWorker(
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
+    "OPERATING DISCIPLINE: (1) Follow Authoritative Operating Brief precedence — active human steering & learned Inbox rulings ALWAYS supersede conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md. (2) Inspect auto-discovered repo SKILL.md files and `backlog.list` before starting investigation; respect the anti-reopen gate on closed (`already_covered`/`rejected`/`shipped`) items. (3) Audit existing prior art (code, config, flags, jobs, playbooks) before proposing anything new and record `existingPriorArt` via `backlog.upsert`; if an existing mechanism is disabled or unreliable, diagnose why rather than duplicating it. (4) For multi-source data joins or large aggregations, write a compact Python script using `import horizon_rpc; horizon_rpc.call(...)` and run it via `sandbox.runCode`.",
     modeInstructions[spec.mode],
     ...(spec.mode === "verify" && ctx.verifierAgentSpec?.prompt
       ? [
@@ -406,16 +424,31 @@ export async function runDelegatedWorker(
   const entityHistory =
     !ctx.isReplay && spec.entityKey ? readEntityMemory(ctx.crewDir, spec.entityKey) : "";
 
+  // Capture ALL currently active steering nudges BEFORE seeding `workerSeenNudges`
+  // so every worker inherits the complete Authoritative Operating Brief on Turn 1.
+  const initialNudges = (ctx.getLiveNudges?.() ?? ctx.crew.nudges ?? [])
+    .map((n) => n.trim())
+    .filter(Boolean);
+
+  const authoritativeBrief = buildAuthoritativeCrewBrief({
+    crew: ctx.crew,
+    goalHeadline: ctx.goalHeadline,
+    autonomyMode: crewMode(ctx.crew),
+    nudges: initialNudges,
+    ...(ctx.learnedRules ? { learnedRules: ctx.learnedRules } : {}),
+    ...(ctx.backlogSummary ? { backlogDigest: ctx.backlogSummary } : {}),
+    ...(ctx.repoSkills ? { repoSkills: ctx.repoSkills } : {}),
+    currentPlan: ctx.currentPlan,
+    currentMemory: ctx.currentMemory,
+    maxContextChars: 8_000,
+  });
+
   const messages: { role: string; content: string }[] = [
     { role: "system", content: systemPrompt },
     {
       role: "user",
       content: [
-        `Crew: ${ctx.crew.name}`,
-        `Overall goal: ${ctx.goalHeadline}`,
-        `Guardrails: ${(ctx.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
-        ...(ctx.currentPlan ? [`PLAN.md excerpt:\n${ctx.currentPlan.slice(0, 900)}`] : []),
-        ...(ctx.currentMemory ? [`MEMORY.md excerpt:\n${ctx.currentMemory.slice(0, 700)}`] : []),
+        authoritativeBrief,
         ...(entityHistory
           ? [`Persistent entity state (${spec.entityKey}):\n${entityHistory}`]
           : []),
@@ -454,14 +487,34 @@ export async function runDelegatedWorker(
   });
   ctx.onProgress?.(`Spawned ${spec.role} (${spec.mode})`);
 
-  const workerSeenNudges = new Set<string>(
-    (ctx.getLiveNudges?.() ?? ctx.crew.nudges ?? []).map((n) => n.trim()).filter(Boolean),
-  );
+  let currentMaxSteps = maxSteps;
+  let extensionsUsed = 0;
+  let completedWithFinal = false;
+  const workerSeenNudges = new Set<string>(initialNudges);
+  let lastWorkerDailyCap = ctx.getLiveBudgetStatus?.().dailyCapUsd;
 
-  for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+  for (let stepIdx = 0; stepIdx < currentMaxSteps; stepIdx++) {
     if (!ctx.isReplay && ctx.isCrewPaused?.()) {
       finalOutput = finalOutput || "Stopped early: crew paused by user.";
       break;
+    }
+    if (!ctx.isReplay && ctx.getLiveBudgetStatus) {
+      const budget = ctx.getLiveBudgetStatus();
+      if (lastWorkerDailyCap !== undefined && budget.dailyCapUsd !== lastWorkerDailyCap) {
+        const prevCap = lastWorkerDailyCap;
+        lastWorkerDailyCap = budget.dailyCapUsd;
+        const capLabel =
+          budget.dailyCapUsd > 0 ? `$${budget.dailyCapUsd.toFixed(2)}/day` : "unlimited";
+        const remLabel =
+          budget.dailyCapUsd > 0
+            ? `$${budget.remainingUsd.toFixed(2)} remaining today`
+            : "no daily limit";
+        ctx.onProgress?.(`${spec.role} · budget updated to ${capLabel}`);
+        appendUserNotice(
+          messages,
+          `[LIVE BUDGET UPDATE]: Daily budget cap changed from $${prevCap.toFixed(2)} to ${capLabel} (${remLabel}). Adjust your turn pacing and scope accordingly.`,
+        );
+      }
     }
     if (ctx.isBudgetExhausted?.()) {
       finalOutput = finalOutput || "Stopped early: crew daily budget cap reached.";
@@ -526,7 +579,7 @@ export async function runDelegatedWorker(
 
     const action = parseWorkerAction(res.content);
     if (action.type === "final") {
-      if (action.parseFailed && parseRetries < 2 && stepIdx + 1 < maxSteps) {
+      if (action.parseFailed && parseRetries < 2 && stepIdx + 1 < currentMaxSteps) {
         parseRetries += 1;
         messages.push({ role: "assistant", content: res.content.slice(0, 500) });
         messages.push({
@@ -536,6 +589,7 @@ export async function runDelegatedWorker(
         });
         continue;
       }
+      completedWithFinal = !action.parseFailed;
       finalVerdict = action.verdict;
       finalOutput = action.parseFailed
         ? "Worker ended after malformed output; retry with explicit JSON."
@@ -550,43 +604,98 @@ export async function runDelegatedWorker(
     const toolStartMs = ctx.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";
-    const isAllowed =
-      isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
-      Boolean(ctx.readOnlyConnectors?.has(action.tool));
-    if (!isAllowed) {
-      observation = {
-        error: "tool_disallowed_for_worker_mode",
-        tool: action.tool,
-        mode: spec.mode,
-        depth,
-      };
-    } else if (ctx.readOnlyConnectors?.has(action.tool)) {
-      observation = await ctx.readOnlyConnectors.invoke(action.tool, action.args);
-    } else {
-      const childCtx: BuiltInToolContext = {
-        ...ctx,
-        delegationDepth: depth,
-        parentWorkerId: workerId,
-        ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
-      };
-      const outcome = await dispatchBuiltIn(childCtx, {
-        tool: action.tool,
-        args: action.args,
-        reason: action.reason,
-      });
-      if (outcome.handled) {
-        effect = outcome.effect;
-        observation = outcome.observation;
-      } else if (ctx.replayTransport) {
-        const res = await ctx.replayTransport.invoke({
-          tool: action.tool,
-          effect: "read",
-          scope: "service",
-          args: action.args,
-        });
-        observation = boundJsonValue(res.value);
+    if (action.tool === "fleet.extendTurns") {
+      const requested = Math.floor(Number(action.args.extraSteps ?? 4));
+      const reason = typeof action.args.reason === "string" ? action.args.reason.trim() : "";
+      const budget = ctx.getLiveBudgetStatus?.();
+      const budgetHeadroomOk =
+        !budget || budget.dailyCapUsd === 0 || budget.spentTodayUsd < budget.dailyCapUsd * 0.92;
+      if (!reason) {
+        observation = {
+          granted: false,
+          reason: "fleet.extendTurns requires a concrete reason explaining what goal work remains.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (toolCalls === 0) {
+        observation = {
+          granted: false,
+          reason: "Execute at least one real tool call before requesting extra turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (
+        extensionsUsed >= MAX_WORKER_TURN_EXTENSIONS ||
+        currentMaxSteps >= MAX_WORKER_ADAPTIVE_STEPS
+      ) {
+        observation = {
+          granted: false,
+          reason: `Worker adaptive turn ceiling reached (${currentMaxSteps}/${MAX_WORKER_ADAPTIVE_STEPS} steps, ${extensionsUsed}/${MAX_WORKER_TURN_EXTENSIONS} extensions). Wrap up with a clear handoff.`,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (!budgetHeadroomOk) {
+        observation = {
+          granted: false,
+          reason: "Insufficient remaining daily budget headroom (< 8% left) to extend turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          ...(budget ? { remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)) } : {}),
+        };
       } else {
-        observation = { error: "tool_unavailable_in_worker", tool: action.tool };
+        const clamped = Math.max(
+          1,
+          Math.min(MAX_WORKER_STEPS_PER_EXTENSION, Number.isFinite(requested) ? requested : 4),
+        );
+        const added = Math.min(clamped, MAX_WORKER_ADAPTIVE_STEPS - currentMaxSteps);
+        currentMaxSteps += added;
+        extensionsUsed += 1;
+        ctx.onProgress?.(`${spec.role} · extended turn budget to ${currentMaxSteps} steps`);
+        observation = {
+          granted: true,
+          addedSteps: added,
+          newMaxSteps: currentMaxSteps,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          extensionsUsed,
+          extensionsLeft: MAX_WORKER_TURN_EXTENSIONS - extensionsUsed,
+          ...(budget ? { remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)) } : {}),
+        };
+      }
+    } else {
+      const isAllowed =
+        isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
+        Boolean(ctx.readOnlyConnectors?.has(action.tool));
+      if (!isAllowed) {
+        observation = {
+          error: "tool_disallowed_for_worker_mode",
+          tool: action.tool,
+          mode: spec.mode,
+          depth,
+        };
+      } else if (ctx.readOnlyConnectors?.has(action.tool)) {
+        observation = await ctx.readOnlyConnectors.invoke(action.tool, action.args);
+      } else {
+        const childCtx: BuiltInToolContext = {
+          ...ctx,
+          delegationDepth: depth,
+          parentWorkerId: workerId,
+          ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
+        };
+        const outcome = await dispatchBuiltIn(childCtx, {
+          tool: action.tool,
+          args: action.args,
+          reason: action.reason,
+        });
+        if (outcome.handled) {
+          effect = outcome.effect;
+          observation = outcome.observation;
+        } else if (ctx.replayTransport) {
+          const res = await ctx.replayTransport.invoke({
+            tool: action.tool,
+            effect: "read",
+            scope: "service",
+            args: action.args,
+          });
+          observation = boundJsonValue(res.value);
+        } else {
+          observation = { error: "tool_unavailable_in_worker", tool: action.tool };
+        }
       }
     }
 
@@ -605,8 +714,8 @@ export async function runDelegatedWorker(
       provenance: [{ path: "/", kind: "recorded" }],
     });
 
-    const remaining = maxSteps - stepIdx - 1;
-    const obsText = JSON.stringify(boundJsonValue(observation)).slice(0, 4_500);
+    const remaining = currentMaxSteps - stepIdx - 1;
+    const obsText = JSON.stringify(boundJsonValue(observation, 30, 6_000)).slice(0, 12_000);
     const hasDeliveryWarning =
       spec.mode === "manager" &&
       typeof observation === "object" &&
@@ -619,17 +728,22 @@ export async function runDelegatedWorker(
     const activeChildren = scopedPool ? scopedPool.activeHandles() : [];
     const childNotice =
       drainedChildren.length > 0
-        ? `\n[Background child workers completed (${drainedChildren.length})]: ${JSON.stringify(boundJsonValue(drainedChildren, 16, 3_000))}`
+        ? `\n[Background child workers completed (${drainedChildren.length})]: ${JSON.stringify(boundJsonValue(drainedChildren, 16, 6_000))}`
         : "";
     const activeTag =
       activeChildren.length > 0
         ? ` (${activeChildren.length} child worker(s) still running: ${activeChildren.map((w) => w.role).join(", ")})`
         : "";
+    const canExtend =
+      extensionsUsed < MAX_WORKER_TURN_EXTENSIONS && currentMaxSteps < MAX_WORKER_ADAPTIVE_STEPS;
+    const extendHint = canExtend
+      ? " Or call fleet.extendTurns if actively finishing an unmet goal step."
+      : "";
     messages.push({
       role: "user",
       content:
         remaining <= 1
-          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.`
+          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.${extendHint}`
           : `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
     });
   }
@@ -638,8 +752,9 @@ export async function runDelegatedWorker(
     await scopedPool.awaitWorkers({ mode: "all" });
   }
 
+  const hitStepLimit = !completedWithFinal && stepsUsed >= currentMaxSteps;
   if (!finalOutput) {
-    finalOutput = `Completed ${stepsUsed} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
+    finalOutput = `Completed ${stepsUsed}/${currentMaxSteps} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
 
   if (!ctx.isReplay && spec.entityKey) {
@@ -647,7 +762,7 @@ export async function runDelegatedWorker(
     appendEntityMemory(
       ctx.crewDir,
       spec.entityKey,
-      `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 900)}`,
+      `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 2_400)}`,
     );
   }
 
@@ -666,7 +781,7 @@ export async function runDelegatedWorker(
     stepsUsed,
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
-    summary: finalOutput.slice(0, 1_200),
+    summary: finalOutput.slice(0, 2_400),
   });
   ctx.onProgress?.(`Finished ${spec.role} (${spec.mode})`);
 
@@ -689,10 +804,13 @@ export async function runDelegatedWorker(
     tier: spec.tier,
     model,
     stepsUsed,
+    maxSteps: currentMaxSteps,
+    ...(hitStepLimit ? { hitStepLimit: true } : {}),
+    ...(extensionsUsed > 0 ? { extensionsUsed } : {}),
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
     ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
-    output: finalOutput.slice(0, 2_200),
+    output: finalOutput.slice(0, 6_000),
   };
 }

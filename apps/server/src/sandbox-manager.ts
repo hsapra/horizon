@@ -31,6 +31,7 @@ import {
   stopDevServices,
   writePythonSdk,
 } from "@horizon/sandbox";
+import type { CodeModeBridge } from "./code-mode-bridge.js";
 import { crewSlug } from "./daemon-helpers.js";
 import {
   runRemoteCode,
@@ -62,6 +63,8 @@ export interface SandboxManagerOptions {
   readonly getPoolConfig?: (poolId: string, providerId: string) => Record<string, string>;
   readonly getControlPlaneUrl: () => string;
   readonly fetchImpl?: typeof fetch;
+  /** Optional fail-closed Code-Mode loopback proxy bridge for `sandbox.runCode`. */
+  readonly codeModeBridge?: CodeModeBridge;
   /** Disables container daemon probing in unit tests for deterministic fast execution. */
   readonly skipContainerProbes?: boolean;
 }
@@ -639,9 +642,29 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         stdinRedir = ` < ${shellQuote(join(baseDir, ".sandbox-env", "code-input.json"))}`;
       }
       const cmd = `cd ${shellQuote(baseDir)} && ${runner} ${shellQuote(execTarget)}${cliArgs ? ` ${cliArgs}` : ""}${stdinRedir}`;
-      const timeoutMs = Math.min(180_000, Math.max(5_000, (input.timeoutSec ?? 60) * 1000));
+      const timeoutSec = Math.min(180, Math.max(5, Math.round(input.timeoutSec ?? 60)));
+      const timeoutMs = timeoutSec * 1000;
       const t0 = Date.now();
-      const res = await lease.driver.exec(lease.handle, ["sh", "-c", cmd], timeoutMs);
+      const codeModeSession = options.codeModeBridge
+        ? await options.codeModeBridge.prepareRun(crew, { relPath: rel, timeoutSec })
+        : null;
+      const codeModeEnv = codeModeSession
+        ? {
+            PYTHONPATH: lease.isolation === "container" ? "/horizon-sdk" : sdkDir,
+            HORIZON_PROXY_URL:
+              lease.isolation === "container"
+                ? codeModeSession.proxyUrl.replace("127.0.0.1", "host.docker.internal")
+                : codeModeSession.proxyUrl,
+            HORIZON_ACCESS_TOKEN: codeModeSession.accessToken,
+            HORIZON_REFRESH_TOKEN: codeModeSession.refreshToken,
+          }
+        : undefined;
+      let res: Awaited<ReturnType<typeof lease.driver.exec>>;
+      try {
+        res = await lease.driver.exec(lease.handle, ["sh", "-c", cmd], timeoutMs, codeModeEnv);
+      } finally {
+        codeModeSession?.revoke();
+      }
       let parsedJson: unknown;
       try {
         const trimmed = res.stdout.trim();
@@ -656,6 +679,16 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         stdout: boundOutput(res.stdout, 8_000),
         stderr: boundOutput(res.stderr, 4_000),
         ...(parsedJson !== undefined ? { json: parsedJson } : {}),
+        ...(codeModeSession
+          ? {
+              codeMode: {
+                enabled: true,
+                runId: codeModeSession.runId,
+                promotedScript: codeModeSession.isPromotedScript,
+                allowedToolCount: codeModeSession.allowedTools.length,
+              },
+            }
+          : {}),
         timedOut: res.timedOut,
         durationMs: Date.now() - t0,
         isolation: lease.isolation,

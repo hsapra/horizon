@@ -63,6 +63,10 @@ Which enforces:
 
 ### Coding Standards
 - **TypeScript:** Prefer explicit discriminated unions over loose `string` flags. Never use `any` or `@ts-ignore` (use `unknown` + narrowing).
+- **No Heuristic NLP / Keyword-List Hardcoding:** Never parse, classify, reconcile, or route natural-language prose (user prompts, chat refinements, steering nudges, run summaries, guardrails, `PLAN.md`/`MEMORY.md`, or trigger labels) using stop-word lists (`STOP_WORDS`), bag-of-words overlap, multi-term English intent/negation regexes, or `.includes("<english phrase>")` checks on display strings:
+  - For deterministic system state (budget caps, connector routing, PR URLs, backlog IDs, tool outcomes), check the **typed structured field** directly — never parse a human-readable string.
+  - For tasks that genuinely require understanding natural language (reconciling steering, compacting memory, refining a crew charter, evaluating guardrails), **route through the org's LLM** with typed JSON output validated against real domain state (e.g., org member rosters, enums).
+- **No Destructive Deterministic Fallbacks:** Never ship a crude regex or markdown bullet-scraper fallback that overwrites canonical state (`PLAN.md`, `MEMORY.md`, charters, policies) or stamps reconciliation markers when an LLM is unavailable or errors out. Leave canonical state intact so the next live run retries cleanly, and test LLM-backed paths with a mocked `fetchImpl` rather than inventing fake offline NLP heuristics.
 - **Small, composable modules:** Keep components and domain modules focused and readable. Avoid monolithic files where sub-views or pure helpers can be cleanly separated.
 - **Immutability & Pure Transforms:** State transitions (Inbox resolution, Refining scenario edits, Sandbox reassignment, Meta-Patch promotion) must be pure, predictable functions that emit typed Global Event Bus entries.
 - **Original First-Principles Engineering:** Never copy code from external repositories and never label Horizon architecture, comments, or UI copy with third-party product comparisons. Describe all mechanisms cleanly from first principles.

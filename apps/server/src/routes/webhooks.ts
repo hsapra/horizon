@@ -1,7 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
+import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
 import type { InboundCrewTrigger } from "../crew-runner.js";
+import { crewSlug } from "../daemon-helpers.js";
 import { type RouteContext, readJson, readRawBody, requireRole, sendJson } from "./context.js";
 import { resolveInboxItemServerSide } from "./org.js";
 
@@ -57,24 +60,17 @@ function matchWebhookCrews(
   }
   const norm = source.trim().toLowerCase();
   return active.filter((crew) => {
-    const connectors = crew.access.serviceConnectors.map((s) => s.toLowerCase());
-    if (connectors.some((c) => c.includes(norm))) {
+    const connectors = [...crew.access.serviceConnectors, ...crew.access.personalConnectors].map(
+      (s) => s.trim().toLowerCase(),
+    );
+    if (connectors.includes(norm)) {
       return true;
     }
-    if (norm === "slack" && crew.access.surfaces.includes("Slack")) {
+    if (crew.access.surfaces.some((s) => s.trim().toLowerCase() === norm)) {
       return true;
     }
     const triggers = crew.fleet?.triggers ?? [];
-    if (
-      triggers.some(
-        (t) =>
-          t.kind === (norm === "slack" ? "slack" : "webhook") ||
-          t.label.toLowerCase().includes(norm),
-      )
-    ) {
-      return true;
-    }
-    return false;
+    return triggers.some((t) => t.kind === (norm === "slack" ? "slack" : "webhook"));
   });
 }
 
@@ -146,6 +142,58 @@ export async function handleWebhookRoutes(
     });
 
     const matched = matchWebhookCrews(ctx.getState(), "github");
+    const pr = payload.pull_request as Record<string, unknown> | undefined;
+    const prUrl = typeof pr?.html_url === "string" ? pr.html_url : undefined;
+    const prTitle = typeof pr?.title === "string" ? pr.title : "";
+    const prNumber = typeof pr?.number === "number" ? pr.number : undefined;
+    const prMerged = Boolean(pr?.merged);
+    const review = payload.review as Record<string, unknown> | undefined;
+    const reviewState = typeof review?.state === "string" ? review.state : undefined;
+
+    if (matched.length > 0) {
+      const now = ctx.nowMs();
+      for (const crew of matched) {
+        const crewDir = join(ctx.dataDir, "crews", crewSlug(crew.id));
+        if (event === "pull_request" && action === "closed" && prMerged) {
+          const summary = `Merged PR${prNumber !== undefined ? ` #${prNumber}` : ""}${repo ? ` (${repo})` : ""}${prTitle ? `: ${prTitle}` : ""}`;
+          recordOutcomeEntry(crewDir, {
+            atMs: now,
+            kind: "pr_merged",
+            summary,
+            actor,
+            ...(entityKey ? { entityKey } : {}),
+            ...(prUrl ? { prUrl } : {}),
+          });
+          attachFeedbackToMatchingBacklogItem(
+            crewDir,
+            `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
+            summary,
+            now,
+            { status: "shipped", ...(prUrl ? { prUrl } : {}) },
+          );
+        } else if (event === "pull_request_review") {
+          const summary = `PR review${reviewState ? ` (${reviewState})` : ""}${prNumber !== undefined ? ` on #${prNumber}` : ""}${feedbackText ? `: ${feedbackText}` : ""}`;
+          recordOutcomeEntry(crewDir, {
+            atMs: now,
+            kind: "pr_review_feedback",
+            summary,
+            actor,
+            ...(entityKey ? { entityKey } : {}),
+            ...(prUrl ? { prUrl } : {}),
+          });
+          if (feedbackText || reviewState) {
+            attachFeedbackToMatchingBacklogItem(
+              crewDir,
+              `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
+              summary,
+              now,
+              prUrl ? { prUrl } : undefined,
+            );
+          }
+        }
+      }
+    }
+
     const trigger: InboundCrewTrigger = {
       triggerKind: "webhook",
       actor,

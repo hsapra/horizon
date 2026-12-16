@@ -922,6 +922,7 @@ export function mergeServerState(
           goal: remote.goal,
           evalPassRate: remote.evalPassRate,
           spentTodayUsd: remote.spentTodayUsd,
+          ...(remote.spentDate !== undefined ? { spentDate: remote.spentDate } : {}),
           harnessVersion: remote.harnessVersion,
           codeShareHistory: remote.codeShareHistory,
           codeShareTimestamps: remote.codeShareTimestamps,

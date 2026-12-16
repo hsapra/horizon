@@ -700,6 +700,18 @@ export async function handleMutatingCrewRoutes(
     const crewId = decodeURIComponent(tickMatch[1]);
     const session = await ctx.daemon.tickCrew(crewId);
     if (!session) {
+      const current = ctx.getState().crews.find((c) => c.id === crewId);
+      const dailyCap = current?.dailyBudgetUsd ?? 25;
+      const spentToday = current?.spentTodayUsd ?? 0;
+      if (current && dailyCap > 0 && spentToday >= dailyCap) {
+        sendJson(res, 409, {
+          error: "daily_budget_cap_reached",
+          dailyBudgetUsd: dailyCap,
+          spentTodayUsd: spentToday,
+          message: `Daily spend cap reached ($${spentToday.toFixed(2)} spent of $${dailyCap.toFixed(2)}/day cap). Raise the cap above $${spentToday.toFixed(2)} or set to $0 (unlimited) to resume.`,
+        });
+        return true;
+      }
       sendJson(res, 404, { error: "crew_unavailable_or_paused" });
       return true;
     }

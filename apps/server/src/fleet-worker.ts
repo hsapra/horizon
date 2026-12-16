@@ -440,6 +440,7 @@ export async function runDelegatedWorker(
     ...(ctx.repoSkills ? { repoSkills: ctx.repoSkills } : {}),
     currentPlan: ctx.currentPlan,
     currentMemory: ctx.currentMemory,
+    ...(ctx.getLiveBudgetStatus ? { liveBudget: ctx.getLiveBudgetStatus() } : {}),
     maxContextChars: 8_000,
   });
 

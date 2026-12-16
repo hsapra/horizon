@@ -56,24 +56,17 @@ function matchWebhookCrews(
   }
   const norm = source.trim().toLowerCase();
   return active.filter((crew) => {
-    const connectors = crew.access.serviceConnectors.map((s) => s.toLowerCase());
-    if (connectors.some((c) => c.includes(norm))) {
+    const connectors = [...crew.access.serviceConnectors, ...crew.access.personalConnectors].map(
+      (s) => s.trim().toLowerCase(),
+    );
+    if (connectors.includes(norm)) {
       return true;
     }
-    if (norm === "slack" && crew.access.surfaces.includes("Slack")) {
+    if (crew.access.surfaces.some((s) => s.trim().toLowerCase() === norm)) {
       return true;
     }
     const triggers = crew.fleet?.triggers ?? [];
-    if (
-      triggers.some(
-        (t) =>
-          t.kind === (norm === "slack" ? "slack" : "webhook") ||
-          t.label.toLowerCase().includes(norm),
-      )
-    ) {
-      return true;
-    }
-    return false;
+    return triggers.some((t) => t.kind === (norm === "slack" ? "slack" : "webhook"));
   });
 }
 

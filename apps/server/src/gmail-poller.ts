@@ -48,22 +48,16 @@ function matchGmailCrews(state: HorizonWorkbenchState): readonly Crew[] {
     if (crewStatus(crew) === "paused") {
       return false;
     }
-    const connectors = crew.access.serviceConnectors.map((s) => s.toLowerCase());
-    if (
-      connectors.some((c) => c.includes("gmail") || c.includes("email") || c.includes("google"))
-    ) {
-      return true;
-    }
-    if (crew.access.surfaces.some((s) => s.toLowerCase() === "email")) {
-      return true;
-    }
-    const triggers = crew.fleet?.triggers ?? [];
-    return triggers.some(
-      (t) =>
-        t.kind === "webhook" ||
-        t.label.toLowerCase().includes("gmail") ||
-        t.label.toLowerCase().includes("email"),
+    const connectors = [...crew.access.serviceConnectors, ...crew.access.personalConnectors].map(
+      (s) => s.trim().toLowerCase(),
     );
+    if (connectors.some((c) => c === "gmail" || c === "email" || c === "google")) {
+      return true;
+    }
+    return crew.access.surfaces.some((s) => {
+      const lower = s.trim().toLowerCase();
+      return lower === "email" || lower === "gmail";
+    });
   });
 }
 

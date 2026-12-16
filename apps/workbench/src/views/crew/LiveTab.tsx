@@ -6,7 +6,7 @@ import {
   type WorkingNowItem,
   crewStatus,
 } from "@horizon/core";
-import { CirclePause, MessageCircle, Play, Plus, X } from "lucide-react";
+import { ArrowUp, CirclePause, MessageCircle, Play, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { LiveSpinner } from "../../components/LiveSpinner";
 import { GoalsPanel } from "./GoalsPanel";
@@ -38,7 +38,8 @@ interface LiveTabProps {
   readonly onTarget: (metricId: string, target: string) => void;
   readonly onOpenInboxItem: (itemId: string) => void;
   readonly onOpenThread: (threadId: string) => void;
-  readonly onNewThread: () => void;
+  readonly onNewThread: () => void | Promise<void>;
+  readonly onQuickChat: (text: string) => void | Promise<void>;
   readonly onRunNow: () => void | Promise<void>;
   readonly onViewTraces: () => void;
   readonly onInspectSession: (sessionId: string) => void;
@@ -47,13 +48,26 @@ interface LiveTabProps {
 export function LiveTab(props: LiveTabProps) {
   const { crew } = props;
   const [draft, setDraft] = useState("");
+  const [chatDraft, setChatDraft] = useState("");
+  const [askingChat, setAskingChat] = useState(false);
   const nudges = crew.nudges ?? [];
+  const isLiveRunning = props.running.length > 0 && crewStatus(crew) !== "paused";
 
   function nudge(text: string) {
     if (text.trim()) {
       props.onNudge(text);
       setDraft("");
     }
+  }
+
+  function askCrew(text: string) {
+    const clean = text.trim();
+    if (!clean || askingChat) {
+      return;
+    }
+    setChatDraft("");
+    setAskingChat(true);
+    void Promise.resolve(props.onQuickChat(clean)).finally(() => setAskingChat(false));
   }
 
   return (
@@ -70,9 +84,18 @@ export function LiveTab(props: LiveTabProps) {
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             aria-label="Nudge this crew"
-            placeholder="Nudge this crew, e.g. Focus on EMEA this week, or stop mentioning Q3 pricing"
+            placeholder={
+              isLiveRunning
+                ? "Steer this crew mid-run — picked up on its very next turn"
+                : "Nudge this crew, e.g. Focus on EMEA this week, or stop mentioning Q3 pricing"
+            }
             className="h-8 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--faint)]"
           />
+          {isLiveRunning ? (
+            <span className="hidden shrink-0 text-[11.5px] text-[var(--muted)] sm:inline">
+              Applies on next turn
+            </span>
+          ) : null}
           <button
             type="submit"
             disabled={!draft.trim()}
@@ -164,18 +187,42 @@ export function LiveTab(props: LiveTabProps) {
           <section aria-labelledby="threads-heading">
             <div className="flex items-center justify-between">
               <h2 id="threads-heading" className="text-[13px] font-semibold">
-                Recent threads
+                Ask &amp; threads
               </h2>
               <button
                 type="button"
-                onClick={props.onNewThread}
+                onClick={() => void props.onNewThread()}
                 className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)]"
               >
                 <Plus aria-hidden="true" className="h-3 w-3" /> New
               </button>
             </div>
-            <ul className="mt-2 space-y-0.5">
-              {props.threads.slice(0, 2).map((t) => (
+            <form
+              className="mt-2 flex items-center gap-1.5 rounded-[8px] border border-[var(--border-strong)] py-1 pr-1 pl-2.5 transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
+              onSubmit={(e) => {
+                e.preventDefault();
+                askCrew(chatDraft);
+              }}
+            >
+              <input
+                value={chatDraft}
+                onChange={(e) => setChatDraft(e.target.value)}
+                disabled={askingChat}
+                aria-label="Ask this crew"
+                placeholder="Ask where it's at or what's blocked…"
+                className="h-6 min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--faint)] disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                aria-label="Ask crew"
+                disabled={!chatDraft.trim() || askingChat}
+                className="pressable flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] bg-[var(--primary)] text-[var(--on-primary)] disabled:opacity-25"
+              >
+                {askingChat ? <LiveSpinner size={11} /> : <ArrowUp className="h-3 w-3" />}
+              </button>
+            </form>
+            <ul className="mt-2.5 space-y-0.5">
+              {props.threads.slice(0, 4).map((t) => (
                 <li key={t.id}>
                   <button
                     type="button"
@@ -186,12 +233,19 @@ export function LiveTab(props: LiveTabProps) {
                       aria-hidden="true"
                       className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]"
                     />
-                    <span className="truncate">{t.title}</span>
+                    <span className="min-w-0 flex-1 truncate">{t.title}</span>
+                    {t.messages.length > 0 ? (
+                      <span className="tabular-nums shrink-0 text-[11px] text-[var(--muted)]">
+                        {t.messages.length}
+                      </span>
+                    ) : null}
                   </button>
                 </li>
               ))}
               {props.threads.length === 0 ? (
-                <li className="text-[12.5px] text-[var(--muted)]">No threads yet.</li>
+                <li className="text-[12.5px] text-[var(--muted)]">
+                  Ask a question above to check live status.
+                </li>
               ) : null}
             </ul>
           </section>

@@ -9,15 +9,21 @@ import {
   type HorizonWorkbenchState,
   type ReplayCase,
   type Responsibility,
+  type SessionThread,
+  type ThreadMessage,
+  type ThreadScope,
   addNudge,
   archiveCrew,
   assignCrewToSandbox,
   checkRealityWatchdog,
+  removeNudge,
   rollbackMetaPatch,
   updateCrewSettings,
 } from "@horizon/core";
 import { safeWorkspacePath } from "@horizon/sandbox";
+import { answerCrewChat } from "../crew-chat.js";
 import { planCrewWithModel } from "../crew-planner.js";
+import { trimClean } from "../runner-helpers.js";
 import { type RouteContext, readJson, sendJson } from "./context.js";
 
 export { handleWebhookRoutes } from "./webhooks.js";
@@ -40,6 +46,212 @@ function extractStringArray(raw: unknown): readonly string[] | undefined {
     return undefined;
   }
   return raw.filter((v): v is string => typeof v === "string");
+}
+
+function formatChatTime(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(11, 16);
+}
+
+function createPersistedThread(
+  ctx: RouteContext,
+  crewId: string,
+  opts: {
+    readonly title?: string;
+    readonly scope?: ThreadScope;
+    readonly ownerId?: string;
+  },
+): SessionThread {
+  const state = ctx.getState();
+  const owner =
+    (opts.ownerId ? state.orgMembers.find((m) => m.id === opts.ownerId) : undefined) ??
+    state.orgMembers[0];
+  const ownerId = owner?.id ?? opts.ownerId ?? "usr-1";
+  const scope: ThreadScope = opts.scope === "shared" ? "shared" : "personal";
+  const stamp = ctx.nowMs();
+  const thread: SessionThread = {
+    id: `th_${stamp}_${Math.random().toString(36).slice(2, 6)}`,
+    crewId,
+    title: opts.title?.trim() ? trimClean(opts.title, 64) : "Live chat",
+    scope,
+    ownerId,
+    updatedAt: formatChatTime(stamp),
+    messages: [],
+  };
+  ctx.setState({
+    ...state,
+    threads: [thread, ...state.threads],
+  });
+  ctx.persist();
+  return thread;
+}
+
+async function applyLiveSteeringNudge(
+  ctx: RouteContext,
+  crewId: string,
+  text: string,
+  reason: string,
+): Promise<{ readonly liveApplied: boolean }> {
+  const clean = text.trim();
+  ctx.setState(addNudge(ctx.getState(), crewId, clean));
+  ctx.persist();
+  const slug = crewId.replace(/[^a-z0-9]+/gi, "-");
+  ctx.wiki.writePage(`playbooks/steering-${slug}`, {
+    title: `Live Steering — ${crewId}`,
+    visibility: "org-shared",
+    ownerCrew: crewId,
+    body: clean,
+    reason,
+  });
+  const liveApplied = ctx.daemon.getLiveRunSnapshot(crewId) !== null;
+  await ctx.bus.publish({
+    topic: "crew.steering.nudged",
+    sourcePrincipal: "user/builder",
+    targetScope: crewId,
+    payload: { text: clean, liveApplied },
+  });
+  if (!liveApplied) {
+    ctx.daemon.wake(crewId);
+  }
+  return { liveApplied };
+}
+
+async function sendThreadChatMessage(
+  ctx: RouteContext,
+  crewId: string,
+  threadId: string,
+  opts: {
+    readonly text: string;
+    readonly authorId?: string;
+    readonly steer?: boolean;
+  },
+): Promise<
+  | { readonly ok: false; readonly status: number; readonly error: string }
+  | {
+      readonly ok: true;
+      readonly thread: SessionThread;
+      readonly reply: ThreadMessage;
+      readonly appliedNudge?: string;
+      readonly liveRunActive: boolean;
+      readonly source: "llm" | "fallback";
+    }
+> {
+  const initialState = ctx.getState();
+  const crew = initialState.crews.find((c) => c.id === crewId);
+  if (!crew) {
+    return { ok: false, status: 404, error: "crew_not_found" };
+  }
+  const existingThread = initialState.threads.find((t) => t.id === threadId && t.crewId === crewId);
+  if (!existingThread) {
+    return { ok: false, status: 404, error: "thread_not_found" };
+  }
+  if (
+    existingThread.scope === "personal" &&
+    opts.authorId &&
+    existingThread.ownerId !== opts.authorId
+  ) {
+    return { ok: false, status: 403, error: "forbidden_thread" };
+  }
+
+  const author =
+    (opts.authorId ? initialState.orgMembers.find((m) => m.id === opts.authorId) : undefined) ??
+    initialState.orgMembers.find((m) => m.id === existingThread.ownerId) ??
+    initialState.orgMembers[0];
+  const userAt = ctx.nowMs();
+  const userMsg: ThreadMessage = {
+    id: `msg_${userAt}_u`,
+    author: "user",
+    authorName: author?.name ?? "You",
+    text: opts.text,
+    at: formatChatTime(userAt),
+  };
+  const shouldAutoTitle =
+    existingThread.messages.length === 0 &&
+    (existingThread.title === "New thread" || existingThread.title === "Live chat");
+  const nextTitle = shouldAutoTitle ? trimClean(opts.text, 56) : existingThread.title;
+
+  const threadWithUser: SessionThread = {
+    ...existingThread,
+    title: nextTitle,
+    updatedAt: userMsg.at,
+    messages: [...existingThread.messages, userMsg],
+  };
+  ctx.setState({
+    ...initialState,
+    threads: initialState.threads.map((t) => (t.id === threadId ? threadWithUser : t)),
+  });
+  ctx.persist();
+
+  // Runs strictly outside the crew's EntityMailbox so chat never blocks on an active run.
+  const liveSnapshot = ctx.daemon.getLiveRunSnapshot(crewId);
+  const chatOut = await answerCrewChat({
+    crew,
+    state: ctx.getState(),
+    thread: existingThread,
+    userMessage: opts.text,
+    ...(opts.steer !== undefined ? { steerRequested: opts.steer } : {}),
+    dataDir: ctx.dataDir,
+    nowMs: ctx.nowMs,
+    wiki: ctx.wiki,
+    secretVault: ctx.secretVault,
+    orgModel: ctx.getOrgModel(),
+    sessions: ctx.daemon.listSessions(crewId),
+    liveSnapshot,
+    fetchImpl: ctx.fetchImpl,
+    allowLiveCli: ctx.allowLiveCli,
+  });
+
+  const replyAt = ctx.nowMs();
+  const replyMsg: ThreadMessage = {
+    id: `msg_${replyAt}_c`,
+    author: "crew",
+    authorName: crew.name,
+    text: chatOut.reply,
+    at: formatChatTime(replyAt),
+  };
+
+  const latestState = ctx.getState();
+  const latestThread = latestState.threads.find((t) => t.id === threadId) ?? threadWithUser;
+  const updatedThread: SessionThread = {
+    ...latestThread,
+    title: nextTitle,
+    updatedAt: replyMsg.at,
+    messages: [...latestThread.messages, replyMsg],
+  };
+  ctx.setState({
+    ...latestState,
+    threads: latestState.threads.map((t) => (t.id === threadId ? updatedThread : t)),
+  });
+  ctx.persist();
+
+  if (chatOut.appliedNudge) {
+    await applyLiveSteeringNudge(
+      ctx,
+      crewId,
+      chatOut.appliedNudge,
+      "Live steering applied from crew chat",
+    );
+  }
+
+  await ctx.bus.publish({
+    topic: "crew.thread.replied",
+    sourcePrincipal: crewId,
+    targetScope: threadId,
+    payload: {
+      crewId,
+      threadId,
+      liveRunActive: chatOut.liveRunActive,
+      ...(chatOut.appliedNudge ? { appliedNudge: chatOut.appliedNudge } : {}),
+    },
+  });
+
+  return {
+    ok: true,
+    thread: updatedThread,
+    reply: replyMsg,
+    ...(chatOut.appliedNudge ? { appliedNudge: chatOut.appliedNudge } : {}),
+    liveRunActive: chatOut.liveRunActive,
+    source: chatOut.source,
+  };
 }
 
 export async function handlePublicCrewRoutes(
@@ -280,12 +492,14 @@ export async function handleMutatingCrewRoutes(
 
     const guardrails = extractStringArray(body.guardrails);
     const pausedGuardrails = extractStringArray(body.pausedGuardrails);
+    const nudges = extractStringArray(body.nudges);
     const responsibilities = Array.isArray(body.responsibilities)
       ? (body.responsibilities as readonly Responsibility[])
       : undefined;
     if (
       guardrails !== undefined ||
       pausedGuardrails !== undefined ||
+      nudges !== undefined ||
       responsibilities !== undefined
     ) {
       state = {
@@ -296,6 +510,7 @@ export async function handleMutatingCrewRoutes(
                 ...c,
                 ...(guardrails !== undefined ? { guardrails } : {}),
                 ...(pausedGuardrails !== undefined ? { pausedGuardrails } : {}),
+                ...(nudges !== undefined ? { nudges } : {}),
                 ...(responsibilities !== undefined ? { responsibilities } : {}),
               }
             : c,
@@ -377,33 +592,155 @@ export async function handleMutatingCrewRoutes(
     return true;
   }
 
-  const nudgeMatch = /^\/api\/crews\/(.+)\/nudge$/.exec(path);
-  if (method === "POST" && nudgeMatch?.[1]) {
-    const crewId = decodeURIComponent(nudgeMatch[1]);
+  const clearNudgeMatch = /^\/api\/crews\/(.+)\/nudge\/clear$/.exec(path);
+  if (method === "POST" && clearNudgeMatch?.[1]) {
+    const crewId = decodeURIComponent(clearNudgeMatch[1]);
+    const crew = ctx.getState().crews.find((c) => c.id === crewId);
+    if (!crew) {
+      sendJson(res, 404, { error: "crew_not_found" });
+      return true;
+    }
     const body = await readJson(req);
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (!text) {
       sendJson(res, 400, { error: "empty_nudge" });
       return true;
     }
-    ctx.setState(addNudge(ctx.getState(), crewId, text));
+    ctx.setState(removeNudge(ctx.getState(), crewId, text));
     ctx.persist();
-    const slug = crewId.replace(/[^a-z0-9]+/gi, "-");
-    ctx.wiki.writePage(`playbooks/steering-${slug}`, {
-      title: `Live Steering — ${crewId}`,
-      visibility: "org-shared",
-      ownerCrew: crewId,
-      body: text,
-      reason: "Live steering nudge from Workbench",
-    });
     await ctx.bus.publish({
-      topic: "crew.steering.nudged",
+      topic: "crew.steering.nudge_cleared",
       sourcePrincipal: "user/builder",
       targetScope: crewId,
       payload: { text },
     });
-    ctx.daemon.wake(crewId);
     sendJson(res, 200, { ok: true, text });
+    return true;
+  }
+
+  const nudgeMatch = /^\/api\/crews\/(.+)\/nudge$/.exec(path);
+  if (method === "POST" && nudgeMatch?.[1]) {
+    const crewId = decodeURIComponent(nudgeMatch[1]);
+    const crew = ctx.getState().crews.find((c) => c.id === crewId);
+    if (!crew) {
+      sendJson(res, 404, { error: "crew_not_found" });
+      return true;
+    }
+    const body = await readJson(req);
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (!text) {
+      sendJson(res, 400, { error: "empty_nudge" });
+      return true;
+    }
+    const { liveApplied } = await applyLiveSteeringNudge(
+      ctx,
+      crewId,
+      text,
+      "Live steering nudge from Workbench",
+    );
+    sendJson(res, 200, { ok: true, text, liveApplied });
+    return true;
+  }
+
+  const threadMsgMatch = /^\/api\/crews\/(.+)\/threads\/([^/]+)\/messages$/.exec(path);
+  if (method === "POST" && threadMsgMatch?.[1] && threadMsgMatch[2]) {
+    const crewId = decodeURIComponent(threadMsgMatch[1]);
+    const threadId = decodeURIComponent(threadMsgMatch[2]);
+    const body = await readJson(req);
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (!text) {
+      sendJson(res, 400, { error: "empty_message" });
+      return true;
+    }
+    const authorId =
+      typeof body.authorId === "string" && body.authorId.trim() ? body.authorId.trim() : undefined;
+    const steer = typeof body.steer === "boolean" ? body.steer : undefined;
+    const result = await sendThreadChatMessage(ctx, crewId, threadId, {
+      text,
+      ...(authorId ? { authorId } : {}),
+      ...(steer !== undefined ? { steer } : {}),
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { error: result.error });
+      return true;
+    }
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  const threadsMatch = /^\/api\/crews\/(.+)\/threads$/.exec(path);
+  if (method === "POST" && threadsMatch?.[1]) {
+    const crewId = decodeURIComponent(threadsMatch[1]);
+    const crew = ctx.getState().crews.find((c) => c.id === crewId);
+    if (!crew) {
+      sendJson(res, 404, { error: "crew_not_found" });
+      return true;
+    }
+    const body = await readJson(req);
+    const title = typeof body.title === "string" ? body.title.trim() : undefined;
+    const scope: ThreadScope = body.scope === "shared" ? "shared" : "personal";
+    const ownerId =
+      typeof body.ownerId === "string" && body.ownerId.trim() ? body.ownerId.trim() : undefined;
+    const thread = createPersistedThread(ctx, crewId, {
+      ...(title ? { title } : {}),
+      scope,
+      ...(ownerId ? { ownerId } : {}),
+    });
+    await ctx.bus.publish({
+      topic: "crew.thread.created",
+      sourcePrincipal: `user/${thread.ownerId}`,
+      targetScope: crewId,
+      payload: { threadId: thread.id, scope: thread.scope, title: thread.title },
+    });
+    sendJson(res, 201, { ok: true, thread });
+    return true;
+  }
+
+  const chatMatch = /^\/api\/crews\/(.+)\/chat$/.exec(path);
+  if (method === "POST" && chatMatch?.[1]) {
+    const crewId = decodeURIComponent(chatMatch[1]);
+    const state = ctx.getState();
+    const crew = state.crews.find((c) => c.id === crewId);
+    if (!crew) {
+      sendJson(res, 404, { error: "crew_not_found" });
+      return true;
+    }
+    const body = await readJson(req);
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (!text) {
+      sendJson(res, 400, { error: "empty_message" });
+      return true;
+    }
+    const ownerId =
+      typeof body.ownerId === "string" && body.ownerId.trim()
+        ? body.ownerId.trim()
+        : (state.orgMembers[0]?.id ?? "usr-1");
+    const scope: ThreadScope = body.scope === "shared" ? "shared" : "personal";
+    const requestedThreadId =
+      typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
+    const existing = requestedThreadId
+      ? state.threads.find((t) => t.id === requestedThreadId && t.crewId === crewId)
+      : state.threads.find(
+          (t) => t.crewId === crewId && (t.scope === "shared" || t.ownerId === ownerId),
+        );
+    const thread =
+      existing ??
+      createPersistedThread(ctx, crewId, {
+        title: trimClean(text, 56),
+        scope,
+        ownerId,
+      });
+    const steer = typeof body.steer === "boolean" ? body.steer : undefined;
+    const result = await sendThreadChatMessage(ctx, crewId, thread.id, {
+      text,
+      authorId: ownerId,
+      ...(steer !== undefined ? { steer } : {}),
+    });
+    if (!result.ok) {
+      sendJson(res, result.status, { error: result.error });
+      return true;
+    }
+    sendJson(res, 200, result);
     return true;
   }
 

@@ -67,6 +67,8 @@ export interface BuiltInToolContext {
   readonly parentWorkerId?: string;
   readonly workerPool?: BackgroundWorkerPool;
   readonly isBudgetExhausted?: () => boolean;
+  readonly isCrewPaused?: () => boolean;
+  readonly getLiveNudges?: () => readonly string[];
   readonly onProgress?: (label: string) => void;
   readonly recordEvent: (evt: TraceEvent) => void;
   readonly recordArtifact: (art: HarnessArtifact) => void;

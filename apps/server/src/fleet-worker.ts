@@ -1,14 +1,20 @@
 import type { AgentHarnessSpec } from "@horizon/core";
 import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
-import { appendEntityMemory, extractFirstJsonObject, readEntityMemory } from "./runner-helpers.js";
+import {
+  appendEntityMemory,
+  appendUserNotice,
+  extractFirstJsonObject,
+  readEntityMemory,
+  trimClean,
+} from "./runner-helpers.js";
 import type { BuiltInToolContext, BuiltInToolOutcome } from "./runner-tools.js";
 
 export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
 
 export const MAX_DELEGATION_DEPTH = 3;
 export const MAX_PARALLEL_WORKERS = 6;
-export const DEFAULT_WORKER_STEPS = 10;
-export const MAX_WORKER_STEPS = 20;
+export const DEFAULT_WORKER_STEPS = 8;
+export const MAX_WORKER_STEPS = 16;
 
 export interface DelegatedWorkerSpec {
   readonly role: string;
@@ -422,10 +428,43 @@ export async function runDelegatedWorker(
   });
   ctx.onProgress?.(`Spawned ${spec.role} (${spec.mode})`);
 
+  const workerSeenNudges = new Set<string>(
+    (ctx.getLiveNudges?.() ?? ctx.crew.nudges ?? []).map((n) => n.trim()).filter(Boolean),
+  );
+
   for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+    if (!ctx.isReplay && ctx.isCrewPaused?.()) {
+      finalOutput = finalOutput || "Stopped early: crew paused by user.";
+      break;
+    }
     if (ctx.isBudgetExhausted?.()) {
       finalOutput = finalOutput || "Stopped early: crew daily budget cap reached.";
       break;
+    }
+    if (!ctx.isReplay && ctx.getLiveNudges) {
+      for (const rawNudge of ctx.getLiveNudges()) {
+        const text = rawNudge.trim();
+        if (!text || workerSeenNudges.has(text)) {
+          continue;
+        }
+        workerSeenNudges.add(text);
+        ctx.recordEvent({
+          seq: ctx.nextSeq(),
+          atMs: ctx.nowMs(),
+          kind: "inbound_trigger",
+          triggerKind: "event",
+          actor: "human",
+          topic: "crew.steering.live_nudge",
+          payload: { text, workerId, role: spec.role },
+          scope: "service",
+          provenance: "recorded",
+        });
+        ctx.onProgress?.(`${spec.role} · applying live nudge: ${trimClean(text, 48)}`);
+        appendUserNotice(
+          messages,
+          `[LIVE HUMAN STEERING NUDGE RECEIVED MID-RUN]: ${text}\nAcknowledge this steering immediately and adjust your very next action accordingly.`,
+        );
+      }
     }
     stepsUsed += 1;
     const turnStart = ctx.nowMs();

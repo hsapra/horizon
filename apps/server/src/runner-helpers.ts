@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-export const DEFAULT_CHECKPOINT_STEPS = 50;
+export const DEFAULT_CHECKPOINT_STEPS = 15;
 const COMPACT_RECENT_MESSAGES = 14;
 const MAX_MEMORY_CHARS = 12_000;
 const MAX_ENTITY_MEMORY_CHARS = 6_000;
@@ -132,6 +132,49 @@ export function readEntityMemory(crewDir: string, entityKey: string): string {
   }
   const file = join(crewDir, "entities", `${slug}.md`);
   return existsSync(file) ? readFileSync(file, "utf8").slice(0, 2_400) : "";
+}
+
+export function listEntityMemorySummaries(
+  crewDir: string,
+  maxFiles = 6,
+  maxCharsPerFile = 500,
+): readonly { readonly key: string; readonly excerpt: string }[] {
+  const dir = join(crewDir, "entities");
+  if (!existsSync(dir)) {
+    return [];
+  }
+  const out: { readonly key: string; readonly excerpt: string }[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) {
+      continue;
+    }
+    const key = entry.name.slice(0, -3).replaceAll("__", "/");
+    const content = readFileSync(join(dir, entry.name), "utf8").trim();
+    if (!content) {
+      continue;
+    }
+    out.push({ key, excerpt: content.slice(0, maxCharsPerFile) });
+    if (out.length >= maxFiles) {
+      break;
+    }
+  }
+  return out;
+}
+
+export function appendUserNotice(
+  messages: { role: string; content: string }[],
+  notice: string,
+): void {
+  const trimmed = notice.trim();
+  if (!trimmed) {
+    return;
+  }
+  const last = messages.at(-1);
+  if (last && last.role === "user") {
+    last.content = `${last.content}\n\n${trimmed}`;
+  } else {
+    messages.push({ role: "user", content: trimmed });
+  }
 }
 
 export function appendEntityMemory(

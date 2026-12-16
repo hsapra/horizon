@@ -13,6 +13,9 @@ import type {
   Responsibility,
   SandboxPool,
   SessionRecord,
+  SessionThread,
+  ThreadMessage,
+  ThreadScope,
 } from "@horizon/core";
 import type { ProviderLogoId } from "../components/ProviderLogo";
 
@@ -264,6 +267,7 @@ export interface CrewPatch {
   readonly modelTier?: CrewModelTier;
   readonly guardrails?: readonly string[];
   readonly pausedGuardrails?: readonly string[];
+  readonly nudges?: readonly string[];
   readonly dailyBudgetUsd?: number;
   readonly sharedTeams?: readonly string[];
   readonly personalToSharedPolicy?: CrewAccessConfig["personalToSharedPolicy"];
@@ -271,6 +275,15 @@ export interface CrewPatch {
   readonly responsibilities?: readonly Responsibility[];
   readonly archived?: boolean;
   readonly rollbackProposalId?: string;
+}
+
+export interface CrewChatResponse {
+  readonly ok: true;
+  readonly thread: SessionThread;
+  readonly reply: ThreadMessage;
+  readonly appliedNudge?: string;
+  readonly liveRunActive: boolean;
+  readonly source: "llm" | "fallback";
 }
 
 export interface McpPreset {
@@ -432,7 +445,41 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     runMetaLoopNow: (crewId: string) => post<{ ok: true }>(crewPath(crewId, "meta-loop"), {}),
     listCrewSessions: (crewId: string) =>
       call<{ sessions: readonly SessionRecord[] }>(crewPath(crewId, "sessions")),
-    nudge: (crewId: string, text: string) => post(crewPath(crewId, "nudge"), { text }),
+    nudge: (crewId: string, text: string) =>
+      post<{ ok: true; text: string; liveApplied?: boolean }>(crewPath(crewId, "nudge"), { text }),
+    clearNudge: (crewId: string, text: string) =>
+      post<{ ok: true; text: string }>(crewPath(crewId, "nudge/clear"), { text }),
+    createCrewThread: (
+      crewId: string,
+      input?: {
+        readonly title?: string;
+        readonly scope?: ThreadScope;
+        readonly ownerId?: string;
+      },
+    ) => post<{ ok: true; thread: SessionThread }>(crewPath(crewId, "threads"), input ?? {}),
+    sendCrewThreadMessage: (
+      crewId: string,
+      threadId: string,
+      input: {
+        readonly text: string;
+        readonly authorId?: string;
+        readonly steer?: boolean;
+      },
+    ) =>
+      post<CrewChatResponse>(
+        `${crewPath(crewId, "threads")}/${encodeURIComponent(threadId)}/messages`,
+        input,
+      ),
+    chatWithCrew: (
+      crewId: string,
+      input: {
+        readonly text: string;
+        readonly threadId?: string;
+        readonly ownerId?: string;
+        readonly scope?: ThreadScope;
+        readonly steer?: boolean;
+      },
+    ) => post<CrewChatResponse>(crewPath(crewId, "chat"), input),
     planCrew: (goal: string) =>
       post<{ plan: CrewPlan; source: "llm" | "fallback" }>("/api/crews/plan", { goal }),
     createCrew: (
@@ -718,10 +765,15 @@ export function mergeServerState(
           codeShareHistory: remote.codeShareHistory,
           codeShareTimestamps: remote.codeShareTimestamps,
           fleet: remote.fleet ?? c.fleet,
+          ...(remote.nudges !== undefined ? { nudges: remote.nudges } : {}),
         }
       : c;
   });
   const addedCrews = server.crews.filter((s) => !localIds.has(s.id));
+  const mergedThreads = server.threads.map((st) => {
+    const lt = local.threads.find((t) => t.id === st.id);
+    return lt && lt.messages.length > st.messages.length ? lt : st;
+  });
   return {
     ...local,
     hostAppliance: server.hostAppliance,
@@ -733,6 +785,7 @@ export function mergeServerState(
     defaultSandboxPoolId: server.defaultSandboxPoolId,
     modelRoutes: server.modelRoutes,
     inbox: server.inbox,
+    threads: mergedThreads,
     proceduralMemory: server.proceduralMemory,
     decisionLedger: server.decisionLedger,
   };

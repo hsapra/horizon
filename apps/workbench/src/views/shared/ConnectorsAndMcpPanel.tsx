@@ -237,6 +237,7 @@ export function ConnectorsAndMcpPanel({
   defaultScope,
   hideOrgScope = false,
   hideMcp = false,
+  onConnectorChanged,
 }: {
   readonly api: ControlPlane;
   readonly offline: boolean;
@@ -249,6 +250,7 @@ export function ConnectorsAndMcpPanel({
   readonly defaultScope?: ConnectorScope;
   readonly hideOrgScope?: boolean;
   readonly hideMcp?: boolean;
+  readonly onConnectorChanged?: (id: ConnectorId, connected: boolean) => void;
 }) {
   const isAdmin = activeUserRole === "admin";
   const hasTeams = availableTeams.length > 0;
@@ -314,6 +316,7 @@ export function ConnectorsAndMcpPanel({
     const res = await api.disconnectConnector(id, scopeOpts);
     if (res.ok) {
       setStatus((prev) => ({ ...prev, [id]: { connected: false } }));
+      onConnectorChanged?.(id, false);
     }
   }
 
@@ -439,12 +442,13 @@ export function ConnectorsAndMcpPanel({
             entry={status[s.id]}
             scopeOpts={scopeOpts}
             onDisconnect={() => void handleDisconnect(s.id)}
-            onConnected={(account) =>
+            onConnected={(account) => {
               setStatus((prev) => ({
                 ...prev,
                 [s.id]: account ? { connected: true, account } : { connected: true },
-              }))
-            }
+              }));
+              onConnectorChanged?.(s.id, true);
+            }}
           />
         ))}
       </Band>
@@ -460,12 +464,13 @@ export function ConnectorsAndMcpPanel({
             entry={status[s.id]}
             scopeOpts={scopeOpts}
             onDisconnect={() => void handleDisconnect(s.id)}
-            onConnected={(account) =>
+            onConnected={(account) => {
               setStatus((prev) => ({
                 ...prev,
                 [s.id]: account ? { connected: true, account } : { connected: true },
-              }))
-            }
+              }));
+              onConnectorChanged?.(s.id, true);
+            }}
           />
         ))}
       </Band>
@@ -481,12 +486,13 @@ export function ConnectorsAndMcpPanel({
             entry={status[s.id]}
             scopeOpts={scopeOpts}
             onDisconnect={() => void handleDisconnect(s.id)}
-            onConnected={(account) =>
+            onConnected={(account) => {
               setStatus((prev) => ({
                 ...prev,
                 [s.id]: account ? { connected: true, account } : { connected: true },
-              }))
-            }
+              }));
+              onConnectorChanged?.(s.id, true);
+            }}
           />
         ))}
       </Band>

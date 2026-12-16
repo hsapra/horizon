@@ -835,7 +835,14 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           const refreshedWorkItems = readBacklog(crewDir);
           const routeDecision = diskTopology
             ? resolveFleetRoute(diskTopology, {
-                ...(effectiveTrigger ? { trigger: { topic: effectiveTrigger.topic } } : {}),
+                ...(effectiveTrigger
+                  ? {
+                      trigger: {
+                        topic: effectiveTrigger.topic,
+                        triggerKind: effectiveTrigger.triggerKind,
+                      },
+                    }
+                  : {}),
                 activeWorkItems: refreshedWorkItems,
               })
             : null;

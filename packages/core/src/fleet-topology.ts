@@ -511,7 +511,7 @@ export interface FleetRouteResolution {
 export function resolveFleetRoute(
   topology: FleetTopology,
   input: {
-    readonly trigger?: { readonly topic: string };
+    readonly trigger?: { readonly topic: string; readonly triggerKind?: string };
     readonly activeWorkItems: readonly WorkItem[];
     readonly preferredAgentId?: string;
   },
@@ -598,8 +598,10 @@ export function resolveFleetRoute(
     }
   }
 
-  // 4. Wildcard event route when an inbound event fired with no actionable stage match
-  if (input.trigger?.topic) {
+  // 4. Wildcard event route when a non-schedule inbound event fired with no actionable stage match
+  const isScheduledTick =
+    input.trigger?.triggerKind === "schedule" || input.trigger?.topic === "crew.goal.tick";
+  if (input.trigger?.topic && !isScheduledTick) {
     const wildcardRoute = topology.routes.find(
       (r) => r.trigger.kind === "event" && r.trigger.topic === "*",
     );

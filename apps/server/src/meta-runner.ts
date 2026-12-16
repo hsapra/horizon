@@ -1,6 +1,9 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import {
   type Crew,
   type HarnessPatch,
@@ -8,6 +11,7 @@ import {
   type MetaAgentKind,
   type MetaProposal,
   type SessionRecord,
+  type ToolTransport,
   type TraceEvent,
   evaluatePromotionGate,
   promoteMetaPatch,
@@ -20,9 +24,16 @@ import {
   mineReplayCases,
   runMockHoldoutTest,
 } from "@horizon/meta";
-import type { ConnectedMcpServer } from "@horizon/proxy";
+import {
+  type ConnectedMcpServer,
+  type RpcToolDefinition,
+  createHorizonProxyServer,
+} from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
+import { writePythonSdk } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
+
+const execFileAsync = promisify(execFile);
 import { buildLiveConnectorTools, executeCrewRun } from "./crew-runner.js";
 import {
   applyMaterializedHarnessPatch,
@@ -145,9 +156,13 @@ function buildReplayTask(
 ): SimTask {
   const cassettes: Record<string, unknown> = {};
   let baselineToolCalls = 0;
+  let baselineWrites = 0;
   for (const evt of s.events) {
     if (evt.kind === "tool_call") {
       baselineToolCalls += 1;
+      if (evt.effect === "write") {
+        baselineWrites += 1;
+      }
       if (evt.effect === "read") {
         // Exact (tool, args) cassette key ONLY — never wildcard-match mismatched arguments.
         cassettes[`${evt.tool}:${JSON.stringify(evt.args)}`] = evt.result;
@@ -166,6 +181,7 @@ function buildReplayTask(
       baselinePassed: s.outcome?.passed ?? true,
       baselineScore: s.outcome?.primaryScore ?? 0.85,
       baselineToolCalls,
+      baselineWrites,
       ...(expectedRule ? { expectedRule } : {}),
     },
     triggerPayload: { sessionId: s.sessionId, ...(expectedRule ? { expectedRule } : {}) },
@@ -176,6 +192,152 @@ function buildReplayTask(
       return { passed, primaryScore: score, negativeCounterMetric };
     },
   };
+}
+
+/**
+ * Executes a candidate autonomous `$0` Python `FleetProgram` inside a scrubbed temp workspace
+ * wired to a short-lived loopback `HorizonProxyServer` backed strictly by `replayTransport`
+ * (zero raw credentials, zero external network calls, real Ed25519 JWTs on wall-clock time).
+ */
+async function executeCandidateProgramInReplay(params: {
+  readonly crewId: string;
+  readonly targetPath: string;
+  readonly source: string;
+  readonly allowedTools: readonly string[];
+  readonly replayTools: readonly {
+    readonly name: string;
+    readonly effect: "read" | "write";
+    readonly description?: string;
+  }[];
+  readonly replayTransport: ToolTransport;
+  readonly nowMs: () => number;
+  readonly triggerPayload: Record<string, unknown>;
+}): Promise<
+  | {
+      readonly status: "complete";
+      readonly summary: string;
+      readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
+    }
+  | {
+      readonly status: "needs_judgment";
+      readonly summary: string;
+      readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
+    }
+  | {
+      readonly status: "error";
+      readonly summary: string;
+      readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
+    }
+> {
+  const workDir = mkdtempSync(join(tmpdir(), "horizon-replay-prog-"));
+  const sdkDir = join(workDir, ".horizon-sdk");
+  const scriptFile = join(workDir, params.targetPath.replace(/^\/+/, ""));
+  const toolCalls: Extract<TraceEvent, { kind: "tool_call" }>[] = [];
+  const rpcTools: RpcToolDefinition[] = params.replayTools.map((t) => ({
+    name: t.name,
+    connector: t.name.split(".")[0] || "replay",
+    scope: "service",
+    effect: t.effect,
+    ...(t.description ? { description: t.description } : {}),
+    async handler() {
+      return { ok: true };
+    },
+  }));
+  const proxy = createHorizonProxyServer({
+    credentials: {
+      getServiceSecret: () => undefined,
+      getPersonalSecret: () => undefined,
+    },
+    tools: rpcTools,
+    nowMs: params.nowMs,
+    replayTransport: params.replayTransport,
+    onTraceEvent: (evt) => {
+      if (evt.kind === "tool_call") {
+        toolCalls.push(evt);
+      }
+    },
+    async llmHandler() {
+      return { content: "{}", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
+    },
+  });
+  try {
+    mkdirSync(sdkDir, { recursive: true });
+    writePythonSdk(sdkDir);
+    mkdirSync(dirname(scriptFile), { recursive: true });
+    writeFileSync(scriptFile, params.source, "utf8");
+
+    const proxyUrl = await proxy.listen({ port: 0, host: "127.0.0.1" });
+    const issued = proxy.issueRunTokens({
+      runId: `replay_prog_${randomUUID().slice(0, 8)}`,
+      crewId: params.crewId,
+      responsibilityId: "meta-replay",
+      goalId: "meta-replay",
+      authMode: "service-only",
+      allowedTools: params.allowedTools,
+      budgetCapUsd: 0,
+    });
+    const scrubbedEnv: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/local/bin",
+      HOME: workDir,
+      TMPDIR: workDir,
+      PYTHONPATH: sdkDir,
+      HORIZON_PROXY_URL: proxyUrl,
+      HORIZON_ACCESS_TOKEN: issued.accessToken,
+      HORIZON_REFRESH_TOKEN: issued.refreshToken,
+      HORIZON_STATE_DIR: join(workDir, ".program-state"),
+      HORIZON_INPUT_JSON: JSON.stringify({
+        crewId: params.crewId,
+        trigger: params.triggerPayload,
+      }),
+    };
+    const { stdout } = await execFileAsync("python3", [scriptFile], {
+      cwd: workDir,
+      env: scrubbedEnv,
+      timeout: 15_000,
+      maxBuffer: 256 * 1024,
+    });
+    const lines = stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const lastLine = lines.at(-1) ?? "";
+    const jsonText = extractFirstJsonObject(lastLine) ?? extractFirstJsonObject(stdout);
+    if (!jsonText) {
+      return {
+        status: "error",
+        summary: `Candidate program produced no JSON output: ${stdout.trim().slice(0, 180)}`,
+        toolCalls,
+      };
+    }
+    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    const rawStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "";
+    const summary =
+      typeof parsed.summary === "string" && parsed.summary.trim()
+        ? parsed.summary.trim().slice(0, 320)
+        : `Program ${params.targetPath} finished with status "${rawStatus || "ok"}"`;
+    if (rawStatus === "needs_judgment" || rawStatus === "escalate") {
+      return { status: "needs_judgment", summary, toolCalls };
+    }
+    if (rawStatus === "complete" || rawStatus === "ok" || parsed.ok === true) {
+      return { status: "complete", summary, toolCalls };
+    }
+    return {
+      status: "error",
+      summary: `Unexpected program status "${rawStatus}"`,
+      toolCalls,
+    };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    return {
+      status: "error",
+      summary: (e.stderr || e.message || String(err)).trim().slice(0, 240),
+      toolCalls,
+    };
+  } finally {
+    await proxy.close().catch(() => undefined);
+    rmSync(workDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -478,6 +640,15 @@ export async function runTraceReplayedMetaLoop(
   const runsPerCase = live ? 1 : 2;
   const assignee = currentSnapshot.orgMembers[0];
 
+  const isAutonomousPythonProgram =
+    synth.targetKind === "script" &&
+    synth.targetPath.endsWith(".py") &&
+    Boolean(
+      synth.programTriggers?.some(
+        (t) => t.kind === "schedule" || t.kind === "event" || t.kind === "work_item_stage",
+      ),
+    );
+
   let totalMetaCostUsd = 0;
   const controlToolCallsByTrial = new Map<string, number>();
   const executeArm = async (
@@ -486,7 +657,74 @@ export async function runTraceReplayedMetaLoop(
     arm: "control" | "candidate",
     runIndex: number,
   ): Promise<{ readonly costUsd: number }> => {
+    const expectedRule =
+      typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "";
+    const trialKey = `${task.id}:${runIndex}`;
+    const baselineWrites = Number(task.initialState.baselineWrites ?? 0);
+
+    // Hybrid Dispatcher Phase A parity in replay: when evaluating an autonomous $0 Python
+    // FleetProgram on the candidate arm, execute it directly through a scrubbed loopback
+    // HorizonProxyServer backed by `world.asToolTransport()` BEFORE waking an LLM.
+    let programEscalationNote: string | undefined;
+    if (arm === "candidate" && isAutonomousPythonProgram) {
+      const allowedReadTools =
+        synth.pinnedAllowedTools && synth.pinnedAllowedTools.length > 0
+          ? synth.pinnedAllowedTools
+          : replayTools.filter((t) => t.effect === "read").map((t) => t.name);
+      const progOut = await executeCandidateProgramInReplay({
+        crewId: input.crew.id,
+        targetPath: synth.targetPath,
+        source: synth.content,
+        allowedTools: allowedReadTools,
+        replayTools,
+        replayTransport: world.asToolTransport(),
+        nowMs: () => world.nowMs(),
+        triggerPayload: task.triggerPayload,
+      });
+      if (progOut.status === "error") {
+        world.setState("zeroToolRegression", false);
+        world.setState("runPassed", false);
+        world.setState("runScore", 0.15);
+        return { costUsd: 0 };
+      }
+      if (progOut.status === "complete") {
+        // Mirror live daemon Phase A: when the recorded session was idle (0 writes), the $0
+        // FleetProgram handles the entire cycle at $0 LLM cost without waking an agent.
+        // When the recorded session had active delivery writes (baselineWrites > 0), the
+        // watcher ran cleanly and falls through to executeCrewRun just like live daemon.ts
+        // when actionable WorkItems exist.
+        if (baselineWrites === 0) {
+          const judgeRes = expectedRule
+            ? await evaluateReplayRuleCompliance({
+                expectedRule,
+                summary: progOut.summary,
+                toolCallEvents: progOut.toolCalls,
+                orgModel: input.orgModel,
+                fastModel,
+                ...(apiKey ? { apiKey } : {}),
+                fetchImpl: input.fetchImpl,
+                allowLiveCli: input.allowLiveCli,
+              })
+            : { compliant: true, costUsd: 0 };
+          totalMetaCostUsd += judgeRes.costUsd;
+          const baseScore = Number(task.initialState.baselineScore ?? 0.85);
+          world.setState("zeroToolRegression", false);
+          world.setState("runPassed", judgeRes.compliant);
+          world.setState("runScore", judgeRes.compliant ? Math.max(0.85, baseScore) : 0.25);
+          return { costUsd: 0 };
+        }
+      } else {
+        programEscalationNote = `Autonomous program ${synth.targetPath} escalated: ${progOut.summary}`;
+      }
+    }
+
     const armFiles = arm === "candidate" ? patchedHarnessFiles : baseHarnessFiles;
+    const combinedFeedback = [
+      typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "",
+      programEscalationNote ?? "",
+    ]
+      .filter(Boolean)
+      .join("\n");
     const out = await executeCrewRun({
       runId: `replay_${proposalId}_${task.id}_${arm}_${runIndex}`,
       crew: arm === "candidate" ? { ...input.crew, harnessVersion: nextVersion } : input.crew,
@@ -513,17 +751,12 @@ export async function runTraceReplayedMetaLoop(
         actor: "replay-harness",
         topic: `replay.${task.source}`,
         payload: task.triggerPayload,
-        ...(typeof task.initialState.expectedRule === "string"
-          ? { feedbackText: task.initialState.expectedRule }
-          : {}),
+        ...(combinedFeedback ? { feedbackText: combinedFeedback } : {}),
       },
     });
-    const expectedRule =
-      typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "";
     const toolCallEvents = out.session.events.filter(
       (e): e is Extract<TraceEvent, { kind: "tool_call" }> => e.kind === "tool_call",
     );
-    const trialKey = `${task.id}:${runIndex}`;
     if (arm === "control") {
       controlToolCallsByTrial.set(trialKey, toolCallEvents.length);
     }

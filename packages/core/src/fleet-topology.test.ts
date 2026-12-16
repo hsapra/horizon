@@ -183,4 +183,14 @@ describe("@horizon/core persistent FleetTopology, deterministic routing & write-
     expect(gated.outcome).toBe("route_to_inbox");
     expect(gated.reason).toContain("write-tool permissions");
   });
+
+  it("routes scheduled crew.goal.tick triggers to route_schedule observer instead of wildcard event:*", () => {
+    const topo = buildStarterFleetTopology();
+    const res = resolveFleetRoute(topo, {
+      trigger: { triggerKind: "schedule", topic: "crew.goal.tick" },
+      activeWorkItems: [],
+    });
+    expect(res?.routeId).toBe("route_schedule");
+    expect(res?.primaryAgent.mode).toBe("read_only");
+  });
 });

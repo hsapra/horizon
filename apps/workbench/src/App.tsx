@@ -94,6 +94,10 @@ export function App() {
   const [connection, setConnection] = useState<Connection>("probing");
   const [wikiRevision, setWikiRevision] = useState(0);
   const [traceRevision, setTraceRevision] = useState(0);
+  const [pendingThreadId, setPendingThreadId] = useState<string | null>(null);
+  const [appliedThreadNudges, setAppliedThreadNudges] = useState<Readonly<Record<string, string>>>(
+    {},
+  );
   const api = useMemo(() => {
     const client = createControlPlane();
     client.setToken(readSession());
@@ -372,10 +376,17 @@ export function App() {
         apply((prev) => updateCrewSettings(prev, crewId, patch), "Autonomy updated.");
       },
       onNudge: (text) => {
+        const isRunning = state.workingNow.some((w) => w.crewId === crewId);
         sync(api.nudge(crewId, text));
-        apply((prev) => addNudge(prev, crewId, text));
+        apply(
+          (prev) => addNudge(prev, crewId, text),
+          isRunning ? "Nudge sent — applies on next turn." : "Steering saved.",
+        );
       },
-      onClearNudge: (text) => apply((prev) => removeNudge(prev, crewId, text)),
+      onClearNudge: (text) => {
+        sync(api.clearNudge(crewId, text));
+        apply((prev) => removeNudge(prev, crewId, text));
+      },
       onTarget: (metricId, target) => {
         const next = updateMetricTarget(state, crewId, metricId, target);
         const updated = next.crews.find((c) => c.id === crewId);
@@ -526,7 +537,23 @@ export function App() {
       },
       onOpenInboxItem: openInboxItem,
       onOpenThread: openThread,
-      onNewThread: () => {
+      onNewThread: async () => {
+        if (live) {
+          const res = await api.createCrewThread(crewId, {
+            scope: "personal",
+            ownerId: userId,
+            title: "Live chat",
+          });
+          if (res.ok) {
+            const created = res.data.thread;
+            setState((prev) => ({
+              ...prev,
+              threads: [created, ...prev.threads.filter((t) => t.id !== created.id)],
+            }));
+            openThread(created.id);
+            return;
+          }
+        }
         const id = `th_${Date.now()}`;
         setState((prev) =>
           startThread(prev, {
@@ -537,6 +564,45 @@ export function App() {
             title: "New thread",
           }),
         );
+        openThread(id);
+      },
+      onQuickChat: async (text: string) => {
+        if (live) {
+          const res = await api.chatWithCrew(crewId, {
+            text,
+            ownerId: userId,
+            scope: "personal",
+          });
+          if (res.ok) {
+            const { thread: updated, reply, appliedNudge } = res.data;
+            setState((prev) => {
+              const nextThreads = prev.threads.some((t) => t.id === updated.id)
+                ? prev.threads.map((t) => (t.id === updated.id ? updated : t))
+                : [updated, ...prev.threads];
+              const withThreads = { ...prev, threads: nextThreads };
+              return appliedNudge ? addNudge(withThreads, crewId, appliedNudge) : withThreads;
+            });
+            if (appliedNudge) {
+              setAppliedThreadNudges((prev) => ({ ...prev, [reply.id]: appliedNudge }));
+              notify("Steering applied — takes effect on next turn.");
+            }
+            openThread(updated.id);
+            return;
+          }
+          notify(res.message ?? "Couldn't reach the crew right now.");
+          return;
+        }
+        const id = `th_${Date.now()}`;
+        setState((prev) => {
+          const started = startThread(prev, {
+            threadId: id,
+            crewId,
+            ownerId: userId,
+            scope: "personal",
+            title: text.slice(0, 56),
+          });
+          return appendThreadMessage(started, id, userId, text);
+        });
         openThread(id);
       },
     };
@@ -817,9 +883,45 @@ export function App() {
               thread={thread}
               crew={crew}
               owner={state.orgMembers.find((m) => m.id === thread.ownerId)}
-              onSend={(text) =>
-                setState((prev) => appendThreadMessage(prev, thread.id, userId, text))
-              }
+              {...(state.workingNow.find((w) => w.crewId === thread.crewId)?.label
+                ? { runningLabel: state.workingNow.find((w) => w.crewId === thread.crewId)?.label }
+                : {})}
+              pending={pendingThreadId === thread.id}
+              appliedNudges={appliedThreadNudges}
+              onSend={async (text, opts) => {
+                setState((prev) => appendThreadMessage(prev, thread.id, userId, text));
+                if (!live) {
+                  return;
+                }
+                setPendingThreadId(thread.id);
+                try {
+                  const res = await api.sendCrewThreadMessage(thread.crewId, thread.id, {
+                    text,
+                    authorId: userId,
+                    ...(opts?.steer !== undefined ? { steer: opts.steer } : {}),
+                  });
+                  if (!res.ok) {
+                    notify(res.message ?? "Couldn't get a reply from the control plane.");
+                    return;
+                  }
+                  const { thread: updated, reply, appliedNudge } = res.data;
+                  setState((prev) => {
+                    const nextThreads = prev.threads.some((t) => t.id === updated.id)
+                      ? prev.threads.map((t) => (t.id === updated.id ? updated : t))
+                      : [updated, ...prev.threads];
+                    const withThreads = { ...prev, threads: nextThreads };
+                    return appliedNudge
+                      ? addNudge(withThreads, thread.crewId, appliedNudge)
+                      : withThreads;
+                  });
+                  if (appliedNudge) {
+                    setAppliedThreadNudges((prev) => ({ ...prev, [reply.id]: appliedNudge }));
+                    notify("Steering applied — takes effect on next turn.");
+                  }
+                } finally {
+                  setPendingThreadId((cur) => (cur === thread.id ? null : cur));
+                }
+              }}
             />
           ) : null}
         </main>

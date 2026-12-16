@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type {
   AgentHarnessSpec,
   Crew,
+  CrewStatus,
   FleetTriggerKind,
   HarnessArtifact,
   InboxItem,
@@ -47,6 +48,7 @@ export {
 import {
   DEFAULT_CHECKPOINT_STEPS,
   type RunnerStep,
+  appendUserNotice,
   buildModelMessages,
   describeWriteTarget,
   extractNextStepFromPlan,
@@ -113,6 +115,10 @@ export interface CrewRunInput {
   readonly onProgress?: (label: string) => void;
   /** Optional live trace event stream so Execution Traces updates mid-run instead of waiting for cycle end. */
   readonly onTraceEvent?: (evt: TraceEvent) => void;
+  /** Live polling callback for steering nudges sent mid-run so the Lead & workers apply them on the very next turn. */
+  readonly getLiveNudges?: () => readonly string[];
+  /** Live polling callback for crew status so pausing mid-run halts cleanly between turns. */
+  readonly getCrewStatus?: () => CrewStatus;
   readonly maxSteps?: number;
 }
 
@@ -486,7 +492,39 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let consecutiveParseFailures = 0;
   let sequentialDirectReads = 0;
   let hitDailyBudgetMidRun = false;
+  let pausedMidRun = false;
   let memorySavedThisRun = false;
+  const seenNudges = new Set<string>(
+    (input.crew.nudges ?? []).map((n) => n.trim()).filter(Boolean),
+  );
+  const pollAndInjectLiveNudges = (): void => {
+    if (isReplay || !input.getLiveNudges) {
+      return;
+    }
+    for (const raw of input.getLiveNudges()) {
+      const text = raw.trim();
+      if (!text || seenNudges.has(text)) {
+        continue;
+      }
+      seenNudges.add(text);
+      pushEvent({
+        seq: nextSeq(),
+        atMs: input.nowMs(),
+        kind: "inbound_trigger",
+        triggerKind: "event",
+        actor: "human",
+        topic: "crew.steering.live_nudge",
+        payload: { text },
+        scope: "service",
+        provenance: "recorded",
+      });
+      input.onProgress?.(`Applying live nudge: ${trimClean(text, 64)}`);
+      appendUserNotice(
+        messages,
+        `[LIVE HUMAN STEERING NUDGE RECEIVED MID-RUN]: ${text}\nAcknowledge this steering immediately and adjust your very next action accordingly.`,
+      );
+    }
+  };
   const toolAuditLog: string[] = [];
   const dailyCap = input.crew.dailyBudgetUsd ?? 25;
   const workerPool = createBackgroundWorkerPool();
@@ -525,9 +563,21 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const spentBeforeRun = input.crew.spentTodayUsd ?? 0;
 
   for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+    if (!isReplay && input.getCrewStatus?.() === "paused") {
+      pausedMidRun = true;
+      input.onProgress?.("Paused by user — saving checkpoint");
+      break;
+    }
     if (!isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
       hitDailyBudgetMidRun = true;
       break;
+    }
+    pollAndInjectLiveNudges();
+    if (!isReplay && maxSteps >= 3 && stepIdx === maxSteps - 2) {
+      appendUserNotice(
+        messages,
+        "Checkpoint approaching: wrap up any in-flight workers and emit a clean final JSON summary with updated overallProgress, nextMilestone, and PLAN.md so the next cycle resumes seamlessly.",
+      );
     }
     const llmStartedAt = input.nowMs();
     input.onProgress?.(`Step ${stepIdx + 1}/${maxSteps} · Thinking (${leadModel})`);
@@ -615,6 +665,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         deliveryTelemetry,
         isBudgetExhausted: () =>
           !isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap,
+        ...(input.getCrewStatus
+          ? { isCrewPaused: () => !isReplay && input.getCrewStatus?.() === "paused" }
+          : {}),
+        ...(input.getLiveNudges ? { getLiveNudges: input.getLiveNudges } : {}),
         ...(input.onProgress ? { onProgress: input.onProgress } : {}),
         addCostUsd: (usd) => {
           totalCostUsd += usd;
@@ -873,9 +927,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     await workerPool.awaitWorkers({ mode: "all" });
   }
 
-  const hitCheckpointLimit = !finalStep && !hitDailyBudgetMidRun;
+  const hitCheckpointLimit = !finalStep && !hitDailyBudgetMidRun && !pausedMidRun;
 
-  if (!finalStep && !hitDailyBudgetMidRun) {
+  if (!finalStep && !hitDailyBudgetMidRun && !pausedMidRun) {
     messages.push({
       role: "user",
       content: isReplay
@@ -920,12 +974,20 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   if (!isReplay && finalStep?.memoryUpdate) {
     writeCrewMemory(crewDir, finalStep.memoryUpdate, "replace");
     memorySavedThisRun = true;
-  } else if (!isReplay && hitDailyBudgetMidRun && !memorySavedThisRun && toolAuditLog.length > 0) {
+  } else if (
+    !isReplay &&
+    (hitDailyBudgetMidRun || pausedMidRun) &&
+    !memorySavedThisRun &&
+    toolAuditLog.length > 0
+  ) {
     const stamp = new Date(input.nowMs()).toISOString();
+    const pauseReason = pausedMidRun
+      ? "paused mid-run by user"
+      : `paused at $${dailyCap.toFixed(0)}/day budget cap`;
     writeCrewMemory(
       crewDir,
       [
-        `## Auto-checkpoint (${stamp} — paused at $${dailyCap.toFixed(0)}/day budget cap)`,
+        `## Auto-checkpoint (${stamp} — ${pauseReason})`,
         ...toolAuditLog.slice(-10).map((line) => `- ${line}`),
       ].join("\n"),
       "append",
@@ -936,22 +998,29 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const validFinal = finalStep && !finalStep.parseFailed ? finalStep : null;
   const action =
     validFinal?.action ??
-    (hitDailyBudgetMidRun ? "checkpoint_daily_budget" : "complete_tool_steps");
+    (pausedMidRun
+      ? "paused_by_user"
+      : hitDailyBudgetMidRun
+        ? "checkpoint_daily_budget"
+        : "complete_tool_steps");
   const summary =
     validFinal?.summary ??
     (finalStep?.parseFailed
       ? "Cycle paused after malformed model output; retrying on next tick."
-      : hitDailyBudgetMidRun
-        ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
-        : createdInboxItems.length > 0
-          ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
-          : "Completed continuous crew cycle.");
+      : pausedMidRun
+        ? "Paused mid-run by user; progress checkpointed."
+        : hitDailyBudgetMidRun
+          ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
+          : createdInboxItems.length > 0
+            ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
+            : "Completed continuous crew cycle.");
   const status = validFinal?.status ?? "progressed";
-  const nextCheckSeconds = hitDailyBudgetMidRun
-    ? 300
-    : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
-      ? 5
-      : (finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90));
+  const nextCheckSeconds =
+    hitDailyBudgetMidRun || pausedMidRun
+      ? 300
+      : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
+        ? 5
+        : (finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90));
   const llmTurns = events.filter((e) => e.kind === "llm_turn").length;
   const plane: "script" | "agent" = llmTurns === 0 ? "script" : "agent";
 
@@ -1005,11 +1074,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     summary,
     outcome: isDryRun
       ? "Drafted in dry run"
-      : createdInboxItems.length > 0
-        ? "Waiting on human in Inbox"
-        : hadToolError
-          ? "Completed with tool error"
-          : "Completed run",
+      : pausedMidRun
+        ? "Paused by user"
+        : createdInboxItems.length > 0
+          ? "Waiting on human in Inbox"
+          : hadToolError
+            ? "Completed with tool error"
+            : "Completed run",
   });
 
   const hadToolCall = events.some((e) => e.kind === "tool_call");

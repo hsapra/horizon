@@ -223,10 +223,10 @@ export function Sidebar(props: SidebarProps) {
               aria-label={`Canvas backdrop: ${backdropMeta?.label ?? "Coastal Sea"}. Click to switch`}
               title={`Backdrop: ${backdropMeta?.label ?? "Coastal Sea"} (click to switch)`}
               onClick={props.onCycleBackdrop}
-              className="pressable inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+              className="pressable inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
             >
               <ImageIcon aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-              <span className="max-w-[74px] truncate">{backdropMeta?.label ?? "Sea"}</span>
+              <span className="whitespace-nowrap">{backdropMeta?.shortLabel ?? "Sea"}</span>
             </button>
           )}
         </div>

@@ -11,6 +11,7 @@ const BACKDROP_EVENT = "horizon:backdrop-change";
 export interface BackdropOption {
   readonly id: BackdropPreset;
   readonly label: string;
+  readonly shortLabel: string;
   readonly detail: string;
   readonly src?: string;
 }
@@ -19,18 +20,21 @@ export const BACKDROP_OPTIONS: readonly BackdropOption[] = [
   {
     id: "sea",
     label: "Coastal Sea",
+    shortLabel: "Sea",
     detail: "Airy morning shoreline watercolor",
     src: seaBackdrop,
   },
   {
     id: "autumn",
     label: "Golden Autumn",
+    shortLabel: "Autumn",
     detail: "Warm orchard meadow watercolor",
     src: autumnBackdrop,
   },
   {
     id: "none",
     label: "Clean White",
+    shortLabel: "Clean",
     detail: "Pure neutral studio chrome",
   },
 ];

@@ -414,6 +414,19 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
           );
         }
 
+        // Post-cycle semantic compaction call triggered by new qualitative DACH steering
+        if (sys.includes("You compact and semantically reconcile")) {
+          return openAiJsonResponse(
+            [
+              "## Settled State & Reconciled Decisions",
+              "- Focus strictly on DACH enterprise leads first.",
+              "",
+              "## Recent Findings & Active Next Steps",
+              "- [ ] Draft DACH enterprise outbound sequence",
+            ].join("\n"),
+          );
+        }
+
         // Crew Lead execution calls
         leadTurn += 1;
         const lastUser = [...(body.messages ?? [])]

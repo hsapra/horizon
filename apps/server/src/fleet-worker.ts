@@ -426,7 +426,6 @@ export async function runDelegatedWorker(
     autonomyMode: crewMode(ctx.crew),
     nudges: initialNudges,
     ...(ctx.learnedRules ? { learnedRules: ctx.learnedRules } : {}),
-    ...(ctx.contradictions ? { contradictions: ctx.contradictions } : {}),
     ...(ctx.backlogSummary ? { backlogDigest: ctx.backlogSummary } : {}),
     ...(ctx.repoSkills ? { repoSkills: ctx.repoSkills } : {}),
     currentPlan: ctx.currentPlan,

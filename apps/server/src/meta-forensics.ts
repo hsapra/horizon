@@ -3,18 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { promisify } from "node:util";
-import {
-  type Crew,
-  type HorizonWorkbenchState,
-  type MetaAgentKind,
-  type SessionRecord,
-  parseAgentHarnessSpec,
-} from "@horizon/core";
+import type { Crew, HorizonWorkbenchState, MetaAgentKind, SessionRecord } from "@horizon/core";
 import type { FeedbackMatchInput } from "@horizon/meta";
 import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import type { OrgWiki } from "@horizon/wiki";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
-import { detectInstructionContradictions } from "./crew-policy.js";
 import { crewSlug, loadCrewHarnessFiles } from "./daemon-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -191,9 +184,6 @@ export function buildForensicDigest(
   const backlogItems = readBacklog(crewDir);
   const backlogDigest = backlogItems.length > 0 ? formatBacklogDigest(backlogItems, 2_400) : "";
   const outcomeEntries = readOutcomeLog(crewDir, 20);
-  const agentSpecs = allHarnessFiles
-    .filter((f) => f.path.startsWith("agents/") && f.path.endsWith(".md"))
-    .map((f) => parseAgentHarnessSpec(f.path, f.content));
   const learnedRules = [
     ...state.proceduralMemory
       .filter((r) => r.crewName === input.crew.name || r.scope === "shared-org")
@@ -202,13 +192,6 @@ export function buildForensicDigest(
       .filter((i) => i.crewId === input.crew.id && i.status === "resolved" && i.resolutionNote)
       .map((i) => `${i.title}: ${i.resolutionNote}`),
   ];
-  const contradictions = detectInstructionContradictions({
-    crew: input.crew,
-    learnedRules,
-    currentPlan: fullPlan,
-    currentMemory: fullMemory,
-    agentSpecs,
-  });
   const wikiPages = input.wiki
     .listPages({ teamIds: [...input.crew.access.sharedTeams] })
     .slice(0, 10);
@@ -430,13 +413,11 @@ export function buildForensicDigest(
         ]
       : []),
     ...(backlogDigest ? ["", "Structured Work Backlog (BACKLOG.json):", backlogDigest] : []),
-    ...(contradictions.length > 0
+    ...(learnedRules.length > 0
       ? [
           "",
-          "Detected Instruction Contradictions (stale PLAN.md / MEMORY.md / KPI / agents/*.md conflicting with active human steering — reconcile in agents/*.md or skills!):",
-          ...contradictions.map(
-            (c) => `- [${c.source}] ${c.resolution} (stale: "${c.staleExcerpt}")`,
-          ),
+          "Authoritative Learned Rules & Inbox Rulings (check agents/*.md, PLAN.md, and MEMORY.md for any semantic drift against these and active steering nudges):",
+          ...learnedRules.slice(0, 10).map((r) => `- ${r}`),
         ]
       : []),
     "",

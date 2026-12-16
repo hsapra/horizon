@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Crew } from "@horizon/core";
-import { type InstructionContradiction, detectInstructionContradictions } from "./crew-policy.js";
+import { computeSteeringFingerprint } from "./crew-policy.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 
 export const DEFAULT_COMPACTION_TRIGGER_CHARS = 16_000;
@@ -10,7 +10,6 @@ export interface CompactContextInput {
   readonly crew: Crew;
   readonly crewDir: string;
   readonly learnedRules?: readonly string[];
-  readonly contradictions?: readonly InstructionContradiction[];
   readonly orgModel?: OrgModelConfig;
   readonly apiKey?: string;
   readonly fetchImpl?: typeof fetch;
@@ -29,6 +28,10 @@ function isoFileStamp(ms: number): string {
   return new Date(ms).toISOString().replace(/[:.]/g, "-");
 }
 
+function steeringMarker(fingerprint: string): string {
+  return fingerprint ? `<!-- steering-fingerprint: ${fingerprint} -->` : "";
+}
+
 function splitRecentTail(
   raw: string,
   tailTargetChars = 6_000,
@@ -40,7 +43,6 @@ function splitRecentTail(
     return { older: "", recent: raw.trim() };
   }
   const splitStart = Math.max(0, raw.length - tailTargetChars);
-  // Prefer splitting on a markdown heading boundary near the target offset.
   const headingIdx = raw.indexOf("\n## ", splitStart);
   if (headingIdx >= 0 && headingIdx < raw.length - 400) {
     return {
@@ -65,22 +67,20 @@ function buildDeterministicCompaction(params: {
   readonly fileName: string;
   readonly rawContent: string;
   readonly activeSteering: readonly string[];
-  readonly fileContradictions: readonly InstructionContradiction[];
+  readonly steeringHash: string;
   readonly archiveRelPath: string;
 }): string {
   const { older, recent } = splitRecentTail(params.rawContent, 6_000);
   const settledLines: string[] = [
     `<!-- Auto-compacted ${params.fileName}; full pre-compaction snapshot archived at ${params.archiveRelPath} -->`,
+    ...(params.steeringHash ? [steeringMarker(params.steeringHash)] : []),
   ];
 
-  if (params.activeSteering.length > 0 || params.fileContradictions.length > 0) {
-    settledLines.push("### Reconciled Authoritative Steering");
-    for (const s of params.activeSteering.slice(0, 8)) {
-      settledLines.push(`- Active directive: ${s}`);
-    }
-    for (const c of params.fileContradictions) {
-      settledLines.push(`- Superseded stale rule (${c.topic}): ${c.resolution}`);
-    }
+  if (params.activeSteering.length > 0) {
+    settledLines.push(
+      "### Reconciled Authoritative Steering (Supersedes Conflicting Earlier Notes)",
+      ...params.activeSteering.slice(0, 10).map((s) => `- ${s}`),
+    );
   }
 
   const olderLines = older.split(/\r?\n/);
@@ -107,7 +107,7 @@ function buildDeterministicCompaction(params: {
   if (headingSummaries.length > 0) {
     settledLines.push("### Archived Topics", ...headingSummaries.slice(-16));
   }
-  if (settledLines.length === 1 && older.length > 0) {
+  if (settledLines.length <= 2 && older.length > 0) {
     const excerptLines = olderLines
       .map((l) => l.trim())
       .filter((l) => l.length > 0 && !l.startsWith("<!--"))
@@ -116,29 +116,11 @@ function buildDeterministicCompaction(params: {
     settledLines.push(...excerptLines);
   }
 
-  // Filter out verbatim lines in `recent` that directly match a contradicted stale excerpt
-  // so stale thresholds are reconciled cleanly instead of re-triggering contradictions.
-  const staleSet = new Set(params.fileContradictions.map((c) => c.staleExcerpt.trim()));
-  const reconciledRecent = recent
-    .split(/\r?\n/)
-    .map((line) => {
-      const trimmed = line.trim();
-      if (trimmed && staleSet.has(trimmed)) {
-        const hit = params.fileContradictions.find((c) => c.staleExcerpt.trim() === trimmed);
-        return hit
-          ? `- [Reconciled — superseded by active steering]: ${hit.steeringDirective}`
-          : line;
-      }
-      return line;
-    })
-    .join("\n")
-    .trim();
-
   const recentParts = [
     ...(openItems.length > 0
       ? ["### Carried-Forward Open Next Steps", ...openItems.slice(-12), ""]
       : []),
-    reconciledRecent,
+    recent,
   ]
     .filter(Boolean)
     .join("\n");
@@ -159,7 +141,7 @@ async function compactFileWithFastModel(params: {
   readonly fileName: string;
   readonly rawContent: string;
   readonly activeSteering: readonly string[];
-  readonly fileContradictions: readonly InstructionContradiction[];
+  readonly steeringHash: string;
   readonly archiveRelPath: string;
   readonly crew: Crew;
   readonly orgModel: OrgModelConfig;
@@ -181,11 +163,11 @@ async function compactFileWithFastModel(params: {
           {
             role: "system",
             content: [
-              `You compact a Horizon crew's ${params.fileName} between runs so context stays high-signal and contradiction-free.`,
+              `You compact and semantically reconcile a Horizon crew's ${params.fileName} between runs so context stays high-signal and contradiction-free.`,
               "Output clean Markdown with strictly TWO top-level sections:",
-              "1. `## Settled State & Reconciled Decisions` — high-density summary reconciling any stale thresholds/rules in favor of active human steering, collapsing closed work into 1-line outcomes, and retaining key file paths/invariants.",
-              "2. `## Recent Findings & Active Next Steps` — preserve recent active findings and unchecked `- [ ]` next steps cleanly (updating any line that contradicted active human steering).",
-              "Never invent facts or omit active human steering directives.",
+              "1. `## Settled State & Reconciled Decisions` — high-density summary reconciling ANY stale rules, qualitative priorities, or thresholds that conflict with active human steering, collapsing closed work into 1-line outcomes, and retaining key file paths/invariants.",
+              "2. `## Recent Findings & Active Next Steps` — preserve recent active findings and unchecked `- [ ]` next steps cleanly, rewriting any line that conflicts with active human steering.",
+              "Never invent facts or drop active human steering directives.",
             ].join("\n"),
           },
           {
@@ -195,16 +177,8 @@ async function compactFileWithFastModel(params: {
               `Archive backup saved at: ${params.archiveRelPath}`,
               ...(params.activeSteering.length > 0
                 ? [
-                    "Active human steering (HIGHEST PRIORITY):",
+                    "Active human steering (HIGHEST PRIORITY — reconcile any conflicting statements below):",
                     ...params.activeSteering.map((s) => `- ${s}`),
-                  ]
-                : []),
-              ...(params.fileContradictions.length > 0
-                ? [
-                    "Contradictions to reconcile:",
-                    ...params.fileContradictions.map(
-                      (c) => `- ${c.resolution} (stale: "${c.staleExcerpt}")`,
-                    ),
                   ]
                 : []),
               "",
@@ -230,7 +204,8 @@ async function compactFileWithFastModel(params: {
       trimmed.includes("## Recent Findings & Active Next Steps") &&
       trimmed.length <= Math.max(params.rawContent.length, 14_000)
     ) {
-      return `${trimmed}\n`;
+      const marker = params.steeringHash ? `${steeringMarker(params.steeringHash)}\n` : "";
+      return `${marker}${trimmed}\n`;
     }
     return null;
   } catch {
@@ -241,9 +216,10 @@ async function compactFileWithFastModel(params: {
 /**
  * Post-cycle automatic context compactor (runs safely outside the hot LLM turn loop):
  * - Triggers when `PLAN.md` or `MEMORY.md` exceeds `triggerChars` (default 16,000) OR when
- *   stale lines conflict with active human steering nudges.
+ *   active human steering changed since the last reconciliation pass (via SHA-256 fingerprint).
  * - Archives the raw pre-compaction file to `crews/<slug>/archive/<file>-<timestamp>.md`.
- * - Rewrites into `## Settled State & Reconciled Decisions` + `## Recent Findings & Active Next Steps`.
+ * - Semantically reconciles and rewrites into `## Settled State & Reconciled Decisions` +
+ *   `## Recent Findings & Active Next Steps`.
  */
 export async function maybeCompactCrewContext(
   input: CompactContextInput,
@@ -255,18 +231,11 @@ export async function maybeCompactCrewContext(
   const currentPlan = existsSync(planFile) ? readFileSync(planFile, "utf8") : "";
   const currentMemory = existsSync(memoryFile) ? readFileSync(memoryFile, "utf8") : "";
 
-  const contradictions =
-    input.contradictions ??
-    detectInstructionContradictions({
-      crew: input.crew,
-      ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
-      currentPlan,
-      currentMemory,
-    });
-
   const activeSteering = [...(input.crew.nudges ?? []), ...(input.learnedRules ?? [])]
     .map((s) => s.trim())
     .filter(Boolean);
+  const steeringHash = computeSteeringFingerprint(activeSteering);
+  const expectedMarker = steeringMarker(steeringHash);
 
   const canUseLiveModel = Boolean(
     input.orgModel &&
@@ -291,8 +260,8 @@ export async function maybeCompactCrewContext(
     if (!target.content.trim()) {
       continue;
     }
-    const fileContradictions = contradictions.filter((c) => c.source === target.fileName);
-    const shouldCompact = target.content.length > triggerChars || fileContradictions.length > 0;
+    const steeringChanged = Boolean(expectedMarker) && !target.content.includes(expectedMarker);
+    const shouldCompact = target.content.length > triggerChars || steeringChanged;
     if (!shouldCompact) {
       continue;
     }
@@ -309,7 +278,7 @@ export async function maybeCompactCrewContext(
         fileName: target.fileName,
         rawContent: target.content,
         activeSteering,
-        fileContradictions,
+        steeringHash,
         archiveRelPath,
         crew: input.crew,
         orgModel: input.orgModel,
@@ -327,7 +296,7 @@ export async function maybeCompactCrewContext(
         fileName: target.fileName,
         rawContent: target.content,
         activeSteering,
-        fileContradictions,
+        steeringHash,
         archiveRelPath,
       });
     }

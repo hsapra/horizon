@@ -21,7 +21,7 @@ import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
-import { buildAuthoritativeCrewBrief, detectInstructionContradictions } from "./crew-policy.js";
+import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { createBackgroundWorkerPool } from "./fleet-worker.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
@@ -323,14 +323,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const initialNudges = (input.getLiveNudges?.() ?? input.crew.nudges ?? [])
     .map((n) => n.trim())
     .filter(Boolean);
-  const contradictions = detectInstructionContradictions({
-    crew: input.crew,
-    nudges: initialNudges,
-    ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
-    currentPlan,
-    currentMemory,
-    agentSpecs: allAgentSpecs,
-  });
   const wikiCaller = { teamIds: [...input.crew.access.sharedTeams] };
   const wikiIndex = input.wiki
     .listPages(wikiCaller)
@@ -448,7 +440,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     autonomyMode: mode,
     nudges: initialNudges,
     ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
-    ...(contradictions.length > 0 ? { contradictions } : {}),
     ...(backlogSummary ? { backlogDigest: backlogSummary } : {}),
     ...(repoSkills.length > 0 ? { repoSkills } : {}),
     currentPlan,
@@ -672,7 +663,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
         ...(backlogSummary ? { backlogSummary } : {}),
         ...(repoSkills.length > 0 ? { repoSkills } : {}),
-        ...(contradictions.length > 0 ? { contradictions } : {}),
         harnessFiles: input.harnessFiles ?? [],
         specialistSpecs,
         ...(verifierAgentSpec ? { verifierAgentSpec } : {}),

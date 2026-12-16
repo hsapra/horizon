@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createCodeModeBridge } from "./code-mode-bridge.js";
 import { maybeCompactCrewContext } from "./context-compactor.js";
 import { readBacklog, readOutcomeLog, upsertBacklogItem } from "./crew-backlog.js";
-import { buildAuthoritativeCrewBrief, detectInstructionContradictions } from "./crew-policy.js";
+import { buildAuthoritativeCrewBrief, computeSteeringFingerprint } from "./crew-policy.js";
 import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { buildForensicDigest } from "./meta-forensics.js";
@@ -91,10 +91,11 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     expect(boundedMem).toContain("Confirmed root cause at worker.ts:412");
     expect(boundedMem).toContain("workspace.readFile");
 
-    // Post-cycle automatic compaction triggers on contradiction (PLAN.md: 20 hours/week vs nudge: 10 hours/week)
-    // AND size > 16,000 (MEMORY.md), archiving both raw files before rewriting into the 2 canonical sections.
+    // Post-cycle automatic compaction triggers on ANY new active steering (including purely qualitative
+    // direction changes with zero numbers) via SHA-256 steering-fingerprint, AND size > 16,000 (MEMORY.md),
+    // archiving both raw files before rewriting into the 2 canonical sections.
     const crew = makeTestCrew({
-      nudges: ["Focus on accounts with >= 10 hours/week active usage going forward."],
+      nudges: ["Focus on enterprise accounts and stop targeting SMB onboarding flows."],
     });
     const compacted = await maybeCompactCrewContext({
       crew,
@@ -113,16 +114,27 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     const compactedPlan = readFileSync(join(crewDir, "PLAN.md"), "utf8");
     expect(compactedPlan).toContain("## Settled State & Reconciled Decisions");
     expect(compactedPlan).toContain("## Recent Findings & Active Next Steps");
-    expect(compactedPlan).toContain("10 hours/week");
+    expect(compactedPlan).toContain("Focus on enterprise accounts");
     expect(compactedPlan).toContain("Ship retry queue instrumentation PR");
+    expect(compactedPlan).toContain(
+      `<!-- steering-fingerprint: ${computeSteeringFingerprint(crew.nudges ?? [])} -->`,
+    );
 
     const compactedMemory = readFileSync(join(crewDir, "MEMORY.md"), "utf8");
     expect(compactedMemory).toContain("## Settled State & Reconciled Decisions");
     expect(compactedMemory).toContain("## Recent Findings & Active Next Steps");
     expect(compactedMemory).toContain("Confirmed root cause at worker.ts:412");
+
+    // Second pass with unchanged steering and compact file sizes is a no-op (no redundant re-compaction).
+    const secondPass = await maybeCompactCrewContext({
+      crew,
+      crewDir,
+      nowMs: Date.parse("2026-12-16T17:05:00.000Z"),
+    });
+    expect(secondPass.compactedFiles).toEqual([]);
   });
 
-  it("injects Authoritative Operating Brief (all active nudges + learned rulings + contradictions) into BOTH Lead and workers, and preserves >2,200 char worker handoffs", async () => {
+  it("injects Authoritative Operating Brief (all active nudges + learned rulings with precedence) into BOTH Lead and workers, and preserves >2,200 char worker handoffs", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-brief-worker-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -138,20 +150,21 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
       "utf8",
     );
 
-    const contradictions = detectInstructionContradictions({
-      crew,
-      learnedRules: ["Always verify existing feature flags before proposing new toggles."],
-      currentMemory: readCrewMemory(crewDir),
-    });
-    expect(contradictions.length).toBeGreaterThan(0);
-    expect(contradictions[0]?.source).toBe("MEMORY.md");
+    const fp1 = computeSteeringFingerprint([
+      ...(crew.nudges ?? []),
+      "Always verify existing feature flags before proposing new toggles.",
+    ]);
+    const fp2 = computeSteeringFingerprint([
+      "Different qualitative direction altogether.",
+      "Always verify existing feature flags before proposing new toggles.",
+    ]);
+    expect(fp1).not.toBe(fp2);
 
     const brief = buildAuthoritativeCrewBrief({
       crew,
       goalHeadline: crew.goal?.headline ?? crew.summary,
       autonomyMode: "guarded",
       learnedRules: ["Always verify existing feature flags before proposing new toggles."],
-      contradictions,
       currentMemory: readCrewMemory(crewDir),
     });
     expect(brief).toContain("HIGHEST PRIORITY OPERATIONAL OVERRIDE");
@@ -236,11 +249,11 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
       getLiveNudges: () => crew.nudges ?? [],
     });
 
-    // Worker received ALL active nudges + learned rules + contradiction warning on Turn 1!
+    // Worker received ALL active nudges + learned rules + explicit precedence override on Turn 1!
     expect(capturedWorkerPrompts).toHaveLength(1);
     expect(capturedWorkerPrompts[0]).toContain("10 hours/week");
     expect(capturedWorkerPrompts[0]).toContain("Always verify existing feature flags");
-    expect(capturedWorkerPrompts[0]).toContain("Detected stale-file contradictions");
+    expect(capturedWorkerPrompts[0]).toContain("HIGHEST PRIORITY OPERATIONAL OVERRIDE");
 
     // Lead received the worker's >3,500-char handoff intact (past the old 2,200 cap)!
     expect(capturedLeadPrompts.some((p) => p.includes("FINAL_TAIL_MARKER_4000"))).toBe(true);
@@ -571,7 +584,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     expect(bridge.isRunRevoked(promotedMeta.runId)).toBe(true);
   });
 
-  it("records Inbox rulings, steering nudges, and GitHub PR webhooks into OUTCOMES.jsonl and feeds them + score trends + backlog + contradictions to Meta-Loop forensics", async () => {
+  it("records Inbox rulings, steering nudges, and GitHub PR webhooks into OUTCOMES.jsonl and feeds them + score trends + backlog + authoritative steering to Meta-Loop forensics", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-outcomes-forensics-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -695,7 +708,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     }
 
     // 4. Meta-Loop Forensic Digest surfaces scoreBreakdown + low-signal-research alert,
-    //    OUTCOMES.jsonl, BACKLOG.json, and detected InstructionContradictions!
+    //    OUTCOMES.jsonl, BACKLOG.json, and active human steering + learned rules!
     const lowSignalSessions: readonly SessionRecord[] = [
       {
         sessionId: "sess_1",
@@ -762,7 +775,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     expect(digest).toContain("steering_correction");
     expect(digest).toContain("BACKLOG.json");
     expect(digest).toContain("Stabilize webhook delivery retries");
-    expect(digest).toContain("Detected Instruction Contradictions");
+    expect(digest).toContain("Authoritative Learned Rules & Inbox Rulings");
     expect(digest).toContain("10 hours/week");
   });
 });

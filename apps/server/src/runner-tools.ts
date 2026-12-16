@@ -23,7 +23,6 @@ import {
   recordOutcomeEntry,
   upsertBacklogItem,
 } from "./crew-backlog.js";
-import type { InstructionContradiction } from "./crew-policy.js";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
 import {
   type BackgroundWorkerPool,
@@ -139,7 +138,6 @@ export interface BuiltInToolContext {
   readonly learnedRules?: readonly string[];
   readonly backlogSummary?: string;
   readonly repoSkills?: readonly RepoSkillDescriptor[];
-  readonly contradictions?: readonly InstructionContradiction[];
   readonly harnessFiles: readonly { readonly path: string; readonly content: string }[];
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly verifierAgentSpec?: AgentHarnessSpec;

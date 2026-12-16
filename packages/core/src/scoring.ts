@@ -229,7 +229,14 @@ export function extractRunScoreSignalsFromEvents(params: {
       continue;
     }
 
-    if (evt.tool === "backlog.upsert" || evt.tool === "backlog.recordOutcome") {
+    if (
+      evt.tool === "backlog.upsert" ||
+      evt.tool === "backlog.recordOutcome" ||
+      evt.tool === "work.upsert" ||
+      evt.tool === "work.recordOutcome" ||
+      evt.tool === "work.recordAttempt" ||
+      evt.tool === "work.recordDelivery"
+    ) {
       const resRec =
         typeof evt.result === "object" && evt.result !== null
           ? (evt.result as Record<string, unknown>)
@@ -241,6 +248,9 @@ export function extractRunScoreSignalsFromEvents(params: {
           evt.args.existingPriorArt.trim().length > 0
         ) {
           priorArtAudits += 1;
+        }
+        if (evt.tool === "work.recordDelivery") {
+          externalDeliverables += 1;
         }
       }
     } else if (evt.tool === "sandbox.runCode") {

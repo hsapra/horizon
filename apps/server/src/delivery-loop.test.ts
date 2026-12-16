@@ -30,26 +30,38 @@ afterEach(async () => {
 });
 
 describe("Discovery-to-Delivery Loop & sandbox.devEnv permissions", () => {
-  it("injects _deliveryCheckpoint when 4+ read_only workers run with 0 coder workers and suppresses once a coder spawns", async () => {
-    // 1. Direct telemetry helper check
-    const telemetry = createDeliveryTelemetry();
+  it("injects domain-agnostic _deliveryCheckpoint after 4+ read_only workers and suppresses once concrete execution or delivery starts", async () => {
+    // 1a. Generic action-balance checkpoint (never hardcodes domain-specific tools like sandbox.devEnv)
+    const genericTelemetry = createDeliveryTelemetry();
     for (let i = 0; i < 3; i += 1) {
-      recordWorkerSpawnTelemetry(telemetry, "read_only");
+      recordWorkerSpawnTelemetry(genericTelemetry, "read_only");
     }
-    expect(evaluateDeliveryCheckpoint(telemetry)).toBeUndefined();
+    expect(evaluateDeliveryCheckpoint(genericTelemetry)).toBeUndefined();
 
-    recordWorkerSpawnTelemetry(telemetry, "read_only");
-    const checkpoint = evaluateDeliveryCheckpoint(telemetry);
-    expect(checkpoint?.status).toBe("research_heavy_warning");
-    expect(checkpoint?.readOnlyWorkers).toBe(4);
-    expect(checkpoint?.coderWorkers).toBe(0);
-    expect(checkpoint?.guidance).toContain("sandbox.devEnv");
+    recordWorkerSpawnTelemetry(genericTelemetry, "read_only");
+    const genericCheckpoint = evaluateDeliveryCheckpoint(genericTelemetry);
+    expect(genericCheckpoint?.status).toBe("research_heavy_warning");
+    expect(genericCheckpoint?.readOnlyWorkers).toBe(4);
+    expect(genericCheckpoint?.guidance).not.toContain("sandbox.devEnv");
+    expect(genericCheckpoint?.guidance).toContain("work.list");
 
     // Not re-emitted immediately on 5th read_only worker
-    recordWorkerSpawnTelemetry(telemetry, "read_only");
-    expect(evaluateDeliveryCheckpoint(telemetry)).toBeUndefined();
+    recordWorkerSpawnTelemetry(genericTelemetry, "read_only");
+    expect(evaluateDeliveryCheckpoint(genericTelemetry)).toBeUndefined();
 
-    // Suppressed permanently once a coder worker runs
+    // Suppressed once durable work progresses (external delivery or program authored)
+    genericTelemetry.externalDeliveries += 1;
+    for (let i = 0; i < 4; i += 1) {
+      recordWorkerSpawnTelemetry(genericTelemetry, "read_only");
+    }
+    expect(evaluateDeliveryCheckpoint(genericTelemetry)).toBeUndefined();
+
+    // 1b. Also suppressed permanently once a coder worker runs
+    const telemetry = createDeliveryTelemetry();
+    for (let i = 0; i < 4; i += 1) {
+      recordWorkerSpawnTelemetry(telemetry, "read_only");
+    }
+    expect(evaluateDeliveryCheckpoint(telemetry)?.status).toBe("research_heavy_warning");
     recordWorkerSpawnTelemetry(telemetry, "coder");
     recordWorkerSpawnTelemetry(telemetry, "read_only");
     recordWorkerSpawnTelemetry(telemetry, "read_only");

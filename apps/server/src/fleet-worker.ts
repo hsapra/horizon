@@ -1,4 +1,5 @@
 import { type AgentHarnessSpec, crewMode } from "@horizon/core";
+import { recordWorkVerification } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
 import {
@@ -187,6 +188,11 @@ export function isToolAllowedForWorker(
     tool === "sandbox.status" ||
     tool === "sandbox.exec" ||
     tool === "sandbox.runCode" ||
+    tool === "work.list" ||
+    tool === "work.upsert" ||
+    tool === "work.recordAttempt" ||
+    tool === "work.recordDelivery" ||
+    tool === "work.recordOutcome" ||
     tool === "backlog.list" ||
     tool === "backlog.upsert" ||
     tool === "backlog.recordOutcome" ||
@@ -274,9 +280,11 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
   }
   lines.push(
     "- fleet.extendTurns — Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
-    '- backlog.list — Read structured work/opportunity backlog (`BACKLOG.json`) | args: { status?: "discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected" }',
-    "- backlog.upsert — Create/update a structured backlog item with prior-art audit & evidence (enforces anti-reopen gate on closed items unless `newEvidence` or `newHypothesis` is provided) | args: { id?, title, status, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, newEvidence?, newHypothesis? }",
-    "- backlog.recordOutcome — Record PR URL, measured outcome, or feedback on a backlog item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
+    '- work.list — Read durable work items (`BACKLOG.json`, alias `backlog.list`) | args: { status?: "discovered"|"investigating"|"ready"|"executing"|"verifying"|"delivered"|"measuring"|"completed"|"blocked"|"waiting"|"rejected"|"already_covered" }',
+    "- work.upsert — Create/update a durable work item with objective, hypothesis, evidence, successCriteria, existingPriorArt, blockers, and nextAction (runtime enforces anti-reopen & live delivery/verification gates) | args: { id?, title, status, objective?, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, successCriteria?, blocker?, waitingOn?, nextAction?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, priority?, entityKey?, newEvidence?, newHypothesis? }",
+    '- work.recordAttempt — Record what approach was tried on a work item so future sessions never repeat dead ends | args: { id, summary, outcome: "succeeded"|"failed"|"inconclusive", actor? }',
+    "- work.recordDelivery — Record a live delivery receipt on a work item (never succeeds in simulated/replayed runs) | args: { id, kind, target, summary, url?, markDelivered?: boolean }",
+    "- work.recordOutcome — Record measured post-delivery impact or human feedback on a work item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
     "- wiki.search / wiki.read / wiki.list — Query Company LLM Wiki | args: { query?: string, path?: string }",
     "- web.search / web.fetch — Public web docs & references | args: { query?: string, url?: string }",
     "- workspace.listFiles / workspace.readFile — Read crew workspace files | args: { path?: string }",
@@ -765,6 +773,21 @@ export async function runDelegatedWorker(
       spec.entityKey,
       `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 2_400)}`,
     );
+    // Runtime-enforced independent verification receipt: when a fresh `verify` worker concludes
+    // on a work item (via matching work item ID or entityKey), record the live receipt automatically.
+    if (spec.mode === "verify" && (finalVerdict === "pass" || finalVerdict === "fail")) {
+      recordWorkVerification(
+        ctx.crewDir,
+        {
+          id: spec.entityKey,
+          verifier: spec.role,
+          verdict: finalVerdict,
+          summary: finalOutput.slice(0, 400),
+          provenance: "recorded",
+        },
+        ctx.nowMs(),
+      );
+    }
   }
 
   ctx.recordEvent({

@@ -1,0 +1,359 @@
+export type WorkItemStatus =
+  | "discovered"
+  | "investigating"
+  | "ready"
+  | "executing"
+  | "verifying"
+  | "delivered"
+  | "measuring"
+  | "completed"
+  | "blocked"
+  | "waiting"
+  | "rejected"
+  | "already_covered";
+
+/** Legacy statuses accepted on read/input and mapped cleanly to canonical WorkItemStatus values. */
+export type LegacyWorkItemStatus = WorkItemStatus | "implementing" | "shipped";
+
+export const VALID_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
+  "discovered",
+  "investigating",
+  "ready",
+  "executing",
+  "verifying",
+  "delivered",
+  "measuring",
+  "completed",
+  "blocked",
+  "waiting",
+  "rejected",
+  "already_covered",
+]);
+
+export const CLOSED_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
+  "already_covered",
+  "rejected",
+  "completed",
+  "delivered",
+]);
+
+export const REOPEN_GATED_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
+  "already_covered",
+  "rejected",
+]);
+
+export const ACTIVE_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> = new Set<WorkItemStatus>([
+  "discovered",
+  "investigating",
+  "ready",
+  "executing",
+  "verifying",
+  "measuring",
+]);
+
+export const NON_ACTIONABLE_WORK_ITEM_STATUSES: ReadonlySet<WorkItemStatus> =
+  new Set<WorkItemStatus>(["completed", "rejected", "already_covered", "blocked", "waiting"]);
+
+export type EvidenceProvenance = "recorded" | "replayed";
+
+export interface WorkItemAttempt {
+  readonly summary: string;
+  readonly outcome: "succeeded" | "failed" | "inconclusive";
+  readonly at: string;
+  readonly actor?: string;
+}
+
+export interface WorkDeliveryReceipt {
+  readonly kind: string;
+  readonly target: string;
+  readonly summary: string;
+  readonly url?: string;
+  readonly provenance: EvidenceProvenance;
+  readonly recordedAt: string;
+  readonly confirmedBy?: string;
+}
+
+export interface WorkVerificationReceipt {
+  readonly verifier: string;
+  readonly verdict: "pass" | "fail";
+  readonly summary: string;
+  readonly provenance: EvidenceProvenance;
+  readonly recordedAt: string;
+}
+
+export interface WorkItem {
+  readonly id: string;
+  readonly title: string;
+  readonly status: WorkItemStatus;
+  /** What are we trying to accomplish? */
+  readonly objective?: string;
+  /** Why do we believe it's worth doing? */
+  readonly hypothesis?: string;
+  readonly observedBehavior?: string;
+  readonly existingPriorArt?: string;
+  /** What evidence do we have? */
+  readonly evidence: readonly string[];
+  /** What remains unknown? */
+  readonly unresolvedQuestions: readonly string[];
+  /** What have we already tried? */
+  readonly triedApproaches: readonly WorkItemAttempt[];
+  /** What would prove success? */
+  readonly successCriteria: readonly string[];
+  /** What is preventing progress? */
+  readonly blocker?: string;
+  readonly waitingOn?: string;
+  /** What should happen next? */
+  readonly nextAction?: string;
+  /** Independent verification state (runtime-enforced, live receipts only). */
+  readonly verificationStatus: "unverified" | "passed" | "failed";
+  readonly verificationReceipts: readonly WorkVerificationReceipt[];
+  /** Live delivery receipts (simulated/replayed receipts never establish live delivery). */
+  readonly deliveryReceipts: readonly WorkDeliveryReceipt[];
+  readonly decision?: string;
+  readonly decisionReason?: string;
+  readonly reopenRequires?: string;
+  readonly estimatedImpact?: string;
+  /** What actually happened after delivery? */
+  readonly measuredOutcome?: string;
+  /** Optional deliverable URL (e.g. PR, report link, ticket URL). */
+  readonly prUrl?: string;
+  readonly humanFeedback?: readonly string[];
+  readonly entityKey?: string;
+  /** Priority 1 (low) to 5 (critical); default 3. */
+  readonly priority?: number;
+  readonly updatedAt: string;
+  readonly revision: number;
+}
+
+export interface WorkCompletionPolicy {
+  /** Require a live (`provenance: "recorded"`) delivery receipt before marking `delivered`/`completed`. */
+  readonly requireLiveDeliveryReceipt?: boolean;
+  /** Require an independent live (`provenance: "recorded"`) verification pass before `delivered`/`completed`. */
+  readonly requireIndependentVerification?: boolean;
+  /** Require a recorded `measuredOutcome` before marking `completed`. */
+  readonly requireOutcomeForCompletion?: boolean;
+}
+
+export interface WorkTransitionValidationInput {
+  readonly existing?: WorkItem;
+  readonly nextStatus: WorkItemStatus;
+  readonly newEvidence?: readonly string[];
+  readonly newHypothesis?: string;
+  readonly incomingDeliveries?: readonly WorkDeliveryReceipt[];
+  readonly incomingVerifications?: readonly WorkVerificationReceipt[];
+  readonly nextSuccessCriteria?: readonly string[];
+  readonly nextMeasuredOutcome?: string;
+  readonly nextPrUrl?: string;
+  readonly policy?: WorkCompletionPolicy;
+}
+
+export type WorkTransitionErrorCode =
+  | "reopen_requires_new_evidence"
+  | "simulated_delivery_rejected"
+  | "delivery_receipt_required"
+  | "verification_required"
+  | "outcome_required_for_completion";
+
+export type WorkTransitionResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly error: WorkTransitionErrorCode;
+      readonly message: string;
+    };
+
+export function normalizeWorkItemStatus(raw: unknown): WorkItemStatus | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const clean = raw.trim().toLowerCase();
+  if (clean === "implementing") {
+    return "executing";
+  }
+  if (clean === "shipped") {
+    return "delivered";
+  }
+  return VALID_WORK_ITEM_STATUSES.has(clean as WorkItemStatus) ? (clean as WorkItemStatus) : null;
+}
+
+export function isValidWorkItemStatus(raw: unknown): raw is LegacyWorkItemStatus {
+  return normalizeWorkItemStatus(raw) !== null;
+}
+
+function normalizeForCompare(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+export function hasLiveDeliveryReceipt(
+  item: Pick<WorkItem, "deliveryReceipts" | "prUrl">,
+  incoming?: readonly WorkDeliveryReceipt[],
+  incomingPrUrl?: string,
+): { readonly hasLive: boolean; readonly hasOnlySimulated: boolean } {
+  const all = [...item.deliveryReceipts, ...(incoming ?? [])];
+  const liveCount = all.filter((r) => r.provenance === "recorded").length;
+  const simulatedCount = all.filter((r) => r.provenance === "replayed").length;
+  const hasExplicitUrl = Boolean((incomingPrUrl ?? item.prUrl)?.trim());
+  if (liveCount > 0) {
+    return { hasLive: true, hasOnlySimulated: false };
+  }
+  if (simulatedCount > 0 && !hasExplicitUrl) {
+    return { hasLive: false, hasOnlySimulated: true };
+  }
+  if (hasExplicitUrl && simulatedCount === 0) {
+    return { hasLive: true, hasOnlySimulated: false };
+  }
+  return { hasLive: false, hasOnlySimulated: simulatedCount > 0 };
+}
+
+export function hasLiveVerificationPass(
+  receipts: readonly WorkVerificationReceipt[],
+  incoming?: readonly WorkVerificationReceipt[],
+): boolean {
+  const all = [...receipts, ...(incoming ?? [])];
+  const liveReceipts = all.filter((r) => r.provenance === "recorded");
+  const latest = liveReceipts.at(-1);
+  return latest?.verdict === "pass";
+}
+
+/**
+ * Pure runtime transition enforcement: separates intelligence (what the LLM wants to pursue)
+ * from enforcement (whether reopening, live delivery, independent verification, or objective
+ * outcome gates are satisfied).
+ */
+export function validateWorkItemTransition(
+  input: WorkTransitionValidationInput,
+): WorkTransitionResult {
+  const { existing, nextStatus } = input;
+
+  // 1. Anti-Reopen Gate: closed rejected/already_covered items require genuinely new evidence or hypothesis.
+  if (
+    existing &&
+    REOPEN_GATED_STATUSES.has(existing.status) &&
+    ACTIVE_WORK_ITEM_STATUSES.has(nextStatus)
+  ) {
+    const existingEvidenceNorm = new Set(existing.evidence.map(normalizeForCompare));
+    const hasFreshEvidence = (input.newEvidence ?? []).some(
+      (ev) => ev.trim().length > 0 && !existingEvidenceNorm.has(normalizeForCompare(ev)),
+    );
+    const candidateHyp = (input.newHypothesis ?? "").trim();
+    const existingHypNorm = normalizeForCompare(existing.hypothesis ?? "");
+    const hasDifferentHypothesis =
+      candidateHyp.length > 0 && normalizeForCompare(candidateHyp) !== existingHypNorm;
+
+    if (!hasFreshEvidence && !hasDifferentHypothesis) {
+      const requirementNote = existing.reopenRequires
+        ? ` Reopen condition: ${existing.reopenRequires}.`
+        : "";
+      return {
+        ok: false,
+        error: "reopen_requires_new_evidence",
+        message: `Cannot reopen "${existing.title}" (${existing.id}) from "${existing.status}" to "${nextStatus}" without non-empty newEvidence or a substantively different newHypothesis.${requirementNote}`,
+      };
+    }
+  }
+
+  // 2. Live Delivery & Independent Verification Gates for `delivered` and `completed`.
+  if (nextStatus === "delivered" || nextStatus === "completed") {
+    const policy = input.policy ?? {};
+    const requireLiveDelivery = policy.requireLiveDeliveryReceipt ?? true;
+    const deliveryCheck = hasLiveDeliveryReceipt(
+      {
+        deliveryReceipts: existing?.deliveryReceipts ?? [],
+        ...(existing?.prUrl ? { prUrl: existing.prUrl } : {}),
+      },
+      input.incomingDeliveries,
+      input.nextPrUrl,
+    );
+
+    if (deliveryCheck.hasOnlySimulated) {
+      return {
+        ok: false,
+        error: "simulated_delivery_rejected",
+        message: `Cannot mark work item "${nextStatus}" using simulated/replayed delivery receipts. Execute and confirm live delivery first.`,
+      };
+    }
+
+    if (requireLiveDelivery && !deliveryCheck.hasLive) {
+      return {
+        ok: false,
+        error: "delivery_receipt_required",
+        message: `Cannot transition to "${nextStatus}" without a recorded live delivery receipt (record via work.recordDelivery or complete a live external write/deliverable first).`,
+      };
+    }
+
+    const criteria = input.nextSuccessCriteria ?? existing?.successCriteria ?? [];
+    const requireVerify =
+      policy.requireIndependentVerification === true ||
+      (policy.requireIndependentVerification !== false && criteria.length > 0);
+    if (
+      requireVerify &&
+      !hasLiveVerificationPass(existing?.verificationReceipts ?? [], input.incomingVerifications)
+    ) {
+      return {
+        ok: false,
+        error: "verification_required",
+        message: `Cannot transition to "${nextStatus}" without a live independent verification pass (run a fresh verify check or record a live passing verification receipt first).`,
+      };
+    }
+  }
+
+  // 3. Objective Outcome Gate for `completed` when explicitly required by crew policy.
+  if (nextStatus === "completed" && input.policy?.requireOutcomeForCompletion) {
+    const outcome = (input.nextMeasuredOutcome ?? existing?.measuredOutcome ?? "").trim();
+    if (!outcome) {
+      return {
+        ok: false,
+        error: "outcome_required_for_completion",
+        message:
+          'Cannot mark work item "completed" without a recorded measuredOutcome. Keep it in "measuring" until real-world impact is observed.',
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+const STAGE_RANK: Readonly<Record<WorkItemStatus, number>> = {
+  verifying: 6,
+  executing: 5,
+  ready: 4,
+  measuring: 3,
+  investigating: 2,
+  discovered: 1,
+  delivered: 0,
+  waiting: -1,
+  blocked: -2,
+  completed: -3,
+  rejected: -4,
+  already_covered: -5,
+};
+
+/**
+ * Selects the highest-leverage actionable work items to advance next:
+ * prioritizes finishing in-flight work (`verifying` -> `executing` -> `ready`) before
+ * starting fresh discovery, then orders by explicit priority (5..1) and recency.
+ */
+export function selectActionableWorkItems(
+  items: readonly WorkItem[],
+  limit = 5,
+): readonly WorkItem[] {
+  return [...items]
+    .filter(
+      (item) => !NON_ACTIONABLE_WORK_ITEM_STATUSES.has(item.status) && item.status !== "delivered",
+    )
+    .sort((a, b) => {
+      const stageDiff = (STAGE_RANK[b.status] ?? 0) - (STAGE_RANK[a.status] ?? 0);
+      if (stageDiff !== 0) {
+        return stageDiff;
+      }
+      const prioDiff = (b.priority ?? 3) - (a.priority ?? 3);
+      if (prioDiff !== 0) {
+        return prioDiff;
+      }
+      return b.updatedAt.localeCompare(a.updatedAt);
+    })
+    .slice(0, Math.max(1, limit));
+}

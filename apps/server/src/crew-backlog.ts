@@ -1,66 +1,41 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  CLOSED_WORK_ITEM_STATUSES,
+  type EvidenceProvenance,
+  type LegacyWorkItemStatus,
+  VALID_WORK_ITEM_STATUSES,
+  type WorkCompletionPolicy,
+  type WorkDeliveryReceipt,
+  type WorkItem,
+  type WorkItemAttempt,
+  type WorkItemStatus,
+  type WorkTransitionErrorCode,
+  type WorkVerificationReceipt,
+  isValidWorkItemStatus,
+  normalizeWorkItemStatus,
+  selectActionableWorkItems,
+  validateWorkItemTransition,
+} from "@horizon/core";
 
-export type BacklogStatus =
-  | "discovered"
-  | "investigating"
-  | "already_covered"
-  | "blocked"
-  | "implementing"
-  | "shipped"
-  | "rejected";
-
-export const VALID_BACKLOG_STATUSES: ReadonlySet<BacklogStatus> = new Set([
-  "discovered",
-  "investigating",
-  "already_covered",
-  "blocked",
-  "implementing",
-  "shipped",
-  "rejected",
-]);
-
-const CLOSED_STATUSES: ReadonlySet<BacklogStatus> = new Set([
-  "already_covered",
-  "rejected",
-  "shipped",
-]);
-
-const ACTIVE_REOPEN_STATUSES: ReadonlySet<BacklogStatus> = new Set([
-  "discovered",
-  "investigating",
-  "implementing",
-]);
-
-export interface BacklogItem {
-  readonly id: string;
-  readonly title: string;
-  readonly status: BacklogStatus;
-  readonly hypothesis?: string;
-  readonly observedBehavior?: string;
-  readonly existingPriorArt?: string;
-  readonly evidence: readonly string[];
-  readonly unresolvedQuestions: readonly string[];
-  readonly decision?: string;
-  readonly decisionReason?: string;
-  readonly reopenRequires?: string;
-  readonly estimatedImpact?: string;
-  readonly measuredOutcome?: string;
-  readonly prUrl?: string;
-  readonly humanFeedback?: readonly string[];
-  readonly updatedAt: string;
-  readonly revision: number;
-}
+export type BacklogStatus = WorkItemStatus;
+export type BacklogItem = WorkItem;
+export const VALID_BACKLOG_STATUSES: ReadonlySet<WorkItemStatus> = VALID_WORK_ITEM_STATUSES;
 
 export interface UpsertBacklogItemInput {
   readonly id?: string;
   readonly title: string;
-  readonly status: BacklogStatus;
+  readonly status: LegacyWorkItemStatus;
+  readonly objective?: string;
   readonly hypothesis?: string;
   readonly observedBehavior?: string;
   readonly existingPriorArt?: string;
   readonly evidence?: readonly string[];
   readonly unresolvedQuestions?: readonly string[];
+  readonly successCriteria?: readonly string[];
+  readonly blocker?: string;
+  readonly waitingOn?: string;
+  readonly nextAction?: string;
   readonly decision?: string;
   readonly decisionReason?: string;
   readonly reopenRequires?: string;
@@ -68,30 +43,66 @@ export interface UpsertBacklogItemInput {
   readonly measuredOutcome?: string;
   readonly prUrl?: string;
   readonly humanFeedback?: readonly string[];
+  readonly entityKey?: string;
+  readonly priority?: number;
   readonly newEvidence?: string | readonly string[];
   readonly newHypothesis?: string;
+  /** Optional runtime-verified delivery receipt attached atomically during upsert. */
+  readonly deliveryReceipt?: WorkDeliveryReceipt;
+  /** Optional runtime-verified verification receipt attached atomically during upsert. */
+  readonly verificationReceipt?: WorkVerificationReceipt;
 }
 
 export type UpsertBacklogOutcome =
   | {
       readonly ok: true;
       readonly created: boolean;
-      readonly item: BacklogItem;
+      readonly item: WorkItem;
       readonly totalItems: number;
     }
   | {
       readonly ok: false;
-      readonly error: "invalid_input" | "reopen_requires_new_evidence";
+      readonly error: "invalid_input" | WorkTransitionErrorCode;
       readonly message: string;
-      readonly existingItem?: BacklogItem;
+      readonly existingItem?: WorkItem;
     };
 
 export interface RecordBacklogOutcomeInput {
   readonly id: string;
-  readonly status?: BacklogStatus;
+  readonly status?: LegacyWorkItemStatus;
   readonly prUrl?: string;
   readonly measuredOutcome?: string;
   readonly humanFeedback?: string | readonly string[];
+  readonly deliveryReceipt?: WorkDeliveryReceipt;
+  readonly policy?: WorkCompletionPolicy;
+}
+
+export interface RecordWorkAttemptInput {
+  readonly id: string;
+  readonly summary: string;
+  readonly outcome: "succeeded" | "failed" | "inconclusive";
+  readonly actor?: string;
+}
+
+export interface RecordWorkVerificationInput {
+  readonly id: string;
+  readonly verifier: string;
+  readonly verdict: "pass" | "fail";
+  readonly summary: string;
+  readonly provenance: EvidenceProvenance;
+}
+
+export interface RecordWorkDeliveryInput {
+  readonly id: string;
+  readonly kind: string;
+  readonly target: string;
+  readonly summary: string;
+  readonly url?: string;
+  readonly provenance: EvidenceProvenance;
+  readonly confirmedBy?: string;
+  /** When true, also attempts to advance status to `delivered` subject to runtime completion policy. */
+  readonly markDelivered?: boolean;
+  readonly policy?: WorkCompletionPolicy;
 }
 
 export type OutcomeSignalKind =
@@ -130,10 +141,10 @@ function makeItemId(title: string, existingIds: ReadonlySet<string>): string {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 40) || "item";
-  let candidate = `bg_${base}`;
+  let candidate = `wi_${base}`;
   let idx = 2;
   while (existingIds.has(candidate)) {
-    candidate = `bg_${base}_${idx}`;
+    candidate = `wi_${base}_${idx}`;
     idx += 1;
   }
   return candidate;
@@ -175,11 +186,116 @@ function toStringList(value: string | readonly string[] | undefined): readonly s
   return value.map((v) => v.trim()).filter(Boolean);
 }
 
-export function isValidBacklogStatus(raw: unknown): raw is BacklogStatus {
-  return typeof raw === "string" && VALID_BACKLOG_STATUSES.has(raw as BacklogStatus);
+function parseAttempts(raw: unknown): readonly WorkItemAttempt[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: WorkItemAttempt[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const r = entry as Record<string, unknown>;
+    const summary = typeof r.summary === "string" ? r.summary.trim() : "";
+    const outcome =
+      r.outcome === "succeeded" || r.outcome === "failed" || r.outcome === "inconclusive"
+        ? r.outcome
+        : "inconclusive";
+    if (!summary) {
+      continue;
+    }
+    out.push({
+      summary: summary.slice(0, 400),
+      outcome,
+      at: typeof r.at === "string" && r.at.trim() ? r.at.trim() : new Date(0).toISOString(),
+      ...(typeof r.actor === "string" && r.actor.trim() ? { actor: r.actor.trim() } : {}),
+    });
+  }
+  return out.slice(-20);
 }
 
-export function readBacklog(crewDir: string): readonly BacklogItem[] {
+function parseDeliveryReceipts(raw: unknown): readonly WorkDeliveryReceipt[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: WorkDeliveryReceipt[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const r = entry as Record<string, unknown>;
+    const kind = typeof r.kind === "string" ? r.kind.trim() : "";
+    const target = typeof r.target === "string" ? r.target.trim() : "";
+    const summary = typeof r.summary === "string" ? r.summary.trim() : "";
+    const provenance: EvidenceProvenance = r.provenance === "replayed" ? "replayed" : "recorded";
+    if (!kind || !summary) {
+      continue;
+    }
+    out.push({
+      kind: kind.slice(0, 80),
+      target: target.slice(0, 200),
+      summary: summary.slice(0, 400),
+      ...(typeof r.url === "string" && r.url.trim() ? { url: r.url.trim().slice(0, 300) } : {}),
+      provenance,
+      recordedAt:
+        typeof r.recordedAt === "string" && r.recordedAt.trim()
+          ? r.recordedAt.trim()
+          : new Date(0).toISOString(),
+      ...(typeof r.confirmedBy === "string" && r.confirmedBy.trim()
+        ? { confirmedBy: r.confirmedBy.trim().slice(0, 120) }
+        : {}),
+    });
+  }
+  return out.slice(-20);
+}
+
+function parseVerificationReceipts(raw: unknown): readonly WorkVerificationReceipt[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: WorkVerificationReceipt[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const r = entry as Record<string, unknown>;
+    const verifier = typeof r.verifier === "string" ? r.verifier.trim() : "";
+    const verdict = r.verdict === "pass" || r.verdict === "fail" ? r.verdict : null;
+    const summary = typeof r.summary === "string" ? r.summary.trim() : "";
+    const provenance: EvidenceProvenance = r.provenance === "replayed" ? "replayed" : "recorded";
+    if (!verifier || !verdict) {
+      continue;
+    }
+    out.push({
+      verifier: verifier.slice(0, 120),
+      verdict,
+      summary: summary.slice(0, 400),
+      provenance,
+      recordedAt:
+        typeof r.recordedAt === "string" && r.recordedAt.trim()
+          ? r.recordedAt.trim()
+          : new Date(0).toISOString(),
+    });
+  }
+  return out.slice(-20);
+}
+
+function deriveVerificationStatus(
+  receipts: readonly WorkVerificationReceipt[],
+): "unverified" | "passed" | "failed" {
+  const live = receipts.filter((r) => r.provenance === "recorded");
+  const latest = live.at(-1);
+  if (!latest) {
+    return "unverified";
+  }
+  return latest.verdict === "pass" ? "passed" : "failed";
+}
+
+export function isValidBacklogStatus(raw: unknown): raw is LegacyWorkItemStatus {
+  return isValidWorkItemStatus(raw);
+}
+
+export function readBacklog(crewDir: string): readonly WorkItem[] {
   const file = join(crewDir, "BACKLOG.json");
   if (!existsSync(file)) {
     return [];
@@ -191,7 +307,7 @@ export function readBacklog(crewDir: string): readonly BacklogItem[] {
       : parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown }).items)
         ? (parsed as { items: unknown[] }).items
         : [];
-    const items: BacklogItem[] = [];
+    const items: WorkItem[] = [];
     for (const raw of list) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
         continue;
@@ -199,14 +315,27 @@ export function readBacklog(crewDir: string): readonly BacklogItem[] {
       const r = raw as Record<string, unknown>;
       const id = typeof r.id === "string" && r.id.trim() ? r.id.trim() : "";
       const title = typeof r.title === "string" && r.title.trim() ? r.title.trim() : "";
-      const status = isValidBacklogStatus(r.status) ? r.status : "discovered";
+      const status = normalizeWorkItemStatus(r.status) ?? "discovered";
       if (!id || !title) {
         continue;
       }
+      const verificationReceipts = parseVerificationReceipts(r.verificationReceipts);
+      const deliveryReceipts = parseDeliveryReceipts(r.deliveryReceipts);
+      const verificationStatus =
+        r.verificationStatus === "passed" || r.verificationStatus === "failed"
+          ? r.verificationStatus
+          : deriveVerificationStatus(verificationReceipts);
+      const priority =
+        typeof r.priority === "number" && Number.isFinite(r.priority)
+          ? Math.max(1, Math.min(5, Math.round(r.priority)))
+          : undefined;
       items.push({
         id,
         title,
         status,
+        ...(typeof r.objective === "string" && r.objective.trim()
+          ? { objective: r.objective.trim() }
+          : {}),
         ...(typeof r.hypothesis === "string" && r.hypothesis.trim()
           ? { hypothesis: r.hypothesis.trim() }
           : {}),
@@ -224,6 +353,22 @@ export function readBacklog(crewDir: string): readonly BacklogItem[] {
               (x): x is string => typeof x === "string" && x.trim().length > 0,
             )
           : [],
+        triedApproaches: parseAttempts(r.triedApproaches),
+        successCriteria: Array.isArray(r.successCriteria)
+          ? r.successCriteria.filter(
+              (x): x is string => typeof x === "string" && x.trim().length > 0,
+            )
+          : [],
+        ...(typeof r.blocker === "string" && r.blocker.trim() ? { blocker: r.blocker.trim() } : {}),
+        ...(typeof r.waitingOn === "string" && r.waitingOn.trim()
+          ? { waitingOn: r.waitingOn.trim() }
+          : {}),
+        ...(typeof r.nextAction === "string" && r.nextAction.trim()
+          ? { nextAction: r.nextAction.trim() }
+          : {}),
+        verificationStatus,
+        verificationReceipts,
+        deliveryReceipts,
         ...(typeof r.decision === "string" && r.decision.trim()
           ? { decision: r.decision.trim() }
           : {}),
@@ -247,6 +392,10 @@ export function readBacklog(crewDir: string): readonly BacklogItem[] {
               ),
             }
           : {}),
+        ...(typeof r.entityKey === "string" && r.entityKey.trim()
+          ? { entityKey: r.entityKey.trim() }
+          : {}),
+        ...(priority !== undefined ? { priority } : {}),
         updatedAt:
           typeof r.updatedAt === "string" && r.updatedAt.trim()
             ? r.updatedAt.trim()
@@ -260,25 +409,54 @@ export function readBacklog(crewDir: string): readonly BacklogItem[] {
   }
 }
 
-export function renderBacklogMarkdown(items: readonly BacklogItem[]): string {
+export function renderBacklogMarkdown(items: readonly WorkItem[]): string {
   if (items.length === 0) {
-    return "# Structured Work Backlog\n\nNo backlog items recorded yet.\n";
+    return "# Durable Work Queue\n\nNo work items recorded yet.\n";
   }
-  const active = items.filter((i) => !CLOSED_STATUSES.has(i.status));
-  const closed = items.filter((i) => CLOSED_STATUSES.has(i.status));
-  const formatItem = (item: BacklogItem): string => {
-    const lines = [`### [${item.status}] ${item.title} (\`${item.id}\`, rev ${item.revision})`];
+  const active = items.filter((i) => !CLOSED_WORK_ITEM_STATUSES.has(i.status));
+  const closed = items.filter((i) => CLOSED_WORK_ITEM_STATUSES.has(i.status));
+  const formatItem = (item: WorkItem): string => {
+    const lines = [
+      `### [${item.status}] ${item.title} (\`${item.id}\`, rev ${item.revision}, verify=${item.verificationStatus})`,
+    ];
+    if (item.objective) {
+      lines.push(`- **Objective:** ${item.objective}`);
+    }
     if (item.hypothesis) {
-      lines.push(`- **Hypothesis:** ${item.hypothesis}`);
+      lines.push(`- **Why / Hypothesis:** ${item.hypothesis}`);
     }
     if (item.observedBehavior) {
-      lines.push(`- **Observed behavior:** ${item.observedBehavior}`);
+      lines.push(`- **Observed:** ${item.observedBehavior}`);
     }
     if (item.existingPriorArt) {
       lines.push(`- **Existing prior art:** ${item.existingPriorArt}`);
     }
+    if (item.successCriteria.length > 0) {
+      lines.push(`- **Success criteria:** ${item.successCriteria.join(" | ")}`);
+    }
+    if (item.blocker) {
+      lines.push(`- **Blocker:** ${item.blocker}`);
+    }
+    if (item.waitingOn) {
+      lines.push(`- **Waiting on:** ${item.waitingOn}`);
+    }
+    if (item.nextAction) {
+      lines.push(`- **Next action:** ${item.nextAction}`);
+    }
     if (item.estimatedImpact) {
       lines.push(`- **Estimated impact:** ${item.estimatedImpact}`);
+    }
+    if (item.triedApproaches.length > 0) {
+      lines.push(
+        `- **Tried:** ${item.triedApproaches.map((a) => `[${a.outcome}] ${a.summary}`).join(" | ")}`,
+      );
+    }
+    if (item.deliveryReceipts.length > 0) {
+      lines.push(
+        `- **Deliveries:** ${item.deliveryReceipts.map((d) => `[${d.provenance}] ${d.kind} -> ${d.target}${d.url ? ` (${d.url})` : ""}: ${d.summary}`).join(" | ")}`,
+      );
+    } else if (item.prUrl) {
+      lines.push(`- **Deliverable:** ${item.prUrl}`);
     }
     if (item.decision || item.decisionReason) {
       lines.push(
@@ -287,9 +465,6 @@ export function renderBacklogMarkdown(items: readonly BacklogItem[]): string {
     }
     if (item.reopenRequires) {
       lines.push(`- **Reopen requires:** ${item.reopenRequires}`);
-    }
-    if (item.prUrl) {
-      lines.push(`- **PR / Deliverable:** ${item.prUrl}`);
     }
     if (item.measuredOutcome) {
       lines.push(`- **Measured outcome:** ${item.measuredOutcome}`);
@@ -308,14 +483,14 @@ export function renderBacklogMarkdown(items: readonly BacklogItem[]): string {
   };
 
   return [
-    "# Structured Work Backlog",
+    "# Durable Work Queue",
     "",
-    `Total items: ${items.length} (${active.length} active, ${closed.length} closed/settled)`,
+    `Total items: ${items.length} (${active.length} active, ${closed.length} delivered/settled)`,
     "",
-    ...(active.length > 0 ? ["## Active Work", "", ...active.map(formatItem), ""] : []),
+    ...(active.length > 0 ? ["## Active Work Items", "", ...active.map(formatItem), ""] : []),
     ...(closed.length > 0
       ? [
-          "## Settled / Closed (Do NOT reopen without genuinely new evidence or hypothesis)",
+          "## Delivered / Settled (Anti-reopen gate enforced on rejected & already_covered)",
           "",
           ...closed.map(formatItem),
           "",
@@ -324,7 +499,7 @@ export function renderBacklogMarkdown(items: readonly BacklogItem[]): string {
   ].join("\n");
 }
 
-export function writeBacklog(crewDir: string, items: readonly BacklogItem[]): void {
+export function writeBacklog(crewDir: string, items: readonly WorkItem[]): void {
   mkdirSync(crewDir, { recursive: true });
   writeFileSync(join(crewDir, "BACKLOG.json"), JSON.stringify({ items }, null, 2), "utf8");
   writeFileSync(join(crewDir, "BACKLOG.md"), renderBacklogMarkdown(items), "utf8");
@@ -334,20 +509,22 @@ export function upsertBacklogItem(
   crewDir: string,
   input: UpsertBacklogItemInput,
   nowMs = Date.now(),
+  policy?: WorkCompletionPolicy,
 ): UpsertBacklogOutcome {
   const title = input.title.trim();
   if (!title) {
     return {
       ok: false,
       error: "invalid_input",
-      message: "backlog.upsert requires a non-empty title",
+      message: "work.upsert requires a non-empty title",
     };
   }
-  if (!isValidBacklogStatus(input.status)) {
+  const normalizedStatus = normalizeWorkItemStatus(input.status);
+  if (!normalizedStatus) {
     return {
       ok: false,
       error: "invalid_input",
-      message: `Invalid backlog status "${String(input.status)}"`,
+      message: `Invalid work item status "${String(input.status)}"`,
     };
   }
 
@@ -360,38 +537,37 @@ export function upsertBacklogItem(
   );
   const existing = matchIdx >= 0 ? existingItems[matchIdx] : undefined;
 
-  // Enforced Anti-Reopen Gate: closed items cannot return to active work without genuinely
-  // new evidence or a substantively different hypothesis.
-  if (
-    existing &&
-    CLOSED_STATUSES.has(existing.status) &&
-    ACTIVE_REOPEN_STATUSES.has(input.status)
-  ) {
-    const newEvidenceList = toStringList(input.newEvidence);
-    const existingEvidenceNorm = new Set(existing.evidence.map(normalizeKey));
-    const hasFreshEvidence = newEvidenceList.some(
-      (ev) => ev.length > 0 && !existingEvidenceNorm.has(normalizeKey(ev)),
-    );
-    const candidateHyp = (input.newHypothesis ?? "").trim();
-    const existingHypNorm = normalizeKey(existing.hypothesis ?? "");
-    const hasDifferentHypothesis =
-      candidateHyp.length > 0 && normalizeKey(candidateHyp) !== existingHypNorm;
+  const newEvList = toStringList(input.newEvidence);
+  const nextSuccessCriteria =
+    input.successCriteria !== undefined
+      ? mergeStringList([], input.successCriteria)
+      : (existing?.successCriteria ?? []);
+  const nextPrUrl = input.prUrl?.trim() || input.deliveryReceipt?.url?.trim() || existing?.prUrl;
+  const nextMeasured = input.measuredOutcome?.trim() || existing?.measuredOutcome;
 
-    if (!hasFreshEvidence && !hasDifferentHypothesis) {
-      const requirementNote = existing.reopenRequires
-        ? ` Reopen condition: ${existing.reopenRequires}.`
-        : "";
-      return {
-        ok: false,
-        error: "reopen_requires_new_evidence",
-        message: `Cannot reopen "${existing.title}" (${existing.id}) from "${existing.status}" to "${input.status}" without non-empty newEvidence or a substantively different newHypothesis.${requirementNote}`,
-        existingItem: existing,
-      };
-    }
+  // Enforce runtime transition rules (anti-reopen, live-only delivery receipt, verification gate).
+  const check = validateWorkItemTransition({
+    ...(existing ? { existing } : {}),
+    nextStatus: normalizedStatus,
+    newEvidence: newEvList,
+    ...(input.newHypothesis ? { newHypothesis: input.newHypothesis } : {}),
+    ...(input.deliveryReceipt ? { incomingDeliveries: [input.deliveryReceipt] } : {}),
+    ...(input.verificationReceipt ? { incomingVerifications: [input.verificationReceipt] } : {}),
+    nextSuccessCriteria,
+    ...(nextMeasured ? { nextMeasuredOutcome: nextMeasured } : {}),
+    ...(nextPrUrl ? { nextPrUrl } : {}),
+    ...(policy ? { policy } : {}),
+  });
+  if (!check.ok) {
+    return {
+      ok: false,
+      error: check.error,
+      message: check.message,
+      ...(existing ? { existingItem: existing } : {}),
+    };
   }
 
   const stamp = new Date(nowMs).toISOString();
-  const newEvList = toStringList(input.newEvidence);
   const mergedEvidence = mergeStringList(existing?.evidence, [
     ...(input.evidence ?? []),
     ...newEvList,
@@ -401,26 +577,52 @@ export function upsertBacklogItem(
       ? mergeStringList([], input.unresolvedQuestions)
       : (existing?.unresolvedQuestions ?? []);
   const mergedFeedback = mergeStringList(existing?.humanFeedback, input.humanFeedback);
+  const mergedDeliveries: readonly WorkDeliveryReceipt[] = input.deliveryReceipt
+    ? [...(existing?.deliveryReceipts ?? []), input.deliveryReceipt].slice(-20)
+    : (existing?.deliveryReceipts ?? []);
+  const mergedVerifications: readonly WorkVerificationReceipt[] = input.verificationReceipt
+    ? [...(existing?.verificationReceipts ?? []), input.verificationReceipt].slice(-20)
+    : (existing?.verificationReceipts ?? []);
+
+  const nextObjective = input.objective?.trim() || existing?.objective;
   const nextHypothesis =
     input.newHypothesis?.trim() || input.hypothesis?.trim() || existing?.hypothesis;
   const nextObserved = input.observedBehavior?.trim() || existing?.observedBehavior;
   const nextPriorArt = input.existingPriorArt?.trim() || existing?.existingPriorArt;
+  const nextBlocker =
+    input.blocker !== undefined ? input.blocker.trim() || undefined : existing?.blocker;
+  const nextWaitingOn =
+    input.waitingOn !== undefined ? input.waitingOn.trim() || undefined : existing?.waitingOn;
+  const nextAction =
+    input.nextAction !== undefined ? input.nextAction.trim() || undefined : existing?.nextAction;
   const nextDecision = input.decision?.trim() || existing?.decision;
   const nextDecisionReason = input.decisionReason?.trim() || existing?.decisionReason;
   const nextReopenRequires = input.reopenRequires?.trim() || existing?.reopenRequires;
   const nextImpact = input.estimatedImpact?.trim() || existing?.estimatedImpact;
-  const nextMeasured = input.measuredOutcome?.trim() || existing?.measuredOutcome;
-  const nextPrUrl = input.prUrl?.trim() || existing?.prUrl;
+  const nextEntityKey = input.entityKey?.trim() || existing?.entityKey;
+  const nextPriority =
+    typeof input.priority === "number" && Number.isFinite(input.priority)
+      ? Math.max(1, Math.min(5, Math.round(input.priority)))
+      : existing?.priority;
 
-  const nextItem: BacklogItem = {
+  const nextItem: WorkItem = {
     id: existing?.id ?? (input.id?.trim() || makeItemId(title, existingIds)),
     title: existing ? title || existing.title : title,
-    status: input.status,
+    status: normalizedStatus,
+    ...(nextObjective ? { objective: nextObjective.slice(0, 600) } : {}),
     ...(nextHypothesis ? { hypothesis: nextHypothesis.slice(0, 600) } : {}),
     ...(nextObserved ? { observedBehavior: nextObserved.slice(0, 600) } : {}),
     ...(nextPriorArt ? { existingPriorArt: nextPriorArt.slice(0, 800) } : {}),
     evidence: mergedEvidence,
     unresolvedQuestions: mergedQuestions,
+    triedApproaches: existing?.triedApproaches ?? [],
+    successCriteria: nextSuccessCriteria,
+    ...(nextBlocker ? { blocker: nextBlocker.slice(0, 400) } : {}),
+    ...(nextWaitingOn ? { waitingOn: nextWaitingOn.slice(0, 300) } : {}),
+    ...(nextAction ? { nextAction: nextAction.slice(0, 400) } : {}),
+    verificationStatus: deriveVerificationStatus(mergedVerifications),
+    verificationReceipts: mergedVerifications,
+    deliveryReceipts: mergedDeliveries,
     ...(nextDecision ? { decision: nextDecision.slice(0, 300) } : {}),
     ...(nextDecisionReason ? { decisionReason: nextDecisionReason.slice(0, 600) } : {}),
     ...(nextReopenRequires ? { reopenRequires: nextReopenRequires.slice(0, 400) } : {}),
@@ -428,6 +630,8 @@ export function upsertBacklogItem(
     ...(nextMeasured ? { measuredOutcome: nextMeasured.slice(0, 500) } : {}),
     ...(nextPrUrl ? { prUrl: nextPrUrl.slice(0, 300) } : {}),
     ...(mergedFeedback.length > 0 ? { humanFeedback: mergedFeedback } : {}),
+    ...(nextEntityKey ? { entityKey: nextEntityKey.slice(0, 140) } : {}),
+    ...(nextPriority !== undefined ? { priority: nextPriority } : {}),
     updatedAt: stamp,
     revision: (existing?.revision ?? 0) + 1,
   };
@@ -447,33 +651,178 @@ export function upsertBacklogItem(
   };
 }
 
-export function recordBacklogOutcome(
+export function recordWorkAttempt(
   crewDir: string,
-  input: RecordBacklogOutcomeInput,
+  input: RecordWorkAttemptInput,
   nowMs = Date.now(),
-):
-  | { readonly ok: true; readonly item: BacklogItem }
-  | { readonly ok: false; readonly error: string } {
+): { readonly ok: true; readonly item: WorkItem } | { readonly ok: false; readonly error: string } {
   const key = input.id.trim();
-  if (!key) {
-    return { ok: false, error: "backlog.recordOutcome requires an id" };
+  const summary = input.summary.trim();
+  if (!key || !summary) {
+    return { ok: false, error: "work.recordAttempt requires non-empty id and summary" };
   }
   const items = [...readBacklog(crewDir)];
   const normKey = normalizeKey(key);
   const idx = items.findIndex((i) => i.id === key || normalizeKey(i.title) === normKey);
   const existing = idx >= 0 ? items[idx] : undefined;
   if (!existing) {
-    return { ok: false, error: `Backlog item not found: ${key}` };
+    return { ok: false, error: `Work item not found: ${key}` };
   }
-  const nextStatus =
-    input.status && isValidBacklogStatus(input.status) ? input.status : existing.status;
-  const feedbackIncoming = toStringList(input.humanFeedback);
-  const mergedFeedback = mergeStringList(existing.humanFeedback, feedbackIncoming);
-  const nextPrUrl = input.prUrl?.trim() || existing.prUrl;
-  const nextMeasured = input.measuredOutcome?.trim() || existing.measuredOutcome;
-  const updated: BacklogItem = {
+  const attempt: WorkItemAttempt = {
+    summary: summary.slice(0, 400),
+    outcome: input.outcome,
+    at: new Date(nowMs).toISOString(),
+    ...(input.actor?.trim() ? { actor: input.actor.trim().slice(0, 120) } : {}),
+  };
+  const updated: WorkItem = {
+    ...existing,
+    triedApproaches: [...existing.triedApproaches, attempt].slice(-20),
+    updatedAt: attempt.at,
+    revision: existing.revision + 1,
+  };
+  items[idx] = updated;
+  writeBacklog(crewDir, items);
+  return { ok: true, item: updated };
+}
+
+export function recordWorkVerification(
+  crewDir: string,
+  input: RecordWorkVerificationInput,
+  nowMs = Date.now(),
+): { readonly ok: true; readonly item: WorkItem } | { readonly ok: false; readonly error: string } {
+  const key = input.id.trim();
+  if (!key || !input.verifier.trim()) {
+    return { ok: false, error: "work.recordVerification requires id and verifier" };
+  }
+  const items = [...readBacklog(crewDir)];
+  const normKey = normalizeKey(key);
+  const idx = items.findIndex(
+    (i) => i.id === key || i.entityKey === key || normalizeKey(i.title) === normKey,
+  );
+  const existing = idx >= 0 ? items[idx] : undefined;
+  if (!existing) {
+    return { ok: false, error: `Work item not found: ${key}` };
+  }
+  const receipt: WorkVerificationReceipt = {
+    verifier: input.verifier.trim().slice(0, 120),
+    verdict: input.verdict,
+    summary: input.summary.trim().slice(0, 400),
+    provenance: input.provenance,
+    recordedAt: new Date(nowMs).toISOString(),
+  };
+  const nextReceipts = [...existing.verificationReceipts, receipt].slice(-20);
+  const updated: WorkItem = {
+    ...existing,
+    verificationReceipts: nextReceipts,
+    verificationStatus: deriveVerificationStatus(nextReceipts),
+    updatedAt: receipt.recordedAt,
+    revision: existing.revision + 1,
+  };
+  items[idx] = updated;
+  writeBacklog(crewDir, items);
+  return { ok: true, item: updated };
+}
+
+export function recordWorkDelivery(
+  crewDir: string,
+  input: RecordWorkDeliveryInput,
+  nowMs = Date.now(),
+): { readonly ok: true; readonly item: WorkItem } | { readonly ok: false; readonly error: string } {
+  const key = input.id.trim();
+  if (!key || !input.kind.trim() || !input.summary.trim()) {
+    return { ok: false, error: "work.recordDelivery requires id, kind, and summary" };
+  }
+  const items = [...readBacklog(crewDir)];
+  const normKey = normalizeKey(key);
+  const idx = items.findIndex(
+    (i) => i.id === key || i.entityKey === key || normalizeKey(i.title) === normKey,
+  );
+  const existing = idx >= 0 ? items[idx] : undefined;
+  if (!existing) {
+    return { ok: false, error: `Work item not found: ${key}` };
+  }
+  const receipt: WorkDeliveryReceipt = {
+    kind: input.kind.trim().slice(0, 80),
+    target: input.target.trim().slice(0, 200),
+    summary: input.summary.trim().slice(0, 400),
+    ...(input.url?.trim() ? { url: input.url.trim().slice(0, 300) } : {}),
+    provenance: input.provenance,
+    recordedAt: new Date(nowMs).toISOString(),
+    ...(input.confirmedBy?.trim() ? { confirmedBy: input.confirmedBy.trim().slice(0, 120) } : {}),
+  };
+
+  let nextStatus = existing.status;
+  if (input.markDelivered) {
+    const check = validateWorkItemTransition({
+      existing,
+      nextStatus: "delivered",
+      incomingDeliveries: [receipt],
+      ...(receipt.url ? { nextPrUrl: receipt.url } : {}),
+      ...(input.policy ? { policy: input.policy } : {}),
+    });
+    if (!check.ok) {
+      return { ok: false, error: check.message };
+    }
+    nextStatus = "delivered";
+  }
+
+  const updated: WorkItem = {
     ...existing,
     status: nextStatus,
+    deliveryReceipts: [...existing.deliveryReceipts, receipt].slice(-20),
+    ...(receipt.url && !existing.prUrl ? { prUrl: receipt.url } : {}),
+    updatedAt: receipt.recordedAt,
+    revision: existing.revision + 1,
+  };
+  items[idx] = updated;
+  writeBacklog(crewDir, items);
+  return { ok: true, item: updated };
+}
+
+export function recordBacklogOutcome(
+  crewDir: string,
+  input: RecordBacklogOutcomeInput,
+  nowMs = Date.now(),
+): { readonly ok: true; readonly item: WorkItem } | { readonly ok: false; readonly error: string } {
+  const key = input.id.trim();
+  if (!key) {
+    return { ok: false, error: "work.recordOutcome requires an id" };
+  }
+  const items = [...readBacklog(crewDir)];
+  const normKey = normalizeKey(key);
+  const idx = items.findIndex((i) => i.id === key || normalizeKey(i.title) === normKey);
+  const existing = idx >= 0 ? items[idx] : undefined;
+  if (!existing) {
+    return { ok: false, error: `Work item not found: ${key}` };
+  }
+  const nextStatus =
+    (input.status ? normalizeWorkItemStatus(input.status) : null) ?? existing.status;
+  const feedbackIncoming = toStringList(input.humanFeedback);
+  const mergedFeedback = mergeStringList(existing.humanFeedback, feedbackIncoming);
+  const nextPrUrl = input.prUrl?.trim() || input.deliveryReceipt?.url?.trim() || existing.prUrl;
+  const nextMeasured = input.measuredOutcome?.trim() || existing.measuredOutcome;
+  const nextDeliveries = input.deliveryReceipt
+    ? [...existing.deliveryReceipts, input.deliveryReceipt].slice(-20)
+    : existing.deliveryReceipts;
+
+  if (nextStatus !== existing.status) {
+    const check = validateWorkItemTransition({
+      existing,
+      nextStatus,
+      ...(input.deliveryReceipt ? { incomingDeliveries: [input.deliveryReceipt] } : {}),
+      ...(nextMeasured ? { nextMeasuredOutcome: nextMeasured } : {}),
+      ...(nextPrUrl ? { nextPrUrl } : {}),
+      ...(input.policy ? { policy: input.policy } : {}),
+    });
+    if (!check.ok) {
+      return { ok: false, error: check.message };
+    }
+  }
+
+  const updated: WorkItem = {
+    ...existing,
+    status: nextStatus,
+    deliveryReceipts: nextDeliveries,
     ...(nextPrUrl ? { prUrl: nextPrUrl.slice(0, 300) } : {}),
     ...(nextMeasured ? { measuredOutcome: nextMeasured.slice(0, 500) } : {}),
     ...(mergedFeedback.length > 0 ? { humanFeedback: mergedFeedback } : {}),
@@ -487,15 +836,15 @@ export function recordBacklogOutcome(
 
 /**
  * Matches a human feedback note (e.g. from Inbox resolution or PR review) against an existing
- * backlog item strictly by deterministic identifier (exact backlog item ID or PR URL) — never
- * fuzzy word overlap. Unmatched feedback is still recorded in OUTCOMES.jsonl for semantic review.
+ * work item strictly by deterministic identifier (exact item ID or PR/deliverable URL).
+ * Unmatched feedback is still recorded in OUTCOMES.jsonl for semantic review.
  */
 export function attachFeedbackToMatchingBacklogItem(
   crewDir: string,
   matchHint: string,
   feedback: string,
   nowMs = Date.now(),
-  extra?: { readonly status?: BacklogStatus; readonly prUrl?: string },
+  extra?: { readonly status?: LegacyWorkItemStatus; readonly prUrl?: string },
 ): boolean {
   const items = [...readBacklog(crewDir)];
   if (items.length === 0) {
@@ -504,7 +853,7 @@ export function attachFeedbackToMatchingBacklogItem(
   const hintLower = matchHint.toLowerCase();
   const normalizedPrHint = extra?.prUrl?.trim().replace(/\/+$/, "").toLowerCase();
 
-  let target: BacklogItem | undefined;
+  let target: WorkItem | undefined;
   for (const item of items) {
     if (hintLower.includes(item.id.toLowerCase())) {
       target = item;
@@ -515,46 +864,85 @@ export function attachFeedbackToMatchingBacklogItem(
       target = item;
       break;
     }
+    if (
+      item.deliveryReceipts.some((r) => {
+        const u = r.url?.trim().replace(/\/+$/, "").toLowerCase();
+        return Boolean(u && (normalizedPrHint === u || hintLower.includes(u)));
+      })
+    ) {
+      target = item;
+      break;
+    }
   }
   if (!target) {
     return false;
   }
+  const stamp = new Date(nowMs).toISOString();
   const res = recordBacklogOutcome(
     crewDir,
     {
       id: target.id,
       ...(extra?.status ? { status: extra.status } : {}),
-      ...(extra?.prUrl ? { prUrl: extra.prUrl } : {}),
+      ...(extra?.prUrl
+        ? {
+            prUrl: extra.prUrl,
+            deliveryReceipt: {
+              kind: "external_event",
+              target: extra.prUrl,
+              summary: feedback,
+              url: extra.prUrl,
+              provenance: "recorded",
+              recordedAt: stamp,
+            },
+          }
+        : {}),
       humanFeedback: feedback,
+      // External confirmation (e.g. PR merged webhook / human approval) satisfies delivery without local re-verify.
+      policy: { requireIndependentVerification: false },
     },
     nowMs,
   );
   return res.ok;
 }
 
-export function formatBacklogDigest(items: readonly BacklogItem[], maxChars = 4_000): string {
+export function formatBacklogDigest(items: readonly WorkItem[], maxChars = 4_000): string {
   if (items.length === 0) {
-    return "No structured backlog items yet (record discoveries, prior-art audits, and decisions with backlog.upsert).";
+    return "No durable work items yet (record discoveries, hypotheses, success criteria, and decisions via work.upsert).";
   }
-  const active = items.filter((i) => !CLOSED_STATUSES.has(i.status));
-  const closed = items.filter((i) => CLOSED_STATUSES.has(i.status));
+  const actionable = selectActionableWorkItems(items, 10);
+  const blockedOrWaiting = items.filter((i) => i.status === "blocked" || i.status === "waiting");
+  const closed = items.filter((i) => CLOSED_WORK_ITEM_STATUSES.has(i.status));
   const lines: string[] = [];
-  if (active.length > 0) {
-    lines.push("Active items:");
-    for (const item of active.slice(0, 14)) {
+
+  if (actionable.length > 0) {
+    lines.push(
+      "Priority actionable work items (advance in-flight items before starting fresh discovery):",
+    );
+    for (const item of actionable) {
+      const next = item.nextAction ? ` | next: ${item.nextAction.slice(0, 100)}` : "";
+      const tried =
+        item.triedApproaches.length > 0 ? ` | tried=${item.triedApproaches.length}` : "";
+      const verify =
+        item.verificationStatus !== "unverified" ? ` | verify=${item.verificationStatus}` : "";
       const priorArt = item.existingPriorArt
-        ? ` | priorArt: ${item.existingPriorArt.slice(0, 120)}`
+        ? ` | priorArt: ${item.existingPriorArt.slice(0, 90)}`
         : "";
-      const impact = item.estimatedImpact ? ` | impact: ${item.estimatedImpact.slice(0, 80)}` : "";
-      lines.push(`- [${item.status}] ${item.id}: ${item.title}${priorArt}${impact}`);
+      lines.push(`- [${item.status}] ${item.id}: ${item.title}${next}${tried}${verify}${priorArt}`);
+    }
+  }
+  if (blockedOrWaiting.length > 0) {
+    lines.push("Blocked / Waiting items:");
+    for (const item of blockedOrWaiting.slice(0, 8)) {
+      const why = item.blocker ?? item.waitingOn ?? "waiting";
+      lines.push(`- [${item.status}] ${item.id}: ${item.title} — ${why.slice(0, 120)}`);
     }
   }
   if (closed.length > 0) {
     lines.push(
-      "Closed / settled items (anti-reopen gate active — do NOT reinvestigate without genuinely new evidence):",
+      "Delivered / settled items (anti-reopen gate enforced on rejected & already_covered):",
     );
-    for (const item of closed.slice(0, 14)) {
-      const why = item.decisionReason ?? item.existingPriorArt ?? item.measuredOutcome ?? "";
+    for (const item of closed.slice(0, 12)) {
+      const why = item.measuredOutcome ?? item.decisionReason ?? item.existingPriorArt ?? "";
       const reopen = item.reopenRequires
         ? ` | reopenRequires: ${item.reopenRequires.slice(0, 90)}`
         : "";
@@ -566,7 +954,7 @@ export function formatBacklogDigest(items: readonly BacklogItem[], maxChars = 4_
   const joined = lines.join("\n");
   return joined.length <= maxChars
     ? joined
-    : `${joined.slice(0, maxChars - 24)}\n... (use backlog.list)`;
+    : `${joined.slice(0, maxChars - 24)}\n... (use work.list)`;
 }
 
 export function recordOutcomeEntry(

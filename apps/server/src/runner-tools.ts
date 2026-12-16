@@ -21,6 +21,8 @@ import {
   readBacklog,
   recordBacklogOutcome,
   recordOutcomeEntry,
+  recordWorkAttempt,
+  recordWorkDelivery,
   upsertBacklogItem,
 } from "./crew-backlog.js";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
@@ -55,6 +57,9 @@ export interface DeliveryTelemetry {
   backlogUpdates: number;
   priorArtAudits: number;
   codeModeRuns: number;
+  workItemsExecuted: number;
+  externalDeliveries: number;
+  programsAuthored: number;
   lastCheckpointReadOnlyCount: number;
 }
 
@@ -80,6 +85,9 @@ export function createDeliveryTelemetry(): DeliveryTelemetry {
     backlogUpdates: 0,
     priorArtAudits: 0,
     codeModeRuns: 0,
+    workItemsExecuted: 0,
+    externalDeliveries: 0,
+    programsAuthored: 0,
     lastCheckpointReadOnlyCount: 0,
   };
 }
@@ -102,7 +110,12 @@ export function evaluateDeliveryCheckpoint(
   if (!telemetry) {
     return undefined;
   }
-  if (telemetry.readOnlyWorkers < 4 || telemetry.coderWorkers > 0) {
+  const hasConcreteExecution =
+    telemetry.coderWorkers > 0 ||
+    telemetry.workItemsExecuted > 0 ||
+    telemetry.externalDeliveries > 0 ||
+    telemetry.programsAuthored > 0;
+  if (telemetry.readOnlyWorkers < 4 || hasConcreteExecution) {
     return undefined;
   }
   if (
@@ -121,7 +134,7 @@ export function evaluateDeliveryCheckpoint(
     codeEdits: telemetry.codeEdits,
     browserChecks: telemetry.browserChecks,
     guidance:
-      'Delivery-balance checkpoint: 4+ read_only workers have run with 0 coder workers. Stop expanding read-only discovery. Select the highest-impact confirmed finding, bootstrap/start the live dev environment via sandbox.devEnv if needed, spawn a "coder" worker in an isolated sandbox.worktree, and independently verify via a fresh "verify" worker using sandbox.browser, tests, or PR preview.',
+      'Action-balance checkpoint: 4+ read_only workers have run with 0 concrete execution, program authoring, or delivery steps. Stop expanding read-only discovery. Select the highest-priority WorkItem (`work.list`), advance it into "executing" using your ready capabilities or by authoring a reusable program under software/, independently verify the result via a fresh "verify" worker, and deliver it.',
   };
 }
 
@@ -744,8 +757,8 @@ export async function executeBuiltInTool(
     };
   }
 
-  // --- Persistent Structured Work / Opportunity Backlog (domain-agnostic) ---
-  if (tool === "backlog.list") {
+  // --- Authoritative Durable Work Queue (domain-agnostic; supports `work.*` and legacy `backlog.*`) ---
+  if (tool === "work.list" || tool === "backlog.list") {
     const items = ctx.isReplay ? [] : readBacklog(ctx.crewDir);
     const statusFilter =
       typeof args.status === "string" && isValidBacklogStatus(args.status)
@@ -767,7 +780,7 @@ export async function executeBuiltInTool(
     };
   }
 
-  if (tool === "backlog.upsert") {
+  if (tool === "work.upsert" || tool === "backlog.upsert") {
     const title = typeof args.title === "string" ? args.title.trim() : "";
     const status = args.status;
     if (!title || !isValidBacklogStatus(status)) {
@@ -778,7 +791,7 @@ export async function executeBuiltInTool(
           ok: false,
           error: "invalid_input",
           message:
-            'backlog.upsert requires title and valid status ("discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected")',
+            'work.upsert requires title and valid status ("discovered"|"investigating"|"ready"|"executing"|"verifying"|"delivered"|"measuring"|"completed"|"blocked"|"waiting"|"rejected"|"already_covered")',
         },
       };
     }
@@ -807,12 +820,17 @@ export async function executeBuiltInTool(
         observation: { ok: true, title, status, replaySimulated: true },
       };
     }
+    const priority =
+      typeof args.priority === "number" && Number.isFinite(args.priority)
+        ? args.priority
+        : undefined;
     const result = upsertBacklogItem(
       ctx.crewDir,
       {
         ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
         title,
         status,
+        ...(typeof args.objective === "string" ? { objective: args.objective } : {}),
         ...(typeof args.hypothesis === "string" ? { hypothesis: args.hypothesis } : {}),
         ...(typeof args.observedBehavior === "string"
           ? { observedBehavior: args.observedBehavior }
@@ -824,6 +842,10 @@ export async function executeBuiltInTool(
         ...(strArr(args.unresolvedQuestions)
           ? { unresolvedQuestions: strArr(args.unresolvedQuestions) }
           : {}),
+        ...(strArr(args.successCriteria) ? { successCriteria: strArr(args.successCriteria) } : {}),
+        ...(typeof args.blocker === "string" ? { blocker: args.blocker } : {}),
+        ...(typeof args.waitingOn === "string" ? { waitingOn: args.waitingOn } : {}),
+        ...(typeof args.nextAction === "string" ? { nextAction: args.nextAction } : {}),
         ...(typeof args.decision === "string" ? { decision: args.decision } : {}),
         ...(typeof args.decisionReason === "string" ? { decisionReason: args.decisionReason } : {}),
         ...(typeof args.reopenRequires === "string" ? { reopenRequires: args.reopenRequires } : {}),
@@ -835,6 +857,8 @@ export async function executeBuiltInTool(
           : {}),
         ...(typeof args.prUrl === "string" ? { prUrl: args.prUrl } : {}),
         ...(strArr(args.humanFeedback) ? { humanFeedback: strArr(args.humanFeedback) } : {}),
+        ...(typeof args.entityKey === "string" ? { entityKey: args.entityKey } : {}),
+        ...(priority !== undefined ? { priority } : {}),
         ...(newEv !== undefined ? { newEvidence: newEv } : {}),
         ...(typeof args.newHypothesis === "string" ? { newHypothesis: args.newHypothesis } : {}),
       },
@@ -845,6 +869,13 @@ export async function executeBuiltInTool(
       if (hasPriorArt) {
         ctx.deliveryTelemetry.priorArtAudits += 1;
       }
+      if (
+        result.item.status === "executing" ||
+        result.item.status === "verifying" ||
+        result.item.status === "delivered"
+      ) {
+        ctx.deliveryTelemetry.workItemsExecuted += 1;
+      }
     }
     return {
       handled: true,
@@ -853,7 +884,101 @@ export async function executeBuiltInTool(
     };
   }
 
-  if (tool === "backlog.recordOutcome") {
+  if (tool === "work.recordAttempt") {
+    const id = typeof args.id === "string" ? args.id.trim() : "";
+    const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+    const outcome =
+      args.outcome === "succeeded" || args.outcome === "failed" || args.outcome === "inconclusive"
+        ? args.outcome
+        : "inconclusive";
+    if (!id || !summary) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: false, error: "work.recordAttempt requires id and summary" },
+      };
+    }
+    if (ctx.isReplay) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: true, id, outcome, replaySimulated: true },
+      };
+    }
+    const recorded = recordWorkAttempt(
+      ctx.crewDir,
+      {
+        id,
+        summary,
+        outcome,
+        ...(typeof args.actor === "string" ? { actor: args.actor } : {}),
+      },
+      ctx.nowMs(),
+    );
+    if (recorded.ok && ctx.deliveryTelemetry) {
+      ctx.deliveryTelemetry.workItemsExecuted += 1;
+    }
+    return {
+      handled: true,
+      effect: "write",
+      observation: boundJsonValue(recorded, 30, 4_000),
+    };
+  }
+
+  if (tool === "work.recordDelivery") {
+    const id = typeof args.id === "string" ? args.id.trim() : "";
+    const kind = typeof args.kind === "string" ? args.kind.trim() : "";
+    const target = typeof args.target === "string" ? args.target.trim() : "";
+    const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+    const url = typeof args.url === "string" ? args.url.trim() : undefined;
+    if (!id || !kind || !summary) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: false, error: "work.recordDelivery requires id, kind, and summary" },
+      };
+    }
+    // Provenance is ALWAYS enforced by the runtime (never trusted from LLM args):
+    // simulated/replayed runs cannot forge live delivery receipts.
+    const provenance = ctx.isReplay ? "replayed" : "recorded";
+    if (ctx.isReplay) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "simulated_delivery_rejected",
+          message: "Simulated/replayed runs cannot establish live delivery receipts.",
+          replaySimulated: true,
+        },
+      };
+    }
+    const recorded = recordWorkDelivery(
+      ctx.crewDir,
+      {
+        id,
+        kind,
+        target: target || kind,
+        summary,
+        ...(url ? { url } : {}),
+        provenance,
+        ...(typeof args.confirmedBy === "string" ? { confirmedBy: args.confirmedBy } : {}),
+        markDelivered: args.markDelivered !== false,
+      },
+      ctx.nowMs(),
+    );
+    if (recorded.ok && ctx.deliveryTelemetry) {
+      ctx.deliveryTelemetry.externalDeliveries += 1;
+      ctx.deliveryTelemetry.workItemsExecuted += 1;
+    }
+    return {
+      handled: true,
+      effect: "write",
+      observation: boundJsonValue(recorded, 30, 4_000),
+    };
+  }
+
+  if (tool === "work.recordOutcome" || tool === "backlog.recordOutcome") {
     const id = typeof args.id === "string" ? args.id.trim() : "";
     if (!id) {
       return {
@@ -1154,6 +1279,9 @@ export async function executeBuiltInTool(
     }
     if (ctx.deliveryTelemetry) {
       ctx.deliveryTelemetry.codeEdits += 1;
+      if (artifactKind === "script") {
+        ctx.deliveryTelemetry.programsAuthored += 1;
+      }
     }
     ctx.recordArtifact({
       id: `${ctx.crew.id}/art_${canonical.replace(/[^a-z0-9]+/gi, "_")}`,

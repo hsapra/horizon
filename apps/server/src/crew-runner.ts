@@ -15,11 +15,13 @@ import {
   computeRunOutcomeScore,
   crewMode,
   extractRunScoreSignalsFromEvents,
+  formatCapabilityRegistryPrompt,
   parseAgentHarnessSpec,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
+import { buildCrewCapabilityRegistry } from "./capability-registry.js";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { crewSlug } from "./daemon-helpers.js";
@@ -179,20 +181,26 @@ function buildSystemPrompt(params: {
   readonly verifierAgentSpec?: AgentHarnessSpec;
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly hasSandbox: boolean;
+  readonly hasRepoTools: boolean;
+  readonly capabilitySummary: string;
   readonly externalToolLines: readonly string[];
   readonly harnessContext: string;
   readonly maxSteps: number;
 }): string {
   const sandboxToolLines = params.hasSandbox
     ? [
-        "- sandbox.status (read) — Inspect sandbox isolation, installed runtimes, cloned repos, and screenshots | args: {}",
-        "- sandbox.repoSync (read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth | args: { owner: string, repo: string, branch?: string, dir?: string }",
+        "- sandbox.status (read) — Inspect sandbox isolation, installed runtimes, and workspace assets | args: {}",
         '- sandbox.fs (read/write workspace) — list, read (startLine/endLine), write, patch, search, or delete files inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, replaceAll?: boolean, query?: string }',
-        "- sandbox.exec (read) — Run terminal commands inside /workspace (tests, builds, linters, git diff) with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
-        '- sandbox.browser (read) — Multi-runtime headless Chromium verification (Python or Node Playwright + system Chrome fallback): optionally boot a server, load a URL, persist auth sessions via `storageStateName`, inspect API/XHR `networkRequests` & `consoleErrors`, run steps (`click`|"fill"|"select"|"press"|"wait"|"waitForSelector"|"waitForUrl"|"assertText"|"eval"), capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, captureNetwork?: boolean, storageStateName?: string, headers?: object, viewport?: { width: number, height: number }, steps?: [...] }',
-        '- sandbox.devEnv (read/write workspace) — Real persistent dev environment & PR preview lifecycle: `inspect` stack/browser/services/`.horizon/dev-env.json`, `bootstrap` deps + synthetic seed + sandbox-local Playwright (`installBrowser: true`), `start` persistent background services (frontend, API, workers) with TCP/HTTP readiness checks, check `status`, read `logs`, `stop` services, or `preview` to launch/discover + healthcheck a full-stack PR preview environment | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [{ id, name, command, cwd?, port?, healthUrl?, readinessTimeoutSec? }], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
-        '- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace. Python scripts can `import horizon_rpc; horizon_rpc.call("posthog.queryHogQL", {"query": "...", "limit": 2000})` (or call any read-only connected connector/MCP tool, plus `horizon_rpc.list_tools()`) to join/aggregate multi-source data in Python and print compact aggregate JSON! | args: { path: string, args?: string[], input?: object, timeoutSec?: number }',
-        '- sandbox.worktree (write workspace) — Create/list/remove isolated git worktrees under worktrees/<name> (optionally symlinking local caches via linkDirs) so parallel workstreams edit, build, and test on separate branches simultaneously | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
+        "- sandbox.exec (read) — Run terminal commands inside /workspace with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
+        "- sandbox.browser (read) — Multi-runtime headless Chromium automation & verification: load URLs, persist auth sessions via `storageStateName`, inspect API/XHR `networkRequests` & `consoleErrors`, run interactive steps, capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, captureNetwork?: boolean, storageStateName?: string, headers?: object, viewport?: { width: number, height: number }, steps?: [...] }",
+        "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh program inside /workspace. Python programs can `import horizon_rpc; horizon_rpc.call(...)` and `horizon_rpc.list_tools()` to query connected read-only systems, aggregate data, and emit compact JSON | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
+        ...(params.hasRepoTools
+          ? [
+              "- sandbox.repoSync (read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth | args: { owner: string, repo: string, branch?: string, dir?: string }",
+              '- sandbox.devEnv (read/write workspace) — Persistent dev environment & PR preview lifecycle (`inspect`, `bootstrap`, `start`, `status`, `logs`, `stop`, `preview`) | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [...], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
+              '- sandbox.worktree (write workspace) — Create/list/remove isolated git worktrees under worktrees/<name> so parallel branches edit, build, and test concurrently | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
+            ]
+          : []),
       ]
     : [];
 
@@ -208,9 +216,11 @@ function buildSystemPrompt(params: {
     "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
     '- wiki.write (write) — Create/update a dense Markdown page directly in the Company LLM Wiki (include ## Summary, ## Key Facts, ## Invariants & Gotchas, ## Sources, and [[wikilinks]]) | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
     '- wiki.ingest (write) — Archive a raw discovery and have the Wiki Librarian hybrid-match and merge it into the right namespace/pages | args: { title: string, content: string, source?: string, namespaceHint?: "company"|"repos"|"systems"|"customers"|"decisions"|"playbooks" }',
-    '- backlog.list (read) — Read structured work/opportunity backlog (`BACKLOG.json`) | args: { status?: "discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected" }',
-    "- backlog.upsert (write workspace) — Create/update a structured backlog item with prior-art audit, evidence, and decision (enforces anti-reopen gate on closed items unless `newEvidence` or `newHypothesis` is provided) | args: { id?, title, status, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, newEvidence?, newHypothesis? }",
-    "- backlog.recordOutcome (write workspace) — Record PR URL, measured outcome, or human feedback on an existing backlog item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
+    '- work.list (read) — Read the authoritative durable Work Queue (`BACKLOG.json`). Work items survive across sessions; each session advances the highest-value item | args: { status?: "discovered"|"investigating"|"ready"|"executing"|"verifying"|"delivered"|"measuring"|"completed"|"blocked"|"waiting"|"rejected"|"already_covered" }',
+    "- work.upsert (write workspace) — Create/update an authoritative durable WorkItem (runtime enforces anti-reopen on closed items unless `newEvidence` or `newHypothesis` is provided, and enforces live verification + live delivery receipts before `delivered`/`completed`) | args: { id?, title, objective?, status, priority?, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, successCriteria?, blocker?, waitingOn?, nextAction?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, entityKey?, newEvidence?, newHypothesis? }",
+    '- work.recordAttempt (write workspace) — Log what this session tried on a WorkItem so future sessions never repeat failed approaches | args: { id, summary, outcome: "succeeded"|"failed"|"inconclusive", actor? }',
+    "- work.recordDelivery (write workspace) — Record an external live delivery receipt on a WorkItem (rejected during replay/simulation; live execution only; marks item `delivered` when verification gate is satisfied unless `markDelivered: false`) | args: { id, kind, target?, summary, url?, confirmedBy?, markDelivered? }",
+    "- work.recordOutcome (write workspace) — Record measured real-world outcome, delivery URL, or human feedback on a WorkItem | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
     "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
@@ -230,24 +240,25 @@ function buildSystemPrompt(params: {
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
     `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
     "DELEGATE-FIRST ORCHESTRATION (Director -> Managers -> Specialists -> Independent Verifier, up to depth 3):",
-    "- YOU ARE THE ORCHESTRATOR, NOT A SOLO GRIND WORKER: spend 1-2 turns orienting (PLAN.md, MEMORY.md, git status, or incoming trigger), then delegate execution via `fleet.delegate` instead of running long chains of raw `sandbox.exec` / `sandbox.fs` loops in your own context.",
+    "- YOU ARE THE ORCHESTRATOR, NOT A SOLO GRIND WORKER: Your Durable Work Queue (`BACKLOG.json`), `PLAN.md`, and `MEMORY.md` are ALREADY preloaded in your Turn-1 Authoritative Operating Brief below — do NOT waste Turn 1 calling `work.list` unless you need to filter by a specific status or refresh mid-run. Delegate execution via `fleet.delegate` instead of running long sequential loops in your own context.",
     "- SPAWN `manager` workers for compound workstreams (they decompose further, spawn depth-2/3 `read_only`, `coder`, and `verify` specialists, and can persist recurring role blueprints under `agents/<role>.md`).",
-    "- SPAWN 2-6 parallel `read_only` / `coder` / `verify` workers whenever multiple subsystems, branches, PRs, issues, or accounts can progress concurrently.",
-    "- MULTI-WORKSTREAM PARALLELISM & RECONCILIATION: When a goal or steering spans multiple independent pillars/workstreams, launch parallel `manager` workstreams simultaneously from Turn 1 instead of finishing one pillar before starting the next. Give parallel repo workstreams isolated branches via `sandbox.worktree` so they edit, build, and test concurrently without colliding. When workstreams return, reconcile overlapping findings into PLAN.md/MEMORY.md/Wiki; if two code branches overlap or `main` advances after a PR merges, rebase the worktree onto latest `main`, re-verify, and push idempotently to the same branch.",
-    "- ALWAYS attach `entityKey` (e.g. `branch/<name>`, `pr/<num>`, `issue/<num>`, `account/<id>`) when delegating work on a specific entity so workers inherit persistent `entities/<key>.md` state across runs without context rot.",
-    "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) whenever a recurring role emerges so future runs inherit it automatically.",
-    "- ALWAYS spawn a fresh-context `verify` worker before any PR or external write; proceed only on verdict `pass`.",
+    "- SPAWN 2-6 parallel workers whenever multiple work items, subsystems, or accounts can progress concurrently.",
+    "- MULTI-WORKSTREAM PARALLELISM & RECONCILIATION: When a goal or steering spans multiple independent work items or pillars, launch parallel `manager` or specialist workstreams simultaneously instead of serializing independent items. Reconcile findings back into the Durable Work Queue (`work.upsert`) and Org Wiki.",
+    '- ALWAYS attach `entityKey` (prefer the `WorkItem` ID `wi_...` or entity identifier) when delegating work so workers inherit persistent `entities/<key>.md` state and `mode: "verify"` workers automatically record live runtime verification receipts.',
+    "- AUTHOR persistent specialist specs (`workspace.writeFile` under `agents/<role>.md`) and reusable deterministic programs (`software/<name>.py` or `scripts/<name>.py`) whenever recurring work appears so future cycles become faster and cheaper.",
+    "- ALWAYS spawn a fresh-context `verify` worker (or independent verification check) before marking a WorkItem `delivered`; proceed only on verdict `pass`.",
     ...(params.verifierAgentSpec?.prompt
       ? [
           `- Active Independent Verifier policy (agents/verifier.md) is enforced automatically on every \`mode: "verify"\` worker: ${params.verifierAgentSpec.role}.`,
         ]
       : []),
-    "- END-TO-END OWNERSHIP LOOP (5 Stages — NEVER stall in research-only loops):",
-    "  1) Discover (max 1-2 targeted waves): Confirm the highest-impact problem or opportunity with concrete code/data evidence. Never spawn endless read_only workers without transitioning to delivery.",
-    "  2) Reproduce in Live Dev Env: Use `sandbox.devEnv` (`inspect` -> `bootstrap` with `installBrowser: true` / synthetic seed -> `start`) to run real frontend, API, and background worker services persistently across turns, and reproduce issues via `sandbox.browser` or tests.",
-    '  3) Implement via `coder` in Isolated Worktree: Delegate scoped code changes to `mode: "coder"` workers inside `sandbox.worktree` so they edit, test, exercise the live app, and check service logs.',
-    '  4) Independently Verify via `verify`: Always run a fresh-context `mode: "verify"` worker that exercises real operator workflows via `sandbox.browser` (`storageStateName` for login persistence, checking `consoleErrors` and `networkRequests`), inspects worker/service logs, and verifies full-stack PR preview environments via `sandbox.devEnv({ op: "preview" })` when available.',
-    "  5) Ship & Verify Production Outcomes: Open/update PRs with verified evidence, monitor CI/preview/merge status via a workstream `manager` or specialist tagged with `entityKey`, and push verified updates idempotently until resolved.",
+    "- DURABLE WORK-ITEM LIFECYCLE (Domain-Agnostic — work items survive across sessions; each session advances the highest-value work):",
+    "  1) Observe & Identify: Inspect connected systems, incoming events, and your preloaded Durable Work Queue (call `work.list` only to filter by status or refresh mid-run). Record new opportunities/tasks with clear `objective`, `hypothesis`, `successCriteria`, and `existingPriorArt`.",
+    "  2) Prioritize & Plan: Advance in-flight items (`verifying` -> `executing` -> `ready`) before opening new discovery. Record tried approaches via `work.recordAttempt` so future sessions never repeat dead ends.",
+    "  3) Execute with Composable Capabilities: Use whichever connected tools, scripts/programs (`sandbox.runCode`), or delegated specialists the work requires. Convert recurring data collection, checks, or workflows into reusable software under `software/` or `scripts/`.",
+    '  4) Independently Verify: Confirm the intended result was actually achieved (via a fresh `mode: "verify"` worker tagged with `entityKey: <workItemId>` or independent read-back). The runtime enforces live verification & delivery receipts — simulated/replayed receipts never establish live delivery.',
+    "  5) Deliver & Measure Impact: Deliver the verified output and record it via `work.recordDelivery`, then move the item to `measuring` until real downstream outcomes are observed via `work.recordOutcome`.",
+    ...(params.capabilitySummary ? ["", params.capabilitySummary] : []),
     "- STAY single-threaded ONLY for trivial 1-2 step checks, plan/memory/wiki synthesis, and final external connector writes.",
     ...(params.specialistSpecs.length > 0
       ? [
@@ -257,12 +268,12 @@ function buildSystemPrompt(params: {
       : []),
     "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has four memory layers: (1) BACKLOG.json / BACKLOG.md (structured work items with prior-art audits & anti-reopen gate), (2) PLAN.md (living roadmap), (3) MEMORY.md & notes/ (working scratchpad for durable findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (4) Org LLM Wiki (wiki.write/read/list for durable playbooks). MEMORY HYGIENE: NEVER write transient runtime control-plane states (daily spend caps reached, user pauses, turn limits, or temporary rate limits) into MEMORY.md or PLAN.md — those are ephemeral and tracked by the Control Plane. Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
     "PRIOR-ART & DIRECT-EVIDENCE DISCIPLINE (Universal across all domains):",
-    "1. Check Repo Skills & `BACKLOG.json` first: Inspect any auto-discovered repo `SKILL.md` files and call `backlog.list` before starting investigation. Respect the anti-reopen gate on `already_covered`, `rejected`, or `shipped` items — never rediscover closed work without genuinely new evidence or a different hypothesis.",
-    "2. Audit Prior Art & Existing Mechanisms Before Proposing Anything New: Before proposing or building a new feature, script, or workflow, inspect existing code, configuration, feature flags, jobs, or playbooks and record `existingPriorArt` via `backlog.upsert`. If something already exists but is disabled or unreliable, diagnose *why* instead of duplicating it.",
-    "3. Use Executable Code-Mode Scripts (`sandbox.runCode` + `import horizon_rpc`) for multi-source data joins, cohort/funnel breakdowns, and large aggregations instead of running dozens of individual LLM tool queries.",
+    "1. Use Preloaded Skills & Durable Work Queue first: Your current Durable Work Queue (`BACKLOG.json`) digest is ALREADY preloaded in your Turn-1 Authoritative Operating Brief below — do NOT waste Turn 1 calling `work.list` unless you need to filter by a specific status. Respect the anti-reopen gate on `already_covered`, `rejected`, `delivered`, or `completed` items — never rediscover closed work without genuinely new evidence or a different hypothesis.",
+    "2. Audit Prior Art & Existing Mechanisms Before Proposing Anything New: Before proposing or building a new script, automation, or workflow, inspect existing mechanisms, configuration, jobs, or playbooks and record `existingPriorArt` via `work.upsert`. If something already exists but is disabled or unreliable, diagnose *why* instead of duplicating it.",
+    "3. Use Executable Code-Mode Programs (`sandbox.runCode` + `import horizon_rpc`) for multi-source data joins, cohort breakdowns, and recurring aggregations instead of running dozens of individual LLM tool queries.",
     "4. Follow Authoritative Steering Precedence: Active human steering nudges and learned Inbox rulings ALWAYS override conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md — reconcile stale files immediately rather than perpetuating contradictions.",
-    'AUTONOMY: Solve technical, library, and architecture questions yourself using web.search, web.fetch, sandbox.browser, and sandbox.exec. Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep shipping other unblocked work.',
-    "GIT & PR WORKFLOW: The sandbox intentionally has zero git/API credentials — NEVER run `git push`, `git fetch`, or `git pull` inside `sandbox.exec` (they will fail). Use `sandbox.repoSync` to sync remote branches via host auth, commit verified changes to a local feature branch in `repos/<repo>`, then call `github.createPullRequest` (passing `files: [{ path, content }]` or referencing your committed branch) so the host proxy creates/updates the remote branch and opens the PR.",
+    'AUTONOMY: Solve technical and research questions yourself using your ready capabilities (`web.search`, `web.fetch`, `sandbox.*`, connected tools). Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep advancing other unblocked work.',
+    "SANDBOX CREDENTIAL BOUNDARY: The sandbox intentionally holds zero raw credentials or API tokens. Always route authenticated external reads and writes through host proxy tools (or `import horizon_rpc` inside Python programs) — never attempt credentialed network pushes directly from shell commands.",
     "",
     "Available tools:",
     ...builtInToolLines,
@@ -412,6 +423,26 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }
   const harnessContext = harnessSections.join("\n\n");
 
+  const hasSandbox = !isReplay && Boolean(input.sandboxManager);
+  const externalCapabilityTools = isReplay
+    ? (input.replayTools ?? []).map((t) => ({
+        name: t.name,
+        effect: t.effect,
+        description: t.description,
+      }))
+    : [...liveTools.values()].map((entry) => ({
+        name: entry.def.name,
+        effect: entry.def.effect,
+        description: entry.def.description,
+      }));
+  const capabilitySnapshot = buildCrewCapabilityRegistry({
+    crew: input.crew,
+    hasSandbox,
+    workspaceFiles,
+    externalTools: externalCapabilityTools,
+  });
+  const capabilitySummary = formatCapabilityRegistryPrompt(capabilitySnapshot.capabilities);
+
   const systemPrompt = buildSystemPrompt({
     crew: input.crew,
     leadModel,
@@ -419,7 +450,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     ...(leadAgentSpec ? { leadAgentSpec } : {}),
     ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
     specialistSpecs,
-    hasSandbox: !isReplay && Boolean(input.sandboxManager),
+    hasSandbox,
+    hasRepoTools: capabilitySnapshot.hasRepoTools,
+    capabilitySummary,
     externalToolLines,
     harnessContext,
     maxSteps,
@@ -1033,6 +1066,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               sourceEventSeq: eventSeq,
               ...(brief.previewDiff ? { previewDiff: brief.previewDiff } : {}),
             });
+            deliveryTelemetry.externalDeliveries += 1;
             observation = {
               status: "queued_for_inbox",
               inboxItemId: itemId,
@@ -1056,6 +1090,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               teamIds: input.crew.access.sharedTeams,
             });
             if (invoked.ok) {
+              deliveryTelemetry.externalDeliveries += 1;
               observation = boundJsonValue(invoked.result);
               input.store.saveOutbox({
                 idempotencyKey: `outbox_${input.runId}_${stepIdx}`,

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -105,6 +106,9 @@ export function attachScriptToFleet(crew: Crew, artifact: HarnessArtifact, scrip
   if (!crew.fleet) {
     return crew;
   }
+  const versionHash = artifact.content
+    ? createHash("sha256").update(artifact.content).digest("hex")
+    : undefined;
   const exists = crew.fleet.scripts.some((s) => s.path === artifact.path);
   return {
     ...crew,
@@ -112,11 +116,23 @@ export function attachScriptToFleet(crew: Crew, artifact: HarnessArtifact, scrip
       ...crew.fleet,
       scripts: exists
         ? crew.fleet.scripts.map((s) =>
-            s.path === artifact.path ? { ...s, runsLast7d: s.runsLast7d + 1 } : s,
+            s.path === artifact.path
+              ? {
+                  ...s,
+                  runsLast7d: s.runsLast7d + 1,
+                  ...(versionHash ? { versionHash } : {}),
+                }
+              : s,
           )
         : [
             ...crew.fleet.scripts,
-            { id: scriptId, path: artifact.path, runsLast7d: artifact.runsLast7d },
+            {
+              id: scriptId,
+              path: artifact.path,
+              runsLast7d: artifact.runsLast7d,
+              kind: "program",
+              ...(versionHash ? { versionHash } : {}),
+            },
           ],
     },
   };

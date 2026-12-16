@@ -158,6 +158,9 @@ export interface Crew {
   readonly responsibilities: readonly Responsibility[];
   readonly access: CrewAccessConfig;
   readonly collaborations: readonly CrewCollaborationContract[];
+  readonly ownerId?: string;
+  readonly collaboratorIds?: readonly string[];
+  readonly channels?: readonly string[];
   readonly status?: CrewStatus;
   readonly fleet?: CrewFleet;
   readonly codeShareHistory?: readonly number[];
@@ -267,6 +270,8 @@ export interface InboxItem {
     readonly title: string;
     readonly content: string;
   };
+  readonly slackChannelId?: string;
+  readonly slackMessageTs?: string;
 }
 
 export interface BootstrappingSource {
@@ -367,6 +372,8 @@ export interface OrgMember {
   readonly role: string;
   readonly team: string;
   readonly teams?: readonly string[];
+  readonly email?: string;
+  readonly slackUserId?: string;
   readonly personalConnectors: readonly string[];
   readonly subSessionPolicy: string;
 }

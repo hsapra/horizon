@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
 import type { InboundCrewTrigger } from "../crew-runner.js";
 import { type RouteContext, readJson, readRawBody, requireRole, sendJson } from "./context.js";
+import { resolveInboxItemServerSide } from "./org.js";
 
 function verifyHmac(expected: string, actual: string): boolean {
   const a = Buffer.from(actual);
@@ -184,15 +185,37 @@ export async function handleWebhookRoutes(
         typeof req.headers["x-slack-request-timestamp"] === "string"
           ? req.headers["x-slack-request-timestamp"].trim()
           : "";
+      const tsNum = Number(ts);
+      if (
+        !ts ||
+        !Number.isFinite(tsNum) ||
+        Math.abs(Math.floor(ctx.nowMs() / 1000) - tsNum) > 300
+      ) {
+        sendJson(res, 401, { error: "stale_timestamp" });
+        return true;
+      }
       const expected = `v0=${createHmac("sha256", secret).update(`v0:${ts}:${rawBody}`).digest("hex")}`;
-      if (!sig || !ts || !verifyHmac(expected, sig)) {
+      if (!sig || !verifyHmac(expected, sig)) {
         sendJson(res, 401, { error: "invalid_signature" });
         return true;
       }
     }
+
+    const contentType =
+      typeof req.headers["content-type"] === "string"
+        ? req.headers["content-type"].toLowerCase()
+        : "";
     let payload: Record<string, unknown> = {};
     try {
-      const parsed: unknown = rawBody.trim() ? JSON.parse(rawBody) : {};
+      let jsonSource = rawBody.trim();
+      if (
+        contentType.includes("application/x-www-form-urlencoded") ||
+        jsonSource.startsWith("payload=")
+      ) {
+        const params = new URLSearchParams(rawBody);
+        jsonSource = params.get("payload")?.trim() ?? "";
+      }
+      const parsed: unknown = jsonSource ? JSON.parse(jsonSource) : {};
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         payload = parsed as Record<string, unknown>;
       }
@@ -206,10 +229,91 @@ export async function handleWebhookRoutes(
       return true;
     }
 
+    if (payload.type === "block_actions") {
+      const actions = Array.isArray(payload.actions) ? payload.actions : [];
+      const firstAction =
+        actions[0] && typeof actions[0] === "object"
+          ? (actions[0] as Record<string, unknown>)
+          : null;
+      const actionId = typeof firstAction?.action_id === "string" ? firstAction.action_id : "";
+      const itemId = typeof firstAction?.value === "string" ? firstAction.value.trim() : "";
+      const userObj =
+        payload.user && typeof payload.user === "object"
+          ? (payload.user as Record<string, unknown>)
+          : {};
+      const slackUserId = typeof userObj.id === "string" ? userObj.id.trim() : "";
+      const slackUserName =
+        typeof userObj.name === "string" && userObj.name.trim()
+          ? userObj.name.trim()
+          : typeof userObj.username === "string" && userObj.username.trim()
+            ? userObj.username.trim()
+            : "Slack Teammate";
+
+      if (
+        !itemId ||
+        (actionId !== "horizon_inbox_approve" && actionId !== "horizon_inbox_decline")
+      ) {
+        sendJson(res, 400, { error: "unsupported_slack_action" });
+        return true;
+      }
+
+      const state = ctx.getState();
+      const member = slackUserId
+        ? state.orgMembers.find((m) => m.slackUserId && m.slackUserId === slackUserId)
+        : undefined;
+      if (ctx.requireAuth && !member) {
+        sendJson(res, 403, {
+          error: "unauthorized_slack_user",
+          response_type: "ephemeral",
+          text: "Your Slack account is not linked to a Horizon workspace member.",
+        });
+        return true;
+      }
+
+      const existingItem = state.inbox.find((i) => i.id === itemId);
+      if (!existingItem) {
+        sendJson(res, 404, { error: "inbox_item_not_found" });
+        return true;
+      }
+      if (existingItem.status === "resolved") {
+        sendJson(res, 200, { ok: true, alreadyResolved: true, itemId });
+        return true;
+      }
+
+      const decision = actionId === "horizon_inbox_approve" ? "approve" : "reject";
+      const resolved = await resolveInboxItemServerSide(ctx, {
+        itemId,
+        decision,
+        actorUserId: member?.id ?? (slackUserId ? `slack_${slackUserId}` : "slack_user"),
+        actorName: member?.name ?? slackUserName,
+        source: "slack",
+      });
+      if (!resolved.ok) {
+        sendJson(res, resolved.status, {
+          error: resolved.error,
+          ...(resolved.message ? { message: resolved.message } : {}),
+        });
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        itemId,
+        decision,
+        ...(resolved.executedWrite ? { executedWrite: resolved.executedWrite } : {}),
+        ...(resolved.executedSummary ? { executedSummary: resolved.executedSummary } : {}),
+      });
+      return true;
+    }
+
     const eventObj =
       payload.event && typeof payload.event === "object"
         ? (payload.event as Record<string, unknown>)
         : {};
+    if (eventObj.bot_id || eventObj.subtype === "bot_message") {
+      sendJson(res, 200, { ok: true, ignored: "bot_message" });
+      return true;
+    }
+
     const eventType =
       typeof eventObj.type === "string"
         ? eventObj.type
@@ -217,12 +321,9 @@ export async function handleWebhookRoutes(
           ? payload.type
           : "event";
     const channel = typeof eventObj.channel === "string" ? eventObj.channel : undefined;
-    const threadTs =
-      typeof eventObj.thread_ts === "string"
-        ? eventObj.thread_ts
-        : typeof eventObj.ts === "string"
-          ? eventObj.ts
-          : undefined;
+    const rawThreadTs = typeof eventObj.thread_ts === "string" ? eventObj.thread_ts : undefined;
+    const rawMsgTs = typeof eventObj.ts === "string" ? eventObj.ts : undefined;
+    const threadTs = rawThreadTs ?? rawMsgTs;
     const entityKey = channel
       ? threadTs
         ? `slack/${channel}/${threadTs}`
@@ -230,6 +331,45 @@ export async function handleWebhookRoutes(
       : undefined;
     const actor = typeof eventObj.user === "string" ? eventObj.user : "slack";
     const feedbackText = extractFeedbackFromRecord(payload);
+
+    if (rawThreadTs && rawThreadTs !== rawMsgTs && feedbackText) {
+      const state = ctx.getState();
+      const matchedInbox = state.inbox.find(
+        (i) =>
+          i.status === "open" &&
+          i.slackMessageTs === rawThreadTs &&
+          (!i.slackChannelId || !channel || i.slackChannelId === channel),
+      );
+      if (matchedInbox) {
+        const member = state.orgMembers.find((m) => m.slackUserId && m.slackUserId === actor);
+        if (ctx.requireAuth && !member) {
+          sendJson(res, 403, { error: "unauthorized_slack_user" });
+          return true;
+        }
+        const resolved = await resolveInboxItemServerSide(ctx, {
+          itemId: matchedInbox.id,
+          decision: "approve",
+          resolutionNote: feedbackText,
+          crystallizeToMemory: matchedInbox.category === "known_unknown",
+          actorUserId: member?.id ?? `slack_${actor}`,
+          actorName: member?.name ?? actor,
+          source: "slack",
+        });
+        if (!resolved.ok) {
+          sendJson(res, resolved.status, {
+            error: resolved.error,
+            ...(resolved.message ? { message: resolved.message } : {}),
+          });
+          return true;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          resolvedInboxItemId: matchedInbox.id,
+          ...(resolved.executedSummary ? { executedSummary: resolved.executedSummary } : {}),
+        });
+        return true;
+      }
+    }
 
     await ctx.bus.publish({
       topic: "webhook.slack",

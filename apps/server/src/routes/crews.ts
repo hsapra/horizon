@@ -16,6 +16,9 @@ import {
   archiveCrew,
   assignCrewToSandbox,
   checkRealityWatchdog,
+  deriveCrewSharedTeams,
+  normalizeChannelList,
+  normalizeCollaboratorIds,
   removeNudge,
   rollbackMetaPatch,
   updateCrewSettings,
@@ -46,6 +49,16 @@ function extractStringArray(raw: unknown): readonly string[] | undefined {
     return undefined;
   }
   return raw.filter((v): v is string => typeof v === "string");
+}
+
+function extractTrimmedStringArray(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  return raw
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => v.trim())
+    .filter(Boolean);
 }
 
 function formatChatTime(nowMs: number): string {
@@ -381,7 +394,46 @@ export async function handleMutatingCrewRoutes(
     const validPoolId = state.sandboxPools.some((p) => p.id === rawCrew.sandboxPoolId)
       ? rawCrew.sandboxPoolId
       : state.defaultSandboxPoolId;
-    const crew: Crew = { ...rawCrew, sandboxPoolId: validPoolId };
+    const ownerId =
+      typeof rawCrew.ownerId === "string" && rawCrew.ownerId.trim()
+        ? rawCrew.ownerId.trim()
+        : undefined;
+    const rawCollabIds = extractTrimmedStringArray(rawCrew.collaboratorIds);
+    const collaboratorIds =
+      rawCollabIds !== undefined ? normalizeCollaboratorIds(rawCollabIds, ownerId) : undefined;
+    const rawChannels = extractTrimmedStringArray(rawCrew.channels);
+    const channels = rawChannels !== undefined ? normalizeChannelList(rawChannels) : undefined;
+    const hasOwnership = Boolean(ownerId || (collaboratorIds && collaboratorIds.length > 0));
+    const derivedTeams = hasOwnership
+      ? deriveCrewSharedTeams(
+          state.orgMembers,
+          ownerId,
+          collaboratorIds,
+          rawCrew.access?.sharedTeams,
+        )
+      : rawCrew.access.sharedTeams;
+    const ownerMember = ownerId ? state.orgMembers.find((m) => m.id === ownerId) : undefined;
+    const hasSlackChannel = (channels ?? []).some((c) => c.startsWith("#"));
+    const nextSurfaces =
+      hasSlackChannel && !rawCrew.access.surfaces.includes("Slack")
+        ? ([...rawCrew.access.surfaces, "Slack"] as const)
+        : rawCrew.access.surfaces;
+    const crew: Crew = {
+      ...rawCrew,
+      sandboxPoolId: validPoolId,
+      ...(ownerId !== undefined ? { ownerId } : {}),
+      ...(collaboratorIds !== undefined ? { collaboratorIds } : {}),
+      ...(channels !== undefined ? { channels } : {}),
+      access: {
+        ...rawCrew.access,
+        ...(ownerMember ? { owner: `${ownerMember.name} (${ownerMember.role})` } : {}),
+        sharedTeams: derivedTeams.length > 0 ? derivedTeams : rawCrew.access.sharedTeams,
+        ...(hasOwnership
+          ? { activeUsers: Math.max(1, (ownerId ? 1 : 0) + (collaboratorIds?.length ?? 0)) }
+          : {}),
+        surfaces: nextSurfaces,
+      },
+    };
     const exists = state.crews.some((c) => c.id === crew.id);
     const incomingArtifacts = Array.isArray(body.artifacts)
       ? (body.artifacts as HorizonWorkbenchState["artifacts"])
@@ -477,7 +529,11 @@ export async function handleMutatingCrewRoutes(
       body.dailyBudgetUsd >= 0
         ? body.dailyBudgetUsd
         : undefined;
-    const sharedTeams = extractStringArray(body.sharedTeams);
+    const sharedTeams = extractTrimmedStringArray(body.sharedTeams);
+    const ownerId =
+      typeof body.ownerId === "string" && body.ownerId.trim() ? body.ownerId.trim() : undefined;
+    const collaboratorIds = extractTrimmedStringArray(body.collaboratorIds);
+    const channels = extractTrimmedStringArray(body.channels);
     const personalToSharedPolicy =
       body.personalToSharedPolicy === "deny" ||
       body.personalToSharedPolicy === "redact-and-confirm" ||
@@ -494,6 +550,9 @@ export async function handleMutatingCrewRoutes(
       ...(autonomy !== undefined ? { autonomy } : {}),
       ...(modelTier !== undefined ? { modelTier } : {}),
       ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+      ...(ownerId !== undefined ? { ownerId } : {}),
+      ...(collaboratorIds !== undefined ? { collaboratorIds } : {}),
+      ...(channels !== undefined ? { channels } : {}),
       ...(sharedTeams !== undefined ? { sharedTeams } : {}),
       ...(personalToSharedPolicy !== undefined ? { personalToSharedPolicy } : {}),
       ...(devEnvironment !== undefined ? { devEnvironment } : {}),

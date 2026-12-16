@@ -404,6 +404,7 @@ interface LaunchBarProps {
   readonly pending: number;
   readonly modelTier: CrewModelTier;
   readonly dailyBudgetUsd: number;
+  readonly hideNameInput?: boolean;
   readonly onName: (name: string) => void;
   readonly onModelTier: (tier: CrewModelTier) => void;
   readonly onDailyBudget: (usd: number) => void;
@@ -470,27 +471,39 @@ export function LaunchBar(props: LaunchBarProps) {
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-3">
-        <label className="min-w-[180px] flex-1">
-          <span className="sr-only">Crew name</span>
-          <input
-            value={props.name}
-            onChange={(e) => props.onName(e.target.value)}
-            aria-invalid={props.nameTaken}
-            className="h-8 w-full rounded-[8px] border border-[var(--border)] px-2.5 text-[13.5px] font-medium outline-none transition-[border-color] duration-150 focus:border-[var(--accent)]"
-          />
-        </label>
-        <Button disabled={!ready} onClick={() => props.onLaunch("dry_run")}>
-          Launch in Dry run
-        </Button>
-        <Button variant="primary" disabled={!ready} onClick={() => props.onLaunch("guarded")}>
-          Launch Active <ArrowRight className="h-3.5 w-3.5" />
-        </Button>
-        <p className="w-full text-[12px] text-[var(--muted)]">
-          {props.nameTaken
-            ? "A crew with this name already exists."
-            : "Dry run drafts without sending. Active works continuously toward the goal within your budget and guardrails."}
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {!props.hideNameInput ? (
+          <label className="min-w-[180px] flex-1">
+            <span className="sr-only">Crew name</span>
+            <input
+              value={props.name}
+              onChange={(e) => props.onName(e.target.value)}
+              aria-invalid={props.nameTaken}
+              className="h-8 w-full rounded-[8px] border border-[var(--border)] px-2.5 text-[13.5px] font-medium outline-none transition-[border-color] duration-150 focus:border-[var(--accent)]"
+            />
+          </label>
+        ) : (
+          <p className="min-w-0 flex-1 text-[12px] text-[var(--muted)]">
+            {props.nameTaken
+              ? "A crew with this name already exists."
+              : "Dry run drafts without sending. Active works continuously within your budget and guardrails."}
+          </p>
+        )}
+        <div className="flex shrink-0 items-center gap-2">
+          <Button disabled={!ready} onClick={() => props.onLaunch("dry_run")}>
+            Dry run
+          </Button>
+          <Button variant="primary" disabled={!ready} onClick={() => props.onLaunch("guarded")}>
+            Launch <ArrowRight className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+        {!props.hideNameInput ? (
+          <p className="w-full text-[12px] text-[var(--muted)]">
+            {props.nameTaken
+              ? "A crew with this name already exists."
+              : "Dry run drafts without sending. Active works continuously toward the goal within your budget and guardrails."}
+          </p>
+        ) : null}
       </div>
     </div>
   );

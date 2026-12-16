@@ -1,3 +1,9 @@
+import {
+  deriveCrewSharedTeams,
+  normalizeChannelList,
+  normalizeChannelTag,
+  normalizeCollaboratorIds,
+} from "./controls.js";
 import { createCrew } from "./engine.js";
 import type {
   Crew,
@@ -53,6 +59,9 @@ export interface CrewPlan {
   readonly agents: readonly PlanAgent[];
   readonly guardrails: readonly PlanGuardrail[];
   readonly scenarios: readonly PlanScenario[];
+  readonly ownerId?: string;
+  readonly collaboratorIds?: readonly string[];
+  readonly channels?: readonly string[];
   readonly modelTier?: CrewModelTier;
   readonly dailyBudgetUsd?: number;
 }
@@ -93,6 +102,11 @@ export function extractDailyBudgetUsd(text: string): number | undefined {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+export function extractChannels(text: string): readonly string[] {
+  const matches = text.match(/(?:^|\s)(#[a-z0-9][a-z0-9_-]{1,48})/gi) ?? [];
+  return normalizeChannelList(matches.map((m) => m.trim()));
+}
+
 /**
  * Pure offline skeleton builder derived strictly from the user's goal text.
  * When connected to a live Control Plane, `POST /api/crews/plan` synthesizes
@@ -101,11 +115,13 @@ export function extractDailyBudgetUsd(text: string): number | undefined {
 export function draftCrewPlan(goalText: string): CrewPlan {
   const goal = goalText.trim();
   const dailyBudgetUsd = extractDailyBudgetUsd(goal);
+  const channels = extractChannels(goal);
   return {
     name: inferCrewName(goal),
     domain: inferDomain(goal),
     goal,
     ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+    ...(channels.length > 0 ? { channels } : {}),
     kpis: [{ label: "Goal completion rate", target: "≥ 95%" }],
     sources: ["connected workspace context", "recorded execution history", "org-wiki playbooks"],
     trigger: { kind: "event", label: "Inbound event or scheduled goal check" },
@@ -205,6 +221,110 @@ export function removePlanGuardrail(plan: CrewPlan, guardrailId: string): CrewPl
   };
 }
 
+export function addPlanKpi(plan: CrewPlan, label: string, target: string): CrewPlan {
+  const cleanLabel = label.trim();
+  const cleanTarget = target.trim();
+  if (!cleanLabel) {
+    return plan;
+  }
+  if (plan.kpis.some((k) => k.label.toLowerCase() === cleanLabel.toLowerCase())) {
+    return plan;
+  }
+  return {
+    ...plan,
+    kpis: [...plan.kpis, { label: cleanLabel, target: cleanTarget || "Tracked" }],
+  };
+}
+
+export function updatePlanKpi(
+  plan: CrewPlan,
+  index: number,
+  patch: { readonly label?: string; readonly target?: string },
+): CrewPlan {
+  const current = plan.kpis[index];
+  if (!current) {
+    return plan;
+  }
+  const nextLabel = patch.label !== undefined ? patch.label.trim() : current.label;
+  const nextTarget = patch.target !== undefined ? patch.target.trim() : current.target;
+  if (!nextLabel || (nextLabel === current.label && nextTarget === current.target)) {
+    return plan;
+  }
+  return {
+    ...plan,
+    kpis: plan.kpis.map((k, i) => (i === index ? { label: nextLabel, target: nextTarget } : k)),
+  };
+}
+
+export function removePlanKpi(plan: CrewPlan, index: number): CrewPlan {
+  if (index < 0 || index >= plan.kpis.length) {
+    return plan;
+  }
+  return {
+    ...plan,
+    kpis: plan.kpis.filter((_, i) => i !== index),
+  };
+}
+
+export function setPlanOwner(plan: CrewPlan, ownerId: string): CrewPlan {
+  const clean = ownerId.trim();
+  if (!clean || clean === plan.ownerId) {
+    return plan;
+  }
+  const nextCollaborators = plan.collaboratorIds
+    ? normalizeCollaboratorIds(plan.collaboratorIds, clean)
+    : undefined;
+  return {
+    ...plan,
+    ownerId: clean,
+    ...(nextCollaborators !== undefined ? { collaboratorIds: nextCollaborators } : {}),
+  };
+}
+
+export function togglePlanCollaborator(plan: CrewPlan, memberId: string): CrewPlan {
+  const clean = memberId.trim();
+  if (!clean || clean === plan.ownerId) {
+    return plan;
+  }
+  const current = plan.collaboratorIds ?? [];
+  const exists = current.includes(clean);
+  const next = exists
+    ? current.filter((id) => id !== clean)
+    : normalizeCollaboratorIds([...current, clean], plan.ownerId);
+  return {
+    ...plan,
+    collaboratorIds: next,
+  };
+}
+
+export function addPlanChannel(plan: CrewPlan, channel: string): CrewPlan {
+  const tag = normalizeChannelTag(channel);
+  if (!tag) {
+    return plan;
+  }
+  const current = plan.channels ?? [];
+  if (current.some((c) => c.toLowerCase() === tag.toLowerCase())) {
+    return plan;
+  }
+  return {
+    ...plan,
+    channels: [...current, tag],
+  };
+}
+
+export function removePlanChannel(plan: CrewPlan, channel: string): CrewPlan {
+  const current = plan.channels ?? [];
+  const key = channel.trim().toLowerCase();
+  const next = current.filter((c) => c.toLowerCase() !== key);
+  if (next.length === current.length) {
+    return plan;
+  }
+  return {
+    ...plan,
+    channels: next,
+  };
+}
+
 export function approvePlanScenario(plan: CrewPlan, scenarioId: string): CrewPlan {
   return {
     ...plan,
@@ -256,13 +376,18 @@ export function launchCrew(
   if (!planReadyToLaunch(plan)) {
     return state;
   }
+  const effectiveOwnerId = plan.ownerId?.trim() || input.ownerId;
+  const collaboratorIds = normalizeCollaboratorIds(plan.collaboratorIds ?? [], effectiveOwnerId);
+  const channels = normalizeChannelList(plan.channels ?? []);
+
   const created = createCrew(state, {
     crewId: input.crewId,
     name: input.name,
     summary: plan.goal,
     domain: plan.domain,
     autonomy: input.mode === "full_auto" ? "autonomous" : "guarded",
-    ownerId: input.ownerId,
+    ownerId: effectiveOwnerId,
+    ...(collaboratorIds.length > 0 ? { memberIds: collaboratorIds } : {}),
     responsibilities: plan.kpis.map((k) => ({
       title: k.label,
       outcome: plan.goal,
@@ -279,13 +404,33 @@ export function launchCrew(
   const firstKpi = plan.kpis[0];
   const effectiveBudget = input.dailyBudgetUsd ?? plan.dailyBudgetUsd;
   const effectiveTier = input.modelTier ?? plan.modelTier ?? "balanced";
+  const sharedTeams = deriveCrewSharedTeams(
+    state.orgMembers,
+    effectiveOwnerId,
+    collaboratorIds,
+    crew.access.sharedTeams,
+  );
+  const hasSlackChannel = channels.some((c) => c.startsWith("#"));
+  const surfaces =
+    hasSlackChannel && !crew.access.surfaces.includes("Slack")
+      ? ([...crew.access.surfaces, "Slack"] as const)
+      : crew.access.surfaces;
   const launched: Crew = {
     ...crew,
+    ownerId: effectiveOwnerId,
+    collaboratorIds,
+    ...(channels.length > 0 ? { channels } : {}),
     status: input.mode === "dry_run" ? "dry_run" : "active",
     guardrails,
     modelTier: effectiveTier,
     ...(effectiveBudget !== undefined ? { dailyBudgetUsd: effectiveBudget } : {}),
     codeShareHistory: [0],
+    access: {
+      ...crew.access,
+      sharedTeams,
+      activeUsers: 1 + collaboratorIds.length,
+      surfaces,
+    },
     goal: {
       headline: plan.goal,
       kpiLabel: firstKpi?.label.toLowerCase() ?? "goal",

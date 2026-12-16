@@ -6,6 +6,7 @@ import {
   createInitialWorkbenchState,
   crewMode,
   crewStatus,
+  deriveCrewSharedTeams,
   modePatch,
   removeGuardrail,
   removeNudge,
@@ -103,5 +104,67 @@ describe("crew controls", () => {
     expect(added.length).toBeGreaterThan(0);
     expect(added.every((s) => s.status === "needs_review")).toBe(true);
     expect(next.busEvents[0]?.topic).toBe("refine.simulation.ran");
+  });
+
+  it("updates owner, collaborators, channels, and synchronizes derived sharedTeams", () => {
+    const base = createInitialWorkbenchState();
+    const stateWithMembers = {
+      ...base,
+      orgMembers: [
+        {
+          id: "usr-priya",
+          name: "Priya Sharma",
+          role: "Sales Lead",
+          team: "Sales",
+          teams: ["Sales"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+        {
+          id: "usr-sam",
+          name: "Sam Patel",
+          role: "RevOps",
+          team: "RevOps",
+          teams: ["RevOps"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+        {
+          id: "usr-eng",
+          name: "Devon Brooks",
+          role: "Engineer",
+          team: "Engineering",
+          teams: ["Engineering"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+      ],
+    };
+
+    expect(
+      deriveCrewSharedTeams(stateWithMembers.orgMembers, "usr-priya", ["usr-sam"], ["sales"]),
+    ).toEqual(["Sales", "RevOps"]);
+
+    let next = updateCrewSettings(stateWithMembers, "crew/revenue", {
+      ownerId: "usr-priya",
+      collaboratorIds: ["usr-sam", "usr-priya"],
+      channels: ["leads", "#LEADS", "#revops"],
+    });
+    const crew1 = crewOf(next);
+    expect(crew1?.ownerId).toBe("usr-priya");
+    expect(crew1?.collaboratorIds).toEqual(["usr-sam"]);
+    expect(crew1?.channels).toEqual(["#leads", "#revops"]);
+    expect(crew1?.access.owner).toBe("Priya Sharma (Sales Lead)");
+    expect(crew1?.access.sharedTeams).toEqual(["Sales", "RevOps"]);
+    expect(crew1?.access.activeUsers).toBe(2);
+    expect(crew1?.access.surfaces).toContain("Slack");
+
+    // Switching owner to Sam removes Sam from collaboratorIds and narrows sharedTeams to RevOps
+    next = updateCrewSettings(next, "crew/revenue", { ownerId: "usr-sam" });
+    const crew2 = crewOf(next);
+    expect(crew2?.ownerId).toBe("usr-sam");
+    expect(crew2?.collaboratorIds).toEqual([]);
+    expect(crew2?.access.sharedTeams).toEqual(["RevOps"]);
+    expect(crew2?.access.activeUsers).toBe(1);
   });
 });

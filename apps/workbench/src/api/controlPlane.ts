@@ -286,6 +286,9 @@ export interface CrewPatch {
   readonly pausedGuardrails?: readonly string[];
   readonly nudges?: readonly string[];
   readonly dailyBudgetUsd?: number;
+  readonly ownerId?: string;
+  readonly collaboratorIds?: readonly string[];
+  readonly channels?: readonly string[];
   readonly sharedTeams?: readonly string[];
   readonly personalToSharedPolicy?: CrewAccessConfig["personalToSharedPolicy"];
   readonly sandboxPoolId?: string;
@@ -293,6 +296,25 @@ export interface CrewPatch {
   readonly devEnvironment?: CrewDevEnvironment;
   readonly archived?: boolean;
   readonly rollbackProposalId?: string;
+}
+
+export interface SlackDirectoryMember {
+  readonly slackUserId: string;
+  readonly name: string;
+  readonly email?: string;
+  readonly title?: string;
+}
+
+export interface SlackDirectoryChannel {
+  readonly id: string;
+  readonly name: string;
+  readonly isPrivate: boolean;
+}
+
+export interface SlackDirectoryResponse {
+  readonly connected: boolean;
+  readonly members: readonly SlackDirectoryMember[];
+  readonly channels: readonly SlackDirectoryChannel[];
 }
 
 export interface CrewChatResponse {
@@ -557,6 +579,22 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
           readonly alreadyExecuted: boolean;
         };
       }>(`/api/inbox/${encodeURIComponent(itemId)}/resolve`, rest),
+    getSlackDirectory: () => call<SlackDirectoryResponse>("/api/connectors/slack/directory"),
+    importSlackMembers: (
+      members: readonly {
+        readonly slackUserId: string;
+        readonly name: string;
+        readonly email?: string;
+        readonly role: InviteRole;
+        readonly team: string;
+      }[],
+    ) =>
+      post<{
+        readonly ok: true;
+        readonly imported: readonly OrgMember[];
+        readonly members: readonly OrgMember[];
+        readonly teams: readonly string[];
+      }>("/api/org/members/import-slack", { members }),
     getMe: () => call<{ readonly session: AuthenticatedSession }>("/api/auth/me"),
     listTeams: () => call<{ readonly teams: readonly string[] }>("/api/org/teams"),
     createTeam: (name: string) =>
@@ -882,6 +920,22 @@ export function mergeServerState(
           codeShareHistory: remote.codeShareHistory,
           codeShareTimestamps: remote.codeShareTimestamps,
           fleet: remote.fleet ?? c.fleet,
+          access: remote.access,
+          ...(remote.ownerId !== undefined
+            ? { ownerId: remote.ownerId }
+            : c.ownerId !== undefined
+              ? { ownerId: c.ownerId }
+              : {}),
+          ...(remote.collaboratorIds !== undefined
+            ? { collaboratorIds: remote.collaboratorIds }
+            : c.collaboratorIds !== undefined
+              ? { collaboratorIds: c.collaboratorIds }
+              : {}),
+          ...(remote.channels !== undefined
+            ? { channels: remote.channels }
+            : c.channels !== undefined
+              ? { channels: c.channels }
+              : {}),
           ...(remote.devEnvironment !== undefined
             ? { devEnvironment: remote.devEnvironment }
             : c.devEnvironment !== undefined

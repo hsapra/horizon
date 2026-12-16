@@ -196,7 +196,12 @@ function slackAppManifest(controlPlaneUrl: string | undefined): string {
     "      - app_mentions:read",
     "      - channels:read",
     "      - channels:history",
+    "      - groups:read",
     "      - chat:write",
+    "      - users:read",
+    "      - users:read.email",
+    "      - im:write",
+    "      - im:history",
     "settings:",
     ...(isPublicHttps
       ? [
@@ -204,6 +209,8 @@ function slackAppManifest(controlPlaneUrl: string | undefined): string {
           `    request_url: ${webhook}`,
           "    bot_events:",
           "      - app_mention",
+          "      - message.channels",
+          "      - message.im",
           "  interactivity:",
           "    is_enabled: true",
           `    request_url: ${webhook}`,

@@ -47,6 +47,7 @@ export function CrewsHome({ state, onOpenCrew, onOpenInboxItem, onNewCrew }: Cre
           <CrewCard
             key={crew.id}
             crew={crew}
+            members={state.orgMembers}
             work={state.workingNow.filter((w) => w.crewId === crew.id && w.plane)}
             paused={paused.filter((i) => i.crewId === crew.id)}
             onOpen={() => onOpenCrew(crew.id)}

@@ -1,6 +1,12 @@
 import { type Crew, type OrgMember, memberTeams } from "@horizon/core";
 import { useEffect, useState } from "react";
-import type { ControlPlane, Doctor, InviteRole } from "../../api/controlPlane";
+import type {
+  ControlPlane,
+  Doctor,
+  InviteRole,
+  SlackDirectoryMember,
+} from "../../api/controlPlane";
+import { Button } from "../../components/Button";
 import { ROLE_LABEL } from "../onboarding/setupFlow";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
@@ -39,6 +45,7 @@ export function AccessPanel({
   onMemberAdded,
   onMemberUpdated,
   onMemberRemoved,
+  onMembersImported,
   onTeamsChanged,
 }: {
   readonly crews: readonly Crew[];
@@ -55,6 +62,7 @@ export function AccessPanel({
   readonly onMemberAdded?: (member: OrgMember, teams: readonly string[]) => void;
   readonly onMemberUpdated?: (member: OrgMember, teams: readonly string[]) => void;
   readonly onMemberRemoved?: (memberId: string) => void;
+  readonly onMembersImported?: (members: readonly OrgMember[], teams: readonly string[]) => void;
   readonly onTeamsChanged?: (teams: readonly string[]) => void;
 }) {
   const activeMember = members.find((m) => m.id === activeUserId) ?? members[0];
@@ -72,10 +80,66 @@ export function AccessPanel({
   const [effectiveUrl, setEffectiveUrl] = useState(orgUrl);
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [memberError, setMemberError] = useState<string | null>(null);
+  const [slackConnected, setSlackConnected] = useState(false);
+  const [slackMembers, setSlackMembers] = useState<readonly SlackDirectoryMember[]>([]);
+  const [slackAssignments, setSlackAssignments] = useState<
+    Readonly<Record<string, { readonly team: string; readonly role: InviteRole }>>
+  >({});
+  const [importingSlackId, setImportingSlackId] = useState<string | null>(null);
 
   useEffect(() => {
     setEffectiveUrl(orgUrl);
   }, [orgUrl]);
+
+  useEffect(() => {
+    if (offline || !isAdmin) {
+      return;
+    }
+    let cancelled = false;
+    void api.getSlackDirectory().then((res) => {
+      if (cancelled || !res.ok) {
+        return;
+      }
+      setSlackConnected(res.data.connected);
+      setSlackMembers(res.data.members);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, offline, isAdmin]);
+
+  const unlinkedSlackMembers = slackMembers.filter(
+    (sm) =>
+      !members.some(
+        (m) =>
+          (m.slackUserId && m.slackUserId === sm.slackUserId) ||
+          (sm.email && m.email && m.email.toLowerCase() === sm.email.toLowerCase()),
+      ),
+  );
+
+  async function handleImportSlackMember(sm: SlackDirectoryMember) {
+    const choice = slackAssignments[sm.slackUserId] ?? {
+      team: allTeams[0] ?? team ?? "general",
+      role: "member" as InviteRole,
+    };
+    setImportingSlackId(sm.slackUserId);
+    setMemberError(null);
+    const res = await api.importSlackMembers([
+      {
+        slackUserId: sm.slackUserId,
+        name: sm.name,
+        ...(sm.email ? { email: sm.email } : {}),
+        role: choice.role,
+        team: choice.team,
+      },
+    ]);
+    setImportingSlackId(null);
+    if (res.ok) {
+      onMembersImported?.(res.data.members, res.data.teams);
+    } else {
+      setMemberError(res.message ?? "Could not import teammate from Slack.");
+    }
+  }
 
   async function handleUpdateMember(
     memberId: string,
@@ -136,6 +200,85 @@ export function AccessPanel({
             onTeamAdded={onTeamsChanged}
             onMemberAdded={onMemberAdded}
           />
+          {slackConnected && isAdmin && !offline && unlinkedSlackMembers.length > 0 ? (
+            <details className="mt-4 border-t border-[var(--border)] pt-3">
+              <summary className="tabular-nums cursor-pointer text-[13px] font-medium text-[var(--ink)]">
+                Import from Slack ({unlinkedSlackMembers.length})
+              </summary>
+              <p className="mt-1 text-[12.5px] text-[var(--muted)]">
+                Link Slack teammates so crews can route approvals to them directly in Slack.
+              </p>
+              <ul className="mt-3 divide-y divide-[var(--border)] border-t border-[var(--border)]">
+                {unlinkedSlackMembers.map((sm) => {
+                  const assigned = slackAssignments[sm.slackUserId] ?? {
+                    team: allTeams[0] ?? team ?? "general",
+                    role: "member" as InviteRole,
+                  };
+                  const busy = importingSlackId === sm.slackUserId;
+                  return (
+                    <li
+                      key={sm.slackUserId}
+                      className="flex flex-wrap items-center gap-2.5 py-2.5 text-[13px]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-[var(--ink)]">{sm.name}</div>
+                        <div className="truncate text-[12px] text-[var(--muted)]">
+                          {[sm.title, sm.email].filter(Boolean).join(" · ") || sm.slackUserId}
+                        </div>
+                      </div>
+                      <select
+                        aria-label={`Team for ${sm.name}`}
+                        value={assigned.team}
+                        disabled={busy}
+                        onChange={(e) =>
+                          setSlackAssignments((prev) => ({
+                            ...prev,
+                            [sm.slackUserId]: { ...assigned, team: e.target.value },
+                          }))
+                        }
+                        className={`${INPUT} h-7 py-0 text-[12px]`}
+                      >
+                        {allTeams.map((t) => (
+                          <option key={t} value={t}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label={`Role for ${sm.name}`}
+                        value={assigned.role}
+                        disabled={busy}
+                        onChange={(e) =>
+                          setSlackAssignments((prev) => ({
+                            ...prev,
+                            [sm.slackUserId]: {
+                              ...assigned,
+                              role: e.target.value as InviteRole,
+                            },
+                          }))
+                        }
+                        className={`${INPUT} h-7 py-0 text-[12px]`}
+                      >
+                        {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
+                          <option key={r} value={r}>
+                            {ROLE_LABEL[r]}
+                          </option>
+                        ))}
+                      </select>
+                      <Button
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void handleImportSlackMember(sm)}
+                        className="h-7 px-2.5 text-[12px]"
+                      >
+                        {busy ? "Importing…" : "Import"}
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </details>
+          ) : null}
         </Band>
       </div>
       <section aria-labelledby="connectors-heading">
@@ -233,6 +376,7 @@ export function AccessPanel({
                     {member.personalConnectors.length > 0
                       ? member.personalConnectors.join(", ")
                       : "No personal connectors"}
+                    {member.slackUserId ? " · Slack linked" : ""}
                   </div>
                 </div>
                 {isAdmin && !offline ? (

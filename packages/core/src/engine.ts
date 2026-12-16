@@ -1,11 +1,12 @@
-import type {
-  AccountActionType,
-  AutonomyTier,
-  Crew,
-  CrewDomain,
-  HorizonWorkbenchState,
-  SessionThread,
-  ThreadScope,
+import {
+  type AccountActionType,
+  type AutonomyTier,
+  type Crew,
+  type CrewDomain,
+  type HorizonWorkbenchState,
+  type SessionThread,
+  type ThreadScope,
+  memberTeams,
 } from "./types.js";
 
 function nowStamp(): string {
@@ -461,6 +462,24 @@ export function createCrew(
     return state;
   }
 
+  const uniqueMemberIds = [
+    ...new Set((input.memberIds ?? []).filter((id) => id.trim() && id !== owner.id)),
+  ];
+  const sharedTeams: string[] = [];
+  const seenTeams = new Set<string>();
+  for (const m of state.orgMembers) {
+    if (m.id !== owner.id && !uniqueMemberIds.includes(m.id)) {
+      continue;
+    }
+    for (const team of memberTeams(m)) {
+      const key = team.toLowerCase();
+      if (!seenTeams.has(key)) {
+        seenTeams.add(key);
+        sharedTeams.push(team);
+      }
+    }
+  }
+
   const crew: Crew = {
     id: input.crewId,
     name,
@@ -472,6 +491,8 @@ export function createCrew(
     monthlySavingsUsd: 0,
     evalPassRate: 0,
     codeShareHistory: [0],
+    ownerId: owner.id,
+    ...(uniqueMemberIds.length > 0 ? { collaboratorIds: uniqueMemberIds } : {}),
     responsibilities: (input.responsibilities ?? [])
       .filter((r) => r.title.trim())
       .map((r, i) => ({
@@ -494,14 +515,8 @@ export function createCrew(
       })),
     access: {
       owner: `${owner.name} (${owner.role})`,
-      sharedTeams: [
-        ...new Set(
-          state.orgMembers
-            .filter((m) => m.id === owner.id || input.memberIds?.includes(m.id))
-            .map((m) => m.team),
-        ),
-      ],
-      activeUsers: 1 + (input.memberIds ?? []).filter((id) => id !== owner.id).length,
+      sharedTeams,
+      activeUsers: 1 + uniqueMemberIds.length,
       surfaces: ["Web"],
       serviceConnectors: [...(input.serviceConnectors ?? [])],
       personalConnectors: [],

@@ -74,11 +74,27 @@ export interface InboundCrewTrigger {
   readonly entityKey?: string;
 }
 
+export interface CrewTeamContext {
+  readonly owner?: {
+    readonly name: string;
+    readonly role: string;
+    readonly teams: readonly string[];
+  };
+  readonly collaborators: readonly {
+    readonly name: string;
+    readonly role: string;
+    readonly teams: readonly string[];
+  }[];
+  readonly channels: readonly string[];
+  readonly authorizedTeams: readonly string[];
+}
+
 export interface CrewRunInput {
   readonly runId: string;
   readonly crew: Crew;
   readonly assignee: { readonly name: string; readonly role: string };
   readonly orgMembers?: readonly { readonly name: string; readonly role: string }[];
+  readonly crewTeamContext?: CrewTeamContext;
   readonly dataDir: string;
   readonly nowMs: () => number;
   readonly store: RuntimeStore;
@@ -412,6 +428,23 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     provenance: "recorded",
   });
 
+  const teamCtx = input.crewTeamContext;
+  const ownerLine = teamCtx?.owner
+    ? `${teamCtx.owner.name} (${teamCtx.owner.role}${teamCtx.owner.teams.length > 0 ? `, ${teamCtx.owner.teams.join("/")}` : ""})`
+    : input.crew.access.owner;
+  const collaboratorLines = (teamCtx?.collaborators ?? []).map(
+    (c) => `${c.name}${c.teams.length > 0 ? ` (${c.teams.join("/")})` : ""}`,
+  );
+  const channelsList = teamCtx?.channels ?? input.crew.channels ?? [];
+  const authorizedTeamsList = teamCtx?.authorizedTeams ?? input.crew.access.sharedTeams;
+  const teamContextBlock = [
+    "Crew Ownership & Team Collaborators:",
+    `- Owner: ${ownerLine}`,
+    ...(collaboratorLines.length > 0 ? [`- Collaborators: ${collaboratorLines.join(", ")}`] : []),
+    ...(channelsList.length > 0 ? [`- Channels: ${channelsList.join(", ")}`] : []),
+    `- Authorized Team Connectors: ${authorizedTeamsList.join(", ") || "Org defaults"}`,
+  ].join("\n");
+
   const messages: { role: string; content: string }[] = [
     { role: "system", content: systemPrompt },
     {
@@ -419,6 +452,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       content: [
         `Crew: ${input.crew.name} (${input.crew.harnessVersion})`,
         `Goal: ${goalHeadline}`,
+        teamContextBlock,
         ...(input.crew.responsibilities.flatMap((r) => r.metrics).length > 0
           ? [
               `Tracked KPIs: ${input.crew.responsibilities

@@ -1,4 +1,4 @@
-import type { CrewMode, CrewModelTier, CrewPlan, SandboxPool } from "@horizon/core";
+import type { CrewMode, CrewModelTier, CrewPlan, OrgMember, SandboxPool } from "@horizon/core";
 import { Check } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
@@ -39,6 +39,8 @@ interface SetupWizardProps {
   readonly connection: Connection;
   readonly controlPlaneUrl: string;
   readonly takenNames: readonly string[];
+  readonly members?: readonly OrgMember[];
+  readonly activeUserId?: string;
   readonly onCreateOrg: (org: OrgDraft) => Promise<void>;
   readonly onPoolAdded: (pool: SandboxPool) => void;
   readonly onPlanGoal?: (goal: string) => Promise<CrewPlan | null>;
@@ -139,6 +141,9 @@ export function SetupWizard(props: SetupWizardProps) {
         <NewCrewChat
           embedded
           takenNames={props.takenNames}
+          members={props.members ?? []}
+          {...(props.activeUserId ? { activeUserId: props.activeUserId } : {})}
+          teams={org.teams}
           mentions={[
             ...(org.adminName.trim()
               ? [

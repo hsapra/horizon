@@ -1,6 +1,7 @@
 import {
   type Crew,
   type InboxItem,
+  type OrgMember,
   type WorkingNowItem,
   crewMode,
   crewStatus,
@@ -11,13 +12,21 @@ import { Sparkline } from "../../components/Sparkline";
 
 interface CrewCardProps {
   readonly crew: Crew;
+  readonly members?: readonly OrgMember[];
   readonly work: readonly WorkingNowItem[];
   readonly paused: readonly InboxItem[];
   readonly onOpen: () => void;
   readonly onOpenInboxItem: (itemId: string) => void;
 }
 
-export function CrewCard({ crew, work, paused, onOpen, onOpenInboxItem }: CrewCardProps) {
+export function CrewCard({
+  crew,
+  members = [],
+  work,
+  paused,
+  onOpen,
+  onOpenInboxItem,
+}: CrewCardProps) {
   const stopped = crewStatus(crew) === "paused";
   const series = crew.responsibilities.flatMap((r) => r.metrics).find((m) => m.series)?.series;
   const waiting = paused[0];
@@ -26,6 +35,17 @@ export function CrewCard({ crew, work, paused, onOpen, onOpenInboxItem }: CrewCa
     crew.responsibilities[0]?.latest?.headline ??
     crew.goal?.headline ??
     crew.summary;
+  const ownerMember = crew.ownerId ? members.find((m) => m.id === crew.ownerId) : undefined;
+  const collabCount = crew.collaboratorIds?.length ?? 0;
+  const channelSummary = (crew.channels ?? []).slice(0, 2).join(" ");
+  const teamMetaParts = [
+    ownerMember?.name,
+    collabCount > 0
+      ? `+${collabCount} ${collabCount === 1 ? "collaborator" : "collaborators"}`
+      : "",
+    channelSummary ||
+      (crew.access.sharedTeams.length > 0 && ownerMember ? crew.access.sharedTeams.join(", ") : ""),
+  ].filter(Boolean);
 
   return (
     <article className="relative flex h-full flex-col rounded-[12px] border border-[var(--border)] bg-[var(--bg)] p-5 transition-[border-color] duration-150 hover:border-[var(--border-strong)] has-[.card-link:focus-visible]:ring-2 has-[.card-link:focus-visible]:ring-[var(--ring)]">
@@ -75,6 +95,12 @@ export function CrewCard({ crew, work, paused, onOpen, onOpenInboxItem }: CrewCa
       >
         {progressCopy}
       </p>
+
+      {teamMetaParts.length > 0 ? (
+        <p className="tabular-nums mt-2 truncate text-[12px] text-[var(--muted)]">
+          {teamMetaParts.join(" · ")}
+        </p>
+      ) : null}
 
       <ul
         aria-label="Working on now"

@@ -7,6 +7,7 @@ import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew
 import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
 import { crewSlug, materializePromotedHarnessPatch } from "../daemon-helpers.js";
 import { type SessionRole, teamSlug } from "../sessions.js";
+import { fetchSlackDirectory, updateSlackInboxMessage } from "../slack-bridge.js";
 import {
   type InvitePayload,
   type RouteContext,
@@ -101,6 +102,232 @@ function formatExternalResult(result: unknown): string {
   return JSON.stringify(result).slice(0, 140);
 }
 
+export interface ServerInboxResolveInput {
+  readonly itemId: string;
+  readonly decision?: "approve" | "reject";
+  readonly resolutionNote?: string;
+  readonly crystallizeToMemory?: boolean;
+  readonly addToEvalSuite?: boolean;
+  readonly actorUserId: string;
+  readonly actorName: string;
+  readonly source?: "workbench" | "slack";
+}
+
+export type ServerInboxResolveResult =
+  | {
+      readonly ok: true;
+      readonly executedWrite?: ExecutedWriteOutcome;
+      readonly executedSummary?: string;
+      readonly crewId?: string;
+      readonly finalResolutionNote: string;
+    }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: string;
+      readonly message?: string;
+    };
+
+export async function resolveInboxItemServerSide(
+  ctx: RouteContext,
+  input: ServerInboxResolveInput,
+): Promise<ServerInboxResolveResult> {
+  const decision = input.decision;
+  const sourceLabel = input.source === "slack" ? "Slack" : "Inbox";
+  const rawNote = input.resolutionNote?.trim() ?? "";
+  const resolutionNote =
+    rawNote ||
+    (decision === "approve"
+      ? `Approved in ${sourceLabel}`
+      : decision === "reject"
+        ? `Rejected in ${sourceLabel}`
+        : "");
+  const crystallizeToMemory = Boolean(input.crystallizeToMemory);
+  const addToEvalSuite = Boolean(input.addToEvalSuite);
+
+  let state = ctx.getState();
+  const item = state.inbox.find((i) => i.id === input.itemId);
+  const crew = item ? state.crews.find((c) => c.id === item.crewId) : undefined;
+
+  let executedWrite: ExecutedWriteOutcome | null = null;
+  if (decision === "approve" && ctx.pendingWrites.has(input.itemId)) {
+    try {
+      executedWrite = await executeApprovedWrite({
+        itemId: input.itemId,
+        crew,
+        dataDir: ctx.dataDir,
+        pendingWrites: ctx.pendingWrites,
+        store: ctx.store,
+        secretVault: ctx.secretVault,
+        mcpServers: ctx.getMcpServers(),
+        fetchImpl: ctx.fetchImpl,
+        nowMs: ctx.nowMs,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        status: 422,
+        error: "write_failed",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  } else if (decision === "reject" && ctx.pendingWrites.has(input.itemId)) {
+    ctx.pendingWrites.delete(input.itemId);
+  }
+
+  if (decision === "approve" && item?.category === "meta_proposal" && item.proposalId) {
+    state = promoteMetaPatch(state, item.proposalId);
+    const promotedProposal = state.metaProposals.find((p) => p.id === item.proposalId);
+    if (promotedProposal) {
+      const materialized = await materializePromotedHarnessPatch({
+        state,
+        proposal: promotedProposal,
+        dataDir: ctx.dataDir,
+        orgModel: ctx.getOrgModel(),
+        allowSandboxExec: ctx.allowLiveCli,
+      });
+      state = materialized.nextState;
+      if (materialized.artifact) {
+        const slug = crewSlug(promotedProposal.crewId);
+        ctx.wiki.writePage(`playbooks/meta-${slug}-${promotedProposal.id}`, {
+          title: `Approved ${promotedProposal.candidateVersion ?? ""} (${item.crewName}) — ${promotedProposal.metaAgentName}`,
+          visibility: "org-shared",
+          ownerCrew: promotedProposal.crewId,
+          body: `${promotedProposal.title}\n\n${promotedProposal.rationale}\n\nApproved via ${sourceLabel}: ${resolutionNote}`,
+          reason: `Approved meta-proposal in ${sourceLabel}`,
+        });
+      }
+    }
+  } else if (decision === "reject" && item?.category === "meta_proposal" && item.proposalId) {
+    state = {
+      ...state,
+      metaProposals: state.metaProposals.map((p) =>
+        p.id === item.proposalId && p.status !== "promoted"
+          ? { ...p, status: "dismissed" as const }
+          : p,
+      ),
+    };
+  }
+
+  const executedSummary = executedWrite ? formatExternalResult(executedWrite.result) : undefined;
+  const finalResolutionNote =
+    executedSummary && !resolutionNote.includes(executedSummary)
+      ? `${resolutionNote} — ${executedSummary}`
+      : resolutionNote;
+
+  state = resolveInboxItem(state, {
+    itemId: input.itemId,
+    resolutionNote: finalResolutionNote,
+    crystallizeToMemory,
+    addToEvalSuite,
+  });
+
+  if (executedWrite && state.decisionLedger[0]) {
+    const top = state.decisionLedger[0];
+    const extLabel = executedSummary ?? formatExternalResult(executedWrite.result);
+    state = {
+      ...state,
+      decisionLedger: [
+        {
+          ...top,
+          rationale: `Approved ${executedWrite.tool} via ${sourceLabel}`,
+          outcome: `Executed ${executedWrite.tool}: ${extLabel}`,
+        },
+        ...state.decisionLedger.slice(1),
+      ],
+    };
+  }
+
+  ctx.setState(state);
+  ctx.persist();
+
+  if (item) {
+    const crewDir = join(ctx.dataDir, "crews", crewSlug(item.crewId));
+    const outcomeKind =
+      decision === "reject"
+        ? "inbox_rejected"
+        : rawNote.length > 0
+          ? "inbox_edited"
+          : "inbox_approved";
+    recordOutcomeEntry(crewDir, {
+      atMs: ctx.nowMs(),
+      kind: outcomeKind,
+      summary: `[${item.category}] ${item.title}: ${finalResolutionNote}`,
+      actor: input.actorName,
+      refId: item.id,
+      ...(item.contextEntity ? { entityKey: item.contextEntity } : {}),
+    });
+    attachFeedbackToMatchingBacklogItem(
+      crewDir,
+      `${item.title} ${item.contextEntity} ${item.summary}`,
+      `[${outcomeKind}] ${finalResolutionNote}`,
+      ctx.nowMs(),
+    );
+  }
+
+  if (crystallizeToMemory && resolutionNote) {
+    ctx.wiki.writePage(`playbooks/inbox-${input.itemId}`, {
+      title: `Rule from Inbox ${input.itemId}`,
+      visibility: "org-shared",
+      ownerCrew: item?.crewId ?? "org/inbox",
+      body: resolutionNote,
+      reason: `Crystallized from Inbox ${input.itemId}`,
+    });
+    ctx.wikiLibrarian.enqueueIngest({
+      title: item?.title ?? `Inbox ruling ${input.itemId}`,
+      source: `inbox:${input.itemId}`,
+      ownerCrew: item?.crewName ?? "Human Inbox",
+      namespaceHint: "decisions",
+      content: `Decision: ${decision ?? "approved"}\nRule: ${resolutionNote}\nContext: ${item?.summary ?? ""}`,
+    });
+  }
+
+  const slackToken = ctx.secretVault.getNamed("slack");
+  if (slackToken && item?.slackChannelId && item.slackMessageTs) {
+    await updateSlackInboxMessage({
+      botToken: slackToken,
+      channelId: item.slackChannelId,
+      messageTs: item.slackMessageTs,
+      item,
+      resolvedBy: input.actorName,
+      decision: decision ?? "approve",
+      ...(finalResolutionNote ? { outcomeText: finalResolutionNote } : {}),
+      fetchImpl: ctx.fetchImpl,
+    }).catch(() => false);
+  }
+
+  await ctx.bus.publish({
+    topic: "inbox.item.resolved",
+    sourcePrincipal: `user/${input.actorUserId}`,
+    targetScope: input.itemId,
+    payload: {
+      crystallizeToMemory,
+      source: input.source ?? "workbench",
+      ...(decision ? { decision } : {}),
+      ...(executedWrite
+        ? {
+            executedWrite: {
+              tool: executedWrite.tool,
+              result: executedWrite.result,
+              alreadyExecuted: executedWrite.alreadyExecuted,
+            },
+          }
+        : {}),
+    },
+  });
+  if (item) {
+    ctx.daemon.wake(item.crewId);
+  }
+
+  return {
+    ok: true,
+    ...(executedWrite ? { executedWrite } : {}),
+    ...(executedSummary ? { executedSummary } : {}),
+    ...(item ? { crewId: item.crewId } : {}),
+    finalResolutionNote,
+  };
+}
+
 export async function handlePublicOrgRoutes(
   ctx: RouteContext,
   req: IncomingMessage,
@@ -147,6 +374,25 @@ export async function handlePublicOrgRoutes(
 
   if (method === "GET" && path === "/api/org/teams") {
     sendJson(res, 200, { teams: ctx.getOrgMeta().teams });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/connectors/slack/directory") {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
+      return true;
+    }
+    const botToken = ctx.secretVault.getNamed("slack");
+    if (!botToken) {
+      sendJson(res, 200, { connected: false, members: [], channels: [] });
+      return true;
+    }
+    const directory = await fetchSlackDirectory(botToken, ctx.fetchImpl);
+    sendJson(res, 200, {
+      connected: true,
+      members: directory.members,
+      channels: directory.channels,
+    });
     return true;
   }
 
@@ -248,177 +494,27 @@ export async function handleMutatingOrgRoutes(
     const decision =
       body.decision === "approve" || body.decision === "reject" ? body.decision : undefined;
     const rawNote = typeof body.resolutionNote === "string" ? body.resolutionNote.trim() : "";
-    const resolutionNote =
-      rawNote ||
-      (decision === "approve"
-        ? "Approved in Inbox"
-        : decision === "reject"
-          ? "Rejected in Inbox"
-          : "");
-    const crystallizeToMemory = Boolean(body.crystallizeToMemory);
-    const addToEvalSuite = Boolean(body.addToEvalSuite);
-
-    let state = ctx.getState();
-    const item = state.inbox.find((i) => i.id === itemId);
-    const crew = item ? state.crews.find((c) => c.id === item.crewId) : undefined;
-
-    let executedWrite: ExecutedWriteOutcome | null = null;
-    if (decision === "approve" && ctx.pendingWrites.has(itemId)) {
-      try {
-        executedWrite = await executeApprovedWrite({
-          itemId,
-          crew,
-          dataDir: ctx.dataDir,
-          pendingWrites: ctx.pendingWrites,
-          store: ctx.store,
-          secretVault: ctx.secretVault,
-          mcpServers: ctx.getMcpServers(),
-          fetchImpl: ctx.fetchImpl,
-          nowMs: ctx.nowMs,
-        });
-      } catch (err) {
-        sendJson(res, 422, {
-          error: "write_failed",
-          message: err instanceof Error ? err.message : String(err),
-        });
-        return true;
-      }
-    } else if (decision === "reject" && ctx.pendingWrites.has(itemId)) {
-      ctx.pendingWrites.delete(itemId);
-    }
-
-    if (decision === "approve" && item?.category === "meta_proposal" && item.proposalId) {
-      state = promoteMetaPatch(state, item.proposalId);
-      const promotedProposal = state.metaProposals.find((p) => p.id === item.proposalId);
-      if (promotedProposal) {
-        const materialized = await materializePromotedHarnessPatch({
-          state,
-          proposal: promotedProposal,
-          dataDir: ctx.dataDir,
-          orgModel: ctx.getOrgModel(),
-          allowSandboxExec: ctx.allowLiveCli,
-        });
-        state = materialized.nextState;
-        if (materialized.artifact) {
-          const slug = crewSlug(promotedProposal.crewId);
-          ctx.wiki.writePage(`playbooks/meta-${slug}-${promotedProposal.id}`, {
-            title: `Approved ${promotedProposal.candidateVersion ?? ""} (${item.crewName}) — ${promotedProposal.metaAgentName}`,
-            visibility: "org-shared",
-            ownerCrew: promotedProposal.crewId,
-            body: `${promotedProposal.title}\n\n${promotedProposal.rationale}\n\nApproved via Human Inbox: ${resolutionNote}`,
-            reason: "Approved meta-proposal in Human Inbox",
-          });
-        }
-      }
-    } else if (decision === "reject" && item?.category === "meta_proposal" && item.proposalId) {
-      state = {
-        ...state,
-        metaProposals: state.metaProposals.map((p) =>
-          p.id === item.proposalId && p.status !== "promoted"
-            ? { ...p, status: "dismissed" as const }
-            : p,
-        ),
-      };
-    }
-
-    const executedSummary = executedWrite ? formatExternalResult(executedWrite.result) : undefined;
-    const finalResolutionNote =
-      executedSummary && !resolutionNote.includes(executedSummary)
-        ? `${resolutionNote} — ${executedSummary}`
-        : resolutionNote;
-
-    state = resolveInboxItem(state, {
+    const resolved = await resolveInboxItemServerSide(ctx, {
       itemId,
-      resolutionNote: finalResolutionNote,
-      crystallizeToMemory,
-      addToEvalSuite,
+      ...(decision ? { decision } : {}),
+      ...(rawNote ? { resolutionNote: rawNote } : {}),
+      crystallizeToMemory: Boolean(body.crystallizeToMemory),
+      addToEvalSuite: Boolean(body.addToEvalSuite),
+      actorUserId: caller.userId,
+      actorName: caller.name,
+      source: "workbench",
     });
-
-    if (executedWrite && state.decisionLedger[0]) {
-      const top = state.decisionLedger[0];
-      const extLabel = executedSummary ?? formatExternalResult(executedWrite.result);
-      state = {
-        ...state,
-        decisionLedger: [
-          {
-            ...top,
-            rationale: `Approved ${executedWrite.tool} via Human Inbox`,
-            outcome: `Executed ${executedWrite.tool}: ${extLabel}`,
-          },
-          ...state.decisionLedger.slice(1),
-        ],
-      };
-    }
-
-    ctx.setState(state);
-    ctx.persist();
-
-    if (item) {
-      const crewDir = join(ctx.dataDir, "crews", crewSlug(item.crewId));
-      const outcomeKind =
-        decision === "reject"
-          ? "inbox_rejected"
-          : rawNote.length > 0
-            ? "inbox_edited"
-            : "inbox_approved";
-      recordOutcomeEntry(crewDir, {
-        atMs: ctx.nowMs(),
-        kind: outcomeKind,
-        summary: `[${item.category}] ${item.title}: ${finalResolutionNote}`,
-        actor: caller.name,
-        refId: item.id,
-        ...(item.contextEntity ? { entityKey: item.contextEntity } : {}),
+    if (!resolved.ok) {
+      sendJson(res, resolved.status, {
+        error: resolved.error,
+        ...(resolved.message ? { message: resolved.message } : {}),
       });
-      attachFeedbackToMatchingBacklogItem(
-        crewDir,
-        `${item.title} ${item.contextEntity} ${item.summary}`,
-        `[${outcomeKind}] ${finalResolutionNote}`,
-        ctx.nowMs(),
-      );
-    }
-
-    if (crystallizeToMemory && resolutionNote) {
-      ctx.wiki.writePage(`playbooks/inbox-${itemId}`, {
-        title: `Rule from Inbox ${itemId}`,
-        visibility: "org-shared",
-        ownerCrew: item?.crewId ?? "org/inbox",
-        body: resolutionNote,
-        reason: `Crystallized from Inbox ${itemId}`,
-      });
-      ctx.wikiLibrarian.enqueueIngest({
-        title: item?.title ?? `Inbox ruling ${itemId}`,
-        source: `inbox:${itemId}`,
-        ownerCrew: item?.crewName ?? "Human Inbox",
-        namespaceHint: "decisions",
-        content: `Decision: ${decision ?? "approved"}\nRule: ${resolutionNote}\nContext: ${item?.summary ?? ""}`,
-      });
-    }
-
-    await ctx.bus.publish({
-      topic: "inbox.item.resolved",
-      sourcePrincipal: `user/${caller.userId}`,
-      targetScope: itemId,
-      payload: {
-        crystallizeToMemory,
-        ...(decision ? { decision } : {}),
-        ...(executedWrite
-          ? {
-              executedWrite: {
-                tool: executedWrite.tool,
-                result: executedWrite.result,
-                alreadyExecuted: executedWrite.alreadyExecuted,
-              },
-            }
-          : {}),
-      },
-    });
-    if (item) {
-      ctx.daemon.wake(item.crewId);
+      return true;
     }
     sendJson(res, 200, {
       ok: true,
-      ...(executedWrite ? { executedWrite } : {}),
-      ...(executedSummary ? { executedSummary } : {}),
+      ...(resolved.executedWrite ? { executedWrite: resolved.executedWrite } : {}),
+      ...(resolved.executedSummary ? { executedSummary: resolved.executedSummary } : {}),
     });
     return true;
   }
@@ -551,6 +647,93 @@ export async function handleMutatingOrgRoutes(
     const teams = ensureOrgTeams(ctx, [rawName]);
     ctx.persist();
     sendJson(res, 201, { ok: true, teams });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/org/members/import-slack") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+    const body = await readJson(req);
+    const rawMembers = Array.isArray(body.members) ? body.members : [];
+    if (rawMembers.length === 0) {
+      sendJson(res, 400, { error: "members_required" });
+      return true;
+    }
+
+    const state = ctx.getState();
+    let nextMembers = [...state.orgMembers];
+    const incomingTeams: string[] = [];
+    const imported: OrgMember[] = [];
+
+    for (const raw of rawMembers) {
+      if (!raw || typeof raw !== "object") {
+        continue;
+      }
+      const rec = raw as Record<string, unknown>;
+      const slackUserId = typeof rec.slackUserId === "string" ? rec.slackUserId.trim() : "";
+      const name = typeof rec.name === "string" ? rec.name.trim() : "";
+      if (!slackUserId || !name) {
+        continue;
+      }
+      const email =
+        typeof rec.email === "string" && rec.email.trim() ? rec.email.trim() : undefined;
+      const role = parseSessionRole(rec.role) ?? "member";
+      const rawTeam =
+        typeof rec.team === "string" && rec.team.trim()
+          ? rec.team.trim()
+          : (ctx.getOrgMeta().teams[0] ?? "general");
+      incomingTeams.push(rawTeam);
+
+      const matchIdx = nextMembers.findIndex(
+        (m) =>
+          (m.slackUserId && m.slackUserId === slackUserId) ||
+          (email && m.email && m.email.toLowerCase() === email.toLowerCase()) ||
+          m.name.trim().toLowerCase() === name.toLowerCase(),
+      );
+
+      if (matchIdx >= 0) {
+        const existing = nextMembers[matchIdx];
+        if (existing) {
+          const mergedTeams = deduplicateTeams([rawTeam, ...memberTeams(existing)]);
+          const updated: OrgMember = {
+            ...existing,
+            name,
+            role: roleLabelFor(role),
+            team: mergedTeams[0] ?? rawTeam,
+            teams: mergedTeams,
+            slackUserId,
+            ...(email ? { email } : existing.email ? { email: existing.email } : {}),
+          };
+          nextMembers = nextMembers.map((m, idx) => (idx === matchIdx ? updated : m));
+          imported.push(updated);
+        }
+      } else {
+        const created: OrgMember = {
+          id: `usr_${randomBytes(6).toString("hex")}`,
+          name,
+          role: roleLabelFor(role),
+          team: rawTeam,
+          teams: [rawTeam],
+          slackUserId,
+          ...(email ? { email } : {}),
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        };
+        nextMembers.push(created);
+        imported.push(created);
+      }
+    }
+
+    const orgTeams = ensureOrgTeams(ctx, incomingTeams);
+    ctx.setState({ ...state, orgMembers: nextMembers });
+    ctx.persist();
+    sendJson(res, 200, {
+      ok: true,
+      imported,
+      members: nextMembers,
+      teams: orgTeams,
+    });
     return true;
   }
 

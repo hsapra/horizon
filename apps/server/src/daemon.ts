@@ -7,6 +7,7 @@ import {
   type SessionRecord,
   type TraceEvent,
   crewStatus,
+  memberTeams,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import { EntityMailbox, type RuntimeStore } from "@horizon/runtime";
@@ -30,6 +31,7 @@ import {
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import { DEFAULT_CHECKPOINT_STEPS } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
+import { postCrewUpdateToSlack, postInboxItemToSlack } from "./slack-bridge.js";
 import type { EncryptedHostVault } from "./vault.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
 
@@ -354,6 +356,17 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           },
         });
 
+        const slackToken = options.secretVault.getNamed("slack");
+        if (slackToken && result.outcome === "promote" && (crew.channels?.length ?? 0) > 0) {
+          await postCrewUpdateToSlack({
+            botToken: slackToken,
+            crew,
+            headline: `Self-improvement promoted (${result.nextVersion})`,
+            detail: result.reason,
+            fetchImpl,
+          }).catch(() => []);
+        }
+
         return { proposalId: result.proposalId, outcome: result.outcome, reason: result.reason };
       } finally {
         const cur = options.getState();
@@ -462,7 +475,32 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           (first.length >= 2 && guardrailText.includes(`@${first}`))
         );
       });
-      const assigneeMember = taggedMember ?? state.orgMembers[0];
+      const ownerMember = crew.ownerId
+        ? state.orgMembers.find((m) => m.id === crew.ownerId)
+        : undefined;
+      const collaboratorMembers = (crew.collaboratorIds ?? [])
+        .map((id) => state.orgMembers.find((m) => m.id === id))
+        .filter((m): m is NonNullable<typeof m> => Boolean(m));
+      const assigneeMember =
+        taggedMember ?? ownerMember ?? collaboratorMembers[0] ?? state.orgMembers[0];
+      const crewTeamContext = {
+        ...(ownerMember
+          ? {
+              owner: {
+                name: ownerMember.name,
+                role: ownerMember.role,
+                teams: memberTeams(ownerMember),
+              },
+            }
+          : {}),
+        collaborators: collaboratorMembers.map((m) => ({
+          name: m.name,
+          role: m.role,
+          teams: memberTeams(m),
+        })),
+        channels: crew.channels ?? [],
+        authorizedTeams: activeCrew.access.sharedTeams,
+      };
       const harnessFiles = loadCrewHarnessFiles(options.dataDir, crewId, state.artifacts);
       const pendingInboxItems = state.inbox
         .filter((i) => i.crewId === crewId && i.status === "open")
@@ -506,6 +544,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             role: assigneeMember?.role ?? "Org Admin",
           },
           orgMembers: state.orgMembers.map((m) => ({ name: m.name, role: m.role })),
+          crewTeamContext,
           dataDir: options.dataDir,
           nowMs: options.nowMs,
           store: options.store,
@@ -759,6 +798,34 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         mergedInbox = [candidate, ...mergedInbox];
       }
 
+      const slackBotToken = !isDryRun ? options.secretVault.getNamed("slack") : undefined;
+      if (slackBotToken && freshInboxItems.length > 0) {
+        const mirrored = new Map<
+          string,
+          { readonly channelId: string; readonly messageTs: string }
+        >();
+        for (const item of freshInboxItems) {
+          const posted = await postInboxItemToSlack({
+            botToken: slackBotToken,
+            item,
+            crew: activeCrew,
+            members: latestState.orgMembers,
+            fetchImpl,
+          }).catch(() => null);
+          if (posted) {
+            mirrored.set(item.id, posted);
+          }
+        }
+        if (mirrored.size > 0) {
+          mergedInbox = mergedInbox.map((item) => {
+            const loc = mirrored.get(item.id);
+            return loc
+              ? { ...item, slackChannelId: loc.channelId, slackMessageTs: loc.messageTs }
+              : item;
+          });
+        }
+      }
+
       const decision: DecisionRecord = {
         id: `dec_${runId}`,
         timestamp: new Date(finishedAt).toISOString().slice(11, 19),
@@ -784,6 +851,49 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         workingNow: latestState.workingNow.filter((w) => w.id !== workId),
         decisionLedger: [decision, ...latestState.decisionLedger].slice(0, 80),
       });
+
+      if (
+        slackBotToken &&
+        runOut.status === "progressed" &&
+        freshInboxItems.length === 0 &&
+        (activeCrew.channels?.length ?? 0) > 0
+      ) {
+        const prUrl = runOut.session.events
+          .filter((e) => e.kind === "tool_call")
+          .map((e) => {
+            const out =
+              e.result && typeof e.result === "object"
+                ? (e.result as Record<string, unknown>)
+                : undefined;
+            return typeof out?.url === "string" ? out.url : undefined;
+          })
+          .find((u): u is string => Boolean(u));
+        const hasExternalWrite = runOut.session.events.some(
+          (e) => e.kind === "tool_call" && e.effect === "write",
+        );
+        const hasExecutedTool = runOut.session.events.some((e) => e.kind === "tool_call");
+        const hasProgressUpdate = Boolean(runOut.overallProgress?.trim());
+        const normalizedAction = runOut.action.trim().toLowerCase();
+        const isIdleAction =
+          normalizedAction === "" || normalizedAction === "idle" || normalizedAction === "no_op";
+        if (
+          !isIdleAction &&
+          (prUrl ||
+            hasExternalWrite ||
+            runOut.authoredArtifacts.length > 0 ||
+            hasExecutedTool ||
+            hasProgressUpdate)
+        ) {
+          await postCrewUpdateToSlack({
+            botToken: slackBotToken,
+            crew: activeCrew,
+            headline: runOut.action,
+            detail: runOut.overallProgress ?? runOut.summary,
+            ...(prUrl ? { url: prUrl } : {}),
+            fetchImpl,
+          }).catch(() => []);
+        }
+      }
 
       for (const item of freshInboxItems) {
         await options.bus.publish({

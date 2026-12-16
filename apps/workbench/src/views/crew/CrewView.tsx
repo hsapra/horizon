@@ -8,6 +8,7 @@ import {
   crewStatus,
 } from "@horizon/core";
 import { useState } from "react";
+import type { ControlPlane } from "../../api/controlPlane";
 import { CrewEmblem, MODE_LABEL } from "../../components/CrewEmblem";
 import { Tabs } from "../../components/Tabs";
 import { CREW_TAB_LABEL, type CrewTab } from "../../shell/route";
@@ -39,6 +40,8 @@ interface CrewViewProps {
   readonly threads: readonly SessionThread[];
   readonly onTabChange: (tab: CrewTab) => void;
   readonly actions: CrewActions;
+  readonly api?: ControlPlane;
+  readonly offline?: boolean;
   readonly traceRevision?: number;
 }
 
@@ -49,6 +52,8 @@ export function CrewView({
   threads,
   onTabChange,
   actions,
+  api,
+  offline = false,
   traceRevision = 0,
 }: CrewViewProps) {
   const [focusSessionId, setFocusSessionId] = useState<string | null>(null);
@@ -56,6 +61,9 @@ export function CrewView({
   const waiting = state.inbox.filter(
     (i) => i.crewId === crew.id && i.status === "open" && i.pausedBy,
   );
+  const ownerMember = crew.ownerId
+    ? state.orgMembers.find((m) => m.id === crew.ownerId)
+    : undefined;
 
   function openTraces(sessionId?: string) {
     setFocusSessionId(sessionId ?? null);
@@ -70,6 +78,8 @@ export function CrewView({
           <h1 className="text-[19px] font-semibold tracking-[-0.01em]">{crew.name}</h1>
           <p className="tabular-nums mt-0.5 text-[13px] text-[var(--muted)]">
             {MODE_LABEL[crewMode(crew)]}
+            {ownerMember ? ` · Owner: ${ownerMember.name}` : ""}
+            {(crew.channels?.length ?? 0) > 0 ? ` · ${crew.channels?.join(", ")}` : ""}
           </p>
         </div>
         <StatusMenu crew={crew} onChange={actions.onStatus} />
@@ -130,6 +140,8 @@ export function CrewView({
             pools={state.sandboxPools}
             defaultPoolId={state.defaultSandboxPoolId}
             scenarios={state.refiningScenarios.filter((s) => s.crewId === crew.id)}
+            {...(api ? { api } : {})}
+            offline={offline}
             actions={actions}
           />
         ) : null}

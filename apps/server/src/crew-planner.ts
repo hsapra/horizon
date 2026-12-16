@@ -2,10 +2,17 @@ import {
   type CrewDomain,
   type CrewPlan,
   type FleetTriggerKind,
+  type OrgMember,
+  addPlanChannel,
+  addPlanGuardrail,
   draftCrewPlan,
+  extractChannels,
   extractDailyBudgetUsd,
+  normalizeChannelList,
+  normalizeCollaboratorIds,
+  setPlanOwner,
 } from "@horizon/core";
-import { type OrgModelConfig, invokeOrgModel } from "./llm-adapter.js";
+import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 
 const VALID_DOMAINS: readonly CrewDomain[] = [
   "revenue",
@@ -390,4 +397,223 @@ export async function planCrewWithModel(
   const json = extractJsonObject(res.content);
   const normalized = json ? normalizePlan(json, goal, realSources) : null;
   return normalized ? { plan: normalized, source: "llm" } : { plan: fallback, source: "fallback" };
+}
+
+export interface RefineCrewPlanResult {
+  readonly plan: CrewPlan;
+  readonly reply: string;
+  readonly source: "llm" | "fallback";
+}
+
+function applyOfflinePlanFallback(plan: CrewPlan, message: string): RefineCrewPlanResult {
+  let next = plan;
+  const extractedChannels = extractChannels(message);
+  for (const ch of extractedChannels) {
+    next = addPlanChannel(next, ch);
+  }
+  const withRule = addPlanGuardrail(next, message);
+  if (withRule !== next) {
+    return {
+      plan: withRule,
+      reply:
+        "Added to guardrails (connect a live model for full natural-language charter editing).",
+      source: "fallback",
+    };
+  }
+  if (next !== plan) {
+    return {
+      plan: next,
+      reply: `Updated channels: ${extractedChannels.join(", ")}.`,
+      source: "fallback",
+    };
+  }
+  return { plan, reply: "Charter is already up to date with that.", source: "fallback" };
+}
+
+/**
+ * Semantically refines an existing `CrewPlan` charter from a plain-English follow-up message using
+ * the org's configured LLM — zero English intent/verb/negation regexes. Validates owner &
+ * collaborator IDs strictly against the org's real member roster.
+ */
+export async function refineCrewPlanWithModel(
+  plan: CrewPlan,
+  message: string,
+  orgModel: OrgModelConfig,
+  options?: {
+    readonly members?: readonly OrgMember[];
+    readonly slackChannels?: readonly string[];
+    readonly apiKey?: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly allowLiveCli?: boolean;
+  },
+): Promise<RefineCrewPlanResult> {
+  const cleanMsg = message.trim();
+  if (!cleanMsg) {
+    return { plan, reply: "No changes requested.", source: "fallback" };
+  }
+  const canUseLiveModel =
+    Boolean(options?.allowLiveCli) || (orgModel.mode === "api_key" && Boolean(options?.apiKey));
+  if (!canUseLiveModel) {
+    return applyOfflinePlanFallback(plan, cleanMsg);
+  }
+
+  const members = options?.members ?? [];
+  const validMemberIds = new Set(members.map((m) => m.id));
+  const model = resolveFleetModels(orgModel, plan.modelTier ?? "balanced").specialist;
+  const refineModelCfg: OrgModelConfig = { ...orgModel, reasoningEffort: "low" };
+
+  try {
+    const res = await invokeOrgModel(
+      refineModelCfg,
+      {
+        model,
+        estimatedMaxCostUsd: 0.03,
+        messages: [
+          {
+            role: "system",
+            content: [
+              "You refine a Horizon Crew Charter from a teammate's natural-language edit request.",
+              "Understand the user's intent semantically (changing role/name, assigning/changing owner, adding/removing collaborators, adding/removing #channels, adding/editing/removing key results or guardrails, or adjusting daily budget).",
+              "Return strictly ONE JSON object (no prose outside JSON) with ONLY the fields that should change, plus a concise 1-sentence `reply`:",
+              '{ "name"?: string, "goal"?: string, "ownerId"?: string, "collaboratorIds"?: string[], "channels"?: string[], "kpis"?: [{"label": string, "target": string}], "guardrails"?: [{"text": string, "enabled": boolean}], "dailyBudgetUsd"?: number, "reply": string }',
+              "Rules:",
+              "- Only use `ownerId` and `collaboratorIds` values from the provided Org Members list.",
+              "- When modifying `collaboratorIds`, `channels`, `kpis`, or `guardrails`, return the complete updated array for that field (preserving existing untouched entries).",
+              "- Never invent fake member IDs or disconnected channels not asked for by the user.",
+            ].join("\n"),
+          },
+          {
+            role: "user",
+            content: [
+              "Current Charter JSON:",
+              JSON.stringify(
+                {
+                  name: plan.name,
+                  goal: plan.goal,
+                  ownerId: plan.ownerId,
+                  collaboratorIds: plan.collaboratorIds ?? [],
+                  channels: plan.channels ?? [],
+                  kpis: plan.kpis,
+                  guardrails: plan.guardrails.map((g) => ({ text: g.text, enabled: g.enabled })),
+                  dailyBudgetUsd: plan.dailyBudgetUsd,
+                },
+                null,
+                2,
+              ),
+              "",
+              "Org Members (id | name | team | role):",
+              ...(members.length > 0
+                ? members.map((m) => `- ${m.id} | ${m.name} | ${m.team} | ${m.role}`)
+                : ["- None"]),
+              ...(options?.slackChannels && options.slackChannels.length > 0
+                ? ["", `Connected Slack channels: ${options.slackChannels.slice(0, 25).join(", ")}`]
+                : []),
+              "",
+              `User refinement request: ${cleanMsg}`,
+            ].join("\n"),
+          },
+        ],
+      },
+      {
+        ...(options?.apiKey ? { apiKey: options.apiKey } : {}),
+        ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        allowLiveCli: options?.allowLiveCli ?? false,
+        modelOverride: model,
+      },
+    );
+
+    const parsed = extractJsonObject(res.content);
+    if (!parsed) {
+      return applyOfflinePlanFallback(plan, cleanMsg);
+    }
+
+    let next: CrewPlan = plan;
+    if (typeof parsed.name === "string" && parsed.name.trim()) {
+      next = { ...next, name: parsed.name.trim().slice(0, 80) };
+    }
+    if (typeof parsed.goal === "string" && parsed.goal.trim()) {
+      next = { ...next, goal: parsed.goal.trim().slice(0, 400) };
+    }
+    if (
+      typeof parsed.ownerId === "string" &&
+      parsed.ownerId.trim() &&
+      (validMemberIds.size === 0 || validMemberIds.has(parsed.ownerId.trim()))
+    ) {
+      next = setPlanOwner(next, parsed.ownerId.trim());
+    }
+    if (Array.isArray(parsed.collaboratorIds)) {
+      const ids = parsed.collaboratorIds
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim())
+        .filter((id) => validMemberIds.size === 0 || validMemberIds.has(id));
+      next = {
+        ...next,
+        collaboratorIds: normalizeCollaboratorIds(ids, next.ownerId),
+      };
+    }
+    if (Array.isArray(parsed.channels)) {
+      const rawCh = parsed.channels.filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      );
+      next = {
+        ...next,
+        channels: normalizeChannelList(rawCh),
+      };
+    }
+    if (Array.isArray(parsed.kpis)) {
+      const nextKpis = parsed.kpis
+        .filter(
+          (k): k is Record<string, unknown> =>
+            typeof k === "object" && k !== null && !Array.isArray(k),
+        )
+        .map((k) => ({
+          label: typeof k.label === "string" ? k.label.trim() : "",
+          target: typeof k.target === "string" && k.target.trim() ? k.target.trim() : "Tracked",
+        }))
+        .filter((k) => k.label.length > 0)
+        .slice(0, 8);
+      if (nextKpis.length > 0) {
+        next = { ...next, kpis: nextKpis };
+      }
+    }
+    if (Array.isArray(parsed.guardrails)) {
+      const existingByText = new Map(
+        plan.guardrails.map((g) => [g.text.trim().toLowerCase(), g] as const),
+      );
+      const nextGuardrails = parsed.guardrails
+        .filter(
+          (g): g is Record<string, unknown> =>
+            typeof g === "object" && g !== null && !Array.isArray(g),
+        )
+        .map((g, idx) => {
+          const text = typeof g.text === "string" ? g.text.trim() : "";
+          const enabled = typeof g.enabled === "boolean" ? g.enabled : true;
+          const prev = existingByText.get(text.toLowerCase());
+          return {
+            id: prev?.id ?? `g-ref-${idx + 1}`,
+            text,
+            enabled,
+            origin: prev?.origin ?? ("user" as const),
+          };
+        })
+        .filter((g) => g.text.length > 0)
+        .slice(0, 12);
+      next = { ...next, guardrails: nextGuardrails };
+    }
+    if (
+      typeof parsed.dailyBudgetUsd === "number" &&
+      Number.isFinite(parsed.dailyBudgetUsd) &&
+      parsed.dailyBudgetUsd >= 0
+    ) {
+      next = { ...next, dailyBudgetUsd: parsed.dailyBudgetUsd };
+    }
+
+    const reply =
+      typeof parsed.reply === "string" && parsed.reply.trim()
+        ? parsed.reply.trim()
+        : "Updated the crew charter.";
+    return { plan: next, reply, source: "llm" };
+  } catch {
+    return applyOfflinePlanFallback(plan, cleanMsg);
+  }
 }

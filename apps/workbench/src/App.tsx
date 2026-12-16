@@ -244,7 +244,8 @@ export function App() {
       .replace(/^-|-$/g, "");
     const base = `crew/${slug || "new"}`;
     const crewId = state.crews.some((c) => c.id === base) ? `${base}-${Date.now()}` : base;
-    const next = launchCrew(state, { crewId, ownerId: userId, ...input });
+    const effectiveOwnerId = input.plan.ownerId ?? userId;
+    const next = launchCrew(state, { crewId, ownerId: effectiveOwnerId, ...input });
     const created = next.crews.find((c) => c.id === crewId);
     const createdArtifacts = next.artifacts.filter((a) => a.crewId === crewId);
     const createdScenarios = next.refiningScenarios.filter((s) => s.crewId === crewId);
@@ -497,6 +498,21 @@ export function App() {
           (prev) => updateCrewSettings(prev, crewId, { modelTier }),
           "Fleet model tier updated.",
         );
+      },
+      onOwner: (ownerId) => {
+        sync(api.patchCrew(crewId, { ownerId }));
+        apply((prev) => updateCrewSettings(prev, crewId, { ownerId }), "Crew owner updated.");
+      },
+      onCollaboratorIds: (collaboratorIds) => {
+        sync(api.patchCrew(crewId, { collaboratorIds }));
+        apply(
+          (prev) => updateCrewSettings(prev, crewId, { collaboratorIds }),
+          "Collaborators updated.",
+        );
+      },
+      onChannels: (channels) => {
+        sync(api.patchCrew(crewId, { channels }));
+        apply((prev) => updateCrewSettings(prev, crewId, { channels }), "Channels updated.");
       },
       onTeams: (teams) => {
         sync(api.patchCrew(crewId, { sharedTeams: teams }));
@@ -817,6 +833,12 @@ export function App() {
     notify("Teammate removed.");
   }
 
+  function handleMembersImported(members: readonly OrgMember[], teams: readonly string[]) {
+    setOrgTeams(teams);
+    setState((prev) => ({ ...prev, orgMembers: members }));
+    notify("Imported teammate from Slack.");
+  }
+
   async function handlePlanGoal(goal: string): Promise<CrewPlan | null> {
     if (!live) {
       return null;
@@ -832,6 +854,8 @@ export function App() {
         connection={connection}
         controlPlaneUrl={state.hostAppliance.tailscaleUrl}
         takenNames={state.crews.map((c) => c.name)}
+        members={state.orgMembers}
+        activeUserId={userId}
         onCreateOrg={handleCreateOrg}
         onPoolAdded={handlePoolAdded}
         onPlanGoal={handlePlanGoal}
@@ -941,6 +965,7 @@ export function App() {
               onMemberAdded={handleMemberAdded}
               onMemberUpdated={handleMemberUpdated}
               onMemberRemoved={handleMemberRemoved}
+              onMembersImported={handleMembersImported}
               onTeamsChanged={setOrgTeams}
               api={api}
               connection={connection}
@@ -952,6 +977,9 @@ export function App() {
           {route.kind === "new-crew" ? (
             <NewCrewChat
               takenNames={state.crews.map((c) => c.name)}
+              members={state.orgMembers}
+              activeUserId={userId}
+              teams={orgTeams}
               mentions={[
                 ...state.orgMembers.map((m) => ({
                   id: `person-${m.id}`,
@@ -988,6 +1016,8 @@ export function App() {
               threads={threads.filter((t) => t.crewId === crew.id)}
               onTabChange={(tab) => setRoute({ kind: "crew", crewId: crew.id, tab })}
               actions={crewActions(crew.id)}
+              api={api}
+              offline={!live}
               traceRevision={traceRevision}
             />
           ) : null}

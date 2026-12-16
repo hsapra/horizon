@@ -8,9 +8,10 @@ import type {
   RefiningScenario,
   SandboxPool,
 } from "@horizon/core";
-import { crewMode } from "@horizon/core";
-import { ChevronDown, Pencil, Plus, X } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { crewMode, memberTeams, normalizeChannelTag } from "@horizon/core";
+import { ChevronDown, Hash, Pencil, Plus, X } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
+import type { ControlPlane, SlackDirectoryChannel } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { Choice } from "../../components/Choice";
 import {
@@ -39,6 +40,9 @@ export interface ControlsActions {
   readonly onSaveExample: (input: RefiningCorrectionInput) => void;
   readonly onModelTier: (tier: CrewModelTier) => void;
   readonly onBudget: (usd: number) => void;
+  readonly onOwner: (ownerId: string) => void;
+  readonly onCollaboratorIds: (collaboratorIds: readonly string[]) => void;
+  readonly onChannels: (channels: readonly string[]) => void;
   readonly onTeams: (teams: readonly string[]) => void;
   readonly onPrivacy: (keepPrivate: boolean) => void;
   readonly onToggleCollaborator: (crewId: string) => void;
@@ -54,6 +58,8 @@ interface ControlsTabProps {
   readonly pools: readonly SandboxPool[];
   readonly defaultPoolId: string;
   readonly scenarios: readonly RefiningScenario[];
+  readonly api?: ControlPlane;
+  readonly offline?: boolean;
   readonly actions: ControlsActions;
 }
 
@@ -64,6 +70,8 @@ export function ControlsTab({
   pools,
   defaultPoolId,
   scenarios,
+  api,
+  offline = false,
   actions,
 }: ControlsTabProps) {
   const mode = crewMode(crew);
@@ -72,7 +80,43 @@ export function ControlsTab({
   const [editText, setEditText] = useState("");
   const [testing, setTesting] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
-  const teams = [...new Set([...members.map((m) => m.team), ...crew.access.sharedTeams])];
+  const [channelDraft, setChannelDraft] = useState("");
+  const [slackChannels, setSlackChannels] = useState<readonly SlackDirectoryChannel[]>([]);
+
+  useEffect(() => {
+    if (!api || offline) {
+      return;
+    }
+    let cancelled = false;
+    void api.getSlackDirectory().then((res) => {
+      if (!cancelled && res.ok && res.data.connected) {
+        setSlackChannels(res.data.channels);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, offline]);
+
+  const ownerMember =
+    (crew.ownerId ? members.find((m) => m.id === crew.ownerId) : undefined) ??
+    members.find((m) => crew.access.owner.toLowerCase().startsWith(m.name.toLowerCase())) ??
+    members[0];
+  const currentCollaboratorIds = crew.collaboratorIds ?? [];
+  const collaboratorMembers = currentCollaboratorIds
+    .map((id) => members.find((m) => m.id === id))
+    .filter((m): m is OrgMember => Boolean(m));
+  const availableCollaborators = members.filter(
+    (m) => m.id !== ownerMember?.id && !currentCollaboratorIds.includes(m.id),
+  );
+  const currentChannels = crew.channels ?? [];
+  const suggestedChannels = slackChannels.filter(
+    (sc) =>
+      !currentChannels.some((c) => c.replace(/^#+/, "").toLowerCase() === sc.name.toLowerCase()),
+  );
+  const teams = [
+    ...new Set([...members.flatMap((m) => memberTeams(m)), ...crew.access.sharedTeams]),
+  ];
   const mentions: readonly MentionOption[] = [
     ...members.map((m) => ({
       id: `person-${m.id}`,
@@ -265,7 +309,149 @@ export function ControlsTab({
             onSave={actions.onBudget}
           />
         </SettingRow>
-        <SettingRow title="Shared with">
+        <SettingRow
+          title="Crew owner"
+          detail="Receives Inbox approvals and escalations when no guardrail @mentions someone else."
+        >
+          {members.length > 0 ? (
+            <select
+              aria-label="Crew owner"
+              value={ownerMember?.id ?? ""}
+              onChange={(e) => {
+                if (e.target.value) {
+                  actions.onOwner(e.target.value);
+                }
+              }}
+              className="h-8 rounded-[8px] border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+            >
+              {members.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} · {memberTeams(m).join(", ") || m.role}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="text-[13px] text-[var(--ink-secondary)]">{crew.access.owner}</span>
+          )}
+        </SettingRow>
+        <SettingRow
+          title="Collaborators"
+          detail="Teammates working with this crew. Their teams' connectors become available automatically."
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            {collaboratorMembers.map((m) => (
+              <span
+                key={m.id}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg)] py-1 pr-2 pl-3 text-[12.5px]"
+              >
+                <span className="font-medium text-[var(--ink)]">{m.name}</span>
+                <span className="text-[var(--muted)]">{m.team}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove collaborator ${m.name}`}
+                  onClick={() =>
+                    actions.onCollaboratorIds(currentCollaboratorIds.filter((id) => id !== m.id))
+                  }
+                  className="flex h-4 w-4 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+            {availableCollaborators.length > 0 ? (
+              <select
+                aria-label="Add collaborator"
+                value=""
+                onChange={(e) => {
+                  const id = e.target.value;
+                  if (id) {
+                    actions.onCollaboratorIds([...currentCollaboratorIds, id]);
+                  }
+                }}
+                className="h-7 rounded-full border border-dashed border-[var(--border-strong)] bg-[var(--bg)] px-2.5 text-[12px] text-[var(--muted)] outline-none hover:border-[var(--ink-secondary)] hover:text-[var(--ink)] focus:border-[var(--accent)]"
+              >
+                <option value="">+ Add teammate</option>
+                {availableCollaborators.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} · {m.team}
+                  </option>
+                ))}
+              </select>
+            ) : collaboratorMembers.length === 0 ? (
+              <span className="text-[12.5px] text-[var(--muted)]">Only the crew owner</span>
+            ) : null}
+          </div>
+        </SettingRow>
+        <SettingRow
+          title="Channels"
+          detail="Slack channels where this crew posts updates and routes approvals."
+        >
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {currentChannels.map((ch) => (
+                <span
+                  key={ch}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg)] py-1 pr-2 pl-3 text-[12.5px]"
+                >
+                  <span className="font-mono-code text-[12px] text-[var(--ink)]">{ch}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove channel ${ch}`}
+                    onClick={() => actions.onChannels(currentChannels.filter((c) => c !== ch))}
+                    className="flex h-4 w-4 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+              <form
+                className="inline-flex items-center gap-1"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const tag = normalizeChannelTag(channelDraft);
+                  if (tag && !currentChannels.some((c) => c.toLowerCase() === tag.toLowerCase())) {
+                    actions.onChannels([...currentChannels, tag]);
+                  }
+                  setChannelDraft("");
+                }}
+              >
+                <div className="flex h-7 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 focus-within:border-[var(--accent)]">
+                  <Hash aria-hidden="true" className="h-3 w-3 text-[var(--muted)]" />
+                  <input
+                    aria-label="Add Slack channel"
+                    value={channelDraft}
+                    onChange={(e) => setChannelDraft(e.target.value)}
+                    placeholder="channel"
+                    className="font-mono-code w-24 bg-transparent text-[12px] text-[var(--ink)] outline-none placeholder:font-sans placeholder:text-[var(--faint)]"
+                  />
+                </div>
+                {channelDraft.trim() ? (
+                  <Button type="submit" variant="secondary" className="h-7 px-2 text-[12px]">
+                    Add
+                  </Button>
+                ) : null}
+              </form>
+            </div>
+            {suggestedChannels.length > 0 ? (
+              <div className="flex flex-wrap gap-1">
+                {suggestedChannels.slice(0, 6).map((sc) => (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    onClick={() => actions.onChannels([...currentChannels, `#${sc.name}`])}
+                    className="font-mono-code rounded-full border border-[var(--border)] px-2 py-0.5 text-[11.5px] text-[var(--muted)] transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                  >
+                    + #{sc.name}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </SettingRow>
+        <SettingRow
+          title="Shared team connector access"
+          detail="Automatically synced from owner and collaborators; toggle teams to grant or revoke team connectors."
+        >
           <div className="flex flex-wrap gap-x-4 gap-y-1.5">
             {teams.map((team) => (
               <Check

@@ -1,14 +1,16 @@
-import type {
-  AutonomyTier,
-  Crew,
-  CrewAccessConfig,
-  CrewDevEnvironment,
-  CrewMode,
-  CrewModelTier,
-  CrewStatus,
-  GlobalBusEvent,
-  HorizonWorkbenchState,
-  RefiningScenario,
+import {
+  type AutonomyTier,
+  type Crew,
+  type CrewAccessConfig,
+  type CrewDevEnvironment,
+  type CrewMode,
+  type CrewModelTier,
+  type CrewStatus,
+  type GlobalBusEvent,
+  type HorizonWorkbenchState,
+  type OrgMember,
+  type RefiningScenario,
+  memberTeams,
 } from "./types.js";
 
 function busEvent(topic: string, crewId: string, summary: string, payload: object): GlobalBusEvent {
@@ -65,11 +67,103 @@ export function crewCodeShare(crew: Crew): number {
   return ratios.length ? Math.round(ratios.reduce((a, b) => a + b, 0) / ratios.length) : 0;
 }
 
+export function normalizeChannelTag(raw: string): string {
+  const clean = raw.trim().replace(/\s+/g, " ");
+  if (!clean) {
+    return "";
+  }
+  if (clean.startsWith("#")) {
+    const rest = clean.replace(/^#+/, "").trim();
+    return rest ? `#${rest}` : "";
+  }
+  return clean.includes(" ") ? clean : `#${clean}`;
+}
+
+export function normalizeChannelList(channels: readonly string[]): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of channels) {
+    const normalized = normalizeChannelTag(raw);
+    if (!normalized) {
+      continue;
+    }
+    const key = normalized.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+export function normalizeCollaboratorIds(
+  collaboratorIds: readonly string[],
+  ownerId?: string,
+): readonly string[] {
+  const ownerClean = ownerId?.trim() ?? "";
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of collaboratorIds) {
+    const clean = raw.trim();
+    if (!clean || clean === ownerClean || seen.has(clean)) {
+      continue;
+    }
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function deriveCrewSharedTeams(
+  members: readonly Pick<OrgMember, "id" | "team" | "teams">[],
+  ownerId?: string,
+  collaboratorIds?: readonly string[],
+  explicitTeams?: readonly string[],
+): readonly string[] {
+  const memberSet = new Set<string>();
+  if (ownerId?.trim()) {
+    memberSet.add(ownerId.trim());
+  }
+  for (const id of collaboratorIds ?? []) {
+    const clean = id.trim();
+    if (clean) {
+      memberSet.add(clean);
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushTeam = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) {
+      return;
+    }
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  };
+  for (const member of members) {
+    if (memberSet.has(member.id)) {
+      for (const team of memberTeams(member)) {
+        pushTeam(team);
+      }
+    }
+  }
+  for (const team of explicitTeams ?? []) {
+    pushTeam(team);
+  }
+  return out;
+}
+
 export interface CrewSettingsPatch {
   readonly status?: CrewStatus;
   readonly autonomy?: AutonomyTier;
   readonly modelTier?: CrewModelTier;
   readonly dailyBudgetUsd?: number;
+  readonly ownerId?: string;
+  readonly collaboratorIds?: readonly string[];
+  readonly channels?: readonly string[];
   readonly sharedTeams?: readonly string[];
   readonly personalToSharedPolicy?: CrewAccessConfig["personalToSharedPolicy"];
   readonly devEnvironment?: CrewDevEnvironment;
@@ -84,16 +178,72 @@ export function updateCrewSettings(
     state,
     crewId,
     (crew) => {
-      const changed = (Object.keys(patch) as (keyof CrewSettingsPatch)[]).some((key) => {
-        if (key === "sharedTeams" || key === "personalToSharedPolicy") {
-          return JSON.stringify(patch[key]) !== JSON.stringify(crew.access[key]);
-        }
-        if (key === "devEnvironment") {
-          return JSON.stringify(patch.devEnvironment) !== JSON.stringify(crew.devEnvironment);
-        }
-        return patch[key] !== crew[key];
-      });
-      if (!changed || (patch.dailyBudgetUsd !== undefined && patch.dailyBudgetUsd < 0)) {
+      if (patch.dailyBudgetUsd !== undefined && patch.dailyBudgetUsd < 0) {
+        return crew;
+      }
+      const nextOwnerId =
+        patch.ownerId !== undefined ? patch.ownerId.trim() || crew.ownerId : crew.ownerId;
+      const nextCollaboratorIds =
+        patch.collaboratorIds !== undefined
+          ? normalizeCollaboratorIds(patch.collaboratorIds, nextOwnerId)
+          : patch.ownerId !== undefined && crew.collaboratorIds !== undefined
+            ? normalizeCollaboratorIds(crew.collaboratorIds, nextOwnerId)
+            : crew.collaboratorIds;
+      const nextChannels =
+        patch.channels !== undefined ? normalizeChannelList(patch.channels) : crew.channels;
+
+      const ownershipChanged = patch.ownerId !== undefined || patch.collaboratorIds !== undefined;
+      const derivedTeams = ownershipChanged
+        ? deriveCrewSharedTeams(
+            state.orgMembers,
+            nextOwnerId,
+            nextCollaboratorIds,
+            patch.sharedTeams,
+          )
+        : undefined;
+      const nextSharedTeams = ownershipChanged
+        ? patch.sharedTeams !== undefined
+          ? (derivedTeams ?? [])
+          : derivedTeams && derivedTeams.length > 0
+            ? derivedTeams
+            : crew.access.sharedTeams
+        : (patch.sharedTeams ?? crew.access.sharedTeams);
+
+      const ownerMember = nextOwnerId
+        ? state.orgMembers.find((m) => m.id === nextOwnerId)
+        : undefined;
+      const nextOwnerLabel =
+        ownershipChanged && ownerMember
+          ? `${ownerMember.name} (${ownerMember.role})`
+          : crew.access.owner;
+      const nextActiveUsers = ownershipChanged
+        ? Math.max(1, (nextOwnerId ? 1 : 0) + (nextCollaboratorIds?.length ?? 0))
+        : crew.access.activeUsers;
+      const needsSlackSurface =
+        (nextChannels ?? []).some((c) => c.startsWith("#")) &&
+        !crew.access.surfaces.includes("Slack");
+      const nextSurfaces = needsSlackSurface
+        ? ([...crew.access.surfaces, "Slack"] as const)
+        : crew.access.surfaces;
+
+      const changed =
+        (patch.status !== undefined && patch.status !== crew.status) ||
+        (patch.autonomy !== undefined && patch.autonomy !== crew.autonomy) ||
+        (patch.modelTier !== undefined && patch.modelTier !== crew.modelTier) ||
+        (patch.dailyBudgetUsd !== undefined && patch.dailyBudgetUsd !== crew.dailyBudgetUsd) ||
+        nextOwnerId !== crew.ownerId ||
+        JSON.stringify(nextCollaboratorIds) !== JSON.stringify(crew.collaboratorIds) ||
+        JSON.stringify(nextChannels) !== JSON.stringify(crew.channels) ||
+        JSON.stringify(nextSharedTeams) !== JSON.stringify(crew.access.sharedTeams) ||
+        nextOwnerLabel !== crew.access.owner ||
+        nextActiveUsers !== crew.access.activeUsers ||
+        JSON.stringify(nextSurfaces) !== JSON.stringify(crew.access.surfaces) ||
+        (patch.personalToSharedPolicy !== undefined &&
+          patch.personalToSharedPolicy !== crew.access.personalToSharedPolicy) ||
+        (patch.devEnvironment !== undefined &&
+          JSON.stringify(patch.devEnvironment) !== JSON.stringify(crew.devEnvironment));
+
+      if (!changed) {
         return crew;
       }
       return {
@@ -102,6 +252,9 @@ export function updateCrewSettings(
         autonomy: patch.autonomy ?? crew.autonomy,
         modelTier: patch.modelTier ?? crew.modelTier,
         dailyBudgetUsd: patch.dailyBudgetUsd ?? crew.dailyBudgetUsd,
+        ...(nextOwnerId !== undefined ? { ownerId: nextOwnerId } : {}),
+        ...(nextCollaboratorIds !== undefined ? { collaboratorIds: nextCollaboratorIds } : {}),
+        ...(nextChannels !== undefined ? { channels: nextChannels } : {}),
         ...(patch.devEnvironment !== undefined
           ? { devEnvironment: patch.devEnvironment }
           : crew.devEnvironment !== undefined
@@ -109,7 +262,10 @@ export function updateCrewSettings(
             : {}),
         access: {
           ...crew.access,
-          sharedTeams: patch.sharedTeams ?? crew.access.sharedTeams,
+          owner: nextOwnerLabel,
+          sharedTeams: nextSharedTeams,
+          activeUsers: nextActiveUsers,
+          surfaces: nextSurfaces,
           personalToSharedPolicy:
             patch.personalToSharedPolicy ?? crew.access.personalToSharedPolicy,
         },

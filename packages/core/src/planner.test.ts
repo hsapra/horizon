@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
+  addPlanChannel,
   addPlanGuardrail,
+  addPlanKpi,
   approvePlanScenario,
   correctPlanScenario,
   createInitialWorkbenchState,
   draftCrewPlan,
   launchCrew,
   planReadyToLaunch,
+  removePlanChannel,
+  removePlanKpi,
+  setPlanOwner,
+  togglePlanCollaborator,
   togglePlanGuardrail,
+  updatePlanKpi,
 } from "./index.js";
 
 describe("crew planner", () => {
@@ -80,5 +87,87 @@ describe("crew planner", () => {
     ).toEqual(["agent"]);
     expect(next.proceduralMemory[0]?.source).toBe("Crew chat setup");
     expect(next.busEvents[0]?.topic).toBe("crew.launched");
+  });
+
+  it("edits plan KPIs, owner, collaborators, and channels cleanly and derives team scoping on launch", () => {
+    const baseState = createInitialWorkbenchState();
+    const state = {
+      ...baseState,
+      orgMembers: [
+        {
+          id: "usr-priya",
+          name: "Priya Sharma",
+          role: "Sales Lead",
+          team: "Sales",
+          teams: ["Sales"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+        {
+          id: "usr-sam",
+          name: "Sam Patel",
+          role: "RevOps Lead",
+          team: "RevOps",
+          teams: ["RevOps", "Growth"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+        {
+          id: "usr-eng",
+          name: "Devon Brooks",
+          role: "Staff Engineer",
+          team: "Engineering",
+          teams: ["Engineering"],
+          personalConnectors: [],
+          subSessionPolicy: "Private sub-session",
+        },
+      ],
+    };
+
+    let plan = draftCrewPlan("Qualify inbound leads and post updates in #leads");
+    expect(plan.channels).toEqual(["#leads"]);
+
+    plan = addPlanKpi(plan, "Response SLA", "< 10m");
+    plan = addPlanKpi(plan, "response sla", "< 5m"); // case-insensitive dedupe
+    expect(plan.kpis).toHaveLength(2);
+    plan = updatePlanKpi(plan, 1, { target: "< 5m" });
+    expect(plan.kpis[1]).toEqual({ label: "Response SLA", target: "< 5m" });
+    plan = removePlanKpi(plan, 0);
+    expect(plan.kpis).toEqual([{ label: "Response SLA", target: "< 5m" }]);
+
+    plan = setPlanOwner(plan, "usr-priya");
+    plan = togglePlanCollaborator(plan, "usr-priya"); // owner cannot be duplicated as collaborator
+    expect(plan.collaboratorIds).toBeUndefined();
+    plan = togglePlanCollaborator(plan, "usr-sam");
+    plan = togglePlanCollaborator(plan, "usr-eng");
+    plan = togglePlanCollaborator(plan, "usr-eng"); // toggle off
+    expect(plan.collaboratorIds).toEqual(["usr-sam"]);
+
+    plan = addPlanChannel(plan, "revops-deals");
+    plan = addPlanChannel(plan, "#LEADS"); // case-insensitive dedupe
+    expect(plan.channels).toEqual(["#leads", "#revops-deals"]);
+    plan = removePlanChannel(plan, "#revops-deals");
+    expect(plan.channels).toEqual(["#leads"]);
+
+    for (const s of plan.scenarios) {
+      plan = approvePlanScenario(plan, s.id);
+    }
+
+    const next = launchCrew(state, {
+      crewId: "crew/inbound-leads",
+      name: "Inbound Lead Qualifier",
+      ownerId: "usr-eng", // plan.ownerId ("usr-priya") takes precedence
+      mode: "guarded",
+      plan,
+    });
+    const launched = next.crews.find((c) => c.id === "crew/inbound-leads");
+    expect(launched?.ownerId).toBe("usr-priya");
+    expect(launched?.collaboratorIds).toEqual(["usr-sam"]);
+    expect(launched?.channels).toEqual(["#leads"]);
+    expect(launched?.access.owner).toBe("Priya Sharma (Sales Lead)");
+    expect(launched?.access.sharedTeams).toEqual(["Sales", "RevOps", "Growth"]);
+    expect(launched?.access.sharedTeams).not.toContain("Engineering");
+    expect(launched?.access.activeUsers).toBe(2);
+    expect(launched?.access.surfaces).toContain("Slack");
   });
 });

@@ -2,20 +2,30 @@ import {
   type CrewMode,
   type CrewModelTier,
   type CrewPlan,
+  type OrgMember,
+  addPlanChannel,
   addPlanGuardrail,
+  addPlanKpi,
   approvePlanScenario,
   correctPlanScenario,
   draftCrewPlan,
+  extractChannels,
+  removePlanChannel,
   removePlanGuardrail,
+  removePlanKpi,
+  setPlanOwner,
+  togglePlanCollaborator,
   togglePlanGuardrail,
   updatePlanGuardrail,
+  updatePlanKpi,
 } from "@horizon/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ControlPlane } from "../../api/controlPlane";
+import type { ControlPlane, SlackDirectoryChannel } from "../../api/controlPlane";
 import type { MentionOption } from "../../components/MentionInput";
 import { CardBubble, CrewBubble, ProgressBubble, UserBubble } from "./ChatBubbles";
-import { GuardrailsCard, LaunchBar, PlanCard, SimulationCard } from "./ChatCards";
+import { LaunchBar } from "./ChatCards";
 import { ComposerBar } from "./ComposerBar";
+import { CrewCharterCard } from "./CrewCharterCard";
 import { type ConnectedIntegration, StarterRecipes } from "./StarterRecipes";
 
 type Entry =
@@ -27,14 +37,17 @@ type Entry =
       readonly steps: readonly string[];
       readonly done: number;
     }
-  | { readonly id: number; readonly kind: "plan" | "guardrails" | "simulation" };
+  | { readonly id: number; readonly kind: "charter" };
 
 type NewEntry =
   | { readonly kind: "user" | "crew"; readonly text: string }
-  | { readonly kind: "plan" | "guardrails" | "simulation" };
+  | { readonly kind: "charter" };
 
 interface NewCrewChatProps {
   readonly takenNames: readonly string[];
+  readonly members?: readonly OrgMember[];
+  readonly activeUserId?: string;
+  readonly teams?: readonly string[];
   readonly mentions?: readonly MentionOption[];
   readonly embedded?: boolean;
   readonly api?: ControlPlane;
@@ -64,8 +77,29 @@ const SURFACE_NAMES = {
   resend: "Resend",
 } as const;
 
+function applyOfflineRefinement(
+  plan: CrewPlan,
+  message: string,
+): { readonly nextPlan: CrewPlan; readonly reply: string } {
+  let next = plan;
+  const channels = extractChannels(message);
+  for (const ch of channels) {
+    next = addPlanChannel(next, ch);
+  }
+  const withRule = addPlanGuardrail(next, message);
+  if (withRule !== next) {
+    return { nextPlan: withRule, reply: "Added to guardrails (offline mode)." };
+  }
+  if (next !== plan) {
+    return { nextPlan: next, reply: `Updated channels: ${channels.join(", ")}.` };
+  }
+  return { nextPlan: plan, reply: "Charter is already up to date with that." };
+}
+
 export function NewCrewChat({
   takenNames,
+  members = [],
+  activeUserId,
   mentions = [],
   embedded,
   api,
@@ -83,6 +117,7 @@ export function NewCrewChat({
   const [dailyBudgetUsd, setDailyBudgetUsd] = useState(25);
   const [showLaunch, setShowLaunch] = useState(false);
   const [connected, setConnected] = useState<readonly ConnectedIntegration[]>([]);
+  const [slackChannels, setSlackChannels] = useState<readonly SlackDirectoryChannel[]>([]);
   const nextId = useRef(1);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -92,7 +127,11 @@ export function NewCrewChat({
       return;
     }
     let cancelled = false;
-    void Promise.all([api.getConnectorStatus(), api.listMcpServers()]).then(([connRes, mcpRes]) => {
+    void Promise.all([
+      api.getConnectorStatus(),
+      api.listMcpServers(),
+      api.getSlackDirectory(),
+    ]).then(([connRes, mcpRes, slackRes]) => {
       if (cancelled) {
         return;
       }
@@ -129,6 +168,9 @@ export function NewCrewChat({
         }
       }
       setConnected(items);
+      if (slackRes.ok && slackRes.data.connected) {
+        setSlackChannels(slackRes.data.channels);
+      }
     });
     return () => {
       cancelled = true;
@@ -200,24 +242,29 @@ export function NewCrewChat({
       drafted = draftCrewPlan(goal);
     }
 
-    const base = drafted.name;
+    // Seed default owner and any literal #channels mentioned in the prompt.
+    const defaultOwnerId = drafted.ownerId ?? activeUserId ?? members[0]?.id;
+    let enriched: CrewPlan = defaultOwnerId ? setPlanOwner(drafted, defaultOwnerId) : drafted;
+    for (const ch of extractChannels(goal)) {
+      enriched = addPlanChannel(enriched, ch);
+    }
+
+    const base = enriched.name;
     let candidate = base;
     for (let n = 2; takenNames.some((t) => t.toLowerCase() === candidate.toLowerCase()); n++) {
       candidate = `${base} ${n}`;
     }
     setName(candidate);
-    if (drafted.dailyBudgetUsd !== undefined) {
-      setDailyBudgetUsd(drafted.dailyBudgetUsd);
+    if (enriched.dailyBudgetUsd !== undefined) {
+      setDailyBudgetUsd(enriched.dailyBudgetUsd);
     }
-    setPlan(drafted);
+    setPlan(enriched);
     push(
       {
         kind: "crew",
-        text: "This crew runs continuously toward the goal, building reusable deterministic code for repeatable checks and stopping only at your guardrails.",
+        text: "Drafted the crew charter below. Edit any row inline or refine it here in chat before launching.",
       },
-      { kind: "plan" },
-      { kind: "guardrails" },
-      { kind: "simulation" },
+      { kind: "charter" },
     );
     setShowLaunch(true);
   }
@@ -229,8 +276,38 @@ export function NewCrewChat({
     setPlan(updatedPlan);
     push({
       kind: "crew",
-      text: `Updated "${scenario?.account ?? "check"}": ${updated?.action ?? text}. Added to your guardrails.`,
+      text: `Updated “${scenario?.account ?? "check"}”: ${updated?.action ?? text}. Added to your guardrails.`,
     });
+  }
+
+  async function refineFromMessage(currentPlan: CrewPlan, message: string) {
+    push({ kind: "user", text: message });
+    if (api && !offline) {
+      setBusy(true);
+      try {
+        const channelLabels = slackChannels.map((c) => `#${c.name}`);
+        const res = await api.refineCrewPlan(currentPlan, message, channelLabels);
+        if (res.ok) {
+          setPlan(res.data.plan);
+          if (res.data.plan.name && res.data.plan.name !== currentPlan.name) {
+            setName(res.data.plan.name);
+          }
+          if (
+            res.data.plan.dailyBudgetUsd !== undefined &&
+            res.data.plan.dailyBudgetUsd !== currentPlan.dailyBudgetUsd
+          ) {
+            setDailyBudgetUsd(res.data.plan.dailyBudgetUsd);
+          }
+          push({ kind: "crew", text: res.data.reply });
+          return;
+        }
+      } finally {
+        setBusy(false);
+      }
+    }
+    const { nextPlan, reply } = applyOfflineRefinement(currentPlan, message);
+    setPlan(nextPlan);
+    push({ kind: "crew", text: reply });
   }
 
   function send(text: string) {
@@ -243,9 +320,7 @@ export function NewCrewChat({
       void startFromGoal(message);
       return;
     }
-    push({ kind: "user", text: message });
-    setPlan(addPlanGuardrail(plan, message));
-    push({ kind: "crew", text: "Added that as a guardrail." });
+    void refineFromMessage(plan, message);
   }
 
   function launchNow(mode: CrewMode) {
@@ -259,16 +334,10 @@ export function NewCrewChat({
     onLaunch({ name: name.trim(), mode, plan: readyPlan, modelTier, dailyBudgetUsd });
   }
 
-  function addGuardrail(text: string) {
-    if (plan) {
-      setPlan(addPlanGuardrail(plan, text));
-    }
-  }
-
   const nameTaken = takenNames.some((t) => t.toLowerCase() === name.trim().toLowerCase());
   const placeholder = !plan
     ? "Describe the goal, like you'd text a teammate"
-    : "Add a guardrail in plain English";
+    : "Add a guardrail, #channel, teammate, or key result…";
 
   return (
     <div className="mx-auto flex min-h-[calc(100vh-44px)] w-full max-w-[740px] flex-col px-6 pt-10">
@@ -284,8 +353,8 @@ export function NewCrewChat({
             </h1>
           )}
           <p className="mt-2 max-w-[52ch] text-[14px] text-[var(--muted)]">
-            Describe it like you'd text a teammate. The crew reads your history, drafts its plan and
-            guardrails, and shows you a dry run before it goes live.
+            Describe it like you'd text a teammate. The crew drafts its charter, guardrails, and
+            team collaborators so you can review everything in one place before it goes live.
           </p>
           <div className="mt-6">
             <StarterRecipes connected={connected} onPick={send} />
@@ -307,34 +376,30 @@ export function NewCrewChat({
               return null;
             }
             return (
-              <CardBubble key={entry.id}>
-                {entry.kind === "plan" ? <PlanCard plan={plan} /> : null}
-                {entry.kind === "guardrails" ? (
-                  <GuardrailsCard
-                    plan={plan}
-                    mentions={mentions}
-                    onToggle={(id) => setPlan(togglePlanGuardrail(plan, id))}
-                    onEdit={(id, text) => setPlan(updatePlanGuardrail(plan, id, text))}
-                    onRemove={(id) => setPlan(removePlanGuardrail(plan, id))}
-                    onAdd={addGuardrail}
-                  />
-                ) : null}
-                {entry.kind === "simulation" ? (
-                  <details>
-                    <summary className="cursor-pointer text-[12.5px] text-[var(--muted)] hover:text-[var(--ink)]">
-                      Preview {plan.scenarios.length} dry-run checks (optional)
-                    </summary>
-                    <div className="mt-3 border-t border-[var(--border)] pt-3">
-                      <SimulationCard
-                        scenarios={plan.scenarios}
-                        mentions={mentions}
-                        onApprove={(id) => setPlan(approvePlanScenario(plan, id))}
-                        onCorrect={(id, note) => correctScenario(plan, id, note)}
-                      />
-                    </div>
-                  </details>
-                ) : null}
-              </CardBubble>
+              <CrewCharterCard
+                key={entry.id}
+                plan={plan}
+                name={name}
+                nameTaken={nameTaken}
+                members={members}
+                {...(activeUserId ? { activeUserId } : {})}
+                mentions={mentions}
+                slackChannels={slackChannels}
+                onNameChange={setName}
+                onOwnerChange={(memberId) => setPlan(setPlanOwner(plan, memberId))}
+                onAddKpi={(label, target) => setPlan(addPlanKpi(plan, label, target))}
+                onUpdateKpi={(idx, patch) => setPlan(updatePlanKpi(plan, idx, patch))}
+                onRemoveKpi={(idx) => setPlan(removePlanKpi(plan, idx))}
+                onToggleGuardrail={(id) => setPlan(togglePlanGuardrail(plan, id))}
+                onEditGuardrail={(id, text) => setPlan(updatePlanGuardrail(plan, id, text))}
+                onRemoveGuardrail={(id) => setPlan(removePlanGuardrail(plan, id))}
+                onAddGuardrail={(text) => setPlan(addPlanGuardrail(plan, text))}
+                onToggleCollaborator={(memberId) => setPlan(togglePlanCollaborator(plan, memberId))}
+                onAddChannel={(ch) => setPlan(addPlanChannel(plan, ch))}
+                onRemoveChannel={(ch) => setPlan(removePlanChannel(plan, ch))}
+                onApproveScenario={(id) => setPlan(approvePlanScenario(plan, id))}
+                onCorrectScenario={(id, note) => correctScenario(plan, id, note)}
+              />
             );
           })}
           {plan && showLaunch ? (
@@ -345,6 +410,7 @@ export function NewCrewChat({
                 pending={0}
                 modelTier={modelTier}
                 dailyBudgetUsd={dailyBudgetUsd}
+                hideNameInput
                 onName={setName}
                 onModelTier={setModelTier}
                 onDailyBudget={setDailyBudgetUsd}

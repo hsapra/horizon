@@ -6,6 +6,7 @@ import {
   type Crew,
   type CrewAccessConfig,
   type CrewModelTier,
+  type CrewPlan,
   type CrewStatus,
   type HorizonWorkbenchState,
   type ReplayCase,
@@ -17,6 +18,9 @@ import {
   archiveCrew,
   assignCrewToSandbox,
   checkRealityWatchdog,
+  deriveCrewSharedTeams,
+  normalizeChannelList,
+  normalizeCollaboratorIds,
   removeNudge,
   rollbackMetaPatch,
   updateCrewSettings,
@@ -24,7 +28,7 @@ import {
 import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
 import { recordOutcomeEntry } from "../crew-backlog.js";
 import { answerCrewChat } from "../crew-chat.js";
-import { planCrewWithModel } from "../crew-planner.js";
+import { planCrewWithModel, refineCrewPlanWithModel } from "../crew-planner.js";
 import { crewSlug } from "../daemon-helpers.js";
 import { trimClean } from "../runner-helpers.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
@@ -49,6 +53,16 @@ function extractStringArray(raw: unknown): readonly string[] | undefined {
     return undefined;
   }
   return raw.filter((v): v is string => typeof v === "string");
+}
+
+function extractTrimmedStringArray(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  return raw
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => v.trim())
+    .filter(Boolean);
 }
 
 function formatChatTime(nowMs: number): string {
@@ -375,6 +389,40 @@ export async function handleMutatingCrewRoutes(
     return true;
   }
 
+  if (method === "POST" && path === "/api/crews/plan/refine") {
+    if (!requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      return true;
+    }
+    const body = await readJson(req);
+    const plan = body.plan as CrewPlan | undefined;
+    const message = typeof body.message === "string" ? body.message.trim() : "";
+    if (!plan || typeof plan.name !== "string" || typeof plan.goal !== "string") {
+      sendJson(res, 400, { error: "invalid_plan" });
+      return true;
+    }
+    if (!message) {
+      sendJson(res, 400, { error: "message_required" });
+      return true;
+    }
+    const orgModel = ctx.getOrgModel();
+    const apiKey =
+      orgModel.mode === "api_key"
+        ? ctx.secretVault.getNamed(`llm:${orgModel.provider}`)
+        : undefined;
+    const slackChannels = Array.isArray(body.slackChannels)
+      ? body.slackChannels.filter((c): c is string => typeof c === "string")
+      : undefined;
+    const refined = await refineCrewPlanWithModel(plan, message, orgModel, {
+      members: ctx.getState().orgMembers,
+      ...(slackChannels ? { slackChannels } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      fetchImpl: ctx.fetchImpl,
+      allowLiveCli: ctx.allowLiveCli,
+    });
+    sendJson(res, 200, refined);
+    return true;
+  }
+
   if (method === "POST" && path === "/api/crews") {
     const caller = requireRole(ctx, req, res, ["admin", "builder"]);
     if (!caller) {
@@ -390,7 +438,46 @@ export async function handleMutatingCrewRoutes(
     const validPoolId = state.sandboxPools.some((p) => p.id === rawCrew.sandboxPoolId)
       ? rawCrew.sandboxPoolId
       : state.defaultSandboxPoolId;
-    const crew: Crew = { ...rawCrew, sandboxPoolId: validPoolId };
+    const ownerId =
+      typeof rawCrew.ownerId === "string" && rawCrew.ownerId.trim()
+        ? rawCrew.ownerId.trim()
+        : undefined;
+    const rawCollabIds = extractTrimmedStringArray(rawCrew.collaboratorIds);
+    const collaboratorIds =
+      rawCollabIds !== undefined ? normalizeCollaboratorIds(rawCollabIds, ownerId) : undefined;
+    const rawChannels = extractTrimmedStringArray(rawCrew.channels);
+    const channels = rawChannels !== undefined ? normalizeChannelList(rawChannels) : undefined;
+    const hasOwnership = Boolean(ownerId || (collaboratorIds && collaboratorIds.length > 0));
+    const derivedTeams = hasOwnership
+      ? deriveCrewSharedTeams(
+          state.orgMembers,
+          ownerId,
+          collaboratorIds,
+          rawCrew.access?.sharedTeams,
+        )
+      : rawCrew.access.sharedTeams;
+    const ownerMember = ownerId ? state.orgMembers.find((m) => m.id === ownerId) : undefined;
+    const hasSlackChannel = (channels ?? []).some((c) => c.startsWith("#"));
+    const nextSurfaces =
+      hasSlackChannel && !rawCrew.access.surfaces.includes("Slack")
+        ? ([...rawCrew.access.surfaces, "Slack"] as const)
+        : rawCrew.access.surfaces;
+    const crew: Crew = {
+      ...rawCrew,
+      sandboxPoolId: validPoolId,
+      ...(ownerId !== undefined ? { ownerId } : {}),
+      ...(collaboratorIds !== undefined ? { collaboratorIds } : {}),
+      ...(channels !== undefined ? { channels } : {}),
+      access: {
+        ...rawCrew.access,
+        ...(ownerMember ? { owner: `${ownerMember.name} (${ownerMember.role})` } : {}),
+        sharedTeams: derivedTeams.length > 0 ? derivedTeams : rawCrew.access.sharedTeams,
+        ...(hasOwnership
+          ? { activeUsers: Math.max(1, (ownerId ? 1 : 0) + (collaboratorIds?.length ?? 0)) }
+          : {}),
+        surfaces: nextSurfaces,
+      },
+    };
     const exists = state.crews.some((c) => c.id === crew.id);
     const incomingArtifacts = Array.isArray(body.artifacts)
       ? (body.artifacts as HorizonWorkbenchState["artifacts"])
@@ -486,7 +573,11 @@ export async function handleMutatingCrewRoutes(
       body.dailyBudgetUsd >= 0
         ? body.dailyBudgetUsd
         : undefined;
-    const sharedTeams = extractStringArray(body.sharedTeams);
+    const sharedTeams = extractTrimmedStringArray(body.sharedTeams);
+    const ownerId =
+      typeof body.ownerId === "string" && body.ownerId.trim() ? body.ownerId.trim() : undefined;
+    const collaboratorIds = extractTrimmedStringArray(body.collaboratorIds);
+    const channels = extractTrimmedStringArray(body.channels);
     const personalToSharedPolicy =
       body.personalToSharedPolicy === "deny" ||
       body.personalToSharedPolicy === "redact-and-confirm" ||
@@ -503,6 +594,9 @@ export async function handleMutatingCrewRoutes(
       ...(autonomy !== undefined ? { autonomy } : {}),
       ...(modelTier !== undefined ? { modelTier } : {}),
       ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+      ...(ownerId !== undefined ? { ownerId } : {}),
+      ...(collaboratorIds !== undefined ? { collaboratorIds } : {}),
+      ...(channels !== undefined ? { channels } : {}),
       ...(sharedTeams !== undefined ? { sharedTeams } : {}),
       ...(personalToSharedPolicy !== undefined ? { personalToSharedPolicy } : {}),
       ...(devEnvironment !== undefined ? { devEnvironment } : {}),

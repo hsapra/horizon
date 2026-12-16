@@ -29,6 +29,7 @@ interface WorkspaceSettingsViewProps {
   readonly onMemberAdded?: (member: OrgMember, teams: readonly string[]) => void;
   readonly onMemberUpdated?: (member: OrgMember, teams: readonly string[]) => void;
   readonly onMemberRemoved?: (memberId: string) => void;
+  readonly onMembersImported?: (members: readonly OrgMember[], teams: readonly string[]) => void;
   readonly onTeamsChanged?: (teams: readonly string[]) => void;
   readonly api: ControlPlane;
   readonly connection: Connection;
@@ -137,6 +138,7 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
             onMemberAdded={props.onMemberAdded}
             onMemberUpdated={props.onMemberUpdated}
             onMemberRemoved={props.onMemberRemoved}
+            onMembersImported={props.onMembersImported}
             onTeamsChanged={props.onTeamsChanged}
           />
         ) : null}

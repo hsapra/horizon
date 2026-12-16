@@ -16,6 +16,9 @@ export const MAX_DELEGATION_DEPTH = 3;
 export const MAX_PARALLEL_WORKERS = 6;
 export const DEFAULT_WORKER_STEPS = 8;
 export const MAX_WORKER_STEPS = 16;
+export const MAX_WORKER_ADAPTIVE_STEPS = 28;
+const MAX_WORKER_TURN_EXTENSIONS = 2;
+const MAX_WORKER_STEPS_PER_EXTENSION = 6;
 
 export interface DelegatedWorkerSpec {
   readonly role: string;
@@ -35,6 +38,9 @@ export interface DelegatedWorkerResult {
   readonly tier: "lead" | "specialist" | "fast";
   readonly model: string;
   readonly stepsUsed: number;
+  readonly maxSteps?: number;
+  readonly hitStepLimit?: boolean;
+  readonly extensionsUsed?: number;
   readonly toolCalls: number;
   readonly costUsd: number;
   readonly entityKey?: string;
@@ -226,6 +232,9 @@ export function isToolAllowedForWorker(
     const targetPath = typeof args.path === "string" ? args.path.trim().replace(/^\/+/, "") : "";
     return mode === "manager" && targetPath.startsWith("agents/");
   }
+  if (tool === "fleet.extendTurns") {
+    return true;
+  }
   if (tool === "fleet.delegate" || tool === "fleet.await") {
     return mode === "manager" && depth < MAX_DELEGATION_DEPTH;
   }
@@ -264,6 +273,7 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
     }
   }
   lines.push(
+    "- fleet.extendTurns — Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
     '- backlog.list — Read structured work/opportunity backlog (`BACKLOG.json`) | args: { status?: "discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected" }',
     "- backlog.upsert — Create/update a structured backlog item with prior-art audit & evidence (enforces anti-reopen gate on closed items unless `newEvidence` or `newHypothesis` is provided) | args: { id?, title, status, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, newEvidence?, newHypothesis? }",
     "- backlog.recordOutcome — Record PR URL, measured outcome, or feedback on a backlog item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
@@ -477,12 +487,34 @@ export async function runDelegatedWorker(
   });
   ctx.onProgress?.(`Spawned ${spec.role} (${spec.mode})`);
 
+  let currentMaxSteps = maxSteps;
+  let extensionsUsed = 0;
+  let completedWithFinal = false;
   const workerSeenNudges = new Set<string>(initialNudges);
+  let lastWorkerDailyCap = ctx.getLiveBudgetStatus?.().dailyCapUsd;
 
-  for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+  for (let stepIdx = 0; stepIdx < currentMaxSteps; stepIdx++) {
     if (!ctx.isReplay && ctx.isCrewPaused?.()) {
       finalOutput = finalOutput || "Stopped early: crew paused by user.";
       break;
+    }
+    if (!ctx.isReplay && ctx.getLiveBudgetStatus) {
+      const budget = ctx.getLiveBudgetStatus();
+      if (lastWorkerDailyCap !== undefined && budget.dailyCapUsd !== lastWorkerDailyCap) {
+        const prevCap = lastWorkerDailyCap;
+        lastWorkerDailyCap = budget.dailyCapUsd;
+        const capLabel =
+          budget.dailyCapUsd > 0 ? `$${budget.dailyCapUsd.toFixed(2)}/day` : "unlimited";
+        const remLabel =
+          budget.dailyCapUsd > 0
+            ? `$${budget.remainingUsd.toFixed(2)} remaining today`
+            : "no daily limit";
+        ctx.onProgress?.(`${spec.role} · budget updated to ${capLabel}`);
+        appendUserNotice(
+          messages,
+          `[LIVE BUDGET UPDATE]: Daily budget cap changed from $${prevCap.toFixed(2)} to ${capLabel} (${remLabel}). Adjust your turn pacing and scope accordingly.`,
+        );
+      }
     }
     if (ctx.isBudgetExhausted?.()) {
       finalOutput = finalOutput || "Stopped early: crew daily budget cap reached.";
@@ -547,7 +579,7 @@ export async function runDelegatedWorker(
 
     const action = parseWorkerAction(res.content);
     if (action.type === "final") {
-      if (action.parseFailed && parseRetries < 2 && stepIdx + 1 < maxSteps) {
+      if (action.parseFailed && parseRetries < 2 && stepIdx + 1 < currentMaxSteps) {
         parseRetries += 1;
         messages.push({ role: "assistant", content: res.content.slice(0, 500) });
         messages.push({
@@ -557,6 +589,7 @@ export async function runDelegatedWorker(
         });
         continue;
       }
+      completedWithFinal = !action.parseFailed;
       finalVerdict = action.verdict;
       finalOutput = action.parseFailed
         ? "Worker ended after malformed output; retry with explicit JSON."
@@ -571,43 +604,98 @@ export async function runDelegatedWorker(
     const toolStartMs = ctx.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";
-    const isAllowed =
-      isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
-      Boolean(ctx.readOnlyConnectors?.has(action.tool));
-    if (!isAllowed) {
-      observation = {
-        error: "tool_disallowed_for_worker_mode",
-        tool: action.tool,
-        mode: spec.mode,
-        depth,
-      };
-    } else if (ctx.readOnlyConnectors?.has(action.tool)) {
-      observation = await ctx.readOnlyConnectors.invoke(action.tool, action.args);
-    } else {
-      const childCtx: BuiltInToolContext = {
-        ...ctx,
-        delegationDepth: depth,
-        parentWorkerId: workerId,
-        ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
-      };
-      const outcome = await dispatchBuiltIn(childCtx, {
-        tool: action.tool,
-        args: action.args,
-        reason: action.reason,
-      });
-      if (outcome.handled) {
-        effect = outcome.effect;
-        observation = outcome.observation;
-      } else if (ctx.replayTransport) {
-        const res = await ctx.replayTransport.invoke({
-          tool: action.tool,
-          effect: "read",
-          scope: "service",
-          args: action.args,
-        });
-        observation = boundJsonValue(res.value);
+    if (action.tool === "fleet.extendTurns") {
+      const requested = Math.floor(Number(action.args.extraSteps ?? 4));
+      const reason = typeof action.args.reason === "string" ? action.args.reason.trim() : "";
+      const budget = ctx.getLiveBudgetStatus?.();
+      const budgetHeadroomOk =
+        !budget || budget.dailyCapUsd === 0 || budget.spentTodayUsd < budget.dailyCapUsd * 0.92;
+      if (!reason) {
+        observation = {
+          granted: false,
+          reason: "fleet.extendTurns requires a concrete reason explaining what goal work remains.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (toolCalls === 0) {
+        observation = {
+          granted: false,
+          reason: "Execute at least one real tool call before requesting extra turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (
+        extensionsUsed >= MAX_WORKER_TURN_EXTENSIONS ||
+        currentMaxSteps >= MAX_WORKER_ADAPTIVE_STEPS
+      ) {
+        observation = {
+          granted: false,
+          reason: `Worker adaptive turn ceiling reached (${currentMaxSteps}/${MAX_WORKER_ADAPTIVE_STEPS} steps, ${extensionsUsed}/${MAX_WORKER_TURN_EXTENSIONS} extensions). Wrap up with a clear handoff.`,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (!budgetHeadroomOk) {
+        observation = {
+          granted: false,
+          reason: "Insufficient remaining daily budget headroom (< 8% left) to extend turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          ...(budget ? { remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)) } : {}),
+        };
       } else {
-        observation = { error: "tool_unavailable_in_worker", tool: action.tool };
+        const clamped = Math.max(
+          1,
+          Math.min(MAX_WORKER_STEPS_PER_EXTENSION, Number.isFinite(requested) ? requested : 4),
+        );
+        const added = Math.min(clamped, MAX_WORKER_ADAPTIVE_STEPS - currentMaxSteps);
+        currentMaxSteps += added;
+        extensionsUsed += 1;
+        ctx.onProgress?.(`${spec.role} · extended turn budget to ${currentMaxSteps} steps`);
+        observation = {
+          granted: true,
+          addedSteps: added,
+          newMaxSteps: currentMaxSteps,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          extensionsUsed,
+          extensionsLeft: MAX_WORKER_TURN_EXTENSIONS - extensionsUsed,
+          ...(budget ? { remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)) } : {}),
+        };
+      }
+    } else {
+      const isAllowed =
+        isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
+        Boolean(ctx.readOnlyConnectors?.has(action.tool));
+      if (!isAllowed) {
+        observation = {
+          error: "tool_disallowed_for_worker_mode",
+          tool: action.tool,
+          mode: spec.mode,
+          depth,
+        };
+      } else if (ctx.readOnlyConnectors?.has(action.tool)) {
+        observation = await ctx.readOnlyConnectors.invoke(action.tool, action.args);
+      } else {
+        const childCtx: BuiltInToolContext = {
+          ...ctx,
+          delegationDepth: depth,
+          parentWorkerId: workerId,
+          ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
+        };
+        const outcome = await dispatchBuiltIn(childCtx, {
+          tool: action.tool,
+          args: action.args,
+          reason: action.reason,
+        });
+        if (outcome.handled) {
+          effect = outcome.effect;
+          observation = outcome.observation;
+        } else if (ctx.replayTransport) {
+          const res = await ctx.replayTransport.invoke({
+            tool: action.tool,
+            effect: "read",
+            scope: "service",
+            args: action.args,
+          });
+          observation = boundJsonValue(res.value);
+        } else {
+          observation = { error: "tool_unavailable_in_worker", tool: action.tool };
+        }
       }
     }
 
@@ -626,7 +714,7 @@ export async function runDelegatedWorker(
       provenance: [{ path: "/", kind: "recorded" }],
     });
 
-    const remaining = maxSteps - stepIdx - 1;
+    const remaining = currentMaxSteps - stepIdx - 1;
     const obsText = JSON.stringify(boundJsonValue(observation, 30, 6_000)).slice(0, 12_000);
     const hasDeliveryWarning =
       spec.mode === "manager" &&
@@ -646,11 +734,16 @@ export async function runDelegatedWorker(
       activeChildren.length > 0
         ? ` (${activeChildren.length} child worker(s) still running: ${activeChildren.map((w) => w.role).join(", ")})`
         : "";
+    const canExtend =
+      extensionsUsed < MAX_WORKER_TURN_EXTENSIONS && currentMaxSteps < MAX_WORKER_ADAPTIVE_STEPS;
+    const extendHint = canExtend
+      ? " Or call fleet.extendTurns if actively finishing an unmet goal step."
+      : "";
     messages.push({
       role: "user",
       content:
         remaining <= 1
-          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.`
+          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.${extendHint}`
           : `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
     });
   }
@@ -659,8 +752,9 @@ export async function runDelegatedWorker(
     await scopedPool.awaitWorkers({ mode: "all" });
   }
 
+  const hitStepLimit = !completedWithFinal && stepsUsed >= currentMaxSteps;
   if (!finalOutput) {
-    finalOutput = `Completed ${stepsUsed} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
+    finalOutput = `Completed ${stepsUsed}/${currentMaxSteps} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
 
   if (!ctx.isReplay && spec.entityKey) {
@@ -710,6 +804,9 @@ export async function runDelegatedWorker(
     tier: spec.tier,
     model,
     stepsUsed,
+    maxSteps: currentMaxSteps,
+    ...(hitStepLimit ? { hitStepLimit: true } : {}),
+    ...(extensionsUsed > 0 ? { extensionsUsed } : {}),
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
     ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),

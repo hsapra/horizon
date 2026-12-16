@@ -547,9 +547,39 @@ export async function handleMutatingCrewRoutes(
       revokeCrewRuns(ctx, crewId);
     }
 
+    const prevDailyCap = existing.dailyBudgetUsd ?? 0;
+    const prevSpent = existing.spentTodayUsd ?? 0;
+    const wasAtBudgetCap = prevDailyCap > 0 && prevSpent >= prevDailyCap;
+    const budgetRaised =
+      dailyBudgetUsd !== undefined &&
+      (dailyBudgetUsd === 0 || dailyBudgetUsd > prevSpent) &&
+      existing.dailyBudgetUsd !== dailyBudgetUsd;
+    if (budgetRaised && wasAtBudgetCap) {
+      state = {
+        ...state,
+        crews: state.crews.map((c) =>
+          c.id === crewId && c.goal
+            ? {
+                ...c,
+                goal: {
+                  ...c.goal,
+                  nextStep:
+                    dailyBudgetUsd === 0
+                      ? "Budget cap lifted — resuming work"
+                      : `Daily budget raised to $${dailyBudgetUsd.toFixed(0)}/day — resuming work`,
+                },
+              }
+            : c,
+        ),
+      };
+    }
+
     ctx.setState(state);
     ctx.persist();
     const updatedCrew = state.crews.find((c) => c.id === crewId);
+    if (budgetRaised && updatedCrew && (updatedCrew.status ?? "active") !== "paused") {
+      ctx.daemon.wake(crewId);
+    }
     await ctx.bus.publish({
       topic: "crew.settings.updated",
       sourcePrincipal: `user/${caller.userId}`,

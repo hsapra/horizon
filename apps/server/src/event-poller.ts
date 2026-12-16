@@ -265,12 +265,13 @@ function matchGitHubCrews(state: HorizonWorkbenchState): readonly Crew[] {
     if (crewStatus(crew) === "paused") {
       return false;
     }
-    const connectors = crew.access.serviceConnectors.map((s) => s.toLowerCase());
-    if (connectors.some((c) => c.includes("github"))) {
+    const connectors = [...crew.access.serviceConnectors, ...crew.access.personalConnectors].map(
+      (s) => s.trim().toLowerCase(),
+    );
+    if (connectors.includes("github")) {
       return true;
     }
-    const triggers = crew.fleet?.triggers ?? [];
-    return triggers.some((t) => t.kind === "webhook" || t.label.toLowerCase().includes("github"));
+    return crew.access.surfaces.some((s) => s.trim().toLowerCase() === "github");
   });
 }
 

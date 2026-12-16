@@ -1,6 +1,6 @@
 import type { SessionRecord } from "@horizon/core";
 import { describe, expect, it } from "vitest";
-import { createLlmWorldScheduler } from "./llm-world-agent.js";
+import { createLlmPerToolMock, createLlmWorldScheduler } from "./llm-world-agent.js";
 import { type SimTask, evaluatePromotionGate, evaluateWithControlArm } from "./meta.js";
 import { type WorldScheduler, createCounterfactualWorld } from "./world.js";
 
@@ -336,5 +336,143 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
       T0 + 3 * DAY_MS,
     );
     expect(rejected.outcome).toBe("revise");
+  });
+
+  it("synthesizes stateful Day 2+ reads via toolMock.inferRead with recorded_baseline + world_evolution instead of returning stale Day-1 cassettes", async () => {
+    const inferRequests: {
+      readonly tool: string;
+      readonly evidence: readonly Record<string, unknown>[];
+    }[] = [];
+    let inferCalls = 0;
+
+    const world = createCounterfactualWorld({
+      startMs: T0,
+      initialState: {},
+      cassettes: {
+        'github.list_pulls:{"repo":"acme/app"}': [{ number: 10, state: "open" }],
+      },
+      toolMock: {
+        async inferRead({ tool, evidence }) {
+          inferCalls += 1;
+          inferRequests.push({ tool, evidence });
+          return {
+            value: [
+              { number: 10, state: "open" },
+              { number: 19, state: "open", title: "Add cache", reviewComments: 1 },
+            ],
+            confidence: 0.9,
+          };
+        },
+        async handleWrite({ args }) {
+          return {
+            receipt: { ok: true, number: 19 },
+            statePatch: { lastPrTitle: args.title },
+          };
+        },
+      },
+      worldScheduler: {
+        async scheduleAfterAction({ nowMs }) {
+          return {
+            scheduled: [
+              {
+                id: "evt_pr19_review",
+                dueAtMs: nowMs + 24 * HOUR_MS,
+                triggerKind: "webhook",
+                actor: "Maya",
+                topic: "github.pr.review_comment",
+                payload: { prNumber: 19, comment: "Please add rollback notes" },
+              },
+            ],
+            nextIdleJumpMs: nowMs + 24 * HOUR_MS,
+          };
+        },
+      },
+    });
+
+    // Day 1 (before any writes or events): exact Tier-1 cassette hit, zero inferRead calls
+    const day1 = await world.callTool({
+      tool: "github.list_pulls",
+      effect: "read",
+      args: { repo: "acme/app" },
+    });
+    expect(day1.mockAnswer.resolutionTier).toBe("exact_recorded");
+    expect(day1.data).toEqual([{ number: 10, state: "open" }]);
+    expect(inferCalls).toBe(0);
+
+    // Day 1 write + Day 2 event evolve the world
+    await world.callTool({
+      tool: "github.createPullRequest",
+      effect: "write",
+      args: { repo: "acme/app", title: "Add cache" },
+    });
+    world.jumpToNextEvent();
+
+    // Day 2 read: MUST NOT return stale Day-1 cassette — invokes inferRead with baseline + evolution!
+    const day2 = await world.callTool({
+      tool: "github.list_pulls",
+      effect: "read",
+      args: { repo: "acme/app" },
+    });
+    expect(inferCalls).toBe(1);
+    expect(day2.source).toBe("stateful_inferred");
+    expect(day2.data).toEqual([
+      { number: 10, state: "open" },
+      { number: 19, state: "open", title: "Add cache", reviewComments: 1 },
+    ]);
+    const ev = inferRequests[0]?.evidence ?? [];
+    expect(ev.some((e) => e.kind === "recorded_baseline")).toBe(true);
+    const evolution = ev.find((e) => e.kind === "world_evolution");
+    expect(JSON.stringify(evolution)).toContain("github.createPullRequest");
+    expect(JSON.stringify(evolution)).toContain("github.pr.review_comment");
+
+    // Repeated read at same evolved revision reuses the Day-2 cached answer without re-inferring
+    const day2Repeat = await world.callTool({
+      tool: "github.list_pulls",
+      effect: "read",
+      args: { repo: "acme/app" },
+    });
+    expect(inferCalls).toBe(1);
+    expect(day2Repeat.data).toEqual(day2.data);
+
+    // Offline deterministic world (no toolMock.inferRead) preserves exact Tier-1 cassette behavior
+    const offlineWorld = createCounterfactualWorld({
+      startMs: T0,
+      initialState: {},
+      cassettes: {
+        'github.list_pulls:{"repo":"acme/app"}': [{ number: 10, state: "open" }],
+      },
+    });
+    await offlineWorld.callTool({
+      tool: "github.createPullRequest",
+      effect: "write",
+      args: { repo: "acme/app", title: "Add cache" },
+    });
+    const offlineRead = await offlineWorld.callTool({
+      tool: "github.list_pulls",
+      effect: "read",
+      args: { repo: "acme/app" },
+    });
+    expect(offlineRead.mockAnswer.resolutionTier).toBe("exact_recorded");
+    expect(offlineRead.data).toEqual([{ number: 10, state: "open" }]);
+
+    // Verify createLlmPerToolMock.inferRead prompt instructs model to incorporate world_evolution
+    const llmPrompts: string[] = [];
+    const llmMock = createLlmPerToolMock({
+      companyContext: "Eng crew",
+      async callLlm(prompt) {
+        llmPrompts.push(prompt);
+        return JSON.stringify({ value: { updated: true }, confidence: 0.88 });
+      },
+    });
+    const llmAns = await llmMock.inferRead?.({
+      nowMs: T0 + 24 * HOUR_MS,
+      tool: "github.list_pulls",
+      args: { repo: "acme/app" },
+      overlay: { lastPrTitle: "Add cache" },
+      evidence: ev,
+    });
+    expect(llmAns?.value).toEqual({ updated: true });
+    expect(llmPrompts[0]).toContain("recorded_baseline");
+    expect(llmPrompts[0]).toContain("world_evolution");
   });
 });

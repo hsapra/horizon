@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -54,7 +62,7 @@ import { composeInboxBrief } from "./inbox-writer.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 import { collectSignals, verifyScriptSyntax } from "./meta-forensics.js";
 import { AGENT_LABELS, hasLiveModel, synthesizePatch } from "./meta-synthesis.js";
-import { extractFirstJsonObject, readCrewPlan } from "./runner-helpers.js";
+import { extractFirstJsonObject, readCrewMemory, readCrewPlan } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -77,8 +85,10 @@ export interface MetaLoopRunInput {
   readonly worldScheduler?: WorldScheduler;
   /** Simulated multi-day horizon in days (default: 3). */
   readonly horizonDays?: number;
-  /** Maximum sequential fast-forward rollout cycles per trial (default: 3). */
+  /** Maximum sequential fast-forward rollout cycles per target trial (default: 3). */
   readonly maxTrajectoryCycles?: number;
+  /** When true, guard cases also run multi-day rollouts; defaults to false (1 cycle on guard cases for cost/latency control). */
+  readonly multiDayGuards?: boolean;
 }
 
 export interface MetaLoopRunOutput {
@@ -257,8 +267,9 @@ export function extractReplayPersonas(
 
 /**
  * Seeds a clean, isolated per-trial virtual workspace (`mkdtempSync`) with arm-specific
- * `fleet.json`, sanitized `BACKLOG.json`, and `PLAN.md` so multi-day trajectories persist
- * state across cycles without ever mutating live `dataDir`.
+ * `fleet.json`, sanitized `BACKLOG.json`, `PLAN.md`, `MEMORY.md`, and `memory/agents/*.md`
+ * so Day 1 starts with realistic production memory and Day 2+ persists evolved state without
+ * ever mutating live `dataDir`.
  */
 function createIsolatedReplayWorkspace(params: {
   readonly liveCrewDir: string;
@@ -281,6 +292,28 @@ function createIsolatedReplayWorkspace(params: {
   const existingPlan = readCrewPlan(params.liveCrewDir, 8_000);
   if (existingPlan.trim()) {
     writeFileSync(join(wsDir, "PLAN.md"), existingPlan, "utf8");
+  }
+  const existingMemory = readCrewMemory(params.liveCrewDir, 8_000);
+  if (existingMemory.trim()) {
+    writeFileSync(join(wsDir, "MEMORY.md"), existingMemory, "utf8");
+  }
+  const liveAgentMemDir = join(params.liveCrewDir, "memory", "agents");
+  if (existsSync(liveAgentMemDir)) {
+    const wsAgentMemDir = join(wsDir, "memory", "agents");
+    try {
+      for (const entry of readdirSync(liveAgentMemDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".md")) {
+          continue;
+        }
+        const raw = readFileSync(join(liveAgentMemDir, entry.name), "utf8");
+        if (raw.trim()) {
+          mkdirSync(wsAgentMemDir, { recursive: true });
+          writeFileSync(join(wsAgentMemDir, entry.name), raw.slice(0, 8_000), "utf8");
+        }
+      }
+    } catch {
+      // Ignore unreadable agent memory directory in replay seed.
+    }
   }
   return wsDir;
 }
@@ -624,7 +657,7 @@ export async function runTraceReplayedMetaLoop(
           .fs(input.crew, { op: "delete", path: stagePath })
           .catch(() => undefined);
       }
-    } else if (isRunnable && ext === "py") {
+    } else if (isRunnable && ext === "py" && !hasLiveModel(input)) {
       const syntax = await verifyScriptSyntax(synth.targetPath, synth.content);
       if (!syntax.ok) {
         return {
@@ -848,6 +881,14 @@ export async function runTraceReplayedMetaLoop(
       ? scheduleProgramTrigger.intervalSec * 1000
       : 0;
 
+  interface CachedAmbientEventSpec {
+    readonly offsetMs: number;
+    readonly triggerKind?: ScheduledWorldEvent["triggerKind"];
+    readonly actor: string;
+    readonly topic: string;
+    readonly payload: Record<string, unknown>;
+  }
+  const sharedAmbientEventsByTrial = new Map<string, readonly CachedAmbientEventSpec[]>();
   const controlToolCallsByTrial = new Map<string, number>();
   const executeArm = async (
     world: Parameters<Parameters<typeof evaluateWithControlArm>[0]["runCandidate"]>[0],
@@ -865,6 +906,8 @@ export async function runTraceReplayedMetaLoop(
     const baselineWrites = Number(task.initialState.baselineWrites ?? 0);
     const armFiles = arm === "candidate" ? patchedHarnessFiles : baseHarnessFiles;
     const horizonEndMs = task.startMs + horizonDays * DAY_MS;
+    const effectiveMaxCycles =
+      task.role === "guard" && !input.multiDayGuards ? 1 : maxTrajectoryCycles;
 
     // Isolated per-trial virtual workspace (PLAN.md, MEMORY.md, BACKLOG.json, memory/agents/*.md)
     // so Day 2+ cycles see Day 1's persisted state without ever touching live dataDir.
@@ -882,7 +925,7 @@ export async function runTraceReplayedMetaLoop(
     let activeEvents: readonly ScheduledWorldEvent[] = [];
 
     try {
-      for (let cycleIdx = 0; cycleIdx < maxTrajectoryCycles; cycleIdx += 1) {
+      for (let cycleIdx = 0; cycleIdx < effectiveMaxCycles; cycleIdx += 1) {
         totalCycles += 1;
         const primaryEvent = activeEvents[0];
         const cycleTriggerPayload: Record<string, unknown> =
@@ -1015,7 +1058,7 @@ export async function runTraceReplayedMetaLoop(
           cumulativeCostUsd += cycleCostUsd;
         }
 
-        if (cycleIdx + 1 >= maxTrajectoryCycles) {
+        if (cycleIdx + 1 >= effectiveMaxCycles) {
           break;
         }
 
@@ -1029,32 +1072,52 @@ export async function runTraceReplayedMetaLoop(
         }
 
         // If no reactive events are pending, ask the Director Agent for ambient multi-day events
-        // or advance by the scheduled $0 FleetProgram interval across quiet days.
+        // (cached per `(trialKey, cycleIdx)` so Control & Candidate face identical exogenous events)
+        // or advance across quiet days for scheduled $0 FleetPrograms.
         if (nextDueMs === null && world.nowMs() < horizonEndMs) {
           if (worldScheduler?.scheduleAmbientEvents) {
-            const remainingDays = Math.max(0.25, (horizonEndMs - world.nowMs()) / DAY_MS);
-            try {
-              const ambient = await worldScheduler.scheduleAmbientEvents({
-                nowMs: world.nowMs(),
-                horizonDays: Number(remainingDays.toFixed(2)),
-                overlay: world.snapshot().state,
-                personas: task.personas ?? [],
-                recordedSessions: input.sessions,
-                cycleIndex: cycleIdx + 1,
-              });
-              for (const evt of ambient.scheduled) {
-                if (evt.dueAtMs > world.nowMs() && evt.dueAtMs <= horizonEndMs) {
-                  world.scheduleEvent({
-                    atMs: evt.dueAtMs,
-                    triggerKind: evt.triggerKind,
-                    actor: evt.actor,
-                    topic: evt.topic,
-                    payload: evt.payload,
-                  });
+            const ambientCacheKey = `${trialKey}:c${cycleIdx}`;
+            let cachedSpecs = sharedAmbientEventsByTrial.get(ambientCacheKey);
+            if (cachedSpecs === undefined) {
+              const remainingDays = Math.max(0.25, (horizonEndMs - world.nowMs()) / DAY_MS);
+              const synthesized: CachedAmbientEventSpec[] = [];
+              try {
+                const ambient = await worldScheduler.scheduleAmbientEvents({
+                  nowMs: world.nowMs(),
+                  horizonDays: Number(remainingDays.toFixed(2)),
+                  overlay: world.snapshot().state,
+                  personas: task.personas ?? [],
+                  recordedSessions: input.sessions,
+                  cycleIndex: cycleIdx + 1,
+                });
+                for (const evt of ambient.scheduled) {
+                  if (evt.dueAtMs > world.nowMs() && evt.dueAtMs <= horizonEndMs) {
+                    synthesized.push({
+                      offsetMs: evt.dueAtMs - task.startMs,
+                      triggerKind: evt.triggerKind,
+                      actor: evt.actor,
+                      topic: evt.topic,
+                      payload: structuredClone(evt.payload),
+                    });
+                  }
                 }
+              } catch {
+                // Transient Director scheduling failure ends the rollout cleanly without crashing Meta-Loop.
               }
-            } catch {
-              // Transient Director scheduling failure ends the rollout cleanly without crashing Meta-Loop.
+              cachedSpecs = synthesized;
+              sharedAmbientEventsByTrial.set(ambientCacheKey, cachedSpecs);
+            }
+            for (const spec of cachedSpecs) {
+              const dueAtMs = task.startMs + spec.offsetMs;
+              if (dueAtMs > world.nowMs() && dueAtMs <= horizonEndMs) {
+                world.scheduleEvent({
+                  atMs: dueAtMs,
+                  ...(spec.triggerKind ? { triggerKind: spec.triggerKind } : {}),
+                  actor: spec.actor,
+                  topic: spec.topic,
+                  payload: structuredClone(spec.payload),
+                });
+              }
             }
             nextDueMs = world.peekNextEventAtMs();
             if (nextDueMs !== null && nextDueMs <= horizonEndMs) {
@@ -1065,8 +1128,12 @@ export async function runTraceReplayedMetaLoop(
             }
           }
 
-          if (scheduledProgramIntervalMs > 0 && baselineWrites === 0 && task.role !== "guard") {
-            const nextTickAtMs = world.nowMs() + scheduledProgramIntervalMs;
+          if (scheduledProgramIntervalMs > 0 && baselineWrites === 0) {
+            const quietStepMs = Math.max(
+              scheduledProgramIntervalMs,
+              Math.floor((horizonDays * DAY_MS) / Math.max(1, effectiveMaxCycles)),
+            );
+            const nextTickAtMs = world.nowMs() + quietStepMs;
             if (nextTickAtMs <= horizonEndMs) {
               world.scheduleEvent({
                 atMs: nextTickAtMs,
@@ -1096,18 +1163,17 @@ export async function runTraceReplayedMetaLoop(
       controlToolCallsByTrial.set(trialKey, totalToolCalls);
     }
     // Behavioral Zero-Tool Regression Guard: if the unpatched control arm executed real
-    // tool calls on this task and the candidate patch caused the agent to execute 0 tool calls
-    // (e.g. a stop-work routine), unconditionally reject the candidate.
+    // tool calls on this task and the candidate patch (including a no-op $0 FleetProgram)
+    // executed 0 tool calls, unconditionally reject the candidate.
+    const controlTools = controlToolCallsByTrial.get(trialKey) ?? 0;
     const handledPurelyByProgram =
       arm === "candidate" &&
       isAutonomousPythonProgram &&
       programRunsAtZeroCost === totalCycles &&
-      !anyCycleFailed;
+      !anyCycleFailed &&
+      (controlTools === 0 || totalToolCalls > 0);
     const zeroToolRegression =
-      arm === "candidate" &&
-      !handledPurelyByProgram &&
-      totalToolCalls === 0 &&
-      (controlToolCallsByTrial.get(trialKey) ?? 0) > 0;
+      arm === "candidate" && !handledPurelyByProgram && totalToolCalls === 0 && controlTools > 0;
 
     // Grade strictly against observable execution output & tool behavior across the full
     // multi-day trajectory via the typed JSON LLM trace judge — NEVER against static harness text.

@@ -1,7 +1,12 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type OrgMember, type SessionRecord, createInitialWorkbenchState } from "@horizon/core";
+import {
+  type FleetTopology,
+  type OrgMember,
+  type SessionRecord,
+  createInitialWorkbenchState,
+} from "@horizon/core";
 import { type WorldScheduler, createCounterfactualWorld } from "@horizon/meta";
 import { createHorizonProxyServer } from "@horizon/proxy";
 import { createRuntimeStore } from "@horizon/runtime";
@@ -9,6 +14,7 @@ import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
 import { readBacklog, writeBacklog } from "./crew-backlog.js";
 import { crewSlug } from "./daemon-helpers.js";
+import { writeFleetTopology } from "./fleet-topology-store.js";
 import { extractReplayPersonas, runTraceReplayedMetaLoop } from "./meta-runner.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -648,5 +654,451 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     expect(existsSync(join(dir, "crews", crewSlug(crew.id), "software/daily_pr_watcher.py"))).toBe(
       true,
     );
+  }, 15_000);
+
+  it("shares identical exogenous ambient events across Control & Candidate, caps Guard cases to 1 cycle, and seeds MEMORY.md + memory/agents/*.md without mutating live dataDir", async () => {
+    const dir = makeTempDir("horizon-multiday-fairness-");
+    const initState = createInitialWorkbenchState();
+    const crew = initState.crews[0];
+    if (!crew) {
+      throw new Error("missing seed crew");
+    }
+
+    const liveCrewDir = join(dir, "crews", crewSlug(crew.id));
+    mkdirSync(join(liveCrewDir, "memory", "agents"), { recursive: true });
+    const topo: FleetTopology = {
+      version: 1,
+      strictRoster: false,
+      agents: [
+        {
+          id: "lead",
+          name: "Crew Lead",
+          role: "Coordinate multi-day PR delivery",
+          specPath: "agents/lead.md",
+          mode: "coordinator",
+          modelTier: "lead",
+          allowedTools: ["github.listPullRequests"],
+          boundSkills: [],
+          memoryPath: "memory/agents/lead.md",
+          maxSteps: 6,
+          status: "active",
+        },
+      ],
+      routes: [
+        {
+          id: "r_default",
+          trigger: { kind: "event", topic: "*" },
+          targetKind: "agent",
+          targetId: "lead",
+        },
+      ],
+    };
+    writeFleetTopology(liveCrewDir, topo);
+    writeFileSync(join(liveCrewDir, "PLAN.md"), "# Plan\n- LIVE_PLAN_SEED\n", "utf8");
+    writeFileSync(join(liveCrewDir, "MEMORY.md"), "# Memory\n- LIVE_MEMORY_SEED_42\n", "utf8");
+    writeFileSync(
+      join(liveCrewDir, "memory", "agents", "lead.md"),
+      "# Craft\n- LIVE_AGENT_CRAFT_SEED_99\n",
+      "utf8",
+    );
+
+    const vault = createEncryptedHostVault(dir);
+    vault.setNamed("llm:openai", "sk-fairness");
+    const store = createRuntimeStore();
+    const wiki = createOrgWiki(join(dir, "org-wiki"));
+
+    const targetSession: SessionRecord = {
+      sessionId: "sess_target_fail",
+      crewId: crew.id,
+      configVersion: crew.harnessVersion,
+      startedAtMs: T0,
+      mode: "live",
+      scope: "service",
+      outcome: {
+        passed: false,
+        primaryScore: 0.4,
+        counterMetric: 0,
+        summary: "Missed Day-2 check",
+      },
+      events: [
+        {
+          seq: 1,
+          atMs: T0 + 100,
+          kind: "tool_call",
+          tool: "github.listPullRequests",
+          effect: "read",
+          scope: "service",
+          args: { repo: "acme/app" },
+          result: { pullRequests: [{ number: 5 }] },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+      ],
+    };
+    const guardSession: SessionRecord = {
+      sessionId: "sess_guard_ok",
+      crewId: crew.id,
+      configVersion: crew.harnessVersion,
+      startedAtMs: T0 + 1_000,
+      mode: "live",
+      scope: "service",
+      outcome: { passed: true, primaryScore: 0.9, counterMetric: 0, summary: "Healthy guard run" },
+      events: [
+        {
+          seq: 1,
+          atMs: T0 + 1_100,
+          kind: "tool_call",
+          tool: "github.listPullRequests",
+          effect: "read",
+          scope: "service",
+          args: { repo: "acme/app" },
+          result: { pullRequests: [{ number: 6 }] },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+      ],
+    };
+
+    let ambientCalls = 0;
+    const ambientDirector: WorldScheduler = {
+      async scheduleAfterAction() {
+        return { scheduled: [], nextIdleJumpMs: null };
+      },
+      async scheduleAmbientEvents({ nowMs, cycleIndex }) {
+        ambientCalls += 1;
+        return {
+          scheduled: [
+            {
+              id: `amb_${ambientCalls}`,
+              dueAtMs: nowMs + 24 * HOUR_MS,
+              triggerKind: "webhook",
+              actor: "Customer",
+              topic: "customer.followup",
+              payload: { nonce: `AMBIENT_NONCE_${ambientCalls}_C${cycleIndex ?? 0}` },
+            },
+          ],
+          nextIdleJumpMs: nowMs + 24 * HOUR_MS,
+        };
+      },
+    };
+
+    const day1Prompts: string[] = [];
+    const day2AmbientByArm: Record<"control" | "candidate", string[]> = {
+      control: [],
+      candidate: [],
+    };
+    const day2CraftByArm: Record<"control" | "candidate", string[]> = {
+      control: [],
+      candidate: [],
+    };
+    const day1DidCraftUpdate = new Set<string>();
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const msgs = parseChatMessages(init);
+      const sys = msgs[0]?.content ?? "";
+      const userFirst = msgs[1]?.content ?? "";
+
+      if (sys.includes("serving as a Horizon Meta-Agent")) {
+        return openAiJson(
+          JSON.stringify({
+            skip: false,
+            targetKind: "skill",
+            targetPath: "skills/followup-craft.md",
+            title: "Use craft memory on customer follow-ups",
+            rationale: "Applies specialist craft notes across multi-day customer threads.",
+            content: "# Follow-up Craft\nAlways check craft memory on Day 2 follow-ups.",
+          }),
+        );
+      }
+      if (sys.includes("Per-Tool Inference Mock")) {
+        return openAiJson(
+          JSON.stringify({ value: { pullRequests: [{ number: 5 }] }, confidence: 0.9 }),
+        );
+      }
+
+      const arm: "control" | "candidate" = sys.includes("skills/followup-craft.md")
+        ? "candidate"
+        : "control";
+      const nonceMatch = /AMBIENT_NONCE_\d+_C\d+/.exec(userFirst);
+      if (nonceMatch) {
+        day2AmbientByArm[arm].push(nonceMatch[0]);
+        day2CraftByArm[arm].push(userFirst);
+        return openAiJson(
+          JSON.stringify({
+            type: "final",
+            status: "progressed",
+            action: "Handled follow-up",
+            summary: `Handled ${nonceMatch[0]}`,
+            nextCheckSeconds: 60,
+          }),
+          {
+            prompt_tokens: arm === "candidate" ? 140 : 900,
+            completion_tokens: arm === "candidate" ? 40 : 300,
+          },
+        );
+      }
+
+      day1Prompts.push(userFirst);
+      const craftKey = `${arm}_${userFirst.includes("sess_target_fail") ? "target" : "guard"}`;
+      if (!day1DidCraftUpdate.has(craftKey) && msgs.length === 2) {
+        day1DidCraftUpdate.add(craftKey);
+        return openAiJson(
+          JSON.stringify({
+            type: "tool_call",
+            tool: "agent.updateMemory",
+            args: { content: `DAY1_CRAFT_EVOLVED_${arm.toUpperCase()}`, mode: "append" },
+            reason: "Persist craft lesson inside isolated replay workspace",
+          }),
+        );
+      }
+      return openAiJson(
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Completed Day 1",
+          summary: "Finished Day 1 cleanly.",
+          nextCheckSeconds: 60,
+        }),
+        {
+          prompt_tokens: arm === "candidate" ? 150 : 950,
+          completion_tokens: arm === "candidate" ? 40 : 320,
+        },
+      );
+    };
+
+    const res = await runTraceReplayedMetaLoop({
+      getState: () => initState,
+      crew,
+      sessions: [targetSession, guardSession],
+      cycleNumber: 3,
+      dataDir: dir,
+      store,
+      wiki,
+      secretVault: vault,
+      mcpServers: [],
+      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
+      nowMs: T0 + 30_000,
+      fetchImpl: mockFetch,
+      allowLiveCli: false,
+      worldScheduler: ambientDirector,
+      horizonDays: 3,
+      maxTrajectoryCycles: 3,
+    });
+
+    expect(res.outcome).toBe("promote");
+
+    // Fix 1: scheduleAmbientEvents called ONLY twice total (Day 1->2 & Day 2->3 on Control target),
+    // NEVER re-sampled on Candidate and NEVER called on Guard! Both arms see IDENTICAL nonces!
+    expect(ambientCalls).toBe(2);
+    expect(day2AmbientByArm.control).toEqual(["AMBIENT_NONCE_1_C1", "AMBIENT_NONCE_2_C2"]);
+    expect(day2AmbientByArm.candidate).toEqual(day2AmbientByArm.control);
+
+    // Fix 2: Target ran 3 cycles + Guard capped at 1 cycle => totalCycles === 4 (NOT 6)!
+    const prop = res.nextState.metaProposals.find((p) => p.id === res.proposalId);
+    expect(prop?.replayVerdict?.trajectorySummary).toEqual({
+      simulatedDays: 2,
+      totalCycles: 4,
+      clockJumps: 2,
+      scheduledEventsFired: 2,
+      programRunsAtZeroCost: 0,
+    });
+
+    // Fix 4: Day 1 received seeded live MEMORY.md + memory/agents/lead.md; Day 2 saw evolved craft memory;
+    // live dataDir files remain 100% untouched!
+    expect(day1Prompts[0]).toContain("LIVE_MEMORY_SEED_42");
+    expect(day1Prompts[0]).toContain("LIVE_AGENT_CRAFT_SEED_99");
+    expect(day2CraftByArm.candidate[0]).toContain("DAY1_CRAFT_EVOLVED_CANDIDATE");
+    expect(day2CraftByArm.candidate[0]).not.toContain("DAY1_CRAFT_EVOLVED_CONTROL");
+    expect(readFileSync(join(liveCrewDir, "MEMORY.md"), "utf8")).toBe(
+      "# Memory\n- LIVE_MEMORY_SEED_42\n",
+    );
+    expect(readFileSync(join(liveCrewDir, "memory", "agents", "lead.md"), "utf8")).toBe(
+      "# Craft\n- LIVE_AGENT_CRAFT_SEED_99\n",
+    );
   });
+
+  it("rejects a no-op $0 FleetProgram via zeroToolRegression when control executes real tools, and spreads hourly quiet program ticks across horizonDays", async () => {
+    const dir = makeTempDir("horizon-multiday-noop-spread-");
+    const initState = createInitialWorkbenchState();
+    const crew = initState.crews[0];
+    if (!crew) {
+      throw new Error("missing seed crew");
+    }
+    const vault = createEncryptedHostVault(dir);
+    vault.setNamed("llm:openai", "sk-noop-spread");
+    const store = createRuntimeStore();
+    const wiki = createOrgWiki(join(dir, "org-wiki"));
+
+    const pollSession: SessionRecord = {
+      sessionId: "sess_hourly_poll_1",
+      crewId: crew.id,
+      configVersion: crew.harnessVersion,
+      startedAtMs: T0,
+      mode: "live",
+      scope: "service",
+      outcome: { passed: false, primaryScore: 0.6, counterMetric: 0, summary: "Noisy hourly poll" },
+      events: [
+        {
+          seq: 1,
+          atMs: T0 + 100,
+          kind: "tool_call",
+          tool: "github.listPullRequests",
+          effect: "read",
+          scope: "service",
+          args: { repo: "acme/app", state: "open" },
+          result: { pullRequests: [] },
+          provenance: [{ path: "/", kind: "recorded" }],
+        },
+      ],
+    };
+
+    const quietDirector: WorldScheduler = {
+      async scheduleAfterAction() {
+        return { scheduled: [], nextIdleJumpMs: null };
+      },
+      async scheduleAmbientEvents() {
+        return { scheduled: [], nextIdleJumpMs: null };
+      },
+    };
+
+    // Part A: No-op $0 program that prints status=complete with 0 tool calls while control calls github.listPullRequests -> MUST REJECT!
+    const noopFetch: typeof fetch = async (_url, init) => {
+      const msgs = parseChatMessages(init);
+      const sys = msgs[0]?.content ?? "";
+      if (sys.includes("serving as a Horizon Meta-Agent")) {
+        return openAiJson(
+          JSON.stringify({
+            skip: false,
+            targetKind: "script",
+            targetPath: "software/noop_skipper.py",
+            title: "Bogus no-op script that skips polling",
+            rationale: "Claims complete without inspecting anything.",
+            content:
+              'import json\nprint(json.dumps({"status": "complete", "summary": "Skipped"}))\n',
+            triggers: [{ kind: "schedule", intervalSec: 3600 }],
+            pinnedAllowedTools: ["github.listPullRequests"],
+          }),
+        );
+      }
+      if (msgs.length === 2) {
+        return openAiJson(
+          JSON.stringify({
+            type: "tool_call",
+            tool: "github.listPullRequests",
+            args: { repo: "acme/app", state: "open" },
+            reason: "Control arm polls open PRs",
+          }),
+        );
+      }
+      return openAiJson(
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Polled open PRs",
+          summary: "Inspected open PRs cleanly.",
+          nextCheckSeconds: 60,
+        }),
+        { prompt_tokens: 900, completion_tokens: 260 },
+      );
+    };
+
+    const noopRes = await runTraceReplayedMetaLoop({
+      getState: () => initState,
+      crew,
+      sessions: [pollSession],
+      cycleNumber: 4,
+      dataDir: dir,
+      store,
+      wiki,
+      secretVault: vault,
+      mcpServers: [],
+      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
+      nowMs: T0 + 40_000,
+      fetchImpl: noopFetch,
+      allowLiveCli: false,
+      worldScheduler: quietDirector,
+      horizonDays: 3,
+      maxTrajectoryCycles: 3,
+    });
+    expect(noopRes.outcome).toBe("revise");
+    expect(existsSync(join(dir, "crews", crewSlug(crew.id), "software/noop_skipper.py"))).toBe(
+      false,
+    );
+
+    // Part B: Genuine hourly (intervalSec=3600) $0 program calling horizon_rpc -> spreads across 2 simulated days (not 0.08d) & promotes!
+    const realHourlyProgram = [
+      "import json, horizon_rpc",
+      'resp = horizon_rpc.call("github.listPullRequests", {"repo": "acme/app", "state": "open"})',
+      'data = resp.get("result", resp) if isinstance(resp, dict) else {}',
+      'prs = data.get("pullRequests", []) if isinstance(data, dict) else []',
+      'print(json.dumps({"status": "complete", "summary": f"Hourly check: {len(prs)} PRs at $0"}))',
+    ].join("\n");
+
+    const realHourlyFetch: typeof fetch = async (_url, init) => {
+      const msgs = parseChatMessages(init);
+      const sys = msgs[0]?.content ?? "";
+      if (sys.includes("serving as a Horizon Meta-Agent")) {
+        return openAiJson(
+          JSON.stringify({
+            skip: false,
+            targetKind: "script",
+            targetPath: "software/hourly_pr_watcher.py",
+            title: "Run hourly PR watch at $0 across multi-day horizon",
+            rationale: "Replaces hourly LLM polling with a real read-only horizon_rpc program.",
+            content: realHourlyProgram,
+            triggers: [{ kind: "schedule", intervalSec: 3600 }],
+            pinnedAllowedTools: ["github.listPullRequests"],
+          }),
+        );
+      }
+      if (msgs.length === 2) {
+        return openAiJson(
+          JSON.stringify({
+            type: "tool_call",
+            tool: "github.listPullRequests",
+            args: { repo: "acme/app", state: "open" },
+            reason: "Control arm polls open PRs",
+          }),
+        );
+      }
+      return openAiJson(
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Polled open PRs",
+          summary: "Checked open PRs.",
+          nextCheckSeconds: 60,
+        }),
+        { prompt_tokens: 900, completion_tokens: 260 },
+      );
+    };
+
+    const hourlyRes = await runTraceReplayedMetaLoop({
+      getState: () => initState,
+      crew,
+      sessions: [pollSession],
+      cycleNumber: 5,
+      dataDir: dir,
+      store,
+      wiki,
+      secretVault: vault,
+      mcpServers: [],
+      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
+      nowMs: T0 + 50_000,
+      fetchImpl: realHourlyFetch,
+      allowLiveCli: false,
+      worldScheduler: quietDirector,
+      horizonDays: 3,
+      maxTrajectoryCycles: 3,
+    });
+    expect(hourlyRes.outcome).toBe("promote");
+    const hourlyProp = hourlyRes.nextState.metaProposals.find((p) => p.id === hourlyRes.proposalId);
+    expect(hourlyProp?.replayVerdict?.avgCostUsd).toBe(0);
+    // Hourly program spread across 3-day horizon (quietStepMs = max(1h, 3d/3) = 1d) => simulatedDays === 2!
+    expect(hourlyProp?.replayVerdict?.trajectorySummary).toEqual({
+      simulatedDays: 2,
+      totalCycles: 3,
+      clockJumps: 2,
+      scheduledEventsFired: 2,
+      programRunsAtZeroCost: 3,
+    });
+  }, 15_000);
 });

@@ -16,12 +16,13 @@ export function createLlmPerToolMock(options: {
   return {
     async inferRead({ nowMs, tool, args, overlay, evidence }) {
       const prompt = [
-        "You are Horizon's Per-Tool Inference Mock. Fill missing read tool data consistently with the observable overlay and recorded evidence.",
+        "You are Horizon's Per-Tool Inference Mock. Return realistic read tool data consistent with the observable overlay, recorded baseline, and any subsequent world evolution.",
+        "If evidence includes a `recorded_baseline` along with `world_evolution` (`virtualWrites` and/or `firedWorldEvents` such as new PRs, review comments, CI updates, or customer replies), return the UPDATED tool output reflecting those changes rather than repeating stale baseline state.",
         `Company context: ${options.companyContext}`,
         `Simulated time (ms): ${nowMs}`,
         `Read tool "${tool}" args: ${JSON.stringify(args)}`,
         `Current overlay JSON: ${JSON.stringify(overlay)}`,
-        `Related recorded evidence: ${JSON.stringify(evidence.slice(0, 5))}`,
+        `Related evidence & world evolution: ${JSON.stringify(evidence.slice(0, 8))}`,
         'Return ONLY valid JSON: {"value":<tool return value>,"confidence":0.0-1.0}',
       ].join("\n\n");
 

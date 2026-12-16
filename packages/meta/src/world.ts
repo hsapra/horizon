@@ -159,12 +159,15 @@ export function createCounterfactualWorld(
   const overlay: Record<string, unknown> = structuredClone(options.initialState);
   const mutatedOverlayKeys = new Set<string>();
   const readCache = new Map<string, MockAnswer>();
+  const readCacheRevision = new Map<string, number>();
   const cassettes = options.cassettes ?? {};
   const personas = options.personas ?? [];
   const virtualWrites: VirtualWrite[] = [];
   const firedEvents: ScheduledWorldEvent[] = [];
+  const firedWorldEvents: ScheduledWorldEvent[] = [];
   const pendingEvents: ScheduledWorldEvent[] = [];
   const traceEvents: TraceEvent[] = [];
+  let worldRevision = 0;
 
   const { allowedHistory, exactReadIndex: exactIndex } = indexRecordedHistory(
     options.recordedSessions ?? [],
@@ -216,6 +219,15 @@ export function createCounterfactualWorld(
     due.sort((a, b) => a.atMs - b.atMs);
     for (const evt of due) {
       firedEvents.push(evt);
+      const isSyntheticScheduleTick =
+        evt.triggerKind === "schedule" && evt.topic === "program.schedule.tick";
+      if (!isSyntheticScheduleTick) {
+        firedWorldEvents.push(evt);
+        if (firedWorldEvents.length > 20) {
+          firedWorldEvents.shift();
+        }
+        worldRevision += 1;
+      }
       traceEvents.push({
         seq: nextSeq(),
         atMs: evt.atMs,
@@ -252,6 +264,7 @@ export function createCounterfactualWorld(
     };
     if (params.cacheKey) {
       readCache.set(params.cacheKey, mockAnswer);
+      readCacheRevision.set(params.cacheKey, worldRevision);
     }
     if (params.writeBack && params.entityKey) {
       overlay[params.entityKey] = structuredClone(data);
@@ -299,8 +312,79 @@ export function createCounterfactualWorld(
       });
     }
 
-    // Tier 1: Exact recorded match (history sessions or cassette)
     const exact = exactIndex.get(key);
+    const rawKey = `${tool}:${JSON.stringify(args)}`;
+    const exactCassetteHit = Object.prototype.hasOwnProperty.call(cassettes, rawKey)
+      ? cassettes[rawKey]
+      : Object.prototype.hasOwnProperty.call(cassettes, key)
+        ? cassettes[key]
+        : undefined;
+    const cached = readCache.get(key);
+
+    // Stateful Day 2+ reads: once counterfactual writes or exogenous world events have evolved
+    // the world AND a live `toolMock.inferRead` is available, synthesize an updated response
+    // grounded in the Day-1 baseline recording + overlay + subsequent writes/events instead of
+    // returning stale Day-1 cassettes.
+    const worldStateEvolved = virtualWrites.length > 0 || firedWorldEvents.length > 0;
+    if (worldStateEvolved && options.toolMock?.inferRead) {
+      if (cached && readCacheRevision.get(key) === worldRevision) {
+        return finishRead({
+          tool,
+          scope,
+          args,
+          source: "world_overlay",
+          tier: "overlay",
+          value: cached.value,
+          provenance: cached.provenance,
+        });
+      }
+      const baselineValue =
+        exact !== undefined
+          ? exact.result
+          : exactCassetteHit !== undefined
+            ? exactCassetteHit
+            : cached?.value;
+      const statefulEvidence: Record<string, unknown>[] = [];
+      if (baselineValue !== undefined) {
+        statefulEvidence.push({
+          kind: "recorded_baseline",
+          tool,
+          args: structuredClone(args),
+          value: structuredClone(baselineValue),
+          ...(exact ? { sourceEventSeq: exact.seq } : {}),
+        });
+      }
+      statefulEvidence.push({
+        kind: "world_evolution",
+        virtualWrites: structuredClone(virtualWrites.slice(-10)),
+        firedWorldEvents: structuredClone(firedWorldEvents.slice(-10)),
+      });
+      statefulEvidence.push(...searchHistoryEvidence(allowedHistory, tool, args).slice(0, 5));
+
+      const inferred = await options.toolMock.inferRead({
+        nowMs: clockMs,
+        tool,
+        args,
+        overlay,
+        evidence: statefulEvidence,
+      });
+      return finishRead({
+        tool,
+        scope,
+        args,
+        source: "stateful_inferred",
+        tier: "inferred",
+        value: inferred.value,
+        provenance: buildFieldProvenance(inferred.value, "inferred", {
+          confidence: inferred.confidence ?? 0.75,
+        }),
+        cacheKey: key,
+        ...(entityKey ? { entityKey } : {}),
+        writeBack: true,
+      });
+    }
+
+    // Tier 1: Exact recorded match (history sessions or cassette)
     if (exact) {
       return finishRead({
         tool,
@@ -314,12 +398,6 @@ export function createCounterfactualWorld(
         writeBack: true,
       });
     }
-    const rawKey = `${tool}:${JSON.stringify(args)}`;
-    const exactCassetteHit = Object.prototype.hasOwnProperty.call(cassettes, rawKey)
-      ? cassettes[rawKey]
-      : Object.prototype.hasOwnProperty.call(cassettes, key)
-        ? cassettes[key]
-        : undefined;
     if (exactCassetteHit !== undefined) {
       return finishRead({
         tool,
@@ -335,7 +413,6 @@ export function createCounterfactualWorld(
     }
 
     // Tier 2: Run overlay (prior read write-backs or seeded initialState entity)
-    const cached = readCache.get(key);
     if (cached) {
       return finishRead({
         tool,
@@ -456,6 +533,7 @@ export function createCounterfactualWorld(
       tool: input.tool,
       args: structuredClone(input.args),
     });
+    worldRevision += 1;
     let receipt: Record<string, unknown> = {
       ok: true,
       dryRun: true,

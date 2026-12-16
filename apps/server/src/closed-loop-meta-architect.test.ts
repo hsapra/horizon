@@ -279,8 +279,11 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     });
 
     const programSource = [
-      "import json",
-      'print(json.dumps({"status": "complete", "summary": "No stale PRs found"}))',
+      "import json, horizon_rpc",
+      'resp = horizon_rpc.call("github.listPullRequests", {"repo": "acme/app", "state": "open"})',
+      'data = resp.get("result", resp) if isinstance(resp, dict) else {}',
+      'prs = data.get("pullRequests", []) if isinstance(data, dict) else []',
+      'print(json.dumps({"status": "complete", "summary": f"Checked {len(prs)} open PRs at $0"}))',
     ].join("\n");
 
     const safeFetch: typeof fetch = async (_url, init) => {
@@ -333,6 +336,9 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     });
 
     expect(safeRun.outcome).toBe("promote");
+    const safeProp = safeRun.nextState.metaProposals.find((p) => p.id === safeRun.proposalId);
+    expect(safeProp?.replayVerdict?.avgCostUsd).toBe(0);
+    expect((safeProp?.replayVerdict?.controlAvgCostUsd ?? 0) > 0).toBe(true);
     const updatedCrew = safeRun.nextState.crews.find((c) => c.id === crew.id);
     const graduated = updatedCrew?.fleet?.scripts.find((s) => s.path === "software/pr_monitor.py");
     expect(graduated).toBeDefined();

@@ -248,7 +248,7 @@ function buildSystemPrompt(params: {
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
     "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
     "- workspace.writeFile (write workspace) — Write workspace notes/drafts/reports to their requested relative path (e.g. notes/, drafts/, reports/), OR explicitly promote reusable harness files under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
-    '- program.register (write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
+    '- program.register (write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; inside Python, `res = horizon_rpc.call(tool, args)` returns `{"ok": True, "result": <tool output>}` (read `data = res.get("result", res)`) and programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
   ];
 
   const persistentRosterBlock = params.fleetTopology?.agents.some((a) => a.status === "active")
@@ -377,7 +377,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const routeResolution =
     !input.routedAgent && fleetTopology
       ? resolveFleetRoute(fleetTopology, {
-          ...(input.trigger ? { trigger: { topic: input.trigger.topic } } : {}),
+          ...(input.trigger
+            ? { trigger: { topic: input.trigger.topic, triggerKind: input.trigger.triggerKind } }
+            : {}),
           activeWorkItems: backlogItems,
         })
       : null;
@@ -586,7 +588,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     !isReplay && input.getLiveDailyBudgetUsd
       ? input.getLiveDailyBudgetUsd()
       : (input.crew.dailyBudgetUsd ?? 25);
-  const initialSpentToday = input.crew.spentTodayUsd ?? 0;
+  const initialSpentToday = isReplay ? 0 : (input.crew.spentTodayUsd ?? 0);
   const authoritativeBrief = buildAuthoritativeCrewBrief({
     crew: input.crew,
     goalHeadline,
@@ -793,7 +795,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           },
         }
       : undefined;
-  const spentBeforeRun = input.crew.spentTodayUsd ?? 0;
+  const spentBeforeRun = isReplay ? 0 : (input.crew.spentTodayUsd ?? 0);
 
   const MAX_LEAD_ADAPTIVE_STEPS = 30;
   const MAX_LEAD_EXTENSIONS = 2;

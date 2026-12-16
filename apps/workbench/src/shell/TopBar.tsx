@@ -25,7 +25,7 @@ interface TopBarProps {
 
 export function TopBar(props: TopBarProps) {
   return (
-    <header className="sticky top-0 z-[var(--z-sticky)] flex h-11 shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--bg)]/95 px-6 backdrop-blur">
+    <header className="sticky top-0 z-[var(--z-sticky)] flex h-12 shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--bg)]/95 px-6 backdrop-blur lg:rounded-t-[12px]">
       <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[13px]">
         {props.crumbs.map((crumb, i) => {
           const last = i === props.crumbs.length - 1;

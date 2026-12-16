@@ -21,6 +21,7 @@ const API = `http://127.0.0.1:${PORT}`;
 const REPO = join(__dirname, "../../..");
 const CLI = join(REPO, "packages/cli/dist/cli.js");
 const UI_FILE = join(REPO, "apps/workbench/dist/index.html");
+const ICON_FILE = join(REPO, "apps/desktop/assets/icon.png");
 
 let daemon: ChildProcess | null = null;
 let startedAt = 0;
@@ -208,6 +209,7 @@ function showWindow() {
     minHeight: 700,
     title: "Horizon",
     backgroundColor: "white",
+    ...(existsSync(ICON_FILE) ? { icon: ICON_FILE } : {}),
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -289,6 +291,9 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => {});
 
   void app.whenReady().then(async () => {
+    if (process.platform === "darwin" && app.dock && existsSync(ICON_FILE)) {
+      app.dock.setIcon(nativeImage.createFromPath(ICON_FILE));
+    }
     ipcMain.handle(CHANNELS.getDaemonStatus, daemonStatus);
     ipcMain.handle(CHANNELS.startDaemon, startDaemon);
     ipcMain.handle(CHANNELS.stopDaemon, stopDaemon);

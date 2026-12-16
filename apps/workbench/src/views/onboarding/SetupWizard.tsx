@@ -3,6 +3,7 @@ import { Check } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
+import { HorizonLogo } from "../../components/HorizonLogo";
 import { NewCrewChat } from "../new-crew/NewCrewChat";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
@@ -98,14 +99,22 @@ export function SetupWizard(props: SetupWizardProps) {
     setIndex(index + 1);
   }
 
+  const activeMember =
+    props.members?.find((m) => m.id === props.activeUserId) ?? props.members?.[0];
+  const resolvedUserId = props.activeUserId ?? activeMember?.id ?? "usr_admin";
+  const resolvedUserName = org.adminName.trim() || activeMember?.name;
+
   return (
     <div className="min-h-screen bg-[var(--bg)]">
       <header className="flex h-12 items-center justify-between border-b border-[var(--border)] px-6">
-        <span className="text-[13px] font-semibold">{org.orgName.trim() || "Horizon"}</span>
+        <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--ink)]">
+          <HorizonLogo size={22} />
+          <span>{org.orgName.trim() || "Horizon"}</span>
+        </span>
         <button
           type="button"
           onClick={props.onExit}
-          className="text-[13px] text-[var(--muted)] hover:text-[var(--ink)]"
+          className="text-[13px] text-[var(--muted)] transition-colors duration-150 hover:text-[var(--ink)]"
         >
           Skip to workspace
         </button>
@@ -133,8 +142,15 @@ export function SetupWizard(props: SetupWizardProps) {
             </li>
           ))}
         </ol>
-        <h1 className="mt-10 text-[22px] font-semibold tracking-[-0.02em]">{title}</h1>
-        <p className="mt-1 text-[13.5px] text-[var(--muted)]">{subtitle}</p>
+        <div className="mt-9 flex items-center gap-3.5">
+          <HorizonLogo size={44} variant="tile" />
+          <div className="min-w-0">
+            <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
+              {title}
+            </h1>
+            <p className="mt-0.5 text-[13.5px] text-[var(--muted)]">{subtitle}</p>
+          </div>
+        </div>
       </div>
 
       {step === "crew" ? (
@@ -201,31 +217,35 @@ export function SetupWizard(props: SetupWizardProps) {
             </div>
           ) : null}
           {step === "access" ? (
-            <div className="border-t border-[var(--border)]">
+            <div className="space-y-8">
               <ConnectorsAndMcpPanel
                 api={api}
                 offline={!live}
                 doctor={host.doctor}
                 controlPlaneUrl={orgUrl}
+                activeUserId={resolvedUserId}
+                {...(resolvedUserName ? { activeUserName: resolvedUserName } : {})}
               />
-              <Band title="Reach this host">
-                <OrgAccessRows
-                  orgUrl={orgUrl}
-                  api={api}
-                  offline={!live}
-                  onOrgUrlChange={setOrgUrl}
-                />
-              </Band>
-              <Band title="Team">
-                <InviteRow
-                  api={api}
-                  offline={!live}
-                  team={org.teams[0] ?? "general"}
-                  teams={org.teams}
-                  orgUrl={orgUrl}
-                  onTeamAdded={(nextTeams) => setOrg((o) => ({ ...o, teams: nextTeams }))}
-                />
-              </Band>
+              <div className="border-t border-[var(--border)]">
+                <Band title="Reach this host">
+                  <OrgAccessRows
+                    orgUrl={orgUrl}
+                    api={api}
+                    offline={!live}
+                    onOrgUrlChange={setOrgUrl}
+                  />
+                </Band>
+                <Band title="Team">
+                  <InviteRow
+                    api={api}
+                    offline={!live}
+                    team={org.teams[0] ?? "general"}
+                    teams={org.teams}
+                    orgUrl={orgUrl}
+                    onTeamAdded={(nextTeams) => setOrg((o) => ({ ...o, teams: nextTeams }))}
+                  />
+                </Band>
+              </div>
             </div>
           ) : null}
           <div className="mt-10 flex items-center justify-between border-t border-[var(--border)] pt-5">

@@ -2,7 +2,6 @@ import { ExternalLink } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type {
   ConnectorId,
-  ConnectorScope,
   ControlPlane,
   GmailPollerStatus,
   OAuthProviderStatus,
@@ -16,53 +15,39 @@ interface OAuthConnectorsBandProps {
   readonly offline: boolean;
   readonly activeUserId?: string;
   readonly activeUserName?: string;
-  readonly scope?: ConnectorScope;
-  readonly teamId?: string;
   readonly canManageOrgConfig?: boolean;
   readonly defaultOpen?: boolean;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }
 
+/**
+ * Personal OAuth connectors band (strictly `scope: "personal"`).
+ * Manages Google Workspace personal accounts (Gmail, Google Calendar, Google Drive)
+ * with multi-account support scoped privately to the active person's sub-session.
+ */
 export function OAuthConnectorsBand({
   api,
   offline,
   activeUserId,
   activeUserName,
-  scope,
-  teamId,
   canManageOrgConfig = true,
   defaultOpen = false,
   onConnected,
 }: OAuthConnectorsBandProps) {
-  const [orgProviders, setOrgProviders] = useState<readonly OAuthProviderStatus[]>([]);
-  const [teamProviders, setTeamProviders] = useState<readonly OAuthProviderStatus[]>([]);
-  const [personalProviders, setPersonalProviders] = useState<readonly OAuthProviderStatus[]>([]);
+  const [providers, setProviders] = useState<readonly OAuthProviderStatus[]>([]);
   const [gmailPoller, setGmailPoller] = useState<GmailPollerStatus | null>(null);
+  const resolvedUserId = activeUserId ?? "usr_admin";
 
   const refresh = useCallback(async () => {
     if (offline) {
       return;
     }
-    const [orgRes, teamRes, personalRes] = await Promise.all([
-      api.listOAuthProviders("service"),
-      teamId ? api.listOAuthProviders("team", undefined, teamId) : Promise.resolve(null),
-      activeUserId ? api.listOAuthProviders("personal", activeUserId) : Promise.resolve(null),
-    ]);
-    if (orgRes.ok) {
-      setOrgProviders(orgRes.data.providers);
-      setGmailPoller(orgRes.data.gmailPoller);
+    const personalRes = await api.listOAuthProviders("personal", resolvedUserId);
+    if (personalRes.ok) {
+      setProviders(personalRes.data.providers);
+      setGmailPoller(personalRes.data.gmailPoller);
     }
-    if (teamRes?.ok) {
-      setTeamProviders(teamRes.data.providers);
-    } else if (!teamId) {
-      setTeamProviders([]);
-    }
-    if (personalRes?.ok) {
-      setPersonalProviders(personalRes.data.providers);
-    } else if (!activeUserId) {
-      setPersonalProviders([]);
-    }
-  }, [api, offline, activeUserId, teamId]);
+  }, [api, offline, resolvedUserId]);
 
   useEffect(() => {
     void refresh();
@@ -81,25 +66,21 @@ export function OAuthConnectorsBand({
     return () => window.removeEventListener("message", onMessage);
   }, [refresh]);
 
-  if (orgProviders.length === 0 && offline) {
+  if (providers.length === 0 && offline) {
     return null;
   }
 
   return (
-    <Band title="Email & calendar">
-      {orgProviders.map((orgProvider) => (
-        <OAuthProviderRow
-          key={orgProvider.id}
-          orgProvider={orgProvider}
-          teamProvider={teamProviders.find((p) => p.id === orgProvider.id)}
-          personalProvider={personalProviders.find((p) => p.id === orgProvider.id)}
-          gmailPoller={orgProvider.id === "google" ? gmailPoller : null}
+    <Band title="Google">
+      {providers.map((provider) => (
+        <PersonalOAuthProviderRow
+          key={`${resolvedUserId}:${provider.id}`}
+          provider={provider}
+          gmailPoller={provider.id === "google" ? gmailPoller : null}
           api={api}
           offline={offline}
-          activeUserId={activeUserId}
+          activeUserId={resolvedUserId}
           activeUserName={activeUserName}
-          controlledScope={scope}
-          teamId={teamId}
           canManageOrgConfig={canManageOrgConfig}
           defaultOpen={defaultOpen}
           onRefresh={refresh}
@@ -110,44 +91,33 @@ export function OAuthConnectorsBand({
   );
 }
 
-function OAuthProviderRow({
-  orgProvider,
-  teamProvider,
-  personalProvider,
+function PersonalOAuthProviderRow({
+  provider,
   gmailPoller,
   api,
   offline,
   activeUserId,
   activeUserName,
-  controlledScope,
-  teamId,
   canManageOrgConfig,
   defaultOpen,
   onRefresh,
   onConnected,
 }: {
-  readonly orgProvider: OAuthProviderStatus;
-  readonly teamProvider?: OAuthProviderStatus;
-  readonly personalProvider?: OAuthProviderStatus;
+  readonly provider: OAuthProviderStatus;
   readonly gmailPoller: GmailPollerStatus | null;
   readonly api: ControlPlane;
   readonly offline: boolean;
-  readonly activeUserId?: string;
+  readonly activeUserId: string;
   readonly activeUserName?: string;
-  readonly controlledScope?: ConnectorScope;
-  readonly teamId?: string;
   readonly canManageOrgConfig: boolean;
   readonly defaultOpen: boolean;
   readonly onRefresh: () => Promise<void>;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const [localScope, setLocalScope] = useState<ConnectorScope>(
-    controlledScope ?? (activeUserId ? "personal" : "service"),
-  );
-  const [showAppSetup, setShowAppSetup] = useState(!orgProvider.clientConfigured);
+  const [showAppSetup, setShowAppSetup] = useState(!provider.clientConfigured);
   const [selectedServices, setSelectedServices] = useState<readonly ConnectorId[]>(() =>
-    orgProvider.services.map((s) => s.connectorId),
+    provider.services.map((s) => s.connectorId),
   );
   const [accountLabel, setAccountLabel] = useState("");
   const [clientId, setClientId] = useState("");
@@ -159,54 +129,20 @@ function OAuthProviderRow({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!orgProvider.clientConfigured) {
+    if (!provider.clientConfigured) {
       setShowAppSetup(true);
     }
-  }, [orgProvider.clientConfigured]);
+  }, [provider.clientConfigured]);
 
-  const requestedScope = controlledScope ?? localScope;
-  const effectiveScope: ConnectorScope =
-    requestedScope === "personal" && activeUserId
-      ? "personal"
-      : requestedScope === "team" && teamId
-        ? "team"
-        : "service";
-  const current =
-    effectiveScope === "personal"
-      ? (personalProvider ?? orgProvider)
-      : effectiveScope === "team"
-        ? (teamProvider ?? orgProvider)
-        : orgProvider;
-  const currentAccounts =
-    effectiveScope === "personal"
-      ? (personalProvider?.accounts ?? [])
-      : effectiveScope === "team"
-        ? (teamProvider?.accounts ?? [])
-        : orgProvider.accounts;
-  const totalConnected =
-    orgProvider.accounts.length +
-    (teamProvider?.accounts.length ?? 0) +
-    (personalProvider?.accounts.length ?? 0);
-
+  const accounts = provider.accounts;
   const detailText =
-    totalConnected > 0
-      ? [
-          orgProvider.accounts.length > 0 ? `${orgProvider.accounts.length} org shared` : null,
-          teamProvider && teamProvider.accounts.length > 0 && teamId
-            ? `${teamProvider.accounts.length} ${teamId}`
-            : null,
-          personalProvider && personalProvider.accounts.length > 0
-            ? `${personalProvider.accounts.length} personal (${activeUserName ?? "you"})`
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : orgProvider.description;
+    accounts.length > 0
+      ? `${accounts.length} personal ${accounts.length === 1 ? "account" : "accounts"} for ${activeUserName ?? "you"}`
+      : "Gmail, Google Calendar, and Google Drive";
 
   const scopeTargetParams = () => ({
-    scope: effectiveScope,
-    ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
-    ...(effectiveScope === "team" && teamId ? { teamId } : {}),
+    scope: "personal" as const,
+    userId: activeUserId,
   });
 
   function toggleService(id: ConnectorId) {
@@ -223,19 +159,19 @@ function OAuthProviderRow({
     setNote(null);
     const idTrim = clientId.trim();
     const secTrim = clientSecret.trim();
-    if (!idTrim && orgProvider.clientConfigured) {
+    if (!idTrim && provider.clientConfigured) {
       return true;
     }
     if (!idTrim) {
       setError("Paste your OAuth Client ID first.");
       return false;
     }
-    if (!secTrim && !orgProvider.clientConfigured) {
+    if (!secTrim && !provider.clientConfigured) {
       setError("Paste your OAuth Client Secret first.");
       return false;
     }
     setBusy(true);
-    const res = await api.saveOAuthConfig(orgProvider.id, idTrim, secTrim);
+    const res = await api.saveOAuthConfig(provider.id, idTrim, secTrim);
     setBusy(false);
     if (!res.ok) {
       setError(res.message ?? "Could not save OAuth client credentials.");
@@ -253,8 +189,8 @@ function OAuthProviderRow({
     setError(null);
     setNote(null);
     setManualAuthUrl(null);
-    if (clientId.trim() || clientSecret.trim() || !orgProvider.clientConfigured) {
-      if (!canManageOrgConfig && !orgProvider.clientConfigured) {
+    if (clientId.trim() || clientSecret.trim() || !provider.clientConfigured) {
+      if (!canManageOrgConfig && !provider.clientConfigured) {
         setError("Ask an org admin to configure the Google OAuth app credentials first.");
         return;
       }
@@ -264,7 +200,7 @@ function OAuthProviderRow({
       }
     }
     setBusy(true);
-    const res = await api.startOAuth(orgProvider.id, {
+    const res = await api.startOAuth(provider.id, {
       services: selectedServices,
       ...scopeTargetParams(),
       ...(accountLabel.trim() ? { label: accountLabel.trim() } : {}),
@@ -277,7 +213,7 @@ function OAuthProviderRow({
     setAccountLabel("");
     const popup = window.open(
       res.data.authorizeUrl,
-      `horizon-oauth-${orgProvider.id}`,
+      `horizon-oauth-${provider.id}`,
       "width=540,height=700,noopener=no",
     );
     if (!popup) {
@@ -291,7 +227,7 @@ function OAuthProviderRow({
   async function makeDefault(accountId: string) {
     setBusy(true);
     setError(null);
-    const res = await api.setDefaultOAuthAccount(orgProvider.id, {
+    const res = await api.setDefaultOAuthAccount(provider.id, {
       accountId,
       ...scopeTargetParams(),
     });
@@ -307,7 +243,7 @@ function OAuthProviderRow({
     setBusy(true);
     setError(null);
     setNote(null);
-    const res = await api.disconnectOAuth(orgProvider.id, {
+    const res = await api.disconnectOAuth(provider.id, {
       ...scopeTargetParams(),
       accountId,
     });
@@ -338,29 +274,22 @@ function OAuthProviderRow({
   }
 
   useEffect(() => {
-    if (current.connected && onConnected) {
-      onConnected(current.connectedConnectors, current.account);
+    if (provider.connected && onConnected) {
+      onConnected(provider.connectedConnectors, provider.account);
     }
-  }, [current.connected, current.connectedConnectors, current.account, onConnected]);
-
-  const scopeDescription =
-    effectiveScope === "personal"
-      ? `Private to ${activeUserName ?? "this user"}'s scoped sub-sessions. Add work or personal Google accounts here.`
-      : effectiveScope === "team" && teamId
-        ? `Shared only with members of ${teamId} and crews assigned to ${teamId}.`
-        : "Shared across org crews (e.g. support@, sales@, ops@). Crews can target any connected account by email or label.";
+  }, [provider.connected, provider.connectedConnectors, provider.account, onConnected]);
 
   return (
     <div>
       <Row
-        icon={<ProviderLogo id={orgProvider.logoId} />}
-        name={orgProvider.displayName}
+        icon={<ProviderLogo id={provider.logoId} />}
+        name={provider.displayName}
         detail={detailText}
         trailing={
           <div className="flex items-center gap-2">
-            {currentAccounts.length > 0 ? <Ready /> : null}
+            {accounts.length > 0 ? <Ready /> : null}
             <RowButton aria-expanded={open} disabled={offline} onClick={() => setOpen((v) => !v)}>
-              {open ? "Close" : currentAccounts.length > 0 ? "Manage accounts" : "Set up"}
+              {open ? "Close" : accounts.length > 0 ? "Manage accounts" : "Set up"}
             </RowButton>
           </div>
         }
@@ -369,57 +298,10 @@ function OAuthProviderRow({
         <Panel>
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
-              {!controlledScope ? (
-                <div className="inline-flex rounded-[7px] border border-[var(--border)] p-0.5 text-[12px]">
-                  {activeUserId ? (
-                    <button
-                      type="button"
-                      onClick={() => setLocalScope("personal")}
-                      className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                        effectiveScope === "personal"
-                          ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                          : "text-[var(--muted)] hover:text-[var(--ink)]"
-                      }`}
-                    >
-                      Personal · {activeUserName ?? "You"} ({personalProvider?.accounts.length ?? 0}
-                      )
-                    </button>
-                  ) : null}
-                  {teamId ? (
-                    <button
-                      type="button"
-                      onClick={() => setLocalScope("team")}
-                      className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                        effectiveScope === "team"
-                          ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                          : "text-[var(--muted)] hover:text-[var(--ink)]"
-                      }`}
-                    >
-                      Team · {teamId} ({teamProvider?.accounts.length ?? 0})
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    onClick={() => setLocalScope("service")}
-                    className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                      effectiveScope === "service"
-                        ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                        : "text-[var(--muted)] hover:text-[var(--ink)]"
-                    }`}
-                  >
-                    Org shared ({orgProvider.accounts.length})
-                  </button>
-                </div>
-              ) : (
-                <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                  {effectiveScope === "personal"
-                    ? `Personal · ${activeUserName ?? "You"} (${personalProvider?.accounts.length ?? 0})`
-                    : effectiveScope === "team" && teamId
-                      ? `Team · ${teamId} (${teamProvider?.accounts.length ?? 0})`
-                      : `Org shared (${orgProvider.accounts.length})`}
-                </span>
-              )}
-              {orgProvider.clientConfigured && canManageOrgConfig ? (
+              <span className="tabular-nums text-[12px] font-medium text-[var(--ink-secondary)]">
+                Personal · {activeUserName ?? "You"} ({accounts.length})
+              </span>
+              {provider.clientConfigured && canManageOrgConfig ? (
                 <button
                   type="button"
                   onClick={() => setShowAppSetup((v) => !v)}
@@ -430,11 +312,14 @@ function OAuthProviderRow({
               ) : null}
             </div>
 
-            <p className="text-[12px] text-[var(--muted)]">{scopeDescription}</p>
+            <p className="text-[12px] text-[var(--muted)]">
+              Private to {activeUserName ?? "your"} scoped sub-sessions. Add one or more personal or
+              work Google accounts for Gmail, Calendar, and Drive.
+            </p>
 
-            {currentAccounts.length > 0 ? (
+            {accounts.length > 0 ? (
               <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
-                {currentAccounts.map((acct) => (
+                {accounts.map((acct) => (
                   <li
                     key={acct.id}
                     className="flex flex-wrap items-center gap-3 py-2.5 text-[12.5px]"
@@ -453,7 +338,9 @@ function OAuthProviderRow({
                       </div>
                       <div className="mt-0.5 text-[12px] text-[var(--muted)]">
                         {acct.services
-                          .map((s) => current.services.find((x) => x.connectorId === s)?.label ?? s)
+                          .map(
+                            (s) => provider.services.find((x) => x.connectorId === s)?.label ?? s,
+                          )
                           .join(", ")}
                       </div>
                     </div>
@@ -486,10 +373,10 @@ function OAuthProviderRow({
               <div className="space-y-4 border-b border-[var(--border)] pb-4">
                 <div className="space-y-2">
                   <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                    1. Enable Google APIs you want crews to use
+                    1. Enable Google APIs you want to connect
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
-                    {orgProvider.services.map((svc) =>
+                    {provider.services.map((svc) =>
                       svc.enableApiUrl ? (
                         <a
                           key={svc.connectorId}
@@ -512,7 +399,7 @@ function OAuthProviderRow({
                       2. Paste these allowlist URLs into your Google Web OAuth client
                     </span>
                     <div className="flex flex-wrap items-center gap-3">
-                      {orgProvider.consoleLinks
+                      {provider.consoleLinks
                         .filter((l) => !l.label.startsWith("Enable "))
                         .map((link) => (
                           <a
@@ -529,7 +416,7 @@ function OAuthProviderRow({
                     </div>
                   </div>
                   <p className="text-[12px] leading-relaxed text-[var(--muted)]">
-                    {orgProvider.setupNote}
+                    {provider.setupNote}
                   </p>
                   <div className="grid grid-cols-1 gap-2">
                     <div>
@@ -537,7 +424,7 @@ function OAuthProviderRow({
                         Authorized JavaScript origin
                       </div>
                       <CopyField
-                        value={orgProvider.javascriptOrigin}
+                        value={provider.javascriptOrigin}
                         label="Authorized JavaScript origin"
                       />
                     </div>
@@ -545,31 +432,31 @@ function OAuthProviderRow({
                       <div className="mb-1 text-[12px] text-[var(--muted)]">
                         Authorized redirect URI
                       </div>
-                      <CopyField value={orgProvider.redirectUri} label="Authorized redirect URI" />
+                      <CopyField value={provider.redirectUri} label="Authorized redirect URI" />
                     </div>
                   </div>
                 </div>
 
                 <div className="space-y-2">
                   <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                    3. Save your org Google OAuth Client ID and Client Secret (one time)
+                    3. Save your Google OAuth Client ID and Client Secret (one time)
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div>
                       <label
-                        htmlFor={`oauth-cid-${orgProvider.id}`}
+                        htmlFor={`oauth-cid-${provider.id}`}
                         className="block text-[12px] text-[var(--muted)]"
                       >
                         OAuth Client ID
                       </label>
                       <input
-                        id={`oauth-cid-${orgProvider.id}`}
+                        id={`oauth-cid-${provider.id}`}
                         type="text"
                         value={clientId}
                         onChange={(e) => setClientId(e.target.value)}
                         placeholder={
-                          orgProvider.clientIdPreview
-                            ? `Saved (${orgProvider.clientIdPreview})`
+                          provider.clientIdPreview
+                            ? `Saved (${provider.clientIdPreview})`
                             : "123456-abc.apps.googleusercontent.com"
                         }
                         className={`${INPUT} mt-1 w-full`}
@@ -577,18 +464,18 @@ function OAuthProviderRow({
                     </div>
                     <div>
                       <label
-                        htmlFor={`oauth-csec-${orgProvider.id}`}
+                        htmlFor={`oauth-csec-${provider.id}`}
                         className="block text-[12px] text-[var(--muted)]"
                       >
                         OAuth Client Secret
                       </label>
                       <input
-                        id={`oauth-csec-${orgProvider.id}`}
+                        id={`oauth-csec-${provider.id}`}
                         type="password"
                         value={clientSecret}
                         onChange={(e) => setClientSecret(e.target.value)}
                         placeholder={
-                          orgProvider.clientConfigured
+                          provider.clientConfigured
                             ? "Saved in vault (blank to keep)"
                             : "GOCSPX-..."
                         }
@@ -603,7 +490,7 @@ function OAuthProviderRow({
                   ) : null}
                 </div>
               </div>
-            ) : !orgProvider.clientConfigured ? (
+            ) : !provider.clientConfigured ? (
               <p className="border-b border-[var(--border)] pb-3 text-[12px] text-[var(--muted)]">
                 Google Workspace OAuth has not been configured by an org admin yet. Ask an admin to
                 add the org Google OAuth client in Workspace settings.
@@ -612,31 +499,19 @@ function OAuthProviderRow({
 
             <div className="space-y-2.5">
               <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                {currentAccounts.length > 0
-                  ? `Add another ${
-                      effectiveScope === "personal"
-                        ? "personal"
-                        : effectiveScope === "team" && teamId
-                          ? `${teamId} team`
-                          : "shared org"
-                    } Google account`
-                  : `Connect ${
-                      effectiveScope === "personal"
-                        ? "your first personal"
-                        : effectiveScope === "team" && teamId
-                          ? `a ${teamId} team`
-                          : "a shared org"
-                    } Google account`}
+                {accounts.length > 0
+                  ? "Add another personal Google account"
+                  : "Connect your first personal Google account"}
               </div>
               <div className="flex flex-wrap items-center gap-4">
-                {orgProvider.services.map((svc) => (
+                {provider.services.map((svc) => (
                   <label
                     key={svc.connectorId}
-                    htmlFor={`oauth-svc-${svc.connectorId}-${effectiveScope}`}
+                    htmlFor={`oauth-svc-${svc.connectorId}-personal`}
                     className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--ink)]"
                   >
                     <input
-                      id={`oauth-svc-${svc.connectorId}-${effectiveScope}`}
+                      id={`oauth-svc-${svc.connectorId}-personal`}
                       type="checkbox"
                       checked={selectedServices.includes(svc.connectorId)}
                       onChange={() => toggleService(svc.connectorId)}
@@ -653,28 +528,20 @@ function OAuthProviderRow({
                   value={accountLabel}
                   onChange={(e) => setAccountLabel(e.target.value)}
                   aria-label="Account label"
-                  placeholder={
-                    effectiveScope === "personal"
-                      ? "Label (optional, e.g. work, personal)"
-                      : effectiveScope === "team"
-                        ? "Label (optional, e.g. team-inbox)"
-                        : "Label (optional, e.g. support, sales)"
-                  }
+                  placeholder="Label (optional, e.g. work, personal)"
                   className={`${INPUT} w-64`}
                 />
                 <RowButton
-                  disabled={
-                    offline || busy || (!orgProvider.clientConfigured && !canManageOrgConfig)
-                  }
+                  disabled={offline || busy || (!provider.clientConfigured && !canManageOrgConfig)}
                   onClick={() => void addAccount()}
                 >
                   {busy
                     ? "Opening…"
-                    : currentAccounts.length > 0
+                    : accounts.length > 0
                       ? "+ Add Google account"
                       : "Sign in with Google"}
                 </RowButton>
-                {totalConnected > 0 ? (
+                {accounts.length > 0 ? (
                   <RowButton disabled={offline || polling} onClick={() => void pollGmail()}>
                     {polling ? "Syncing…" : "Sync inboxes now"}
                   </RowButton>
@@ -683,7 +550,7 @@ function OAuthProviderRow({
             </div>
 
             {gmailPoller && gmailPoller.trackedAccounts.length > 0 ? (
-              <p className="text-[12px] text-[var(--muted)]">
+              <p className="tabular-nums text-[12px] text-[var(--muted)]">
                 Inbound Gmail sync ({gmailPoller.trackedAccounts.length}{" "}
                 {gmailPoller.trackedAccounts.length === 1 ? "inbox" : "inboxes"}):{" "}
                 {gmailPoller.pushActive

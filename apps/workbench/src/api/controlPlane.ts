@@ -40,6 +40,9 @@ export type ApiError =
   | "invalid_invite"
   | "invite_expired"
   | "invite_used"
+  | "llm_unavailable"
+  | "llm_error"
+  | "empty_message"
   | "bad_request"
   | "server_error";
 
@@ -327,6 +330,59 @@ export interface CrewChatResponse {
   readonly source: "llm" | "fallback";
 }
 
+export type WorkspaceChatMode = "inspect" | "guide" | "configure";
+
+export interface WorkspaceChatHistoryTurn {
+  readonly role: "user" | "assistant";
+  readonly content: string;
+}
+
+export interface WorkspaceChatAttachment {
+  readonly name: string;
+  readonly content: string;
+}
+
+export interface WorkspaceChatActionReceipt {
+  readonly type: string;
+  readonly label: string;
+  readonly summary: string;
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly crewId?: string;
+  readonly route?: string;
+}
+
+export interface WorkspaceChatReference {
+  readonly label: string;
+  readonly route: string;
+}
+
+export interface WorkspaceChatSnapshotSummary {
+  readonly scope: "workspace" | "crew";
+  readonly crewId: string | null;
+  readonly crewName?: string;
+  readonly crewsTotal: number;
+  readonly runningCrews: number;
+  readonly spentTodayUsd: number;
+  readonly spentThisMonthUsd: number;
+  readonly monthlyCapUsd: number;
+  readonly openInboxCount: number;
+  readonly pendingProposalsCount: number;
+  readonly capturedAtMs: number;
+}
+
+export interface WorkspaceChatResponse {
+  readonly ok: true;
+  readonly reply: string;
+  readonly mode: WorkspaceChatMode;
+  readonly crewId: string | null;
+  readonly model: string;
+  readonly executedActions: readonly WorkspaceChatActionReceipt[];
+  readonly references: readonly WorkspaceChatReference[];
+  readonly snapshotSummary: WorkspaceChatSnapshotSummary;
+  readonly updatedState?: HorizonWorkbenchState;
+}
+
 export interface McpPreset {
   readonly id: string;
   readonly name: string;
@@ -410,6 +466,9 @@ const KNOWN_ERRORS: readonly ApiError[] = [
   "invite_expired",
   "invite_used",
   "team_access_denied",
+  "llm_unavailable",
+  "llm_error",
+  "empty_message",
 ];
 
 export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof fetch = fetch) {
@@ -526,6 +585,13 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly steer?: boolean;
       },
     ) => post<CrewChatResponse>(crewPath(crewId, "chat"), input),
+    postWorkspaceChat: (input: {
+      readonly message: string;
+      readonly crewId?: string | null;
+      readonly mode?: WorkspaceChatMode;
+      readonly history?: readonly WorkspaceChatHistoryTurn[];
+      readonly attachments?: readonly WorkspaceChatAttachment[];
+    }) => post<WorkspaceChatResponse>("/api/chat", input),
     planCrew: (goal: string) =>
       post<{ plan: CrewPlan; source: "llm" | "fallback" }>("/api/crews/plan", { goal }),
     refineCrewPlan: (plan: CrewPlan, message: string, slackChannels?: readonly string[]) =>

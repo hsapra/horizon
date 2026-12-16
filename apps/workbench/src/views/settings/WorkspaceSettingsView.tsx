@@ -1,18 +1,24 @@
 import type { Crew, ModelRoute, OrgMember, SandboxPool } from "@horizon/core";
-import { useState } from "react";
+import { Check } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { ControlPlane, InviteRole } from "../../api/controlPlane";
+import {
+  BACKDROP_OPTIONS,
+  type BackdropPreset,
+  useBackdropPreference,
+} from "../../components/AmbientBackdrop";
 import { PageHeader } from "../../components/PageHeader";
 import { StatusDot } from "../../components/StatusDot";
 import { Tabs } from "../../components/Tabs";
+import type { SettingsTab } from "../../shell/route";
 import type { Connection } from "../onboarding/setupFlow";
 import { useHostInfo } from "../shared/useHostInfo";
 import { AccessPanel } from "./AccessPanel";
 import { ModelsPanel } from "./ModelsPanel";
 import { PoolBoard } from "./PoolBoard";
 
-type SettingsTab = "sandboxes" | "models" | "access";
-
 interface WorkspaceSettingsViewProps {
+  readonly initialTab?: SettingsTab;
   readonly crews: readonly Crew[];
   readonly pools: readonly SandboxPool[];
   readonly defaultPoolId: string;
@@ -21,7 +27,6 @@ interface WorkspaceSettingsViewProps {
   readonly orgTeams: readonly string[];
   readonly activeUserId?: string;
   readonly activeUserRole?: InviteRole;
-  readonly activeUserTeams?: readonly string[];
   readonly controlPlaneUrl: string;
   readonly onAssign: (crewId: string, poolId: string) => void;
   readonly onSetDefault: (poolId: string) => void;
@@ -39,9 +44,17 @@ interface WorkspaceSettingsViewProps {
 }
 
 export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
-  const [tab, setTab] = useState<SettingsTab>("sandboxes");
+  const [tab, setTab] = useState<SettingsTab>(props.initialTab ?? "sandboxes");
+  const [backdrop, setBackdrop] = useBackdropPreference();
   const host = useHostInfo(props.api, props.connection);
   const offline = props.connection !== "live";
+
+  useEffect(() => {
+    if (props.initialTab) {
+      setTab(props.initialTab);
+    }
+  }, [props.initialTab]);
+
   return (
     <div className="mx-auto w-full max-w-[1080px] px-8 pt-8 pb-16">
       <PageHeader
@@ -84,6 +97,9 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
           Preview teammate invite
         </button>
       </div>
+
+      <AppearanceRow backdrop={backdrop} onChange={setBackdrop} />
+
       <div className="mt-6">
         <Tabs
           label="Workspace settings sections"
@@ -129,7 +145,6 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
             orgTeams={props.orgTeams}
             activeUserId={props.activeUserId}
             activeUserRole={props.activeUserRole}
-            activeUserTeams={props.activeUserTeams}
             api={props.api}
             offline={offline}
             doctor={host.doctor}
@@ -144,5 +159,67 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
         ) : null}
       </div>
     </div>
+  );
+}
+
+function AppearanceRow({
+  backdrop,
+  onChange,
+}: {
+  readonly backdrop: BackdropPreset;
+  readonly onChange: (next: BackdropPreset) => void;
+}) {
+  return (
+    <section
+      aria-label="Appearance"
+      className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border)] py-3.5"
+    >
+      <div>
+        <div className="text-[13px] font-medium text-[var(--ink)]">Appearance</div>
+        <div className="text-[12px] text-[var(--muted)]">
+          Canvas backdrop framing the desktop workspace
+        </div>
+      </div>
+      <fieldset
+        aria-label="Canvas backdrop"
+        className="flex flex-wrap items-center gap-2 border-0 p-0"
+      >
+        {BACKDROP_OPTIONS.map((opt) => {
+          const active = backdrop === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onChange(opt.id)}
+              className={`pressable inline-flex items-center gap-2 rounded-[9px] border p-1 pr-2.5 text-[12.5px] transition-[border-color,background-color] duration-150 ${
+                active
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)]/55 font-medium text-[var(--ink)]"
+                  : "border-[var(--border)] bg-[var(--bg)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]"
+              }`}
+            >
+              {opt.src ? (
+                <img
+                  src={opt.src}
+                  alt=""
+                  aria-hidden="true"
+                  draggable={false}
+                  className="h-6 w-8 rounded-[5px] object-cover outline outline-1 -outline-offset-1 outline-black/10"
+                />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="h-6 w-8 rounded-[5px] bg-[var(--bg)] outline outline-1 -outline-offset-1 outline-black/10"
+                />
+              )}
+              <span>{opt.label}</span>
+              {active ? (
+                <Check aria-hidden="true" className="h-3.5 w-3.5 text-[var(--accent-ink)]" />
+              ) : null}
+            </button>
+          );
+        })}
+      </fieldset>
+    </section>
   );
 }

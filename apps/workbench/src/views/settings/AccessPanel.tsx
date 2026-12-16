@@ -37,7 +37,6 @@ export function AccessPanel({
   orgTeams,
   activeUserId,
   activeUserRole = "admin",
-  activeUserTeams,
   api,
   offline,
   doctor,
@@ -54,7 +53,6 @@ export function AccessPanel({
   readonly orgTeams: readonly string[];
   readonly activeUserId?: string;
   readonly activeUserRole?: InviteRole;
-  readonly activeUserTeams?: readonly string[];
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly doctor?: Doctor | null;
@@ -71,13 +69,6 @@ export function AccessPanel({
   const allTeams = [
     ...new Set([...orgTeams, ...members.flatMap((m) => memberTeams(m)), ...(team ? [team] : [])]),
   ];
-  const visibleConnectorTeams = isAdmin
-    ? allTeams
-    : activeUserTeams && activeUserTeams.length > 0
-      ? activeUserTeams
-      : activeMember
-        ? memberTeams(activeMember)
-        : [];
   const [effectiveUrl, setEffectiveUrl] = useState(orgUrl);
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [memberError, setMemberError] = useState<string | null>(null);
@@ -206,7 +197,7 @@ export function AccessPanel({
 
   return (
     <div className="space-y-12">
-      <div className="border-t border-[var(--border)]">
+      <div className="space-y-8">
         <ConnectorsAndMcpPanel
           api={api}
           offline={offline}
@@ -215,7 +206,6 @@ export function AccessPanel({
           activeUserId={activeMember?.id}
           activeUserName={activeMember?.name}
           activeUserRole={activeUserRole}
-          availableTeams={visibleConnectorTeams}
           onConnectorChanged={(id, isConnected) => {
             if (id === "slack") {
               if (isConnected) {
@@ -229,146 +219,148 @@ export function AccessPanel({
             }
           }}
         />
-        <Band title="Reach this host">
-          <OrgAccessRows
-            orgUrl={effectiveUrl}
-            api={api}
-            offline={offline}
-            onOrgUrlChange={setEffectiveUrl}
-          />
-        </Band>
-        <WebhooksBand api={api} offline={offline} orgUrl={effectiveUrl} />
-        <Band title="Team">
-          <InviteRow
-            api={api}
-            offline={offline || !isAdmin}
-            team={team}
-            teams={allTeams}
-            orgUrl={effectiveUrl}
-            onTeamAdded={onTeamsChanged}
-            onMemberAdded={onMemberAdded}
-          />
-          {(slackConnected || slackLoading) && isAdmin && !offline ? (
-            <div className="mt-4 border-t border-[var(--border)] pt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="tabular-nums text-[13px] font-medium text-[var(--ink)]">
-                    {slackLoading
-                      ? "Syncing directory from Slack…"
-                      : unlinkedSlackMembers.length > 0
-                        ? `Import teammates from Slack (${unlinkedSlackMembers.length} available)`
-                        : `Slack directory synced · ${slackMembers.length} teammates · ${slackChannels.length} channels`}
+        <div className="border-t border-[var(--border)]">
+          <Band title="Reach this host">
+            <OrgAccessRows
+              orgUrl={effectiveUrl}
+              api={api}
+              offline={offline}
+              onOrgUrlChange={setEffectiveUrl}
+            />
+          </Band>
+          <WebhooksBand api={api} offline={offline} orgUrl={effectiveUrl} />
+          <Band title="Team">
+            <InviteRow
+              api={api}
+              offline={offline || !isAdmin}
+              team={team}
+              teams={allTeams}
+              orgUrl={effectiveUrl}
+              onTeamAdded={onTeamsChanged}
+              onMemberAdded={onMemberAdded}
+            />
+            {(slackConnected || slackLoading) && isAdmin && !offline ? (
+              <div className="mt-4 border-t border-[var(--border)] pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="tabular-nums text-[13px] font-medium text-[var(--ink)]">
+                      {slackLoading
+                        ? "Syncing directory from Slack…"
+                        : unlinkedSlackMembers.length > 0
+                          ? `Import teammates from Slack (${unlinkedSlackMembers.length} available)`
+                          : `Slack directory synced · ${slackMembers.length} teammates · ${slackChannels.length} channels`}
+                    </div>
+                    <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
+                      {unlinkedSlackMembers.length > 0
+                        ? `Assign teams and roles so crews can route approvals directly in Slack (${slackChannels.length} channels synced).`
+                        : "All Slack teammates are linked. Crews can route approvals and updates to your Slack channels."}
+                    </p>
                   </div>
-                  <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-                    {unlinkedSlackMembers.length > 0
-                      ? `Assign teams and roles so crews can route approvals directly in Slack (${slackChannels.length} channels synced).`
-                      : "All Slack teammates are linked. Crews can route approvals and updates to your Slack channels."}
-                  </p>
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  {unlinkedSlackMembers.length > 1 ? (
+                  <div className="flex shrink-0 items-center gap-2">
+                    {unlinkedSlackMembers.length > 1 ? (
+                      <Button
+                        variant="primary"
+                        disabled={importingAllSlack || slackLoading}
+                        onClick={() => void handleImportAllSlackMembers()}
+                        className="h-7 px-2.5 text-[12px]"
+                      >
+                        {importingAllSlack
+                          ? "Importing…"
+                          : `Import all (${unlinkedSlackMembers.length})`}
+                      </Button>
+                    ) : null}
                     <Button
-                      variant="primary"
-                      disabled={importingAllSlack || slackLoading}
-                      onClick={() => void handleImportAllSlackMembers()}
+                      variant="secondary"
+                      disabled={slackLoading}
+                      onClick={() => void refreshSlackDirectory()}
                       className="h-7 px-2.5 text-[12px]"
                     >
-                      {importingAllSlack
-                        ? "Importing…"
-                        : `Import all (${unlinkedSlackMembers.length})`}
+                      {slackLoading ? "Syncing…" : "Refresh"}
                     </Button>
-                  ) : null}
-                  <Button
-                    variant="secondary"
-                    disabled={slackLoading}
-                    onClick={() => void refreshSlackDirectory()}
-                    className="h-7 px-2.5 text-[12px]"
-                  >
-                    {slackLoading ? "Syncing…" : "Refresh"}
-                  </Button>
+                  </div>
                 </div>
-              </div>
-              {slackWarnings.length > 0 ? (
-                <ul className="mt-2 space-y-1 text-[12px] text-[var(--danger)]" role="alert">
-                  {slackWarnings.map((w) => (
-                    <li key={w}>{w}</li>
-                  ))}
-                </ul>
-              ) : null}
-              {unlinkedSlackMembers.length > 0 ? (
-                <ul className="mt-3 divide-y divide-[var(--border)] border-t border-[var(--border)]">
-                  {unlinkedSlackMembers.map((sm) => {
-                    const assigned = slackAssignments[sm.slackUserId] ?? {
-                      team: allTeams[0] ?? team ?? "general",
-                      role: "member" as InviteRole,
-                    };
-                    const busy = importingSlackId === sm.slackUserId || importingAllSlack;
-                    return (
-                      <li
-                        key={sm.slackUserId}
-                        className="flex flex-wrap items-center gap-2.5 py-2.5 text-[13px]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="font-medium text-[var(--ink)]">{sm.name}</div>
-                          <div className="truncate text-[12px] text-[var(--muted)]">
-                            {[sm.title, sm.email].filter(Boolean).join(" · ") || sm.slackUserId}
+                {slackWarnings.length > 0 ? (
+                  <ul className="mt-2 space-y-1 text-[12px] text-[var(--danger)]" role="alert">
+                    {slackWarnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                {unlinkedSlackMembers.length > 0 ? (
+                  <ul className="mt-3 divide-y divide-[var(--border)] border-t border-[var(--border)]">
+                    {unlinkedSlackMembers.map((sm) => {
+                      const assigned = slackAssignments[sm.slackUserId] ?? {
+                        team: allTeams[0] ?? team ?? "general",
+                        role: "member" as InviteRole,
+                      };
+                      const busy = importingSlackId === sm.slackUserId || importingAllSlack;
+                      return (
+                        <li
+                          key={sm.slackUserId}
+                          className="flex flex-wrap items-center gap-2.5 py-2.5 text-[13px]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium text-[var(--ink)]">{sm.name}</div>
+                            <div className="truncate text-[12px] text-[var(--muted)]">
+                              {[sm.title, sm.email].filter(Boolean).join(" · ") || sm.slackUserId}
+                            </div>
                           </div>
-                        </div>
-                        <select
-                          aria-label={`Team for ${sm.name}`}
-                          value={assigned.team}
-                          disabled={busy}
-                          onChange={(e) =>
-                            setSlackAssignments((prev) => ({
-                              ...prev,
-                              [sm.slackUserId]: { ...assigned, team: e.target.value },
-                            }))
-                          }
-                          className={`${INPUT} h-7 py-0 text-[12px]`}
-                        >
-                          {allTeams.map((t) => (
-                            <option key={t} value={t}>
-                              {t}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          aria-label={`Role for ${sm.name}`}
-                          value={assigned.role}
-                          disabled={busy}
-                          onChange={(e) =>
-                            setSlackAssignments((prev) => ({
-                              ...prev,
-                              [sm.slackUserId]: {
-                                ...assigned,
-                                role: e.target.value as InviteRole,
-                              },
-                            }))
-                          }
-                          className={`${INPUT} h-7 py-0 text-[12px]`}
-                        >
-                          {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
-                            <option key={r} value={r}>
-                              {ROLE_LABEL[r]}
-                            </option>
-                          ))}
-                        </select>
-                        <Button
-                          variant="secondary"
-                          disabled={busy}
-                          onClick={() => void handleImportSlackMember(sm)}
-                          className="h-7 px-2.5 text-[12px]"
-                        >
-                          {importingSlackId === sm.slackUserId ? "Importing…" : "Import"}
-                        </Button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
-        </Band>
+                          <select
+                            aria-label={`Team for ${sm.name}`}
+                            value={assigned.team}
+                            disabled={busy}
+                            onChange={(e) =>
+                              setSlackAssignments((prev) => ({
+                                ...prev,
+                                [sm.slackUserId]: { ...assigned, team: e.target.value },
+                              }))
+                            }
+                            className={`${INPUT} h-7 py-0 text-[12px]`}
+                          >
+                            {allTeams.map((t) => (
+                              <option key={t} value={t}>
+                                {t}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label={`Role for ${sm.name}`}
+                            value={assigned.role}
+                            disabled={busy}
+                            onChange={(e) =>
+                              setSlackAssignments((prev) => ({
+                                ...prev,
+                                [sm.slackUserId]: {
+                                  ...assigned,
+                                  role: e.target.value as InviteRole,
+                                },
+                              }))
+                            }
+                            className={`${INPUT} h-7 py-0 text-[12px]`}
+                          >
+                            {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
+                              <option key={r} value={r}>
+                                {ROLE_LABEL[r]}
+                              </option>
+                            ))}
+                          </select>
+                          <Button
+                            variant="secondary"
+                            disabled={busy}
+                            onClick={() => void handleImportSlackMember(sm)}
+                            className="h-7 px-2.5 text-[12px]"
+                          >
+                            {importingSlackId === sm.slackUserId ? "Importing…" : "Import"}
+                          </Button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+          </Band>
+        </div>
       </div>
       <section aria-labelledby="connectors-heading">
         <h2 id="connectors-heading" className="text-[15px] font-semibold">

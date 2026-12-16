@@ -28,6 +28,7 @@ import {
   savePersistedData,
   serveStaticAsset,
 } from "./persistence.js";
+import { handleChatRoutes } from "./routes/chat.js";
 import {
   PayloadTooLargeError,
   type RouteContext,
@@ -594,6 +595,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       }
 
       if (
+        (await handleChatRoutes(ctx, req, res, method, path)) ||
         (await handleMutatingOAuthRoutes(ctx, req, res, method, path)) ||
         (await handleMutatingSetupRoutes(ctx, req, res, method, path)) ||
         (await handleMutatingCrewRoutes(ctx, req, res, method, path)) ||

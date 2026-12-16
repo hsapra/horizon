@@ -2,7 +2,6 @@ import { Check, Copy, ExternalLink } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
   ConnectorId,
-  ConnectorScope,
   ConnectorStatusEntry,
   ControlPlane,
   Doctor,
@@ -225,6 +224,15 @@ function slackCreateAppUrl(manifestYaml: string): string {
   return `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(manifestYaml)}`;
 }
 
+const ORG_SCOPE_OPTS = { scope: "service" as const };
+
+/**
+ * Cleanly separates workspace connectors into two non-overlapping groups:
+ * 1. Organization connectors (`scope: "service"`): GitHub, Slack, Teams, observability,
+ *    business/knowledge apps, and custom MCP servers.
+ * 2. Personal connectors (`scope: "personal"`): Google Workspace accounts (Gmail, Calendar,
+ *    Drive) scoped strictly to the active user's private sub-session.
+ */
 export function ConnectorsAndMcpPanel({
   api,
   offline,
@@ -233,8 +241,6 @@ export function ConnectorsAndMcpPanel({
   activeUserId,
   activeUserName,
   activeUserRole = "admin",
-  availableTeams = [],
-  defaultScope,
   hideOrgScope = false,
   hideMcp = false,
   onConnectorChanged,
@@ -246,258 +252,169 @@ export function ConnectorsAndMcpPanel({
   readonly activeUserId?: string;
   readonly activeUserName?: string;
   readonly activeUserRole?: InviteRole;
-  readonly availableTeams?: readonly string[];
-  readonly defaultScope?: ConnectorScope;
   readonly hideOrgScope?: boolean;
   readonly hideMcp?: boolean;
   readonly onConnectorChanged?: (id: ConnectorId, connected: boolean) => void;
 }) {
   const isAdmin = activeUserRole === "admin";
-  const hasTeams = availableTeams.length > 0;
-  const initialScope: ConnectorScope =
-    defaultScope ?? (isAdmin && !hideOrgScope ? "service" : hasTeams ? "team" : "personal");
-  const [scope, setScope] = useState<ConnectorScope>(initialScope);
-  const [selectedTeam, setSelectedTeam] = useState<string>(availableTeams[0] ?? "");
-  const [status, setStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>({});
-  const [scopeError, setScopeError] = useState<string | null>(null);
+  const [orgStatus, setOrgStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>(
+    {},
+  );
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (availableTeams.length > 0 && !availableTeams.includes(selectedTeam)) {
-      setSelectedTeam(availableTeams[0] ?? "");
-    }
-  }, [availableTeams, selectedTeam]);
-
-  const effectiveScope: ConnectorScope =
-    scope === "team" && selectedTeam
-      ? "team"
-      : scope === "service" && !hideOrgScope
-        ? "service"
-        : "personal";
-  const activeTeamId = effectiveScope === "team" ? selectedTeam : undefined;
-  const canEditScope = effectiveScope !== "service" || isAdmin;
-
-  useEffect(() => {
-    if (offline) {
+    if (offline || hideOrgScope) {
       return;
     }
     let cancelled = false;
-    setScopeError(null);
-    void api
-      .getConnectorStatus({
-        scope: effectiveScope,
-        ...(activeTeamId ? { teamId: activeTeamId } : {}),
-      })
-      .then((result) => {
-        if (cancelled) {
-          return;
-        }
-        if (result.ok) {
-          setStatus(result.data.connected);
-        } else {
-          setStatus({});
-          setScopeError(
-            result.error === "team_access_denied"
-              ? `You don't have access to ${activeTeamId}'s team connectors.`
-              : (result.message ?? null),
-          );
-        }
-      });
+    setStatusError(null);
+    void api.getConnectorStatus(ORG_SCOPE_OPTS).then((result) => {
+      if (cancelled) {
+        return;
+      }
+      if (result.ok) {
+        setOrgStatus(result.data.connected);
+      } else {
+        setOrgStatus({});
+        setStatusError(result.message ?? null);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [api, offline, effectiveScope, activeTeamId]);
+  }, [api, offline, hideOrgScope]);
 
-  const scopeOpts = {
-    scope: effectiveScope,
-    ...(activeTeamId ? { teamId: activeTeamId } : {}),
-  };
-
-  async function handleDisconnect(id: ConnectorId) {
-    const res = await api.disconnectConnector(id, scopeOpts);
+  async function handleOrgDisconnect(id: ConnectorId) {
+    const res = await api.disconnectConnector(id, ORG_SCOPE_OPTS);
     if (res.ok) {
-      setStatus((prev) => ({ ...prev, [id]: { connected: false } }));
+      setOrgStatus((prev) => ({ ...prev, [id]: { connected: false } }));
       onConnectorChanged?.(id, false);
     }
   }
 
-  return (
-    <>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] py-3">
-        <div
-          role="tablist"
-          aria-label="Connector scope"
-          className="inline-flex flex-wrap items-center rounded-[7px] border border-[var(--border)] p-0.5 text-[12px]"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={effectiveScope === "personal"}
-            onClick={() => setScope("personal")}
-            className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-              effectiveScope === "personal"
-                ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                : "text-[var(--muted)] hover:text-[var(--ink)]"
-            }`}
-          >
-            Personal{activeUserName ? ` · ${activeUserName}` : ""}
-          </button>
-          {hasTeams ? (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveScope === "team"}
-              onClick={() => setScope("team")}
-              className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                effectiveScope === "team"
-                  ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                  : "text-[var(--muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              Team{selectedTeam ? ` · ${selectedTeam}` : ""}
-            </button>
-          ) : null}
-          {!hideOrgScope ? (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveScope === "service"}
-              onClick={() => setScope("service")}
-              className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                effectiveScope === "service"
-                  ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                  : "text-[var(--muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              Org shared
-            </button>
-          ) : null}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
-          {effectiveScope === "team" && availableTeams.length > 1 ? (
-            <label className="inline-flex items-center gap-1.5">
-              <span>Team</span>
-              <select
-                aria-label="Connector team"
-                value={selectedTeam}
-                onChange={(e) => setSelectedTeam(e.target.value)}
-                className={`${INPUT} h-7 py-0 text-[12px]`}
-              >
-                {availableTeams.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <span>
-              {effectiveScope === "personal"
-                ? "Private to your sub-session"
-                : effectiveScope === "team"
-                  ? `Accessible only to ${selectedTeam} members and ${selectedTeam} crews`
-                  : isAdmin
-                    ? "Shared across org crews"
-                    : "Org-wide service accounts (managed by admins)"}
-            </span>
-          )}
-        </div>
-      </div>
+  const orgOffline = offline || !isAdmin;
 
-      {scopeError ? (
-        <p
-          role="alert"
-          className="border-b border-[var(--border)] py-2.5 text-[12.5px] text-[var(--danger)]"
-        >
-          {scopeError}
-        </p>
+  return (
+    <div className="space-y-8">
+      {!hideOrgScope ? (
+        <section aria-labelledby="org-connectors-heading">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] pb-3">
+            <div>
+              <h2
+                id="org-connectors-heading"
+                className="text-[14.5px] font-semibold text-[var(--ink)]"
+              >
+                Organization connectors
+              </h2>
+              <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
+                {isAdmin
+                  ? "Shared service accounts and MCP tools available across org crews."
+                  : "Org-wide service accounts managed by workspace admins."}
+              </p>
+            </div>
+          </div>
+
+          {statusError ? (
+            <p
+              role="alert"
+              className="border-b border-[var(--border)] py-2.5 text-[12.5px] text-[var(--danger)]"
+            >
+              {statusError}
+            </p>
+          ) : null}
+
+          <Band title="Surfaces">
+            {SURFACES.map((s) => (
+              <SurfaceRow
+                key={`service:${s.id}`}
+                surface={s}
+                api={api}
+                offline={orgOffline}
+                doctor={doctor}
+                controlPlaneUrl={controlPlaneUrl}
+                entry={orgStatus[s.id]}
+                onDisconnect={() => void handleOrgDisconnect(s.id)}
+                onConnected={(account) => {
+                  setOrgStatus((prev) => ({
+                    ...prev,
+                    [s.id]: account ? { connected: true, account } : { connected: true },
+                  }));
+                  onConnectorChanged?.(s.id, true);
+                }}
+              />
+            ))}
+          </Band>
+          <Band title="Observability">
+            {OBSERVABILITY.map((s) => (
+              <SurfaceRow
+                key={`service:${s.id}`}
+                surface={s}
+                api={api}
+                offline={orgOffline}
+                doctor={doctor}
+                controlPlaneUrl={controlPlaneUrl}
+                entry={orgStatus[s.id]}
+                onDisconnect={() => void handleOrgDisconnect(s.id)}
+                onConnected={(account) => {
+                  setOrgStatus((prev) => ({
+                    ...prev,
+                    [s.id]: account ? { connected: true, account } : { connected: true },
+                  }));
+                  onConnectorChanged?.(s.id, true);
+                }}
+              />
+            ))}
+          </Band>
+          <Band title="Business">
+            {BUSINESS.map((s) => (
+              <SurfaceRow
+                key={`service:${s.id}`}
+                surface={s}
+                api={api}
+                offline={orgOffline}
+                doctor={doctor}
+                controlPlaneUrl={controlPlaneUrl}
+                entry={orgStatus[s.id]}
+                onDisconnect={() => void handleOrgDisconnect(s.id)}
+                onConnected={(account) => {
+                  setOrgStatus((prev) => ({
+                    ...prev,
+                    [s.id]: account ? { connected: true, account } : { connected: true },
+                  }));
+                  onConnectorChanged?.(s.id, true);
+                }}
+              />
+            ))}
+          </Band>
+          {!hideMcp ? <McpPanel api={api} offline={orgOffline} /> : null}
+        </section>
       ) : null}
 
-      <OAuthConnectorsBand
-        api={api}
-        offline={offline}
-        activeUserId={activeUserId}
-        activeUserName={activeUserName}
-        scope={effectiveScope}
-        {...(activeTeamId ? { teamId: activeTeamId } : {})}
-        canManageOrgConfig={isAdmin}
-        onConnected={(ids, account) =>
-          setStatus((prev) => {
-            const next = { ...prev };
-            for (const id of ids) {
-              next[id] = account ? { connected: true, account } : { connected: true };
-            }
-            return next;
-          })
-        }
-      />
-      <Band title="Surfaces">
-        {SURFACES.map((s) => (
-          <SurfaceRow
-            key={`${effectiveScope}:${activeTeamId ?? ""}:${s.id}`}
-            surface={s}
-            api={api}
-            offline={offline || !canEditScope}
-            doctor={doctor}
-            controlPlaneUrl={controlPlaneUrl}
-            entry={status[s.id]}
-            scopeOpts={scopeOpts}
-            onDisconnect={() => void handleDisconnect(s.id)}
-            onConnected={(account) => {
-              setStatus((prev) => ({
-                ...prev,
-                [s.id]: account ? { connected: true, account } : { connected: true },
-              }));
-              onConnectorChanged?.(s.id, true);
-            }}
-          />
-        ))}
-      </Band>
-      <Band title="Observability & analytics">
-        {OBSERVABILITY.map((s) => (
-          <SurfaceRow
-            key={`${effectiveScope}:${activeTeamId ?? ""}:${s.id}`}
-            surface={s}
-            api={api}
-            offline={offline || !canEditScope}
-            doctor={doctor}
-            controlPlaneUrl={controlPlaneUrl}
-            entry={status[s.id]}
-            scopeOpts={scopeOpts}
-            onDisconnect={() => void handleDisconnect(s.id)}
-            onConnected={(account) => {
-              setStatus((prev) => ({
-                ...prev,
-                [s.id]: account ? { connected: true, account } : { connected: true },
-              }));
-              onConnectorChanged?.(s.id, true);
-            }}
-          />
-        ))}
-      </Band>
-      <Band title="Business & knowledge">
-        {BUSINESS.map((s) => (
-          <SurfaceRow
-            key={`${effectiveScope}:${activeTeamId ?? ""}:${s.id}`}
-            surface={s}
-            api={api}
-            offline={offline || !canEditScope}
-            doctor={doctor}
-            controlPlaneUrl={controlPlaneUrl}
-            entry={status[s.id]}
-            scopeOpts={scopeOpts}
-            onDisconnect={() => void handleDisconnect(s.id)}
-            onConnected={(account) => {
-              setStatus((prev) => ({
-                ...prev,
-                [s.id]: account ? { connected: true, account } : { connected: true },
-              }));
-              onConnectorChanged?.(s.id, true);
-            }}
-          />
-        ))}
-      </Band>
-      {!hideMcp ? <McpPanel api={api} offline={offline} /> : null}
-    </>
+      <section aria-labelledby="personal-connectors-heading">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] pb-3">
+          <div>
+            <h2
+              id="personal-connectors-heading"
+              className="text-[14.5px] font-semibold text-[var(--ink)]"
+            >
+              Personal connectors{activeUserName ? ` · ${activeUserName}` : ""}
+            </h2>
+            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
+              Private Google Workspace accounts (Gmail, Calendar, Drive) scoped strictly to{" "}
+              {activeUserName ? `${activeUserName}'s` : "your"} sub-session.
+            </p>
+          </div>
+        </div>
+
+        <OAuthConnectorsBand
+          api={api}
+          offline={offline}
+          activeUserId={activeUserId}
+          activeUserName={activeUserName}
+          canManageOrgConfig={isAdmin}
+        />
+      </section>
+    </div>
   );
 }
 
@@ -508,7 +425,6 @@ function SurfaceRow({
   doctor,
   controlPlaneUrl,
   entry,
-  scopeOpts,
   onConnected,
   onDisconnect,
 }: {
@@ -518,7 +434,6 @@ function SurfaceRow({
   readonly doctor?: Doctor | null | undefined;
   readonly controlPlaneUrl?: string | undefined;
   readonly entry?: ConnectorStatusEntry | undefined;
-  readonly scopeOpts: { readonly scope: ConnectorScope; readonly teamId?: string };
   readonly onConnected: (account?: string) => void;
   readonly onDisconnect: () => void;
 }) {
@@ -561,7 +476,7 @@ function SurfaceRow({
                   disabled={offline || check.kind === "running"}
                   onClick={() =>
                     runCheck(async () => {
-                      const result = await api.connectGitHubCli(scopeOpts);
+                      const result = await api.connectGitHubCli(ORG_SCOPE_OPTS);
                       if (result.ok && result.data.healthy) {
                         onConnected(result.data.account ?? ghLogin);
                       }
@@ -587,7 +502,7 @@ function SurfaceRow({
               onSubmit={(e) => {
                 e.preventDefault();
                 runCheck(async () => {
-                  const result = await api.testConnector(surface.id, secret, scopeOpts);
+                  const result = await api.testConnector(surface.id, secret, ORG_SCOPE_OPTS);
                   if (result.ok && result.data.healthy) {
                     setSecret("");
                     setOpen(false);

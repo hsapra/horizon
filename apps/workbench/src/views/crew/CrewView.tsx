@@ -24,6 +24,7 @@ export interface CrewActions extends ControlsActions {
   readonly onTarget: (metricId: string, target: string) => void;
   readonly onOpenInboxItem: (itemId: string) => void;
   readonly onOpenThread: (threadId: string) => void;
+  readonly onOpenInChat?: () => void;
   readonly onNewThread: () => void | Promise<void>;
   readonly onQuickChat: (text: string) => void | Promise<void>;
   readonly onRollbackPatch: (proposalId: string) => void;
@@ -125,6 +126,7 @@ export function CrewView({
             onTarget={actions.onTarget}
             onOpenInboxItem={actions.onOpenInboxItem}
             onOpenThread={actions.onOpenThread}
+            {...(actions.onOpenInChat ? { onOpenInChat: actions.onOpenInChat } : {})}
             onNewThread={actions.onNewThread}
             onQuickChat={actions.onQuickChat}
             onRunNow={actions.onRunNow}

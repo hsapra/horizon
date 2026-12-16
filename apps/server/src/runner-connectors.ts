@@ -92,9 +92,12 @@ export function buildLiveConnectorTools(params: {
     );
     for (const def of createMcpProxyTools(effectiveServer, params.fetchImpl)) {
       const rawName = def.name.split(".").slice(2).join(".");
+      // ALWAYS preserve the per-tool `ask_inbox` requirement regardless of `allowAskInbox`:
+      // `allowAskInbox` only exposes the tool definition so the runtime can intercept & queue
+      // it into the human Inbox rather than silently bypassing the approval policy.
       map.set(def.name, {
         def,
-        requireInboxApproval: !params.allowAskInbox && askSet.has(rawName),
+        requireInboxApproval: askSet.has(rawName),
       });
     }
   }
@@ -231,12 +234,26 @@ export function hydratePrFilesFromSandbox(
  * Fallback PR file hydration for remote cloud sandboxes (Modal / E2B / Daytona / HTTP MicroVM)
  * where `repos/<repo>` lives inside the remote container rather than on Control Plane host disk.
  */
+function containsTruncationMarker(text: string): boolean {
+  return (
+    text.includes("...[truncated") ||
+    text.includes("... [truncated") ||
+    /\[\d+\s+chars?\s+truncated\]/i.test(text) ||
+    /… \(\d+ chars omitted\)/.test(text)
+  );
+}
+
 export async function hydratePrFilesFromRemoteSandbox(
   crew: Crew,
   args: Record<string, unknown>,
   execInSandbox: (
     crew: Crew,
-    input: { readonly command: string; readonly cwd?: string; readonly timeoutSec?: number },
+    input: {
+      readonly command: string;
+      readonly cwd?: string;
+      readonly timeoutSec?: number;
+      readonly maxStdoutChars?: number;
+    },
   ) => Promise<{ readonly exitCode: number; readonly stdout: string }>,
 ): Promise<Record<string, unknown>> {
   const hasInlineFiles =
@@ -257,6 +274,7 @@ export async function hydratePrFilesFromRemoteSandbox(
     command: `git diff --name-only --diff-filter=AM ${q(`${base}..${branch}`)} 2>/dev/null || git diff --name-only --diff-filter=AM ${q(`origin/${base}..${branch}`)} 2>/dev/null || true`,
     cwd: `repos/${repoName}`,
     timeoutSec: 15,
+    maxStdoutChars: 64_000,
   }).catch(() => ({ exitCode: 1, stdout: "" }));
   const paths = diffRes.stdout
     .split(/\r?\n/)
@@ -272,13 +290,19 @@ export async function hydratePrFilesFromRemoteSandbox(
       command: `git show ${q(`${branch}:${filePath}`)}`,
       cwd: `repos/${repoName}`,
       timeoutSec: 15,
+      maxStdoutChars: MAX_HYDRATED_FILE_BYTES + 4_096,
     }).catch(() => ({ exitCode: 1, stdout: "" }));
-    if (
-      showRes.exitCode !== 0 ||
-      Buffer.byteLength(showRes.stdout, "utf8") > MAX_HYDRATED_FILE_BYTES ||
-      showRes.stdout.includes("\u0000")
-    ) {
+    if (showRes.exitCode !== 0 || showRes.stdout.includes("\u0000")) {
       continue;
+    }
+    if (
+      containsTruncationMarker(showRes.stdout) ||
+      Buffer.byteLength(showRes.stdout, "utf8") > MAX_HYDRATED_FILE_BYTES
+    ) {
+      return {
+        ...args,
+        _hydrationError: `Refused to publish truncated/oversized remote file "${filePath}" (${Buffer.byteLength(showRes.stdout, "utf8")} bytes). Export complete source cleanly before opening PR.`,
+      };
     }
     files.push({ path: filePath, content: showRes.stdout });
   }
@@ -319,9 +343,10 @@ export function collectRecentVerificationEvidence(
           continue;
         }
         const w = item as Record<string, unknown>;
-        if (w.mode === "verify" || w.verdict === "pass" || w.verdict === "fail") {
+        const ranTools = typeof w.toolCalls !== "number" || w.toolCalls > 0;
+        if (w.mode === "verify" && ranTools && (w.verdict === "pass" || w.verdict === "fail")) {
           const role = typeof w.role === "string" ? w.role : "verifier";
-          const verdict = typeof w.verdict === "string" ? w.verdict : "completed";
+          const verdict = w.verdict;
           const entity = typeof w.entityKey === "string" ? ` [${w.entityKey}]` : "";
           const out =
             typeof w.output === "string" ? w.output.replace(/\s+/g, " ").slice(0, 320) : "";

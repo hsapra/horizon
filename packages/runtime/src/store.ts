@@ -19,6 +19,7 @@ export interface SpendRecord {
   readonly crewId: string;
   readonly amountUsd: number;
   readonly timestampMs: number;
+  readonly source?: string;
 }
 
 export interface RuntimeStore {
@@ -26,8 +27,20 @@ export interface RuntimeStore {
   saveStep(runId: string, stepKey: string, value: unknown): void;
   getOutbox(idempotencyKey: string): OutboxRecord | undefined;
   saveOutbox(record: OutboxRecord): void;
-  recordSpend(crewId: string, amountUsd: number, timestampMs: number): void;
+  recordSpend(crewId: string, amountUsd: number, timestampMs: number, source?: string): void;
   spentSince(crewId: string, sinceMs: number): number;
+  /** Authoritative total spend across ALL crews and background work since `sinceMs`. */
+  spentTotalSince(sinceMs: number): number;
+}
+
+export function utcDayStartMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+export function utcMonthStartMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
 }
 
 interface PersistedState {
@@ -72,8 +85,16 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
       state.outbox[record.idempotencyKey] = record;
       flush();
     },
-    recordSpend(crewId, amountUsd, timestampMs) {
-      state.spend.push({ crewId, amountUsd, timestampMs });
+    recordSpend(crewId, amountUsd, timestampMs, source) {
+      if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
+        return;
+      }
+      state.spend.push({
+        crewId,
+        amountUsd,
+        timestampMs,
+        ...(source ? { source } : {}),
+      });
       flush();
     },
     spentSince(crewId, sinceMs) {
@@ -83,7 +104,16 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
           total += entry.amountUsd;
         }
       }
-      return total;
+      return Number(total.toFixed(6));
+    },
+    spentTotalSince(sinceMs) {
+      let total = 0;
+      for (const entry of state.spend) {
+        if (entry.timestampMs >= sinceMs) {
+          total += entry.amountUsd;
+        }
+      }
+      return Number(total.toFixed(6));
     },
   };
 }

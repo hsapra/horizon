@@ -184,12 +184,7 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
   const independentVerificationPassed = !input.isReplay && input.verifyPassCount > 0;
   const deliveryScore = input.isReplay
     ? 0
-    : clamp(
-        (liveDeliveryConfirmed ? 0.55 : 0) +
-          (independentVerificationPassed ? 0.45 : input.verifyFailCount > 0 ? 0.05 : 0),
-        0,
-        1,
-      );
+    : clamp((liveDeliveryConfirmed ? 0.55 : 0) + (independentVerificationPassed ? 0.45 : 0), 0, 1);
   const totalFeedback = pos + neg;
   const objectiveScore = totalFeedback > 0 ? round3(clamp(pos / totalFeedback, 0, 1)) : null;
 
@@ -253,9 +248,15 @@ export function extractRunScoreSignalsFromEvents(params: {
     if (evt.kind === "worker_status" && evt.status !== "running") {
       countedWorkers.add(evt.workerId);
       if (evt.mode === "verify") {
-        if (evt.verdict === "pass") {
+        // A verifier that ran zero inspection/verification tools cannot establish an independent pass.
+        const ranTools = evt.toolCalls === undefined || evt.toolCalls > 0;
+        if (evt.verdict === "pass" && ranTools) {
           verifyPassCount += 1;
-        } else if (evt.verdict === "fail" || evt.status === "failed") {
+        } else if (
+          evt.verdict === "fail" ||
+          evt.status === "failed" ||
+          (evt.verdict === "pass" && !ranTools)
+        ) {
           verifyFailCount += 1;
         }
       }
@@ -323,7 +324,8 @@ export function extractRunScoreSignalsFromEvents(params: {
       !evt.tool.startsWith("wiki.")
     ) {
       // External deliverable (e.g. github.createPullRequest, slack.postMessage, gmail.sendEmail).
-      // Only count live recorded writes (skip dry_run_drafted, deduped_already_executed, or replayed mocks).
+      // Only count live recorded writes (skip dry_run_drafted, queued_for_inbox,
+      // uncertain_reconcile, deduped_already_executed, or replayed mocks).
       const resRec =
         typeof evt.result === "object" && evt.result !== null
           ? (evt.result as Record<string, unknown>)
@@ -332,6 +334,8 @@ export function extractRunScoreSignalsFromEvents(params: {
         !params.isReplay &&
         evt.provenance.some((p) => p.kind === "recorded") &&
         resRec?.status !== "dry_run_drafted" &&
+        resRec?.status !== "queued_for_inbox" &&
+        resRec?.status !== "uncertain_reconcile" &&
         resRec?.status !== "deduped_already_executed";
       if (isLiveProvenance) {
         externalDeliverables += 1;
@@ -356,9 +360,10 @@ export function extractRunScoreSignalsFromEvents(params: {
           continue;
         }
         if (w.mode === "verify") {
-          if (w.verdict === "pass") {
+          const ranTools = typeof w.toolCalls !== "number" || w.toolCalls > 0;
+          if (w.verdict === "pass" && ranTools) {
             verifyPassCount += 1;
-          } else if (w.verdict === "fail") {
+          } else if (w.verdict === "fail" || (w.verdict === "pass" && !ranTools)) {
             verifyFailCount += 1;
           }
         }

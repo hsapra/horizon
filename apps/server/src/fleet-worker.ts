@@ -947,6 +947,11 @@ export async function runDelegatedWorker(
   if (!finalOutput) {
     finalOutput = `Completed ${stepsUsed}/${currentMaxSteps} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
+  // An independent verifier that executed ZERO inspection/verification tools cannot claim "pass".
+  if (spec.mode === "verify" && finalVerdict === "pass" && toolCalls === 0) {
+    finalVerdict = "fail";
+    finalOutput = `Verification rejected: verifier declared "pass" without executing any inspection/verification tool.\n${finalOutput}`;
+  }
 
   if (!ctx.isReplay && spec.entityKey) {
     const finishNow = ctx.nowMs();

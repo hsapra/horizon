@@ -148,6 +148,11 @@ export interface CrewRunInput {
   readonly getCrewStatus?: () => CrewStatus;
   /** Live polling callback for crew daily budget cap so mid-run budget changes propagate immediately to Lead & workers. */
   readonly getLiveDailyBudgetUsd?: () => number;
+  /** Optional org-wide monthly spend cap check enforced at execution time. */
+  readonly getOrgMonthlyBudgetStatus?: () => {
+    readonly monthlyCapUsd: number;
+    readonly spentThisMonthUsd: number;
+  };
   readonly maxSteps?: number;
 }
 
@@ -733,6 +738,16 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       hitDailyBudgetMidRun = true;
       break;
     }
+    if (!isReplay && input.getOrgMonthlyBudgetStatus) {
+      const orgBudget = input.getOrgMonthlyBudgetStatus();
+      if (
+        orgBudget.monthlyCapUsd > 0 &&
+        orgBudget.spentThisMonthUsd + totalCostUsd >= orgBudget.monthlyCapUsd
+      ) {
+        hitDailyBudgetMidRun = true;
+        break;
+      }
+    }
     pollAndInjectLiveNudges();
     if (!isReplay && currentMaxSteps >= 3 && stepIdx === currentMaxSteps - 2) {
       const canExtendLead =
@@ -985,7 +1000,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             sm.exec(c, cmd),
           );
         }
-        if (isDryRun) {
+        if (typeof writeArgs._hydrationError === "string") {
+          observation = {
+            error: "remote_pr_hydration_integrity_failed",
+            message: writeArgs._hydrationError,
+            tool: entry.def.name,
+          };
+        } else if (isDryRun) {
           observation = { status: "dry_run_drafted", tool: entry.def.name, args: writeArgs };
         } else {
           // Cross-session logical idempotency key (omits ephemeral runId/stepIdx so crew restarts
@@ -1027,7 +1048,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             };
           } else {
             let pausedBy: string | null = null;
-            if (input.crew.autonomy === "propose") {
+            if (entry.requireInboxApproval) {
+              pausedBy = `Tool "${entry.def.name}" is configured as Ask Inbox and requires explicit human approval`;
+            } else if (input.crew.autonomy === "propose") {
               pausedBy = "Propose mode requires approval before external writes";
             } else if (mode === "guarded") {
               const gate = await evaluateWriteGuardrails({

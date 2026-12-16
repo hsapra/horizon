@@ -248,6 +248,10 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 
       for (const [name, entry] of resolvedTools.entries()) {
         toolsByName.set(name, entry.def);
+        // Never grant autonomous Code-Mode tokens to MCP tools explicitly configured as `ask_inbox`.
+        if (entry.requireInboxApproval) {
+          continue;
+        }
         const permittedByEffect = entry.def.effect === "read" || allowWritesInToken;
         const permittedByPin = pinnedSet ? pinnedSet.has(name) : true;
         if (permittedByEffect && permittedByPin) {

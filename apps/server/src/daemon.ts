@@ -27,6 +27,7 @@ import {
   resolveFleetModels,
 } from "./llm-adapter.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
+import { DEFAULT_CHECKPOINT_STEPS } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
@@ -46,6 +47,30 @@ export interface MetaLoopCycleSummary {
   readonly reason: string;
 }
 
+export interface LiveRunWorkerSnapshot {
+  readonly workerId: string;
+  readonly role: string;
+  readonly mode: string;
+  readonly depth: number;
+  readonly model: string;
+  readonly status: "running" | "completed" | "failed";
+  readonly taskPreview?: string;
+  readonly summary?: string;
+  readonly verdict?: "pass" | "fail";
+  readonly updatedAtMs: number;
+}
+
+export interface LiveRunSnapshot {
+  readonly runId: string;
+  readonly crewId: string;
+  readonly startedAtMs: number;
+  readonly currentStep: number;
+  readonly maxSteps: number;
+  readonly lastProgressLabel: string;
+  readonly recentEvents: readonly TraceEvent[];
+  readonly workers: readonly LiveRunWorkerSnapshot[];
+}
+
 export interface CrewDaemon {
   start(): void;
   stop(): void;
@@ -55,6 +80,7 @@ export interface CrewDaemon {
   runMetaLoop(crewId: string): Promise<MetaLoopCycleSummary | null>;
   waitForIdleMetaLoops(): Promise<void>;
   listSessions(crewId: string): readonly SessionRecord[];
+  getLiveRunSnapshot(crewId: string): LiveRunSnapshot | null;
 }
 
 export interface CrewDaemonOptions {
@@ -109,6 +135,19 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       readonly configVersion: string;
       readonly startedAtMs: number;
       readonly events: TraceEvent[];
+    }
+  >();
+  const activeRunSnapshots = new Map<
+    string,
+    {
+      readonly runId: string;
+      readonly crewId: string;
+      readonly startedAtMs: number;
+      currentStep: number;
+      maxSteps: number;
+      lastProgressLabel: string;
+      recentEvents: TraceEvent[];
+      readonly workers: Map<string, LiveRunWorkerSnapshot>;
     }
   >();
   let coordinatorTimer: ReturnType<typeof setInterval> | null = null;
@@ -383,6 +422,9 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       const workId = `${crewId}/wn_live_${totalTicks}`;
       const isDryRun = crewStatus(crew) === "dry_run";
 
+      const initialLabel = isDryRun
+        ? `Dry-run check: ${crew.name}`
+        : `Starting cycle for ${crew.name}`;
       options.setState({
         ...state,
         workingNow: [
@@ -390,7 +432,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             id: workId,
             crewId,
             kind: "crew-task",
-            label: isDryRun ? `Dry-run check: ${crew.name}` : `Starting cycle for ${crew.name}`,
+            label: initialLabel,
             startedSecondsAgo: 0,
             startedAtMs: now,
             plane: "agent",
@@ -444,6 +486,16 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         startedAtMs: now,
         events: [],
       });
+      activeRunSnapshots.set(crewId, {
+        runId,
+        crewId,
+        startedAtMs: now,
+        currentStep: 0,
+        maxSteps: DEFAULT_CHECKPOINT_STEPS,
+        lastProgressLabel: initialLabel,
+        recentEvents: [],
+        workers: new Map(),
+      });
       try {
         runOut = await executeCrewRun({
           runId,
@@ -468,10 +520,58 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           harnessFiles,
           learnedRules,
           ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
+          getLiveNudges: () => options.getState().crews.find((c) => c.id === crewId)?.nudges ?? [],
+          getCrewStatus: () => {
+            const latest = options.getState().crews.find((c) => c.id === crewId);
+            return latest ? crewStatus(latest) : "paused";
+          },
           onTraceEvent: (evt) => {
             liveSessions.get(crewId)?.events.push(evt);
+            const snap = activeRunSnapshots.get(crewId);
+            if (snap) {
+              snap.recentEvents.push(evt);
+              if (snap.recentEvents.length > 25) {
+                snap.recentEvents.splice(0, snap.recentEvents.length - 25);
+              }
+              if (evt.kind === "worker_status") {
+                const prev = snap.workers.get(evt.workerId);
+                snap.workers.set(evt.workerId, {
+                  workerId: evt.workerId,
+                  role: evt.role,
+                  mode: evt.mode,
+                  depth: evt.depth,
+                  model: evt.model,
+                  status: evt.status,
+                  ...(evt.taskPreview
+                    ? { taskPreview: evt.taskPreview }
+                    : prev?.taskPreview
+                      ? { taskPreview: prev.taskPreview }
+                      : {}),
+                  ...(evt.summary
+                    ? { summary: evt.summary }
+                    : prev?.summary
+                      ? { summary: prev.summary }
+                      : {}),
+                  ...(evt.verdict
+                    ? { verdict: evt.verdict }
+                    : prev?.verdict
+                      ? { verdict: prev.verdict }
+                      : {}),
+                  updatedAtMs: evt.atMs,
+                });
+              }
+            }
           },
           onProgress: (label) => {
+            const snap = activeRunSnapshots.get(crewId);
+            if (snap) {
+              snap.lastProgressLabel = label;
+              const stepMatch = /^Step\s+(\d+)\/(\d+)/.exec(label);
+              if (stepMatch?.[1] && stepMatch[2]) {
+                snap.currentStep = Number(stepMatch[1]);
+                snap.maxSteps = Number(stepMatch[2]);
+              }
+            }
             const cur = options.getState();
             options.setState({
               ...cur,
@@ -488,6 +588,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         });
       } catch (err) {
         liveSessions.delete(crewId);
+        activeRunSnapshots.delete(crewId);
         const cur = options.getState();
         const reason = err instanceof Error ? err.message : String(err);
         const failures = (consecutiveModelFailures.get(crewId) ?? 0) + 1;
@@ -524,6 +625,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         return null;
       }
       liveSessions.delete(crewId);
+      activeRunSnapshots.delete(crewId);
       consecutiveModelFailures.delete(crewId);
 
       appendSession(crewId, runOut.session);
@@ -724,8 +826,10 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       // Non-blocking Inbox: pending `approval` items stay parked in the outbox while the
       // crew keeps shipping other unblocked work. Only pause rapid ticking if the crew
       // itself explicitly declared all remaining work blocked (`needs_human_input`).
+      const latestCrew = nextCrews.find((c) => c.id === crewId) ?? activeCrew;
+      const latestStatus = crewStatus(latestCrew);
       const blockedOnAllWork = runOut.status === "needs_human_input";
-      if (blockedOnAllWork || crewStatus(crew) === "paused" || runOut.nextCheckSeconds > 15) {
+      if (blockedOnAllWork || latestStatus === "paused" || runOut.nextCheckSeconds > 15) {
         await options.sandboxManager?.pauseIdle(crewId);
       }
 
@@ -735,7 +839,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         void launchMetaLoop(crewId).catch(() => undefined);
       }
 
-      if (running && crewStatus(crew) !== "paused" && !blockedOnAllWork) {
+      if (running && latestStatus !== "paused" && !blockedOnAllWork) {
         const nextDelayMs =
           tickIntervalMs < 5_000
             ? tickIntervalMs
@@ -813,5 +917,22 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     },
 
     listSessions,
+
+    getLiveRunSnapshot(crewId: string): LiveRunSnapshot | null {
+      const snap = activeRunSnapshots.get(crewId);
+      if (!snap) {
+        return null;
+      }
+      return {
+        runId: snap.runId,
+        crewId: snap.crewId,
+        startedAtMs: snap.startedAtMs,
+        currentStep: snap.currentStep,
+        maxSteps: snap.maxSteps,
+        lastProgressLabel: snap.lastProgressLabel,
+        recentEvents: [...snap.recentEvents],
+        workers: [...snap.workers.values()],
+      };
+    },
   };
 }

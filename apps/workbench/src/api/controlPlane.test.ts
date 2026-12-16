@@ -475,4 +475,67 @@ describe("control plane client", () => {
     expect(disc.ok && disc.data.disconnected).toBe(true);
     expect(calls[7]?.url).toBe("http://cp/api/connectors/disconnect");
   });
+
+  it("clears nudges and calls persistent crew thread and chat endpoints", async () => {
+    const thread = {
+      id: "th_live_1",
+      crewId: "crew/revenue",
+      title: "Live check-in",
+      scope: "personal" as const,
+      ownerId: "usr-1",
+      updatedAt: "12:00",
+      messages: [],
+    };
+    const reply = {
+      id: "msg_2",
+      author: "crew" as const,
+      authorName: "Revenue & Outbound",
+      text: "Running Step 2/15 now.",
+      at: "12:01",
+    };
+    const replies = [
+      json(200, { ok: true, text: "Old nudge" }),
+      json(201, { ok: true, thread }),
+      json(200, {
+        ok: true,
+        thread: { ...thread, messages: [reply] },
+        reply,
+        liveRunActive: true,
+        source: "llm",
+      }),
+      json(200, {
+        ok: true,
+        thread: { ...thread, messages: [reply] },
+        reply,
+        liveRunActive: true,
+        source: "fallback",
+      }),
+    ];
+    const { calls, fetchImpl } = fakeFetch(() => replies.shift() ?? json(500, {}));
+    const api = createControlPlane("http://cp", fetchImpl);
+
+    const cleared = await api.clearNudge("crew/revenue", "Old nudge");
+    expect(cleared.ok).toBe(true);
+    expect(calls[0]?.url).toBe("http://cp/api/crews/crew%2Frevenue/nudge/clear");
+
+    const created = await api.createCrewThread("crew/revenue", {
+      title: "Live check-in",
+      scope: "personal",
+      ownerId: "usr-1",
+    });
+    expect(created.ok && created.data.thread.id).toBe("th_live_1");
+    expect(calls[1]?.url).toBe("http://cp/api/crews/crew%2Frevenue/threads");
+
+    const sent = await api.sendCrewThreadMessage("crew/revenue", "th_live_1", {
+      text: "Where are you?",
+      authorId: "usr-1",
+      steer: true,
+    });
+    expect(sent.ok && sent.data.liveRunActive).toBe(true);
+    expect(calls[2]?.url).toBe("http://cp/api/crews/crew%2Frevenue/threads/th_live_1/messages");
+
+    const quick = await api.chatWithCrew("crew/revenue", { text: "Status?", ownerId: "usr-1" });
+    expect(quick.ok && quick.data.reply.text).toContain("Step 2/15");
+    expect(calls[3]?.url).toBe("http://cp/api/crews/crew%2Frevenue/chat");
+  });
 });

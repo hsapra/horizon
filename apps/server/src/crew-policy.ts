@@ -100,14 +100,13 @@ export function buildAuthoritativeCrewBrief(input: AuthoritativeBriefInput): str
     ...(kpiLines.length > 0 ? ["Tracked KPIs:", ...kpiLines] : []),
   ];
 
-  if (backlogSummary) {
-    sections.push(
-      "",
-      "### 4. Durable Work Queue (Authoritative State — BACKLOG.json)",
-      "The Durable Work Queue is the authoritative record of work items, tried approaches, verification receipts, and delivery receipts across sessions. `PLAN.md` and `MEMORY.md` below are secondary readable summaries.",
-      backlogSummary,
-    );
-  }
+  sections.push(
+    "",
+    "### 4. Durable Work Queue (Authoritative State — BACKLOG.json)",
+    "The Durable Work Queue is the authoritative record of work items, tried approaches, verification receipts, and delivery receipts across sessions. `PLAN.md` and `MEMORY.md` below are secondary readable summaries.",
+    backlogSummary ||
+      "No work items recorded yet (queue is empty — no need to call `work.list` on Turn 1).",
+  );
 
   const section5Parts: string[] = [];
   if (repoSkills.length > 0) {

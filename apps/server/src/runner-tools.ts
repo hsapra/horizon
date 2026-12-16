@@ -9,7 +9,11 @@ import type {
   ToolTransport,
   TraceEvent,
 } from "@horizon/core";
-import { canonicalHarnessPath, parseAgentHarnessSpec } from "@horizon/core";
+import {
+  canonicalHarnessPath,
+  evaluateVerificationFreshness,
+  parseAgentHarnessSpec,
+} from "@horizon/core";
 import type {
   DevServiceSpec,
   SandboxBrowserRequest,
@@ -28,6 +32,12 @@ import {
 } from "./crew-backlog.js";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
 import {
+  computeWorkspaceFingerprint,
+  findReusableCheckReceipt,
+  readEvidenceLedger,
+  recordCheckReceipt,
+} from "./evidence-ledger.js";
+import {
   type BackgroundWorkerPool,
   DEFAULT_WORKER_STEPS,
   MAX_DELEGATION_DEPTH,
@@ -36,8 +46,10 @@ import {
   type WorkerMode,
   parseWorkerMode,
   runDelegatedWorker,
+  validateWorkerAssignment,
 } from "./fleet-worker.js";
 import { type OrgModelConfig, boundJsonValue } from "./llm-adapter.js";
+import { readPersistentOwnerState } from "./owner-continuity.js";
 import { computeProgramVersionHash, normalizeProgramTriggers } from "./program-runner.js";
 import {
   type RepoSkillDescriptor,
@@ -186,6 +198,8 @@ export interface BuiltInToolContext {
   readonly addCostUsd: (usd: number) => void;
   readonly delegationDepth?: number;
   readonly parentWorkerId?: string;
+  readonly activeEntityKey?: string;
+  readonly activeActor?: string;
   readonly workerPool?: BackgroundWorkerPool;
   readonly deliveryTelemetry?: DeliveryTelemetry;
   readonly isBudgetExhausted?: () => boolean;
@@ -329,7 +343,7 @@ export async function executeBuiltInTool(
       return {
         handled: true,
         effect: "read",
-        observation: boundJsonValue(await ctx.sandboxManager.status(ctx.crew), 4_000),
+        observation: boundJsonValue(await ctx.sandboxManager.status(ctx.crew), 60, 6_000),
       };
     }
     if (tool === "sandbox.repoSync") {
@@ -347,7 +361,8 @@ export async function executeBuiltInTool(
             ...(branch ? { branch } : {}),
             ...(dir ? { dir } : {}),
           }),
-          4_000,
+          60,
+          6_000,
         ),
       };
     }
@@ -366,7 +381,11 @@ export async function executeBuiltInTool(
         };
       }
       try {
-        const observation = boundJsonValue(await ctx.sandboxManager.fs(ctx.crew, fsReq), 10_000);
+        const observation = boundJsonValue(
+          await ctx.sandboxManager.fs(ctx.crew, fsReq),
+          200,
+          12_000,
+        );
         if (
           effect === "write" &&
           ctx.deliveryTelemetry &&
@@ -407,14 +426,79 @@ export async function executeBuiltInTool(
           observation: { error: "sandbox.exec requires a non-empty command" },
         };
       }
+      const cwdRel = typeof args.cwd === "string" ? args.cwd.trim() : "";
+      const forceRerun = args.forceRerun === true;
+      const wsRoot = ctx.sandboxManager.workspaceDirFor(ctx.crew.id);
+      const targetFsDir = cwdRel ? join(wsRoot, cwdRel) : wsRoot;
+      const fingerprintBefore = computeWorkspaceFingerprint(targetFsDir);
+      if (!forceRerun) {
+        const cached = findReusableCheckReceipt(ctx.crewDir, {
+          command,
+          cwd: cwdRel || ".",
+          revisionFingerprint: fingerprintBefore,
+          ...(ctx.activeEntityKey ? { entityKey: ctx.activeEntityKey } : {}),
+        });
+        if (cached) {
+          return {
+            handled: true,
+            effect: "read",
+            observation: boundJsonValue(
+              {
+                exitCode: cached.exitCode,
+                stdout: cached.outputTail,
+                stderr: "",
+                timedOut: false,
+                durationMs: 0,
+                reusedFromEvidenceLedger: true,
+                receiptId: cached.id,
+                revisionFingerprint: cached.revisionFingerprint,
+                originalActor: cached.actor,
+                recordedAt: cached.recordedAt,
+              },
+              60,
+              10_000,
+            ),
+          };
+        }
+      }
       try {
+        const execOut = await ctx.sandboxManager.exec(ctx.crew, {
+          command,
+          ...(cwdRel ? { cwd: cwdRel } : {}),
+          ...(typeof args.timeoutSec === "number" ? { timeoutSec: args.timeoutSec } : {}),
+        });
+        const fingerprintAfter = computeWorkspaceFingerprint(targetFsDir);
+        const pureReadOnly =
+          fingerprintBefore !== "missing" && fingerprintBefore === fingerprintAfter;
+        const combinedOutput = [execOut.stdout, execOut.stderr].filter(Boolean).join("\n").trim();
+        const tailSummary =
+          combinedOutput
+            .split("\n")
+            .filter((l) => l.trim().length > 0)
+            .slice(-3)
+            .join(" | ") || `exitCode=${execOut.exitCode}`;
+        const receipt = recordCheckReceipt(ctx.crewDir, {
+          ...(ctx.activeEntityKey ? { entityKey: ctx.activeEntityKey } : {}),
+          command,
+          cwd: cwdRel || ".",
+          revisionFingerprint: fingerprintAfter,
+          exitCode: execOut.exitCode,
+          passed: execOut.exitCode === 0 && !execOut.timedOut,
+          pureReadOnly,
+          summary: tailSummary,
+          rawOutput: combinedOutput,
+          durationMs: execOut.durationMs,
+          actor: ctx.activeActor ?? "Lead",
+          recordedAt: new Date(ctx.nowMs()).toISOString(),
+        });
         const observation = boundJsonValue(
-          await ctx.sandboxManager.exec(ctx.crew, {
-            command,
-            ...(typeof args.cwd === "string" ? { cwd: args.cwd } : {}),
-            ...(typeof args.timeoutSec === "number" ? { timeoutSec: args.timeoutSec } : {}),
-          }),
-          9_000,
+          {
+            ...execOut,
+            receiptId: receipt.id,
+            revisionFingerprint: receipt.revisionFingerprint,
+          },
+          60,
+          10_000,
         );
         return { handled: true, effect: "read", observation };
       } catch (err) {
@@ -478,7 +562,7 @@ export async function executeBuiltInTool(
         return {
           handled: true,
           effect: "read",
-          observation: boundJsonValue(await ctx.sandboxManager.browser(ctx.crew, req), 10_000),
+          observation: boundJsonValue(await ctx.sandboxManager.browser(ctx.crew, req), 60, 10_000),
         };
       } catch (err) {
         return {
@@ -509,7 +593,7 @@ export async function executeBuiltInTool(
         return {
           handled: true,
           effect,
-          observation: boundJsonValue(result, 10_000),
+          observation: boundJsonValue(result, 60, 10_000),
         };
       } catch (err) {
         return {
@@ -577,7 +661,8 @@ export async function executeBuiltInTool(
               ? { linkDirs: args.linkDirs.filter((d): d is string => typeof d === "string") }
               : {}),
           }),
-          4_000,
+          60,
+          6_000,
         );
         return { handled: true, effect: op === "list" ? "read" : "write", observation };
       } catch (err) {
@@ -597,7 +682,7 @@ export async function executeBuiltInTool(
     return {
       handled: true,
       effect: "read",
-      observation: boundJsonValue(await runWebSearch(query, ctx.fetchImpl, maxResults), 6_000),
+      observation: boundJsonValue(await runWebSearch(query, ctx.fetchImpl, maxResults), 40, 8_000),
     };
   }
   if (!ctx.isReplay && tool === "web.fetch") {
@@ -606,7 +691,7 @@ export async function executeBuiltInTool(
     return {
       handled: true,
       effect: "read",
-      observation: boundJsonValue(await runWebFetch(url, ctx.fetchImpl, maxChars), 8_000),
+      observation: boundJsonValue(await runWebFetch(url, ctx.fetchImpl, maxChars), 40, 10_000),
     };
   }
 
@@ -622,18 +707,58 @@ export async function executeBuiltInTool(
       };
     }
     const rawList = Array.isArray(args.specialists) ? args.specialists : [];
+    const MAX_INLINE_TASK_CHARS = 32_000;
     const specs = rawList
       .flatMap((entry) => {
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
           return [];
         }
         const rec = entry as Record<string, unknown>;
-        const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "";
-        const task = typeof rec.task === "string" && rec.task.trim() ? rec.task.trim() : "";
+        const rawRole = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "";
+        const rawTask = typeof rec.task === "string" && rec.task.trim() ? rec.task.trim() : "";
         const entityKey =
           typeof rec.entityKey === "string" && rec.entityKey.trim()
             ? rec.entityKey.trim().slice(0, 96)
             : undefined;
+        const resumeOwner = rec.resumeOwner === true;
+        const savedOwner =
+          !ctx.isReplay && entityKey ? readPersistentOwnerState(ctx.crewDir, entityKey) : null;
+        const role = rawRole || (resumeOwner && savedOwner?.ownerRole ? savedOwner.ownerRole : "");
+        const mode = parseWorkerMode(
+          rec.mode ?? (resumeOwner && savedOwner ? savedOwner.ownerMode : undefined),
+          childDepth,
+        );
+        const requiredTools = Array.isArray(rec.requiredTools)
+          ? rec.requiredTools.filter(
+              (t): t is string => typeof t === "string" && t.trim().length > 0,
+            )
+          : undefined;
+        const changedScopes = Array.isArray(rec.changedScopes)
+          ? rec.changedScopes.filter(
+              (s): s is string => typeof s === "string" && s.trim().length > 0,
+            )
+          : undefined;
+
+        // Never silently chop assignment instructions mid-sentence: allow up to 32,000 chars inline,
+        // and if a massive specification exceeds even that bound, persist the complete text to disk
+        // and append an explicit pointer rather than discarding the tail.
+        let task = rawTask;
+        if (rawTask.length > MAX_INLINE_TASK_CHARS) {
+          if (!ctx.isReplay) {
+            const specDir = join(ctx.crewDir, "entities");
+            mkdirSync(specDir, { recursive: true });
+            const specName = `${(entityKey ?? role)
+              .toLowerCase()
+              .replace(/[^a-z0-9._-]+/g, "_")
+              .slice(0, 60)}_${ctx.nowMs()}.task.md`;
+            const relSpecPath = `entities/${specName}`;
+            writeFileSync(join(specDir, specName), rawTask, "utf8");
+            task = `${rawTask.slice(0, MAX_INLINE_TASK_CHARS - 200)}\n\n[Full untruncated assignment saved at ${relSpecPath} — read via workspace.readFile before finishing.]`;
+          } else {
+            task = rawTask.slice(0, MAX_INLINE_TASK_CHARS);
+          }
+        }
+
         const roleSlug = role
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
@@ -645,7 +770,6 @@ export async function executeBuiltInTool(
           (diskAgentPath && existsSync(diskAgentPath)
             ? parseAgentHarnessSpec(`agents/${roleSlug}.md`, readFileSync(diskAgentPath, "utf8"))
             : undefined);
-        const mode = parseWorkerMode(rec.mode, childDepth);
         const tier: "lead" | "specialist" | "fast" =
           rec.tier === "lead" || rec.tier === "fast" || rec.tier === "specialist"
             ? rec.tier
@@ -662,9 +786,12 @@ export async function executeBuiltInTool(
                 role: (matchedSpec?.name ?? role).slice(0, 48),
                 mode,
                 tier,
-                task: task.slice(0, 2_000),
+                task,
                 maxSteps,
                 ...(entityKey ? { entityKey } : {}),
+                ...(resumeOwner ? { resumeOwner: true } : {}),
+                ...(requiredTools && requiredTools.length > 0 ? { requiredTools } : {}),
+                ...(changedScopes && changedScopes.length > 0 ? { changedScopes } : {}),
                 ...(matchedSpec ? { agentSpec: matchedSpec } : {}),
               },
             ]
@@ -674,6 +801,44 @@ export async function executeBuiltInTool(
 
     if (specs.length === 0) {
       return { handled: true, effect: "read", observation: { error: "specialists_required" } };
+    }
+
+    // Pre-dispatch capability validation: fail fast BEFORE spawning any worker whose assignment
+    // requires tools unavailable or disallowed for its requested mode.
+    const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
+    const readOnlyNames = new Set(
+      (ctx.readOnlyConnectors?.toolLines ?? [])
+        .map((line) => /^-\s+([a-zA-Z0-9_.-]+)/.exec(line.trim())?.[1] ?? "")
+        .filter(Boolean),
+    );
+    const capabilityErrors = specs
+      .map((spec) => ({
+        role: spec.role,
+        mode: spec.mode,
+        validation: validateWorkerAssignment({
+          spec,
+          depth: childDepth,
+          hasSandbox,
+          readOnlyConnectorNames: readOnlyNames,
+        }),
+      }))
+      .filter((entry) => !entry.validation.ok);
+    if (capabilityErrors.length > 0) {
+      return {
+        handled: true,
+        effect: "read",
+        observation: {
+          ok: false,
+          error: "worker_capability_mismatch",
+          mismatches: capabilityErrors.map((e) => ({
+            role: e.role,
+            mode: e.mode,
+            disallowedTools: e.validation.disallowedTools,
+            suggestedMode: e.validation.suggestedMode,
+            message: e.validation.message,
+          })),
+        },
+      };
     }
     if (ctx.deliveryTelemetry) {
       for (const spec of specs) {
@@ -861,6 +1026,7 @@ export async function executeBuiltInTool(
         ...(typeof args.prUrl === "string" ? { prUrl: args.prUrl } : {}),
         ...(strArr(args.humanFeedback) ? { humanFeedback: strArr(args.humanFeedback) } : {}),
         ...(typeof args.entityKey === "string" ? { entityKey: args.entityKey } : {}),
+        ...(typeof args.ownerRole === "string" ? { ownerRole: args.ownerRole } : {}),
         ...(priority !== undefined ? { priority } : {}),
         ...(newEv !== undefined ? { newEvidence: newEv } : {}),
         ...(typeof args.newHypothesis === "string" ? { newHypothesis: args.newHypothesis } : {}),
@@ -1037,6 +1203,61 @@ export async function executeBuiltInTool(
       handled: true,
       effect: "write",
       observation: boundJsonValue(outcome, 30, 4_000),
+    };
+  }
+
+  if (tool === "work.getEvidence") {
+    const entityKey =
+      typeof args.entityKey === "string" && args.entityKey.trim()
+        ? args.entityKey.trim()
+        : typeof args.workItemId === "string" && args.workItemId.trim()
+          ? args.workItemId.trim()
+          : ctx.activeEntityKey;
+    const changedScopes = Array.isArray(args.changedScopes)
+      ? args.changedScopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : undefined;
+    if (ctx.isReplay) {
+      return {
+        handled: true,
+        effect: "read",
+        observation: { receipts: [], replaySimulated: true },
+      };
+    }
+    const receipts = readEvidenceLedger(ctx.crewDir, entityKey).slice(-15);
+    const currentRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
+    const matchedItem = entityKey
+      ? readBacklog(ctx.crewDir).find((i) => i.id === entityKey || i.entityKey === entityKey)
+      : undefined;
+    const verificationFreshness = matchedItem
+      ? evaluateVerificationFreshness(matchedItem.verificationReceipts, {
+          currentRevisionFingerprint,
+          ...(changedScopes && changedScopes.length > 0 ? { changedScopes } : {}),
+        })
+      : undefined;
+    const ownerState = entityKey ? readPersistentOwnerState(ctx.crewDir, entityKey) : null;
+    return {
+      handled: true,
+      effect: "read",
+      observation: boundJsonValue(
+        {
+          ...(entityKey ? { entityKey } : {}),
+          currentRevisionFingerprint,
+          ...(ownerState
+            ? {
+                persistentOwner: {
+                  ownerRole: ownerState.ownerRole,
+                  ownerMode: ownerState.ownerMode,
+                  pendingVerificationFindings: ownerState.pendingVerificationFindings,
+                  updatedAt: ownerState.updatedAt,
+                },
+              }
+            : {}),
+          ...(verificationFreshness ? { verificationFreshness } : {}),
+          receipts,
+        },
+        40,
+        8_000,
+      ),
     };
   }
 
@@ -1257,7 +1478,7 @@ export async function executeBuiltInTool(
       ownerCrew: ctx.crew.name,
       ...(namespaceHint ? { namespaceHint } : {}),
     });
-    return { handled: true, effect: "write", observation: boundJsonValue(result, 4_000) };
+    return { handled: true, effect: "write", observation: boundJsonValue(result, 40, 6_000) };
   }
 
   // --- Persistent workspace plan, memory, and harness files ---

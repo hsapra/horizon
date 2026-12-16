@@ -44,6 +44,7 @@ export interface UpsertBacklogItemInput {
   readonly prUrl?: string;
   readonly humanFeedback?: readonly string[];
   readonly entityKey?: string;
+  readonly ownerRole?: string;
   readonly priority?: number;
   readonly newEvidence?: string | readonly string[];
   readonly newHypothesis?: string;
@@ -90,6 +91,8 @@ export interface RecordWorkVerificationInput {
   readonly verdict: "pass" | "fail";
   readonly summary: string;
   readonly provenance: EvidenceProvenance;
+  readonly revisionFingerprint?: string;
+  readonly verifiedScopes?: readonly string[];
 }
 
 export interface RecordWorkDeliveryInput {
@@ -600,6 +603,7 @@ export function upsertBacklogItem(
   const nextReopenRequires = input.reopenRequires?.trim() || existing?.reopenRequires;
   const nextImpact = input.estimatedImpact?.trim() || existing?.estimatedImpact;
   const nextEntityKey = input.entityKey?.trim() || existing?.entityKey;
+  const nextOwnerRole = input.ownerRole?.trim() || existing?.ownerRole;
   const nextPriority =
     typeof input.priority === "number" && Number.isFinite(input.priority)
       ? Math.max(1, Math.min(5, Math.round(input.priority)))
@@ -631,6 +635,7 @@ export function upsertBacklogItem(
     ...(nextPrUrl ? { prUrl: nextPrUrl.slice(0, 300) } : {}),
     ...(mergedFeedback.length > 0 ? { humanFeedback: mergedFeedback } : {}),
     ...(nextEntityKey ? { entityKey: nextEntityKey.slice(0, 140) } : {}),
+    ...(nextOwnerRole ? { ownerRole: nextOwnerRole.slice(0, 80) } : {}),
     ...(nextPriority !== undefined ? { priority: nextPriority } : {}),
     updatedAt: stamp,
     revision: (existing?.revision ?? 0) + 1,
@@ -709,6 +714,17 @@ export function recordWorkVerification(
     summary: input.summary.trim().slice(0, 400),
     provenance: input.provenance,
     recordedAt: new Date(nowMs).toISOString(),
+    ...(input.revisionFingerprint?.trim()
+      ? { revisionFingerprint: input.revisionFingerprint.trim().slice(0, 120) }
+      : {}),
+    ...(input.verifiedScopes && input.verifiedScopes.length > 0
+      ? {
+          verifiedScopes: input.verifiedScopes
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 20),
+        }
+      : {}),
   };
   const nextReceipts = [...existing.verificationReceipts, receipt].slice(-20);
   const updated: WorkItem = {

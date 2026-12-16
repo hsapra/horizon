@@ -1,7 +1,14 @@
-import { type AgentHarnessSpec, crewMode } from "@horizon/core";
-import { recordWorkVerification } from "./crew-backlog.js";
+import { type AgentHarnessSpec, crewMode, evaluateVerificationFreshness } from "@horizon/core";
+import { readBacklog, recordWorkVerification } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
+import { computeWorkspaceFingerprint, formatEvidenceLedgerDigest } from "./evidence-ledger.js";
 import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
+import {
+  formatPersistentOwnerResumeBrief,
+  readPersistentOwnerState,
+  recordOwnerVerificationFeedback,
+  savePersistentOwnerCheckpoint,
+} from "./owner-continuity.js";
 import {
   appendEntityMemory,
   appendUserNotice,
@@ -28,6 +35,9 @@ export interface DelegatedWorkerSpec {
   readonly task: string;
   readonly maxSteps: number;
   readonly entityKey?: string;
+  readonly resumeOwner?: boolean;
+  readonly requiredTools?: readonly string[];
+  readonly changedScopes?: readonly string[];
   readonly agentSpec?: AgentHarnessSpec;
 }
 
@@ -193,6 +203,7 @@ export function isToolAllowedForWorker(
     tool === "work.recordAttempt" ||
     tool === "work.recordDelivery" ||
     tool === "work.recordOutcome" ||
+    tool === "work.getEvidence" ||
     tool === "backlog.list" ||
     tool === "backlog.upsert" ||
     tool === "backlog.recordOutcome" ||
@@ -205,6 +216,12 @@ export function isToolAllowedForWorker(
     tool === "workspace.readFile"
   ) {
     return true;
+  }
+  if (tool === "sandbox.repoSync") {
+    return mode === "coder" || mode === "manager";
+  }
+  if (tool === "program.register") {
+    return mode === "coder";
   }
   if (tool === "sandbox.fs") {
     if (mode === "coder") {
@@ -247,11 +264,135 @@ export function isToolAllowedForWorker(
   return false;
 }
 
+const KNOWN_HORIZON_TOOL_IDS = [
+  "sandbox.status",
+  "sandbox.repoSync",
+  "sandbox.fs",
+  "sandbox.exec",
+  "sandbox.browser",
+  "sandbox.devEnv",
+  "sandbox.runCode",
+  "sandbox.worktree",
+  "program.register",
+  "work.list",
+  "work.upsert",
+  "work.recordAttempt",
+  "work.recordDelivery",
+  "work.recordOutcome",
+  "work.getEvidence",
+  "fleet.delegate",
+  "fleet.await",
+  "fleet.extendTurns",
+  "workspace.listFiles",
+  "workspace.readFile",
+  "workspace.writeFile",
+  "wiki.list",
+  "wiki.search",
+  "wiki.read",
+  "wiki.write",
+  "wiki.ingest",
+  "web.search",
+  "web.fetch",
+  "github.createPullRequest",
+  "github.commentOnIssue",
+  "github.mergePullRequest",
+  "slack.postMessage",
+  "gmail.sendEmail",
+] as const;
+
+export interface WorkerAssignmentValidation {
+  readonly ok: boolean;
+  readonly disallowedTools: readonly string[];
+  readonly suggestedMode?: WorkerMode | "lead";
+  readonly message?: string;
+}
+
+/**
+ * Deterministic pre-dispatch capability validation: verifies BEFORE spawning a worker that
+ * every required/referenced Horizon tool ID is actually permitted for `spec.mode` and available
+ * in this runtime context. Prevents burning minutes spawning workers that cannot complete their task.
+ */
+export function validateWorkerAssignment(input: {
+  readonly spec: Pick<DelegatedWorkerSpec, "role" | "mode" | "task" | "requiredTools">;
+  readonly depth: number;
+  readonly hasSandbox: boolean;
+  readonly readOnlyConnectorNames?: ReadonlySet<string>;
+}): WorkerAssignmentValidation {
+  const { spec, depth, hasSandbox, readOnlyConnectorNames } = input;
+  const requested = new Set<string>(
+    (spec.requiredTools ?? []).map((t) => t.trim()).filter(Boolean),
+  );
+  // Also validate exact canonical Horizon tool IDs explicitly named in the task assignment.
+  for (const toolId of KNOWN_HORIZON_TOOL_IDS) {
+    if (spec.task.includes(toolId)) {
+      requested.add(toolId);
+    }
+  }
+  if (requested.size === 0) {
+    return { ok: true, disallowedTools: [] };
+  }
+
+  const probeArgsFor = (tool: string): Record<string, unknown> => {
+    if (tool === "sandbox.fs") {
+      return { op: spec.mode === "coder" ? "write" : "read" };
+    }
+    if (tool === "sandbox.devEnv") {
+      return { op: "inspect" };
+    }
+    if (tool === "sandbox.worktree") {
+      return { op: spec.mode === "read_only" ? "list" : "create" };
+    }
+    return {};
+  };
+
+  const disallowed: string[] = [];
+  for (const tool of requested) {
+    if (tool.startsWith("sandbox.") && !hasSandbox) {
+      disallowed.push(tool);
+      continue;
+    }
+    const allowed =
+      isToolAllowedForWorker(tool, probeArgsFor(tool), spec.mode, depth) ||
+      Boolean(readOnlyConnectorNames?.has(tool));
+    if (!allowed) {
+      disallowed.push(tool);
+    }
+  }
+
+  if (disallowed.length === 0) {
+    return { ok: true, disallowedTools: [] };
+  }
+
+  const allAllowedInCoder = disallowed.every(
+    (t) =>
+      (!t.startsWith("sandbox.") || hasSandbox) &&
+      (isToolAllowedForWorker(t, probeArgsFor(t), "coder", depth) ||
+        Boolean(readOnlyConnectorNames?.has(t))),
+  );
+  const suggestedMode: WorkerMode | "lead" = allAllowedInCoder ? "coder" : "lead";
+
+  return {
+    ok: false,
+    disallowedTools: disallowed,
+    suggestedMode,
+    message: `Cannot dispatch "${spec.role}" in mode "${spec.mode}": required tool(s) [${disallowed.join(", ")}] are not permitted/available for that mode. ${
+      suggestedMode === "lead"
+        ? "External write/host-only tools must be executed by the Lead after the worker prepares and verifies the deliverable."
+        : `Use mode "${suggestedMode}" (persistent owner) instead.`
+    }`,
+  };
+}
+
 function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean): string[] {
   const lines: string[] = [];
   if (hasSandbox) {
     lines.push(
       "- sandbox.status — Inspect sandbox runtimes & cloned repos | args: {}",
+      ...(mode === "coder" || mode === "manager"
+        ? [
+            "- sandbox.repoSync — Shallow-clone or refresh remote repository branch via host auth into repos/<repo> | args: { owner: string, repo: string, branch?: string, dir?: string }",
+          ]
+        : []),
       mode === "coder"
         ? '- sandbox.fs — list, read, write, patch, search, delete inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, query?: string }'
         : '- sandbox.fs (read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
@@ -285,6 +426,7 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
     '- work.recordAttempt — Record what approach was tried on a work item so future sessions never repeat dead ends | args: { id, summary, outcome: "succeeded"|"failed"|"inconclusive", actor? }',
     "- work.recordDelivery — Record a live delivery receipt on a work item (never succeeds in simulated/replayed runs) | args: { id, kind, target, summary, url?, markDelivered?: boolean }",
     "- work.recordOutcome — Record measured post-delivery impact or human feedback on a work item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
+    "- work.getEvidence — Inspect recorded execution/check receipts and incremental verification freshness for an entity/work item (REUSE passing receipts at unchanged revisions instead of re-running commands) | args: { entityKey?: string, workItemId?: string, changedScopes?: string[] }",
     "- wiki.search / wiki.read / wiki.list — Query Company LLM Wiki | args: { query?: string, path?: string }",
     "- web.search / web.fetch — Public web docs & references | args: { query?: string, url?: string }",
     "- workspace.listFiles / workspace.readFile — Read crew workspace files | args: { path?: string }",
@@ -292,6 +434,7 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
   if (mode === "coder") {
     lines.push(
       "- workspace.writeFile — Write reusable code under software/ or scripts/ | args: { path: string, content: string }",
+      "- program.register — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash | args: { path, description?, triggers, pinnedAllowedTools? }",
     );
   }
   if (mode === "manager" && depth < MAX_DELEGATION_DEPTH) {
@@ -376,12 +519,12 @@ export async function runDelegatedWorker(
     : Math.max(1, Math.min(MAX_WORKER_STEPS, spec.maxSteps || DEFAULT_WORKER_STEPS));
   const modeInstructions: Record<WorkerMode, string> = {
     read_only:
-      "You are a READ-ONLY investigator. Inspect real files, tests, wiki pages, or docs directly with your tools, then return a compressed, exact report (file:line citations, concrete findings, zero filler). Never mutate files.",
+      "You are a READ-ONLY investigator. Inspect real files, data, wiki pages, or docs directly with your tools, then return a compressed, exact report with concrete citations and zero filler. Never mutate files.",
     coder:
-      "You are a scoped IMPLEMENTATION worker. Use sandbox.devEnv (inspect/bootstrap/start/status/logs) when needed to install dependencies, seed synthetic data, and run persistent local services; reproduce the target issue or workflow via tests or sandbox.browser; apply clean minimal edits inside an isolated sandbox.worktree; immediately exercise your changes, background workers/logs, and relevant tests/linters; and return exact modified paths, diff summary, and verification output. Do not open PRs directly.",
+      "You are the PERSISTENT DELIVERABLE OWNER for this work item from end to end. Inspect current state, sync/refresh upstream sources if needed (e.g. sandbox.repoSync), implement the complete solution cleanly, run automated checks (reusing recorded passing checks at unchanged revisions), resolve any open verification findings directly when resumed, commit/prepare the final deliverable cleanly, and return exact modified paths, revision state, and verification evidence. Do not split your own deliverable into extra handoffs.",
     verify:
-      'You are an INDEPENDENT VERIFIER in a fresh context window. You did NOT author the changes. Inspect git diff, run real tests/checks, exercise real operator workflows via sandbox.browser (using storageStateName for login persistence and inspecting consoleErrors, pageErrors, failedRequests, and networkRequests), inspect service/worker logs via sandbox.devEnv (inspect/status/logs) and full-stack PR preview environments via sandbox.devEnv (op: "preview") when applicable, verify guardrails and zero bloat, and return strictly verdict "pass" or "fail" with concrete evidence. Never edit code.',
-    manager: `You are a WORKSTREAM MANAGER (depth ${depth}) owning a complete vertical slice from discovery to verified delivery. Do NOT only spawn read_only workers: keep discovery focused (1-2 targeted workers), then transition within this same workstream to "coder" (in an isolated sandbox.worktree using live sandbox.devEnv services) and fresh-context "verify" (tests + sandbox.browser / PR preview). Pass entityKey for continuity, optionally persist recurring specialist specs under agents/<role>.md, synthesize verified results, and return one high-signal report.`,
+      'You are an INDEPENDENT VERIFIER in a fresh context window (incremental verification). You did NOT author the changes. First check Recorded Execution & Verification Evidence and Verification Freshness: reuse recorded passing checks whose revision matches the current state, and focus verification strictly on what changed or remains unverified. Verify guardrails, correctness, and zero bloat, then return strictly verdict "pass" or "fail" with concrete findings and `verifiedScopes` so the same owner can fix targeted issues if anything fails. Never edit files.',
+    manager: `You are an OPTIONAL PARALLEL COORDINATOR (depth ${depth}) ONLY for multiple genuinely independent deliverables. NEVER delegate single-deliverable step chains (no separate author -> editor -> rebaser -> verifier micro-agents on one item). Assign at most ONE persistent owner per independent deliverable, reuse recorded check receipts instead of re-running completed checks, and synthesize final results cleanly.`,
   };
 
   const evalHarnessPaths = ctx.harnessFiles
@@ -396,7 +539,7 @@ export async function runDelegatedWorker(
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
-    "OPERATING DISCIPLINE: (1) Follow Authoritative Operating Brief precedence — active human steering & learned Inbox rulings ALWAYS supersede conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md. (2) Inspect auto-discovered repo SKILL.md files and `backlog.list` before starting investigation; respect the anti-reopen gate on closed (`already_covered`/`rejected`/`shipped`) items. (3) Audit existing prior art (code, config, flags, jobs, playbooks) before proposing anything new and record `existingPriorArt` via `backlog.upsert`; if an existing mechanism is disabled or unreliable, diagnose why rather than duplicating it. (4) For multi-source data joins or large aggregations, write a compact Python script using `import horizon_rpc; horizon_rpc.call(...)` and run it via `sandbox.runCode`.",
+    "OPERATING DISCIPLINE: (1) Follow Authoritative Operating Brief precedence — active human steering & learned Inbox rulings ALWAYS supersede conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md. (2) Inspect discovered SKILL.md files and preloaded Durable Work Queue state before starting; respect the anti-reopen gate on closed (`already_covered`/`rejected`/`delivered`/`completed`) items. (3) Audit existing prior art before building anything new and record `existingPriorArt` via `work.upsert`. (4) REUSE Recorded Execution Evidence: never re-run identical passing checks/tests on an unchanged revision — inspect recorded receipts (`work.getEvidence`) and only verify what changed. (5) For recurring data joins or checks, author reusable Python software under `software/` (`import horizon_rpc`) and run via `sandbox.runCode`.",
     modeInstructions[spec.mode],
     ...(spec.mode === "verify" && ctx.verifierAgentSpec?.prompt
       ? [
@@ -431,6 +574,40 @@ export async function runDelegatedWorker(
 
   const entityHistory =
     !ctx.isReplay && spec.entityKey ? readEntityMemory(ctx.crewDir, spec.entityKey) : "";
+  const existingOwnerState =
+    !ctx.isReplay && spec.entityKey && spec.mode !== "verify"
+      ? readPersistentOwnerState(ctx.crewDir, spec.entityKey)
+      : null;
+  const ownerResumeBrief = existingOwnerState
+    ? formatPersistentOwnerResumeBrief(existingOwnerState)
+    : "";
+  const evidenceDigest = !ctx.isReplay
+    ? formatEvidenceLedgerDigest(ctx.crewDir, spec.entityKey, 8)
+    : "";
+  const currentRevisionFingerprint = !ctx.isReplay
+    ? computeWorkspaceFingerprint(ctx.crewDir)
+    : undefined;
+  let verifierFreshnessNote = "";
+  if (!ctx.isReplay && spec.mode === "verify" && spec.entityKey) {
+    const matchedItem = readBacklog(ctx.crewDir).find(
+      (i) => i.id === spec.entityKey || i.entityKey === spec.entityKey,
+    );
+    if (matchedItem) {
+      const freshness = evaluateVerificationFreshness(matchedItem.verificationReceipts, {
+        ...(currentRevisionFingerprint ? { currentRevisionFingerprint } : {}),
+        ...(spec.changedScopes ? { changedScopes: spec.changedScopes } : {}),
+      });
+      verifierFreshnessNote = `INCREMENTAL VERIFICATION FRESHNESS (${matchedItem.id}): status=${freshness.status} — ${freshness.reason}${
+        freshness.reusableScopes.length > 0
+          ? ` | Reusable valid scopes: ${freshness.reusableScopes.join(", ")}`
+          : ""
+      }${
+        freshness.staleScopes.length > 0
+          ? ` | Scopes needing re-verification: ${freshness.staleScopes.join(", ")}`
+          : ""
+      }`;
+    }
+  }
 
   // Capture ALL currently active steering nudges BEFORE seeding `workerSeenNudges`
   // so every worker inherits the complete Authoritative Operating Brief on Turn 1.
@@ -458,6 +635,9 @@ export async function runDelegatedWorker(
       role: "user",
       content: [
         authoritativeBrief,
+        ...(ownerResumeBrief ? [ownerResumeBrief] : []),
+        ...(evidenceDigest ? [evidenceDigest] : []),
+        ...(verifierFreshnessNote ? [verifierFreshnessNote] : []),
         ...(entityHistory
           ? [`Persistent entity state (${spec.entityKey}):\n${entityHistory}`]
           : []),
@@ -684,6 +864,8 @@ export async function runDelegatedWorker(
           ...ctx,
           delegationDepth: depth,
           parentWorkerId: workerId,
+          ...(spec.entityKey ? { activeEntityKey: spec.entityKey } : {}),
+          activeActor: `${spec.role} (${spec.mode})`,
           ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
         };
         const outcome = await dispatchBuiltIn(childCtx, {
@@ -718,21 +900,21 @@ export async function runDelegatedWorker(
       effect,
       scope: "service",
       args: { ...action.args, _worker: `${spec.role} (${spec.mode})`, _workerId: workerId },
-      result: boundJsonValue(observation),
+      result: boundJsonValue(observation, 40, 4_000),
       durationMs: Math.max(0, toolEndMs - toolStartMs),
       provenance: [{ path: "/", kind: "recorded" }],
     });
 
     const remaining = currentMaxSteps - stepIdx - 1;
-    const obsText = JSON.stringify(boundJsonValue(observation, 30, 6_000)).slice(0, 12_000);
-    const hasDeliveryWarning =
+    const obsText = JSON.stringify(boundJsonValue(observation, 60, 10_000)).slice(0, 16_000);
+    const cpObj =
       spec.mode === "manager" &&
       typeof observation === "object" &&
       observation !== null &&
-      "_deliveryCheckpoint" in (observation as Record<string, unknown>);
-    const deliveryReminder = hasDeliveryWarning
-      ? '\n[DELIVERY CHECKPOINT]: Stop expanding read_only discovery and spawn a "coder" worker (isolated sandbox.worktree + sandbox.devEnv) followed by a fresh "verify" worker now.'
-      : "";
+      "_deliveryCheckpoint" in (observation as Record<string, unknown>)
+        ? ((observation as Record<string, unknown>)._deliveryCheckpoint as { guidance?: string })
+        : undefined;
+    const deliveryReminder = cpObj?.guidance ? `\n[ACTION CHECKPOINT]: ${cpObj.guidance}` : "";
     const drainedChildren = scopedPool ? scopedPool.drainCompleted() : [];
     const activeChildren = scopedPool ? scopedPool.activeHandles() : [];
     const childNotice =
@@ -767,14 +949,29 @@ export async function runDelegatedWorker(
   }
 
   if (!ctx.isReplay && spec.entityKey) {
-    const stamp = new Date(ctx.nowMs()).toISOString().slice(0, 19);
+    const finishNow = ctx.nowMs();
+    const stamp = new Date(finishNow).toISOString().slice(0, 19);
+    const endRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
     appendEntityMemory(
       ctx.crewDir,
       spec.entityKey,
-      `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 2_400)}`,
+      `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 3_600)}`,
     );
-    // Runtime-enforced independent verification receipt: when a fresh `verify` worker concludes
-    // on a work item (via matching work item ID or entityKey), record the live receipt automatically.
+    // Persist owner continuity for end-to-end deliverable owners so future follow-ups or
+    // verification failures resume this SAME owner with full working context.
+    if (spec.mode === "coder" || spec.mode === "manager" || spec.mode === "read_only") {
+      savePersistentOwnerCheckpoint(ctx.crewDir, {
+        entityKey: spec.entityKey,
+        ownerRole: spec.role,
+        ownerMode: spec.mode,
+        ...(spec.entityKey.startsWith("wi_") ? { workItemId: spec.entityKey } : {}),
+        revisionFingerprint: endRevisionFingerprint,
+        summary: finalOutput,
+        clearVerificationFindings: spec.mode === "coder",
+        nowMs: finishNow,
+      });
+    }
+    // Runtime-enforced independent verification receipt tied to revisionFingerprint + scopes.
     if (spec.mode === "verify" && (finalVerdict === "pass" || finalVerdict === "fail")) {
       recordWorkVerification(
         ctx.crewDir,
@@ -784,9 +981,21 @@ export async function runDelegatedWorker(
           verdict: finalVerdict,
           summary: finalOutput.slice(0, 400),
           provenance: "recorded",
+          revisionFingerprint: endRevisionFingerprint,
+          ...(spec.changedScopes && spec.changedScopes.length > 0
+            ? { verifiedScopes: spec.changedScopes }
+            : {}),
         },
-        ctx.nowMs(),
+        finishNow,
       );
+      recordOwnerVerificationFeedback(ctx.crewDir, {
+        entityKey: spec.entityKey,
+        verdict: finalVerdict,
+        verifierRole: spec.role,
+        findingsSummary: finalOutput,
+        revisionFingerprint: endRevisionFingerprint,
+        nowMs: finishNow,
+      });
     }
   }
 

@@ -5,7 +5,9 @@ import type {
   ArtifactKind,
   Crew,
   FleetProgram,
+  FleetTopology,
   HarnessArtifact,
+  PersistentAgentNode,
   ToolTransport,
   TraceEvent,
 } from "@horizon/core";
@@ -13,6 +15,7 @@ import {
   canonicalHarnessPath,
   evaluateVerificationFreshness,
   parseAgentHarnessSpec,
+  resolveStrictRosterHandoff,
 } from "@horizon/core";
 import type {
   DevServiceSpec,
@@ -37,11 +40,11 @@ import {
   readEvidenceLedger,
   recordCheckReceipt,
 } from "./evidence-ledger.js";
+import { writeAgentCraftMemory } from "./fleet-topology-store.js";
 import {
   type BackgroundWorkerPool,
   DEFAULT_WORKER_STEPS,
   MAX_DELEGATION_DEPTH,
-  MAX_PARALLEL_WORKERS,
   MAX_WORKER_STEPS,
   type WorkerMode,
   parseWorkerMode,
@@ -174,6 +177,10 @@ export interface BuiltInToolContext {
   readonly harnessFiles: readonly { readonly path: string; readonly content: string }[];
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly verifierAgentSpec?: AgentHarnessSpec;
+  /** Authoritative persistent fleet topology (`fleet.json`) when present. */
+  readonly fleetTopology?: FleetTopology;
+  /** Currently executing persistent agent node (for `agent.updateMemory` craft memory). */
+  readonly activeAgentNode?: PersistentAgentNode;
   readonly fleetModels: {
     readonly lead: string;
     readonly specialist: string;
@@ -708,96 +715,169 @@ export async function executeBuiltInTool(
     }
     const rawList = Array.isArray(args.specialists) ? args.specialists : [];
     const MAX_INLINE_TASK_CHARS = 32_000;
-    const specs = rawList
-      .flatMap((entry) => {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    const unregisteredRejections: {
+      readonly requestedRole: string;
+      readonly message: string;
+      readonly registeredAgents: readonly string[];
+    }[] = [];
+    const specs = rawList.flatMap((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return [];
+      }
+      const rec = entry as Record<string, unknown>;
+      const rawRole = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "";
+      const rawTask = typeof rec.task === "string" && rec.task.trim() ? rec.task.trim() : "";
+      const entityKey =
+        typeof rec.entityKey === "string" && rec.entityKey.trim()
+          ? rec.entityKey.trim().slice(0, 96)
+          : undefined;
+      const resumeOwner = rec.resumeOwner === true;
+      const savedOwner =
+        !ctx.isReplay && entityKey ? readPersistentOwnerState(ctx.crewDir, entityKey) : null;
+      const requestedRole =
+        rawRole || (resumeOwner && savedOwner?.ownerRole ? savedOwner.ownerRole : "");
+      if (!requestedRole || !rawTask) {
+        return [];
+      }
+
+      // Strict Persistent Roster enforcement when fleet.json has strictRoster enabled:
+      // agents hand off ONLY to registered persistent agents; unmet role gaps emit
+      // `fleet.role_request` for Meta-Loop fleet evolution instead of spawning throwaway workers.
+      let persistentAgent: PersistentAgentNode | undefined;
+      if (ctx.fleetTopology?.strictRoster) {
+        const resolved = resolveStrictRosterHandoff(ctx.fleetTopology, requestedRole);
+        if (!resolved.ok) {
+          unregisteredRejections.push({
+            requestedRole,
+            message: resolved.message,
+            registeredAgents: resolved.registeredAgents,
+          });
+          ctx.recordEvent({
+            seq: ctx.nextSeq(),
+            atMs: ctx.nowMs(),
+            kind: "inbound_trigger",
+            triggerKind: "event",
+            actor: ctx.activeActor ?? "fleet",
+            topic: "fleet.role_request",
+            payload: {
+              requestedRole,
+              taskPreview: rawTask.slice(0, 300),
+            },
+            scope: "service",
+            provenance: "recorded",
+          });
           return [];
         }
-        const rec = entry as Record<string, unknown>;
-        const rawRole = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : "";
-        const rawTask = typeof rec.task === "string" && rec.task.trim() ? rec.task.trim() : "";
-        const entityKey =
-          typeof rec.entityKey === "string" && rec.entityKey.trim()
-            ? rec.entityKey.trim().slice(0, 96)
-            : undefined;
-        const resumeOwner = rec.resumeOwner === true;
-        const savedOwner =
-          !ctx.isReplay && entityKey ? readPersistentOwnerState(ctx.crewDir, entityKey) : null;
-        const role = rawRole || (resumeOwner && savedOwner?.ownerRole ? savedOwner.ownerRole : "");
-        const mode = parseWorkerMode(
-          rec.mode ?? (resumeOwner && savedOwner ? savedOwner.ownerMode : undefined),
-          childDepth,
-        );
-        const requiredTools = Array.isArray(rec.requiredTools)
-          ? rec.requiredTools.filter(
-              (t): t is string => typeof t === "string" && t.trim().length > 0,
-            )
-          : undefined;
-        const changedScopes = Array.isArray(rec.changedScopes)
-          ? rec.changedScopes.filter(
-              (s): s is string => typeof s === "string" && s.trim().length > 0,
-            )
-          : undefined;
-
-        // Never silently chop assignment instructions mid-sentence: allow up to 32,000 chars inline,
-        // and if a massive specification exceeds even that bound, persist the complete text to disk
-        // and append an explicit pointer rather than discarding the tail.
-        let task = rawTask;
-        if (rawTask.length > MAX_INLINE_TASK_CHARS) {
-          if (!ctx.isReplay) {
-            const specDir = join(ctx.crewDir, "entities");
-            mkdirSync(specDir, { recursive: true });
-            const specName = `${(entityKey ?? role)
-              .toLowerCase()
-              .replace(/[^a-z0-9._-]+/g, "_")
-              .slice(0, 60)}_${ctx.nowMs()}.task.md`;
-            const relSpecPath = `entities/${specName}`;
-            writeFileSync(join(specDir, specName), rawTask, "utf8");
-            task = `${rawTask.slice(0, MAX_INLINE_TASK_CHARS - 200)}\n\n[Full untruncated assignment saved at ${relSpecPath} — read via workspace.readFile before finishing.]`;
-          } else {
-            task = rawTask.slice(0, MAX_INLINE_TASK_CHARS);
-          }
+        persistentAgent = resolved.agent;
+      } else if (ctx.fleetTopology) {
+        const resolved = resolveStrictRosterHandoff(ctx.fleetTopology, requestedRole);
+        if (resolved.ok) {
+          persistentAgent = resolved.agent;
         }
+      }
 
-        const roleSlug = role
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-+|-+$/g, "");
-        const diskAgentPath =
-          !ctx.isReplay && roleSlug ? join(ctx.crewDir, "agents", `${roleSlug}.md`) : "";
-        const matchedSpec =
-          (role ? findSpecialistSpec(ctx.specialistSpecs, role) : undefined) ??
-          (diskAgentPath && existsSync(diskAgentPath)
-            ? parseAgentHarnessSpec(`agents/${roleSlug}.md`, readFileSync(diskAgentPath, "utf8"))
-            : undefined);
-        const tier: "lead" | "specialist" | "fast" =
-          rec.tier === "lead" || rec.tier === "fast" || rec.tier === "specialist"
-            ? rec.tier
-            : (matchedSpec?.tier ??
-              (mode === "verify" ? ctx.verifierAgentSpec?.tier : undefined) ??
-              "specialist");
-        const maxSteps =
-          typeof rec.maxSteps === "number" && Number.isFinite(rec.maxSteps)
-            ? Math.max(1, Math.min(MAX_WORKER_STEPS, Math.floor(rec.maxSteps)))
-            : DEFAULT_WORKER_STEPS;
-        return role && task
-          ? [
-              {
-                role: (matchedSpec?.name ?? role).slice(0, 48),
-                mode,
-                tier,
-                task,
-                maxSteps,
-                ...(entityKey ? { entityKey } : {}),
-                ...(resumeOwner ? { resumeOwner: true } : {}),
-                ...(requiredTools && requiredTools.length > 0 ? { requiredTools } : {}),
-                ...(changedScopes && changedScopes.length > 0 ? { changedScopes } : {}),
-                ...(matchedSpec ? { agentSpec: matchedSpec } : {}),
-              },
-            ]
-          : [];
-      })
-      .slice(0, MAX_PARALLEL_WORKERS);
+      const role = persistentAgent?.name ?? requestedRole;
+      const topologyMode: WorkerMode | undefined = persistentAgent
+        ? persistentAgent.mode === "coordinator"
+          ? "manager"
+          : persistentAgent.mode
+        : undefined;
+      const mode = parseWorkerMode(
+        topologyMode ?? rec.mode ?? (resumeOwner && savedOwner ? savedOwner.ownerMode : undefined),
+        childDepth,
+      );
+      const requiredTools = Array.isArray(rec.requiredTools)
+        ? rec.requiredTools.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        : undefined;
+      const changedScopes = Array.isArray(rec.changedScopes)
+        ? rec.changedScopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : undefined;
+
+      // Never silently chop assignment instructions mid-sentence: allow up to 32,000 chars inline,
+      // and if a massive specification exceeds even that bound, persist the complete text to disk
+      // and append an explicit pointer rather than discarding the tail.
+      let task = rawTask;
+      if (rawTask.length > MAX_INLINE_TASK_CHARS) {
+        if (!ctx.isReplay) {
+          const specDir = join(ctx.crewDir, "entities");
+          mkdirSync(specDir, { recursive: true });
+          const specName = `${(entityKey ?? role)
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "_")
+            .slice(0, 60)}_${ctx.nowMs()}.task.md`;
+          const relSpecPath = `entities/${specName}`;
+          writeFileSync(join(specDir, specName), rawTask, "utf8");
+          task = `${rawTask.slice(0, MAX_INLINE_TASK_CHARS - 200)}\n\n[Full untruncated assignment saved at ${relSpecPath} — read via workspace.readFile before finishing.]`;
+        } else {
+          task = rawTask.slice(0, MAX_INLINE_TASK_CHARS);
+        }
+      }
+
+      const roleSlug = (persistentAgent?.id ?? role)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+      const diskAgentPath = !ctx.isReplay
+        ? persistentAgent
+          ? join(ctx.crewDir, persistentAgent.specPath)
+          : roleSlug
+            ? join(ctx.crewDir, "agents", `${roleSlug}.md`)
+            : ""
+        : "";
+      const harnessMatch = persistentAgent
+        ? ctx.harnessFiles.find((f) => f.path === persistentAgent.specPath)
+        : undefined;
+      const matchedSpec =
+        (harnessMatch
+          ? parseAgentHarnessSpec(harnessMatch.path, harnessMatch.content)
+          : undefined) ??
+        (role ? findSpecialistSpec(ctx.specialistSpecs, role) : undefined) ??
+        (diskAgentPath && existsSync(diskAgentPath)
+          ? parseAgentHarnessSpec(
+              persistentAgent?.specPath ?? `agents/${roleSlug}.md`,
+              readFileSync(diskAgentPath, "utf8"),
+            )
+          : undefined);
+      const tier: "lead" | "specialist" | "fast" =
+        persistentAgent?.modelTier ??
+        (rec.tier === "lead" || rec.tier === "fast" || rec.tier === "specialist"
+          ? rec.tier
+          : (matchedSpec?.tier ??
+            (mode === "verify" ? ctx.verifierAgentSpec?.tier : undefined) ??
+            "specialist"));
+      const maxSteps =
+        typeof rec.maxSteps === "number" && Number.isFinite(rec.maxSteps)
+          ? Math.max(1, Math.min(MAX_WORKER_STEPS, Math.floor(rec.maxSteps)))
+          : (persistentAgent?.maxSteps ?? DEFAULT_WORKER_STEPS);
+      return [
+        {
+          role: (matchedSpec?.name ?? role).slice(0, 48),
+          mode,
+          tier,
+          task,
+          maxSteps,
+          ...(entityKey ? { entityKey } : {}),
+          ...(resumeOwner ? { resumeOwner: true } : {}),
+          ...(requiredTools && requiredTools.length > 0 ? { requiredTools } : {}),
+          ...(changedScopes && changedScopes.length > 0 ? { changedScopes } : {}),
+          ...(matchedSpec ? { agentSpec: matchedSpec } : {}),
+          ...(persistentAgent ? { persistentAgent } : {}),
+        },
+      ];
+    });
+
+    if (unregisteredRejections.length > 0) {
+      return {
+        handled: true,
+        effect: "read",
+        observation: {
+          ok: false,
+          error: "unregistered_fleet_agent",
+          rejections: unregisteredRejections,
+          message: unregisteredRejections.map((r) => r.message).join(" | "),
+        },
+      };
+    }
 
     if (specs.length === 0) {
       return { handled: true, effect: "read", observation: { error: "specialists_required" } };
@@ -1492,6 +1572,40 @@ export async function executeBuiltInTool(
       handled: true,
       effect: "write",
       observation: { saved: Boolean(planText), path: "PLAN.md" },
+    };
+  }
+  if (tool === "agent.updateMemory") {
+    const content = typeof args.content === "string" ? args.content.trim() : "";
+    const modeArg = args.mode === "replace" ? "replace" : "append";
+    if (!content) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { saved: false, error: "agent.updateMemory requires non-empty content" },
+      };
+    }
+    const fallbackSlug =
+      (ctx.activeActor ?? "lead")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "lead";
+    const targetAgent = ctx.activeAgentNode ?? {
+      id: fallbackSlug,
+      memoryPath: `memory/agents/${fallbackSlug}.md`,
+    };
+    const chars = ctx.isReplay
+      ? content.length
+      : writeAgentCraftMemory(ctx.crewDir, targetAgent, content, modeArg);
+    return {
+      handled: true,
+      effect: "write",
+      observation: {
+        saved: true,
+        agentId: targetAgent.id,
+        path: targetAgent.memoryPath,
+        mode: modeArg,
+        chars,
+      },
     };
   }
   if (tool === "crew.updateMemory") {

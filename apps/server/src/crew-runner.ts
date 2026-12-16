@@ -5,9 +5,11 @@ import type {
   Crew,
   CrewStatus,
   FleetProgram,
+  FleetTopology,
   FleetTriggerKind,
   HarnessArtifact,
   InboxItem,
+  PersistentAgentNode,
   SessionRecord,
   ToolTransport,
   TraceEvent,
@@ -18,6 +20,8 @@ import {
   extractRunScoreSignalsFromEvents,
   formatCapabilityRegistryPrompt,
   parseAgentHarnessSpec,
+  parseFleetTopologyJson,
+  resolveFleetRoute,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import { type RuntimeStore, canonicalIdempotencyKey } from "@horizon/runtime";
@@ -26,6 +30,7 @@ import { buildCrewCapabilityRegistry } from "./capability-registry.js";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { crewSlug } from "./daemon-helpers.js";
+import { readAgentCraftMemory, readFleetTopology } from "./fleet-topology-store.js";
 import { createBackgroundWorkerPool } from "./fleet-worker.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
 import { composeInboxBrief } from "./inbox-writer.js";
@@ -132,6 +137,10 @@ export interface CrewRunInput {
   }[];
   /** Additional harness agent/skill/script/routine/eval context injected into the run (live & replay). */
   readonly harnessFiles?: readonly { readonly path: string; readonly content: string }[];
+  /** Authoritative persistent fleet topology (`fleet.json`) for deterministic stage routing & strict roster. */
+  readonly fleetTopology?: FleetTopology;
+  /** Persistent agent node routed by the Hybrid Dispatcher for this cycle. */
+  readonly routedAgent?: PersistentAgentNode;
   /** Human-approved rules & Inbox answers learned by this crew. */
   readonly learnedRules?: readonly string[];
   /** Currently open Inbox items for this crew so it skips queued writes and continues other work. */
@@ -189,6 +198,8 @@ function buildSystemPrompt(params: {
   readonly leadAgentSpec?: AgentHarnessSpec;
   readonly verifierAgentSpec?: AgentHarnessSpec;
   readonly specialistSpecs: readonly AgentHarnessSpec[];
+  readonly fleetTopology?: FleetTopology;
+  readonly activeAgentNode?: PersistentAgentNode;
   readonly hasSandbox: boolean;
   readonly hasRepoTools: boolean;
   readonly capabilitySummary: string;
@@ -233,21 +244,41 @@ function buildSystemPrompt(params: {
     "- work.getEvidence (read) — Inspect recorded execution/check receipts, persistent owner state, and incremental verification freshness for an entity/WorkItem (REUSE passing receipts at unchanged revisions instead of re-running commands) | args: { entityKey?: string, workItemId?: string, changedScopes?: string[] }",
     "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
+    '- agent.updateMemory (write workspace) — Save/append durable craft lessons into YOUR persistent agent memory (`memory/agents/<id>.md`) so you retain patterns, pitfalls, and working methods across runs | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
     "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
     "- workspace.writeFile (write workspace) — Write workspace notes/drafts/reports to their requested relative path (e.g. notes/, drafts/, reports/), OR explicitly promote reusable harness files under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
     '- program.register (write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
   ];
 
+  const persistentRosterBlock = params.fleetTopology?.agents.some((a) => a.status === "active")
+    ? [
+        params.fleetTopology.strictRoster
+          ? "PERSISTENT FLEET ROSTER (`fleet.json` — strict roster enabled: hand off ONLY to registered persistent agents below, in parallel when independent; NEVER invent ad-hoc throwaway subagents — Meta-Loops evolve the fleet topology from live traces):"
+          : "PERSISTENT FLEET ROSTER (`fleet.json`):",
+        ...params.fleetTopology.agents
+          .filter((a) => a.status === "active")
+          .map(
+            (a) =>
+              `- ${a.id} ("${a.name}", mode=${a.mode}, tier=${a.modelTier}): ${a.role}${a.boundSkills.length > 0 ? ` | skills: ${a.boundSkills.join(", ")}` : ""}`,
+          ),
+      ]
+    : [];
+
   return [
-    "You are an autonomous Horizon crew lead orchestrating a dynamic fleet of specialists + structured deterministic software inside the Horizon Control Plane.",
+    params.activeAgentNode
+      ? `You are the persistent "${params.activeAgentNode.name}" (${params.activeAgentNode.id}, mode=${params.activeAgentNode.mode}) inside an autonomous Horizon crew fleet + structured deterministic software inside the Horizon Control Plane.`
+      : "You are an autonomous Horizon crew lead orchestrating a dynamic fleet of specialists + structured deterministic software inside the Horizon Control Plane.",
     ...(params.leadAgentSpec?.prompt
       ? [
           "",
-          "Evolved Lead Agent Operating Instructions (agents/lead.md):",
+          params.activeAgentNode
+            ? `Persistent Agent Operating Instructions (${params.activeAgentNode.specPath}):`
+            : "Evolved Lead Agent Operating Instructions (agents/lead.md):",
           params.leadAgentSpec.prompt.slice(0, 2_400),
         ]
       : []),
+    ...(persistentRosterBlock.length > 0 ? ["", ...persistentRosterBlock] : []),
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
     `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
     "PERSISTENT OWNERSHIP & OPTIONAL DELEGATION (eliminate redundant coordination & cold restarts):",
@@ -333,32 +364,65 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       );
 
   const fleetModels = resolveFleetModels(input.orgModel, input.crew.modelTier ?? "balanced");
+  const harnessTopologyEntry = (input.harnessFiles ?? []).find((f) => f.path === "fleet.json");
+  const parsedHarnessTopology = harnessTopologyEntry
+    ? parseFleetTopologyJson(harnessTopologyEntry.content)
+    : null;
+  const fleetTopology: FleetTopology | undefined =
+    input.fleetTopology ??
+    (parsedHarnessTopology?.ok ? parsedHarnessTopology.topology : undefined) ??
+    (!isReplay ? (readFleetTopology(crewDir) ?? undefined) : undefined);
+
+  const backlogItems = isReplay ? [] : readBacklog(crewDir);
+  const routeResolution =
+    !input.routedAgent && fleetTopology
+      ? resolveFleetRoute(fleetTopology, {
+          ...(input.trigger ? { trigger: { topic: input.trigger.topic } } : {}),
+          activeWorkItems: backlogItems,
+        })
+      : null;
+  const activeAgentNode: PersistentAgentNode | undefined =
+    input.routedAgent ?? routeResolution?.primaryAgent;
+
   const allAgentSpecs = (input.harnessFiles ?? [])
     .filter((f) => f.path.startsWith("agents/") && f.path.endsWith(".md"))
     .map((f) => parseAgentHarnessSpec(f.path, f.content));
   if (!isReplay) {
-    for (const coreAgent of ["lead", "verifier"] as const) {
-      if (!allAgentSpecs.some((a) => a.slug === coreAgent)) {
-        const diskPath = join(crewDir, "agents", `${coreAgent}.md`);
+    const pathsToEnsure = new Set<string>(["agents/lead.md", "agents/verifier.md"]);
+    if (activeAgentNode) {
+      pathsToEnsure.add(activeAgentNode.specPath);
+    }
+    for (const relPath of pathsToEnsure) {
+      if (!allAgentSpecs.some((a) => a.path === relPath)) {
+        const diskPath = join(crewDir, relPath);
         if (existsSync(diskPath)) {
-          allAgentSpecs.push(
-            parseAgentHarnessSpec(`agents/${coreAgent}.md`, readFileSync(diskPath, "utf8")),
-          );
+          allAgentSpecs.push(parseAgentHarnessSpec(relPath, readFileSync(diskPath, "utf8")));
         }
       }
     }
   }
-  const leadAgentSpec = allAgentSpecs.find((a) => a.isLead && a.status === "active");
+  const activeAgentSpec = activeAgentNode
+    ? allAgentSpecs.find(
+        (a) => a.path === activeAgentNode.specPath || a.slug === activeAgentNode.id,
+      )
+    : undefined;
+  const leadAgentSpec =
+    activeAgentSpec ?? allAgentSpecs.find((a) => a.isLead && a.status === "active");
   const verifierAgentSpec = allAgentSpecs.find((a) => a.isVerifier && a.status === "active");
   const specialistSpecs = allAgentSpecs.filter(
     (a) => !a.isLead && !a.isVerifier && a.status === "active",
   );
-  const leadModel = leadAgentSpec ? fleetModels[leadAgentSpec.tier] : fleetModels.lead;
+  const leadModel = activeAgentNode
+    ? fleetModels[activeAgentNode.modelTier]
+    : leadAgentSpec
+      ? fleetModels[leadAgentSpec.tier]
+      : fleetModels.lead;
+  const activeAgentCraftMemory =
+    !isReplay && activeAgentNode ? readAgentCraftMemory(crewDir, activeAgentNode) : "";
 
   const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
   const currentPlan = isReplay ? "" : readCrewPlan(crewDir);
   const currentMemory = isReplay ? "" : readCrewMemory(crewDir);
-  const backlogItems = isReplay ? [] : readBacklog(crewDir);
   const backlogSummary = isReplay ? "" : formatBacklogDigest(backlogItems);
   const repoSkills = isReplay ? [] : discoverRepoSkills(crewDir);
   const initialNudges = (input.getLiveNudges?.() ?? input.crew.nudges ?? [])
@@ -389,7 +453,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           return `### [[${page.path}]] ${page.title}${bl}\n${page.body.slice(0, 650)}`;
         })
         .filter((x): x is string => Boolean(x));
-  const nonAgentFiles = (input.harnessFiles ?? []).filter((f) => !f.path.startsWith("agents/"));
+  const nonAgentFiles = (input.harnessFiles ?? []).filter(
+    (f) => !f.path.startsWith("agents/") && f.path !== "fleet.json",
+  );
   const skillFiles = nonAgentFiles.filter((f) => f.path.startsWith("skills/")).slice(0, 6);
   const routineFiles = nonAgentFiles.filter((f) => f.path.startsWith("routines/")).slice(0, 4);
   const scriptFiles = nonAgentFiles
@@ -461,6 +527,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     ...(leadAgentSpec ? { leadAgentSpec } : {}),
     ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
     specialistSpecs,
+    ...(fleetTopology ? { fleetTopology } : {}),
+    ...(activeAgentNode ? { activeAgentNode } : {}),
     hasSandbox,
     hasRepoTools: capabilitySnapshot.hasRepoTools,
     capabilitySummary,
@@ -546,6 +614,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       role: "user",
       content: [
         authoritativeBrief,
+        ...(activeAgentCraftMemory
+          ? [
+              `Your Persistent Agent Craft Memory (${activeAgentNode?.memoryPath ?? "memory/agents"} — update via agent.updateMemory):\n${activeAgentCraftMemory}`,
+            ]
+          : []),
         teamContextBlock,
         ...(input.pendingInboxItems && input.pendingInboxItems.length > 0
           ? [
@@ -908,6 +981,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         harnessFiles: input.harnessFiles ?? [],
         specialistSpecs,
         ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
+        ...(fleetTopology ? { fleetTopology } : {}),
+        ...(activeAgentNode ? { activeAgentNode } : {}),
         fleetModels,
         wiki: input.wiki,
         wikiCaller,
@@ -1447,6 +1522,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       startedAtMs: startedAt,
       mode: isReplay ? "replay" : "live",
       scope: "service",
+      ...(activeAgentNode ? { activeAgentId: activeAgentNode.id } : {}),
       events,
       outcome: {
         passed,

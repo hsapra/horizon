@@ -1,8 +1,14 @@
-import { type AgentHarnessSpec, crewMode, evaluateVerificationFreshness } from "@horizon/core";
+import {
+  type AgentHarnessSpec,
+  type PersistentAgentNode,
+  crewMode,
+  evaluateVerificationFreshness,
+} from "@horizon/core";
 import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import { formatBacklogDigest, readBacklog, recordWorkVerification } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { computeWorkspaceFingerprint, formatEvidenceLedgerDigest } from "./evidence-ledger.js";
+import { readAgentCraftMemory } from "./fleet-topology-store.js";
 import { WORKER_STEP_JSON_SCHEMA, boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
 import {
   formatPersistentOwnerResumeBrief,
@@ -25,7 +31,6 @@ export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
 export type WorkerCompletionStatus = "completed" | "malformed" | "exhausted" | "failed";
 
 export const MAX_DELEGATION_DEPTH = 3;
-export const MAX_PARALLEL_WORKERS = 6;
 export const DEFAULT_WORKER_STEPS = 8;
 export const MAX_WORKER_STEPS = 16;
 export const MAX_WORKER_ADAPTIVE_STEPS = 28;
@@ -43,6 +48,8 @@ export interface DelegatedWorkerSpec {
   readonly requiredTools?: readonly string[];
   readonly changedScopes?: readonly string[];
   readonly agentSpec?: AgentHarnessSpec;
+  /** Persistent fleet node from `fleet.json` (carries craft memory, boundSkills, and scoped tool allowlist). */
+  readonly persistentAgent?: PersistentAgentNode;
 }
 
 export interface DelegatedWorkerResult {
@@ -219,7 +226,8 @@ export function isToolAllowedForWorker(
     tool === "web.search" ||
     tool === "web.fetch" ||
     tool === "workspace.listFiles" ||
-    tool === "workspace.readFile"
+    tool === "workspace.readFile" ||
+    tool === "agent.updateMemory"
   ) {
     return true;
   }
@@ -292,6 +300,7 @@ const BUILTIN_TOOL_IDS = [
   "workspace.listFiles",
   "workspace.readFile",
   "workspace.writeFile",
+  "agent.updateMemory",
   "wiki.list",
   "wiki.search",
   "wiki.read",
@@ -603,6 +612,16 @@ export async function runDelegatedWorker(
 
   const entityHistory =
     !ctx.isReplay && spec.entityKey ? readEntityMemory(ctx.crewDir, spec.entityKey) : "";
+  const agentCraftMemory =
+    !ctx.isReplay && spec.persistentAgent
+      ? readAgentCraftMemory(ctx.crewDir, spec.persistentAgent)
+      : "";
+  const boundSkillBlocks = (spec.persistentAgent?.boundSkills ?? [])
+    .map((skillPath) => {
+      const hit = ctx.harnessFiles.find((f) => f.path === skillPath);
+      return hit ? `### ${hit.path}\n${hit.content.slice(0, 1_500)}` : "";
+    })
+    .filter(Boolean);
   const existingOwnerState =
     !ctx.isReplay && spec.entityKey && spec.mode !== "verify"
       ? readPersistentOwnerState(ctx.crewDir, spec.entityKey)
@@ -674,6 +693,14 @@ export async function runDelegatedWorker(
       role: "user",
       content: [
         authoritativeBrief,
+        ...(agentCraftMemory
+          ? [
+              `Your Persistent Agent Craft Memory (${spec.persistentAgent?.memoryPath ?? "memory/agents"} — update via agent.updateMemory when learning durable patterns):\n${agentCraftMemory}`,
+            ]
+          : []),
+        ...(boundSkillBlocks.length > 0
+          ? [`Skills bound to ${spec.role}:\n${boundSkillBlocks.join("\n\n")}`]
+          : []),
         ...(ownerResumeBrief ? [ownerResumeBrief] : []),
         ...(evidenceDigest ? [evidenceDigest] : []),
         ...(verifierFreshnessNote ? [verifierFreshnessNote] : []),
@@ -890,9 +917,20 @@ export async function runDelegatedWorker(
         };
       }
     } else {
+      const explicitAllowlist = spec.persistentAgent?.allowedTools ?? [];
+      const coreAlwaysAllowed =
+        action.tool === "work.list" ||
+        action.tool === "work.getEvidence" ||
+        action.tool === "agent.updateMemory" ||
+        action.tool === "fleet.extendTurns";
+      const passesExplicitAllowlist =
+        explicitAllowlist.length === 0 ||
+        coreAlwaysAllowed ||
+        explicitAllowlist.includes(action.tool);
       const isAllowed =
-        isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
-        Boolean(ctx.readOnlyConnectors?.has(action.tool));
+        passesExplicitAllowlist &&
+        (isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
+          Boolean(ctx.readOnlyConnectors?.has(action.tool)));
       if (!isAllowed) {
         observation = {
           error: "tool_disallowed_for_worker_mode",
@@ -908,6 +946,7 @@ export async function runDelegatedWorker(
           delegationDepth: depth,
           parentWorkerId: workerId,
           ...(spec.entityKey ? { activeEntityKey: spec.entityKey } : {}),
+          ...(spec.persistentAgent ? { activeAgentNode: spec.persistentAgent } : {}),
           activeActor: `${spec.role} (${spec.mode})`,
           ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
         };

@@ -48,20 +48,28 @@ def _open_conn() -> http.client.HTTPConnection:
     return _UnixHTTPConnection(_socket_path, timeout=60.0)
 
 
-def _post(path: str, payload: dict, token: str | None) -> tuple[int, dict]:
-    body = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+def _request(method: str, path: str, payload: dict | None, token: str | None) -> tuple[int, dict]:
+    headers: dict[str, str] = {}
+    body: bytes | None = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body))
     if token:
         headers["Authorization"] = f"Bearer {token}"
     conn = _open_conn()
     try:
-        conn.request("POST", path, body=body, headers=headers)
+        conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8")
         data = json.loads(raw) if raw else {}
         return resp.status, data
     finally:
         conn.close()
+
+
+def _post(path: str, payload: dict, token: str | None) -> tuple[int, dict]:
+    return _request("POST", path, payload, token)
 
 
 def _refresh_single_flight(failed_token: str) -> str:
@@ -76,18 +84,26 @@ def _refresh_single_flight(failed_token: str) -> str:
         return _access_token
 
 
-def _authed(path: str, payload: dict) -> dict:
+def _authed(path: str, payload: dict | None, method: str = "POST") -> dict:
     token_used = _access_token
-    status, data = _post(path, payload, token_used)
+    status, data = _request(method, path, payload, token_used)
     if status == 401:
         fresh = _refresh_single_flight(token_used)
-        status, data = _post(path, payload, fresh)
+        status, data = _request(method, path, payload, fresh)
     if 200 <= status < 300:
         return data
     raise ProxyError(status, data.get("error", "proxy_error"), data.get("message", f"HTTP {status}"))
 
 
+def list_tools() -> list[dict]:
+    """List connector & MCP tools granted to this sandbox run's capability token."""
+    data = _authed("/v1/rpc/tools", None, method="GET")
+    tools = data.get("tools")
+    return tools if isinstance(tools, list) else []
+
+
 def call(tool: str, args: dict | None = None) -> dict:
+    """Invoke a host-proxied connector or MCP tool with zero raw credentials in the sandbox."""
     return _authed("/v1/rpc/call", {"tool": tool, "args": args or {}})
 
 

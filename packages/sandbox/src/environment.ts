@@ -110,6 +110,26 @@ export function boundOutput(text: string, maxChars = 8_000): string {
 }
 
 /**
+ * Strict allowlist for per-exec Code-Mode environment injection.
+ * Only `PYTHONPATH` and `HORIZON_*` runtime bridge variables are permitted;
+ * arbitrary host secrets or provider API keys are always dropped.
+ */
+export function filterCodeModeEnv(
+  extraEnv?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  if (!extraEnv) {
+    return {};
+  }
+  const safe: Record<string, string> = {};
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (key === "PYTHONPATH" || key.startsWith("HORIZON_")) {
+      safe[key] = value;
+    }
+  }
+  return safe;
+}
+
+/**
  * Fallback SandboxDriver rooted strictly inside a crew workspace with a scrubbed env allowlist.
  * Used when no local OCI/Apple Container daemon or cloud MicroVM is available.
  */
@@ -128,7 +148,12 @@ export function createScopedWorkspaceDriver(workspaceRoot: string): SandboxDrive
       };
     },
 
-    async exec(handle, command, timeoutMs = DEFAULT_SANDBOX_LIMITS.timeoutMs): Promise<ExecResult> {
+    async exec(
+      handle,
+      command,
+      timeoutMs = DEFAULT_SANDBOX_LIMITS.timeoutMs,
+      extraEnv?: Readonly<Record<string, string>>,
+    ): Promise<ExecResult> {
       if (command.length === 0) {
         throw new Error("Sandbox exec requires a non-empty command");
       }
@@ -141,7 +166,7 @@ export function createScopedWorkspaceDriver(workspaceRoot: string): SandboxDrive
       try {
         const { stdout, stderr } = await execFileAsync(bin, args, {
           cwd,
-          env: buildScrubbedEnv(cwd),
+          env: buildScrubbedEnv(cwd, filterCodeModeEnv(extraEnv)),
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
         });

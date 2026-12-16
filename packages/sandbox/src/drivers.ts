@@ -142,15 +142,28 @@ export function createContainerDriver(kind: LocalSandboxKind, binary: string): S
       return { id: options.sandboxId, kind, containerName };
     },
 
-    async exec(handle, command, timeoutMs = DEFAULT_SANDBOX_LIMITS.timeoutMs): Promise<ExecResult> {
+    async exec(
+      handle,
+      command,
+      timeoutMs = DEFAULT_SANDBOX_LIMITS.timeoutMs,
+      extraEnv?: Readonly<Record<string, string>>,
+    ): Promise<ExecResult> {
       if (command.length === 0) {
         throw new Error("Sandbox exec requires a non-empty command");
       }
+      const safeEnvEntries = Object.entries(extraEnv ?? {}).filter(
+        ([k]) => k === "PYTHONPATH" || k.startsWith("HORIZON_"),
+      );
+      const envFlags = safeEnvEntries.flatMap(([k]) => ["-e", k]);
+      const childEnv =
+        safeEnvEntries.length > 0
+          ? { ...process.env, ...Object.fromEntries(safeEnvEntries) }
+          : process.env;
       try {
         const { stdout, stderr } = await execFileAsync(
           binary,
-          ["exec", handle.containerName, ...command],
-          { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
+          ["exec", ...envFlags, handle.containerName, ...command],
+          { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env: childEnv },
         );
         return { exitCode: 0, stdout, stderr, timedOut: false };
       } catch (err) {

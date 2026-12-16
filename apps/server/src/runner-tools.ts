@@ -16,6 +16,13 @@ import type {
   SandboxFsRequest,
 } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
+import {
+  isValidBacklogStatus,
+  readBacklog,
+  recordBacklogOutcome,
+  recordOutcomeEntry,
+  upsertBacklogItem,
+} from "./crew-backlog.js";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
 import {
   type BackgroundWorkerPool,
@@ -28,7 +35,12 @@ import {
   runDelegatedWorker,
 } from "./fleet-worker.js";
 import { type OrgModelConfig, boundJsonValue } from "./llm-adapter.js";
-import { listWorkspaceFiles, writeCrewMemory } from "./runner-helpers.js";
+import {
+  type RepoSkillDescriptor,
+  boundHeadTail,
+  listWorkspaceFiles,
+  writeCrewMemory,
+} from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import { runWebFetch, runWebSearch } from "./web-research.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
@@ -40,6 +52,9 @@ export interface DeliveryTelemetry {
   managerWorkers: number;
   codeEdits: number;
   browserChecks: number;
+  backlogUpdates: number;
+  priorArtAudits: number;
+  codeModeRuns: number;
   lastCheckpointReadOnlyCount: number;
 }
 
@@ -62,6 +77,9 @@ export function createDeliveryTelemetry(): DeliveryTelemetry {
     managerWorkers: 0,
     codeEdits: 0,
     browserChecks: 0,
+    backlogUpdates: 0,
+    priorArtAudits: 0,
+    codeModeRuns: 0,
     lastCheckpointReadOnlyCount: 0,
   };
 }
@@ -123,6 +141,9 @@ export interface BuiltInToolContext {
   readonly isReplay: boolean;
   readonly currentPlan: string;
   readonly currentMemory: string;
+  readonly learnedRules?: readonly string[];
+  readonly backlogSummary?: string;
+  readonly repoSkills?: readonly RepoSkillDescriptor[];
   readonly harnessFiles: readonly { readonly path: string; readonly content: string }[];
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly verifierAgentSpec?: AgentHarnessSpec;
@@ -492,19 +513,20 @@ export async function executeBuiltInTool(
         };
       }
       try {
-        const observation = boundJsonValue(
-          await ctx.sandboxManager.runCode(ctx.crew, {
-            path: codePath,
-            ...(Array.isArray(args.args)
-              ? { args: args.args.filter((a): a is string => typeof a === "string") }
-              : {}),
-            ...(args.input && typeof args.input === "object" && !Array.isArray(args.input)
-              ? { input: args.input as Record<string, unknown> }
-              : {}),
-            ...(typeof args.timeoutSec === "number" ? { timeoutSec: args.timeoutSec } : {}),
-          }),
-          8_000,
-        );
+        const rawCodeResult = await ctx.sandboxManager.runCode(ctx.crew, {
+          path: codePath,
+          ...(Array.isArray(args.args)
+            ? { args: args.args.filter((a): a is string => typeof a === "string") }
+            : {}),
+          ...(args.input && typeof args.input === "object" && !Array.isArray(args.input)
+            ? { input: args.input as Record<string, unknown> }
+            : {}),
+          ...(typeof args.timeoutSec === "number" ? { timeoutSec: args.timeoutSec } : {}),
+        });
+        if (ctx.deliveryTelemetry && rawCodeResult.exitCode === 0) {
+          ctx.deliveryTelemetry.codeModeRuns += 1;
+        }
+        const observation = boundJsonValue(rawCodeResult, 30, 8_000);
         return { handled: true, effect: "read", observation };
       } catch (err) {
         return {
@@ -682,12 +704,16 @@ export async function executeBuiltInTool(
     return {
       handled: true,
       effect: "read",
-      observation: boundJsonValue({
-        delegatedCount: results.length,
-        depth: childDepth,
-        results,
-        ...(checkpoint ? { _deliveryCheckpoint: checkpoint } : {}),
-      }),
+      observation: boundJsonValue(
+        {
+          delegatedCount: results.length,
+          depth: childDepth,
+          results,
+          ...(checkpoint ? { _deliveryCheckpoint: checkpoint } : {}),
+        },
+        30,
+        6_000,
+      ),
     };
   }
 
@@ -713,8 +739,176 @@ export async function executeBuiltInTool(
           ...(checkpoint ? { _deliveryCheckpoint: checkpoint } : {}),
         },
         30,
-        8_000,
+        6_000,
       ),
+    };
+  }
+
+  // --- Persistent Structured Work / Opportunity Backlog (domain-agnostic) ---
+  if (tool === "backlog.list") {
+    const items = ctx.isReplay ? [] : readBacklog(ctx.crewDir);
+    const statusFilter =
+      typeof args.status === "string" && isValidBacklogStatus(args.status)
+        ? args.status
+        : undefined;
+    const filtered = statusFilter ? items.filter((i) => i.status === statusFilter) : items;
+    return {
+      handled: true,
+      effect: "read",
+      observation: boundJsonValue(
+        {
+          count: filtered.length,
+          items: filtered,
+          ...(ctx.isReplay ? { replaySimulated: true } : {}),
+        },
+        40,
+        4_000,
+      ),
+    };
+  }
+
+  if (tool === "backlog.upsert") {
+    const title = typeof args.title === "string" ? args.title.trim() : "";
+    const status = args.status;
+    if (!title || !isValidBacklogStatus(status)) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "invalid_input",
+          message:
+            'backlog.upsert requires title and valid status ("discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected")',
+        },
+      };
+    }
+    const strArr = (v: unknown): readonly string[] | undefined =>
+      Array.isArray(v)
+        ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : undefined;
+    const newEv =
+      typeof args.newEvidence === "string"
+        ? args.newEvidence
+        : Array.isArray(args.newEvidence)
+          ? strArr(args.newEvidence)
+          : undefined;
+    const hasPriorArt =
+      typeof args.existingPriorArt === "string" && args.existingPriorArt.trim().length > 0;
+    if (ctx.isReplay) {
+      if (ctx.deliveryTelemetry) {
+        ctx.deliveryTelemetry.backlogUpdates += 1;
+        if (hasPriorArt) {
+          ctx.deliveryTelemetry.priorArtAudits += 1;
+        }
+      }
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: true, title, status, replaySimulated: true },
+      };
+    }
+    const result = upsertBacklogItem(
+      ctx.crewDir,
+      {
+        ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
+        title,
+        status,
+        ...(typeof args.hypothesis === "string" ? { hypothesis: args.hypothesis } : {}),
+        ...(typeof args.observedBehavior === "string"
+          ? { observedBehavior: args.observedBehavior }
+          : {}),
+        ...(typeof args.existingPriorArt === "string"
+          ? { existingPriorArt: args.existingPriorArt }
+          : {}),
+        ...(strArr(args.evidence) ? { evidence: strArr(args.evidence) } : {}),
+        ...(strArr(args.unresolvedQuestions)
+          ? { unresolvedQuestions: strArr(args.unresolvedQuestions) }
+          : {}),
+        ...(typeof args.decision === "string" ? { decision: args.decision } : {}),
+        ...(typeof args.decisionReason === "string" ? { decisionReason: args.decisionReason } : {}),
+        ...(typeof args.reopenRequires === "string" ? { reopenRequires: args.reopenRequires } : {}),
+        ...(typeof args.estimatedImpact === "string"
+          ? { estimatedImpact: args.estimatedImpact }
+          : {}),
+        ...(typeof args.measuredOutcome === "string"
+          ? { measuredOutcome: args.measuredOutcome }
+          : {}),
+        ...(typeof args.prUrl === "string" ? { prUrl: args.prUrl } : {}),
+        ...(strArr(args.humanFeedback) ? { humanFeedback: strArr(args.humanFeedback) } : {}),
+        ...(newEv !== undefined ? { newEvidence: newEv } : {}),
+        ...(typeof args.newHypothesis === "string" ? { newHypothesis: args.newHypothesis } : {}),
+      },
+      ctx.nowMs(),
+    );
+    if (result.ok && ctx.deliveryTelemetry) {
+      ctx.deliveryTelemetry.backlogUpdates += 1;
+      if (hasPriorArt) {
+        ctx.deliveryTelemetry.priorArtAudits += 1;
+      }
+    }
+    return {
+      handled: true,
+      effect: "write",
+      observation: boundJsonValue(result, 30, 4_000),
+    };
+  }
+
+  if (tool === "backlog.recordOutcome") {
+    const id = typeof args.id === "string" ? args.id.trim() : "";
+    if (!id) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: false, error: "backlog.recordOutcome requires id" },
+      };
+    }
+    const status =
+      typeof args.status === "string" && isValidBacklogStatus(args.status)
+        ? args.status
+        : undefined;
+    const prUrl = typeof args.prUrl === "string" ? args.prUrl.trim() : undefined;
+    const measuredOutcome =
+      typeof args.measuredOutcome === "string" ? args.measuredOutcome.trim() : undefined;
+    const humanFeedback =
+      typeof args.humanFeedback === "string"
+        ? args.humanFeedback
+        : Array.isArray(args.humanFeedback)
+          ? args.humanFeedback.filter(
+              (x): x is string => typeof x === "string" && x.trim().length > 0,
+            )
+          : undefined;
+    if (ctx.isReplay) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: true, id, replaySimulated: true },
+      };
+    }
+    const outcome = recordBacklogOutcome(
+      ctx.crewDir,
+      {
+        id,
+        ...(status ? { status } : {}),
+        ...(prUrl ? { prUrl } : {}),
+        ...(measuredOutcome ? { measuredOutcome } : {}),
+        ...(humanFeedback !== undefined ? { humanFeedback } : {}),
+      },
+      ctx.nowMs(),
+    );
+    if (outcome.ok && measuredOutcome) {
+      recordOutcomeEntry(ctx.crewDir, {
+        atMs: ctx.nowMs(),
+        kind: "measured_outcome",
+        summary: `${outcome.item.title}: ${measuredOutcome}`,
+        actor: ctx.crew.name,
+        backlogItemId: outcome.item.id,
+        ...(prUrl ? { prUrl } : {}),
+      });
+    }
+    return {
+      handled: true,
+      effect: "write",
+      observation: boundJsonValue(outcome, 30, 4_000),
     };
   }
 
@@ -898,7 +1092,7 @@ export async function executeBuiltInTool(
         handled: true,
         effect: "read",
         observation: hit
-          ? { path: hit.path, content: hit.content.slice(0, 2_000) }
+          ? { path: hit.path, content: boundHeadTail(hit.content, 16_000, hit.path) }
           : { error: "not_found" },
       };
     }
@@ -908,7 +1102,7 @@ export async function executeBuiltInTool(
         handled: true,
         effect: "read",
         observation: existsSync(full)
-          ? { path: safeRel, content: readFileSync(full, "utf8").slice(0, 2_000) }
+          ? { path: safeRel, content: boundHeadTail(readFileSync(full, "utf8"), 16_000, safeRel) }
           : { error: "not_found" },
       };
     }

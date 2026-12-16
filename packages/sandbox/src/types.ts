@@ -38,7 +38,12 @@ export interface SandboxDriver {
   readonly kind: LocalSandboxKind;
   readonly binary: string;
   start(options: SandboxStartOptions): Promise<SandboxHandle>;
-  exec(handle: SandboxHandle, command: readonly string[], timeoutMs?: number): Promise<ExecResult>;
+  exec(
+    handle: SandboxHandle,
+    command: readonly string[],
+    timeoutMs?: number,
+    extraEnv?: Readonly<Record<string, string>>,
+  ): Promise<ExecResult>;
   pause?(handle: SandboxHandle): Promise<void>;
   resume?(handle: SandboxHandle): Promise<void>;
   stop(handle: SandboxHandle): Promise<void>;

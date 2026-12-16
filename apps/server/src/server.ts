@@ -13,6 +13,7 @@ import {
 import { type RuntimeStore, createRuntimeStore } from "@horizon/runtime";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
+import { createCodeModeBridge } from "./code-mode-bridge.js";
 import type { PendingToolWrite } from "./crew-runner.js";
 import { type CrewDaemon, createCrewDaemon } from "./daemon.js";
 import { readGitHubCliToken } from "./doctor.js";
@@ -191,6 +192,15 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     ...(providerId ? (sandboxPoolConfigs[providerId] ?? {}) : {}),
     ...(sandboxPoolConfigs[poolId] ?? {}),
   });
+  const codeModeBridge = createCodeModeBridge({
+    secretVault,
+    getState: () => state,
+    getMcpServers: () => mcpServers,
+    getOrgModel: () => orgModel,
+    fetchImpl,
+    allowLiveCli: options.allowLiveCli ?? false,
+    nowMs,
+  });
   const sandboxManager = createSandboxManager({
     dataDir: options.dataDir,
     secretVault,
@@ -199,6 +209,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     getPoolConfig: getSandboxPoolConfig,
     getControlPlaneUrl: () => publicUrlOverride || controlPlaneUrl,
     fetchImpl,
+    codeModeBridge,
     skipContainerProbes: options.skipCliProbes ?? false,
   });
   const pendingWrites = new Map<string, PendingToolWrite>();
@@ -659,6 +670,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       daemon.stop();
       await daemon.waitForIdleMetaLoops();
       await sandboxManager.disposeAll();
+      await codeModeBridge.close();
       for (const client of sseClients.keys()) {
         client.end();
       }

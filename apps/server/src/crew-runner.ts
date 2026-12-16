@@ -11,10 +11,17 @@ import type {
   ToolTransport,
   TraceEvent,
 } from "@horizon/core";
-import { crewMode, parseAgentHarnessSpec } from "@horizon/core";
+import {
+  computeRunOutcomeScore,
+  crewMode,
+  extractRunScoreSignalsFromEvents,
+  parseAgentHarnessSpec,
+} from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
+import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
+import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { createBackgroundWorkerPool } from "./fleet-worker.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
@@ -51,6 +58,7 @@ import {
   appendUserNotice,
   buildModelMessages,
   describeWriteTarget,
+  discoverRepoSkills,
   extractNextStepFromPlan,
   listWorkspaceFiles,
   parseRunnerStep,
@@ -167,7 +175,7 @@ function buildSystemPrompt(params: {
         "- sandbox.exec (read) — Run terminal commands inside /workspace (tests, builds, linters, git diff) with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
         '- sandbox.browser (read) — Multi-runtime headless Chromium verification (Python or Node Playwright + system Chrome fallback): optionally boot a server, load a URL, persist auth sessions via `storageStateName`, inspect API/XHR `networkRequests` & `consoleErrors`, run steps (`click`|"fill"|"select"|"press"|"wait"|"waitForSelector"|"waitForUrl"|"assertText"|"eval"), capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, captureNetwork?: boolean, storageStateName?: string, headers?: object, viewport?: { width: number, height: number }, steps?: [...] }',
         '- sandbox.devEnv (read/write workspace) — Real persistent dev environment & PR preview lifecycle: `inspect` stack/browser/services/`.horizon/dev-env.json`, `bootstrap` deps + synthetic seed + sandbox-local Playwright (`installBrowser: true`), `start` persistent background services (frontend, API, workers) with TCP/HTTP readiness checks, check `status`, read `logs`, `stop` services, or `preview` to launch/discover + healthcheck a full-stack PR preview environment | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [{ id, name, command, cwd?, port?, healthUrl?, readinessTimeoutSec? }], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
-        "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
+        '- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace. Python scripts can `import horizon_rpc; horizon_rpc.call("posthog.queryHogQL", {"query": "...", "limit": 2000})` (or call any read-only connected connector/MCP tool, plus `horizon_rpc.list_tools()`) to join/aggregate multi-source data in Python and print compact aggregate JSON! | args: { path: string, args?: string[], input?: object, timeoutSec?: number }',
         '- sandbox.worktree (write workspace) — Create/list/remove isolated git worktrees under worktrees/<name> (optionally symlinking local caches via linkDirs) so parallel workstreams edit, build, and test on separate branches simultaneously | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
       ]
     : [];
@@ -184,6 +192,9 @@ function buildSystemPrompt(params: {
     "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
     '- wiki.write (write) — Create/update a dense Markdown page directly in the Company LLM Wiki (include ## Summary, ## Key Facts, ## Invariants & Gotchas, ## Sources, and [[wikilinks]]) | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
     '- wiki.ingest (write) — Archive a raw discovery and have the Wiki Librarian hybrid-match and merge it into the right namespace/pages | args: { title: string, content: string, source?: string, namespaceHint?: "company"|"repos"|"systems"|"customers"|"decisions"|"playbooks" }',
+    '- backlog.list (read) — Read structured work/opportunity backlog (`BACKLOG.json`) | args: { status?: "discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected" }',
+    "- backlog.upsert (write workspace) — Create/update a structured backlog item with prior-art audit, evidence, and decision (enforces anti-reopen gate on closed items unless `newEvidence` or `newHypothesis` is provided) | args: { id?, title, status, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, newEvidence?, newHypothesis? }",
+    "- backlog.recordOutcome (write workspace) — Record PR URL, measured outcome, or human feedback on an existing backlog item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
     "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
@@ -228,7 +239,12 @@ function buildSystemPrompt(params: {
           ...params.specialistSpecs.map((s) => `- ${s.name} [${s.tier}]: ${s.role} (${s.path})`),
         ]
       : []),
-    "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has three memory layers: (1) PLAN.md (living roadmap), (2) MEMORY.md & notes/ (working scratchpad for findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (3) Org LLM Wiki (wiki.write/read/list for durable playbooks). Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
+    "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has four memory layers: (1) BACKLOG.json / BACKLOG.md (structured work items with prior-art audits & anti-reopen gate), (2) PLAN.md (living roadmap), (3) MEMORY.md & notes/ (working scratchpad for findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (4) Org LLM Wiki (wiki.write/read/list for durable playbooks). Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
+    "PRIOR-ART & DIRECT-EVIDENCE DISCIPLINE (Universal across all domains):",
+    "1. Check Repo Skills & `BACKLOG.json` first: Inspect any auto-discovered repo `SKILL.md` files and call `backlog.list` before starting investigation. Respect the anti-reopen gate on `already_covered`, `rejected`, or `shipped` items — never rediscover closed work without genuinely new evidence or a different hypothesis.",
+    "2. Audit Prior Art & Existing Mechanisms Before Proposing Anything New: Before proposing or building a new feature, script, or workflow, inspect existing code, configuration, feature flags, jobs, or playbooks and record `existingPriorArt` via `backlog.upsert`. If something already exists but is disabled or unreliable, diagnose *why* instead of duplicating it.",
+    "3. Use Executable Code-Mode Scripts (`sandbox.runCode` + `import horizon_rpc`) for multi-source data joins, cohort/funnel breakdowns, and large aggregations instead of running dozens of individual LLM tool queries.",
+    "4. Follow Authoritative Steering Precedence: Active human steering nudges and learned Inbox rulings ALWAYS override conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md — reconcile stale files immediately rather than perpetuating contradictions.",
     'AUTONOMY: Solve technical, library, and architecture questions yourself using web.search, web.fetch, sandbox.browser, and sandbox.exec. Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep shipping other unblocked work.',
     "GIT & PR WORKFLOW: The sandbox intentionally has zero git/API credentials — NEVER run `git push`, `git fetch`, or `git pull` inside `sandbox.exec` (they will fail). Use `sandbox.repoSync` to sync remote branches via host auth, commit verified changes to a local feature branch in `repos/<repo>`, then call `github.createPullRequest` (passing `files: [{ path, content }]` or referencing your committed branch) so the host proxy creates/updates the remote branch and opens the PR.",
     "",
@@ -304,6 +320,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
   const currentPlan = isReplay ? "" : readCrewPlan(crewDir);
   const currentMemory = isReplay ? "" : readCrewMemory(crewDir);
+  const backlogItems = isReplay ? [] : readBacklog(crewDir);
+  const backlogSummary = isReplay ? "" : formatBacklogDigest(backlogItems);
+  const repoSkills = isReplay ? [] : discoverRepoSkills(crewDir);
+  const initialNudges = (input.getLiveNudges?.() ?? input.crew.nudges ?? [])
+    .map((n) => n.trim())
+    .filter(Boolean);
   const wikiCaller = { teamIds: [...input.crew.access.sharedTeams] };
   const wikiIndex = input.wiki
     .listPages(wikiCaller)
@@ -415,27 +437,25 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     provenance: "recorded",
   });
 
+  const authoritativeBrief = buildAuthoritativeCrewBrief({
+    crew: input.crew,
+    goalHeadline,
+    autonomyMode: mode,
+    nudges: initialNudges,
+    ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
+    ...(backlogSummary ? { backlogDigest: backlogSummary } : {}),
+    ...(repoSkills.length > 0 ? { repoSkills } : {}),
+    currentPlan,
+    currentMemory,
+    maxContextChars: 24_000,
+  });
+
   const messages: { role: string; content: string }[] = [
     { role: "system", content: systemPrompt },
     {
       role: "user",
       content: [
-        `Crew: ${input.crew.name} (${input.crew.harnessVersion})`,
-        `Goal: ${goalHeadline}`,
-        ...(input.crew.responsibilities.flatMap((r) => r.metrics).length > 0
-          ? [
-              `Tracked KPIs: ${input.crew.responsibilities
-                .flatMap((r) => r.metrics)
-                .map((m) => `${m.label} (target ${m.target})`)
-                .join(" | ")}`,
-            ]
-          : []),
-        `Autonomy mode: ${mode}`,
-        `Guardrails: ${(input.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
-        `Active nudges: ${(input.crew.nudges ?? []).join(" | ") || "None"}`,
-        ...(input.learnedRules && input.learnedRules.length > 0
-          ? [`Learned rules & human Inbox answers (MUST follow): ${input.learnedRules.join(" | ")}`]
-          : []),
+        authoritativeBrief,
         ...(input.pendingInboxItems && input.pendingInboxItems.length > 0
           ? [
               `Open Inbox items already queued for human review (do NOT re-attempt these exact actions; continue all other unblocked work):\n${input.pendingInboxItems
@@ -456,10 +476,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               ...relevantWikiExcerpts,
             ]
           : []),
-        ...(currentPlan ? [`Current PLAN.md:\n${currentPlan}`] : []),
-        ...(currentMemory
-          ? [`Current MEMORY.md (persistent workspace scratchpad):\n${currentMemory}`]
-          : []),
         ...(input.trigger?.entityKey && !isReplay
           ? [
               `Active trigger entityKey: ${input.trigger.entityKey} (pass this entityKey when delegating work on this entity).`,
@@ -476,7 +492,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             ]
           : []),
         "Decide your next tool_call or finish with a final JSON response.",
-      ].join("\n"),
+      ].join("\n\n"),
     },
   ];
 
@@ -498,9 +514,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let hitDailyBudgetMidRun = false;
   let pausedMidRun = false;
   let memorySavedThisRun = false;
-  const seenNudges = new Set<string>(
-    (input.crew.nudges ?? []).map((n) => n.trim()).filter(Boolean),
-  );
+  const seenNudges = new Set<string>(initialNudges);
   const pollAndInjectLiveNudges = (): void => {
     if (isReplay || !input.getLiveNudges) {
       return;
@@ -785,6 +799,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         isReplay,
         currentPlan,
         currentMemory,
+        ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
+        ...(backlogSummary ? { backlogSummary } : {}),
+        ...(repoSkills.length > 0 ? { repoSkills } : {}),
         harnessFiles: input.harnessFiles ?? [],
         specialistSpecs,
         ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
@@ -1060,7 +1077,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     const activeBg = workerPool.activeHandles();
     const bgNotice =
       drainedBg.length > 0
-        ? `\n[Background workers just completed (${drainedBg.length})]: ${JSON.stringify(boundJsonValue(drainedBg, 20, 4_000))}`
+        ? `\n[Background workers just completed (${drainedBg.length})]: ${JSON.stringify(boundJsonValue(drainedBg, 20, 6_000))}`
         : "";
     const activeBgTag =
       activeBg.length > 0
@@ -1242,6 +1259,27 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const passed =
     Boolean(finalStep) && !finalStep?.parseFailed && status === "progressed" && !hadToolError;
 
+  const recentOutcomes = isReplay
+    ? []
+    : readOutcomeLog(crewDir, 12).filter((o) => finishedAt - o.atMs <= 7 * 24 * 60 * 60 * 1000);
+  const positiveFeedbackCount = recentOutcomes.filter(
+    (o) => o.kind === "pr_merged" || o.kind === "inbox_approved" || o.kind === "measured_outcome",
+  ).length;
+  const negativeFeedbackCount = recentOutcomes.filter(
+    (o) => o.kind === "inbox_rejected" || o.kind === "steering_correction",
+  ).length;
+
+  const scoreSignals = extractRunScoreSignalsFromEvents({
+    events,
+    validFinal: Boolean(finalStep && !finalStep.parseFailed),
+    status,
+    groundedKpiReadings: groundedReadings ? Object.keys(groundedReadings).length : 0,
+    authoredArtifactCount: authoredArtifacts.length,
+    positiveFeedbackCount,
+    negativeFeedbackCount,
+  });
+  const scoreResult = computeRunOutcomeScore(scoreSignals);
+
   return {
     session: {
       sessionId: input.runId,
@@ -1253,9 +1291,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       events,
       outcome: {
         passed,
-        primaryScore: passed ? 0.9 : 0.45,
+        primaryScore: scoreResult.score,
         counterMetric: 0,
         summary,
+        scoreBreakdown: scoreResult.breakdown,
+        scoreLabel: scoreResult.label,
         ...(groundedReadings ? { kpiReadings: groundedReadings } : {}),
       },
     },

@@ -1,4 +1,5 @@
-import type { AgentHarnessSpec } from "@horizon/core";
+import { type AgentHarnessSpec, crewMode } from "@horizon/core";
+import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
 import {
   appendEntityMemory,
@@ -186,6 +187,9 @@ export function isToolAllowedForWorker(
     tool === "sandbox.status" ||
     tool === "sandbox.exec" ||
     tool === "sandbox.runCode" ||
+    tool === "backlog.list" ||
+    tool === "backlog.upsert" ||
+    tool === "backlog.recordOutcome" ||
     tool === "wiki.list" ||
     tool === "wiki.search" ||
     tool === "wiki.read" ||
@@ -246,7 +250,7 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
         ? '- sandbox.fs — list, read, write, patch, search, delete inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, query?: string }'
         : '- sandbox.fs (read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
       "- sandbox.exec — Run commands/tests/git diff inside /workspace | args: { command: string, cwd?: string, timeoutSec?: number }",
-      "- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[] }",
+      '- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace (Python scripts can `import horizon_rpc; horizon_rpc.call("tool.name", {...})` for read-only Code-Mode multi-source joins/aggregations and print compact JSON!) | args: { path: string, args?: string[], input?: object, timeoutSec?: number }',
       '- sandbox.worktree — Create/list/remove isolated git worktrees under worktrees/<name> so parallel workers never collide on branches | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
     );
     if (mode === "coder") {
@@ -270,6 +274,9 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
   }
   lines.push(
     "- fleet.extendTurns — Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
+    '- backlog.list — Read structured work/opportunity backlog (`BACKLOG.json`) | args: { status?: "discovered"|"investigating"|"already_covered"|"blocked"|"implementing"|"shipped"|"rejected" }',
+    "- backlog.upsert — Create/update a structured backlog item with prior-art audit & evidence (enforces anti-reopen gate on closed items unless `newEvidence` or `newHypothesis` is provided) | args: { id?, title, status, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, newEvidence?, newHypothesis? }",
+    "- backlog.recordOutcome — Record PR URL, measured outcome, or feedback on a backlog item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
     "- wiki.search / wiki.read / wiki.list — Query Company LLM Wiki | args: { query?: string, path?: string }",
     "- web.search / web.fetch — Public web docs & references | args: { query?: string, url?: string }",
     "- workspace.listFiles / workspace.readFile — Read crew workspace files | args: { path?: string }",
@@ -381,6 +388,7 @@ export async function runDelegatedWorker(
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
     "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
+    "OPERATING DISCIPLINE: (1) Follow Authoritative Operating Brief precedence — active human steering & learned Inbox rulings ALWAYS supersede conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md. (2) Inspect auto-discovered repo SKILL.md files and `backlog.list` before starting investigation; respect the anti-reopen gate on closed (`already_covered`/`rejected`/`shipped`) items. (3) Audit existing prior art (code, config, flags, jobs, playbooks) before proposing anything new and record `existingPriorArt` via `backlog.upsert`; if an existing mechanism is disabled or unreliable, diagnose why rather than duplicating it. (4) For multi-source data joins or large aggregations, write a compact Python script using `import horizon_rpc; horizon_rpc.call(...)` and run it via `sandbox.runCode`.",
     modeInstructions[spec.mode],
     ...(spec.mode === "verify" && ctx.verifierAgentSpec?.prompt
       ? [
@@ -416,16 +424,31 @@ export async function runDelegatedWorker(
   const entityHistory =
     !ctx.isReplay && spec.entityKey ? readEntityMemory(ctx.crewDir, spec.entityKey) : "";
 
+  // Capture ALL currently active steering nudges BEFORE seeding `workerSeenNudges`
+  // so every worker inherits the complete Authoritative Operating Brief on Turn 1.
+  const initialNudges = (ctx.getLiveNudges?.() ?? ctx.crew.nudges ?? [])
+    .map((n) => n.trim())
+    .filter(Boolean);
+
+  const authoritativeBrief = buildAuthoritativeCrewBrief({
+    crew: ctx.crew,
+    goalHeadline: ctx.goalHeadline,
+    autonomyMode: crewMode(ctx.crew),
+    nudges: initialNudges,
+    ...(ctx.learnedRules ? { learnedRules: ctx.learnedRules } : {}),
+    ...(ctx.backlogSummary ? { backlogDigest: ctx.backlogSummary } : {}),
+    ...(ctx.repoSkills ? { repoSkills: ctx.repoSkills } : {}),
+    currentPlan: ctx.currentPlan,
+    currentMemory: ctx.currentMemory,
+    maxContextChars: 8_000,
+  });
+
   const messages: { role: string; content: string }[] = [
     { role: "system", content: systemPrompt },
     {
       role: "user",
       content: [
-        `Crew: ${ctx.crew.name}`,
-        `Overall goal: ${ctx.goalHeadline}`,
-        `Guardrails: ${(ctx.crew.guardrails ?? []).join(" | ") || "Standard policy"}`,
-        ...(ctx.currentPlan ? [`PLAN.md excerpt:\n${ctx.currentPlan.slice(0, 900)}`] : []),
-        ...(ctx.currentMemory ? [`MEMORY.md excerpt:\n${ctx.currentMemory.slice(0, 700)}`] : []),
+        authoritativeBrief,
         ...(entityHistory
           ? [`Persistent entity state (${spec.entityKey}):\n${entityHistory}`]
           : []),
@@ -467,9 +490,7 @@ export async function runDelegatedWorker(
   let currentMaxSteps = maxSteps;
   let extensionsUsed = 0;
   let completedWithFinal = false;
-  const workerSeenNudges = new Set<string>(
-    (ctx.getLiveNudges?.() ?? ctx.crew.nudges ?? []).map((n) => n.trim()).filter(Boolean),
-  );
+  const workerSeenNudges = new Set<string>(initialNudges);
   let lastWorkerDailyCap = ctx.getLiveBudgetStatus?.().dailyCapUsd;
 
   for (let stepIdx = 0; stepIdx < currentMaxSteps; stepIdx++) {
@@ -694,7 +715,7 @@ export async function runDelegatedWorker(
     });
 
     const remaining = currentMaxSteps - stepIdx - 1;
-    const obsText = JSON.stringify(boundJsonValue(observation)).slice(0, 4_500);
+    const obsText = JSON.stringify(boundJsonValue(observation, 30, 6_000)).slice(0, 12_000);
     const hasDeliveryWarning =
       spec.mode === "manager" &&
       typeof observation === "object" &&
@@ -707,7 +728,7 @@ export async function runDelegatedWorker(
     const activeChildren = scopedPool ? scopedPool.activeHandles() : [];
     const childNotice =
       drainedChildren.length > 0
-        ? `\n[Background child workers completed (${drainedChildren.length})]: ${JSON.stringify(boundJsonValue(drainedChildren, 16, 3_000))}`
+        ? `\n[Background child workers completed (${drainedChildren.length})]: ${JSON.stringify(boundJsonValue(drainedChildren, 16, 6_000))}`
         : "";
     const activeTag =
       activeChildren.length > 0
@@ -741,7 +762,7 @@ export async function runDelegatedWorker(
     appendEntityMemory(
       ctx.crewDir,
       spec.entityKey,
-      `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 900)}`,
+      `### ${stamp} · ${spec.role} (${spec.mode}${finalVerdict ? ` · ${finalVerdict}` : ""})\n${finalOutput.slice(0, 2_400)}`,
     );
   }
 
@@ -760,7 +781,7 @@ export async function runDelegatedWorker(
     stepsUsed,
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
-    summary: finalOutput.slice(0, 1_200),
+    summary: finalOutput.slice(0, 2_400),
   });
   ctx.onProgress?.(`Finished ${spec.role} (${spec.mode})`);
 
@@ -790,6 +811,6 @@ export async function runDelegatedWorker(
     costUsd: Number(workerCostUsd.toFixed(4)),
     ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
-    output: finalOutput.slice(0, 2_200),
+    output: finalOutput.slice(0, 6_000),
   };
 }

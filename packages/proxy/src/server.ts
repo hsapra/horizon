@@ -79,6 +79,22 @@ export function createHorizonProxyServer(options: HorizonProxyServerOptions): Ho
 
       const claims = authenticateBearer(req, tokens);
 
+      if (method === "GET" && path === "/v1/rpc/tools") {
+        const available = options.listTools ? options.listTools(claims) : [...toolMap.values()];
+        const allowedSet = new Set(claims.allowedTools);
+        const tools = available
+          .filter((t) => allowedSet.has(t.name))
+          .map((t) => ({
+            name: t.name,
+            connector: t.connector,
+            effect: t.effect,
+            ...(t.description ? { description: t.description } : {}),
+            ...(t.inputSchema ? { inputSchema: t.inputSchema } : {}),
+          }));
+        sendJson(res, 200, { ok: true, tools });
+        return;
+      }
+
       if (method === "POST" && path === "/v1/rpc/call") {
         await handleRpcCall(req, res, claims, toolMap, options, nowMs, nextTraceSeq);
         return;
@@ -209,7 +225,7 @@ async function handleRpcCall(
     );
   }
 
-  const tool = toolMap.get(toolName);
+  const tool = options.resolveTool?.(toolName, claims) ?? toolMap.get(toolName);
   if (!tool) {
     throw new ProxyHttpError(403, "unknown_tool", `Fail-closed: unknown tool "${toolName}"`);
   }
@@ -221,6 +237,13 @@ async function handleRpcCall(
       "personal_connector_forbidden",
       `Personal connector "${tool.connector}" is unreachable in service-only mode`,
     );
+  }
+
+  if (options.authorizeToolCall) {
+    const authz = await options.authorizeToolCall({ tool, claims, args });
+    if (!authz.allowed) {
+      throw new ProxyHttpError(authz.status ?? 403, authz.code, authz.message);
+    }
   }
 
   // Replay mode: bypass credential vault and live handler completely (ADR 0004).
@@ -259,7 +282,8 @@ async function handleRpcCall(
   const injectedSecret =
     tool.scope === "personal"
       ? options.credentials.getPersonalSecret(claims.userId ?? "", tool.connector)
-      : options.credentials.getServiceSecret(tool.connector);
+      : (options.resolveServiceSecret?.(tool.connector, claims) ??
+        options.credentials.getServiceSecret(tool.connector));
 
   // Fail-closed if host vault cannot resolve a credential.
   if (!injectedSecret) {

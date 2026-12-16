@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
 import { type OrgMember, memberTeams, promoteMetaPatch, resolveInboxItem } from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
+import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
 import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
 import { crewSlug, materializePromotedHarnessPatch } from "../daemon-helpers.js";
 import { type SessionRole, teamSlug } from "../sessions.js";
@@ -350,6 +352,30 @@ export async function handleMutatingOrgRoutes(
 
     ctx.setState(state);
     ctx.persist();
+
+    if (item) {
+      const crewDir = join(ctx.dataDir, "crews", crewSlug(item.crewId));
+      const outcomeKind =
+        decision === "reject"
+          ? "inbox_rejected"
+          : rawNote.length > 0
+            ? "inbox_edited"
+            : "inbox_approved";
+      recordOutcomeEntry(crewDir, {
+        atMs: ctx.nowMs(),
+        kind: outcomeKind,
+        summary: `[${item.category}] ${item.title}: ${finalResolutionNote}`,
+        actor: caller.name,
+        refId: item.id,
+        ...(item.contextEntity ? { entityKey: item.contextEntity } : {}),
+      });
+      attachFeedbackToMatchingBacklogItem(
+        crewDir,
+        `${item.title} ${item.contextEntity} ${item.summary}`,
+        `[${outcomeKind}] ${finalResolutionNote}`,
+        ctx.nowMs(),
+      );
+    }
 
     if (crystallizeToMemory && resolutionNote) {
       ctx.wiki.writePage(`playbooks/inbox-${itemId}`, {

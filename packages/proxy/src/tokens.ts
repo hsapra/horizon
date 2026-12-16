@@ -50,9 +50,14 @@ export function createTokenAuthority(options?: {
     if (spec.authMode === "user-scoped" && !spec.userId) {
       throw new Error("user-scoped capability tokens require a userId");
     }
+    const { ttlSeconds, ...baseSpec } = spec;
+    const effectiveTtl =
+      typeof ttlSeconds === "number" && Number.isFinite(ttlSeconds)
+        ? Math.max(15, Math.min(3600, Math.round(ttlSeconds)))
+        : accessTtlSeconds;
     const iat = nowSeconds();
-    const exp = iat + accessTtlSeconds;
-    const claims: CapabilityClaims = { ...spec, iat, exp };
+    const exp = iat + effectiveTtl;
+    const claims: CapabilityClaims = { ...baseSpec, iat, exp };
     const payloadB64 = Buffer.from(JSON.stringify(claims)).toString("base64url");
     const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
     const signature = sign(null, Buffer.from(signingInput), privateKey).toString("base64url");

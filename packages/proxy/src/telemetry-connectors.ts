@@ -490,12 +490,13 @@ export function createPostHogConnectorTools(
       effect: "read",
       description:
         "Run any read-only HogQL analytics query (funnels, retention, event counts, error rates) in PostHog",
-      inputSchema: "{ query: string, projectId?: string }",
+      inputSchema: "{ query: string, projectId?: string, limit?: number }",
       async handler({ injectedSecret, args }) {
         const query = typeof args.query === "string" ? args.query.trim() : "";
         if (!query) {
           throw new Error("posthog.queryHogQL requires a non-empty HogQL query");
         }
+        const limit = clampInt(args.limit, 1, 2000, 200);
         const { base, headers, projectId } = await resolveContext(injectedSecret, args.projectId);
         const res = await fetchFn(`${base}/api/projects/${projectId}/query/`, {
           method: "POST",
@@ -510,11 +511,17 @@ export function createPostHogConnectorTools(
           results?: unknown[][];
           hasMore?: boolean;
         };
+        const allRows = data.results ?? [];
+        const rows = allRows.slice(0, limit);
+        const hasMore = Boolean(data.hasMore);
         return {
           projectId: decodeURIComponent(projectId),
           columns: data.columns ?? [],
-          rows: (data.results ?? []).slice(0, 40),
-          hasMore: Boolean(data.hasMore),
+          rows,
+          totalRows: allRows.length,
+          rowsReturned: rows.length,
+          truncated: allRows.length > limit || hasMore,
+          hasMore,
         };
       },
     },

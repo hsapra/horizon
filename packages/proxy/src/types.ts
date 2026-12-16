@@ -15,7 +15,10 @@ export interface CapabilityClaims {
   readonly exp: number; // Unix seconds
 }
 
-export type RunCapabilityInput = Omit<CapabilityClaims, "iat" | "exp">;
+export type RunCapabilityInput = Omit<CapabilityClaims, "iat" | "exp"> & {
+  /** Optional per-run TTL override in seconds (bounded to 15s..3600s); defaults to server accessTtlSeconds. */
+  readonly ttlSeconds?: number;
+};
 
 export interface IssuedRunTokens {
   readonly accessToken: string;
@@ -91,6 +94,32 @@ export interface HorizonProxyServerOptions {
   readonly nowMs?: () => number;
   readonly credentials: CredentialVault;
   readonly tools: readonly RpcToolDefinition[];
+  /** Optional dynamic tool resolver for crew/MCP-scoped runtime registries (falls back to static `tools`). */
+  readonly resolveTool?: (
+    toolName: string,
+    claims: CapabilityClaims,
+  ) => RpcToolDefinition | undefined;
+  /** Optional crew-scoped tool listing for `GET /v1/rpc/tools` (strictly intersected with `claims.allowedTools`). */
+  readonly listTools?: (claims: CapabilityClaims) => readonly RpcToolDefinition[];
+  /** Optional crew/claim-aware secret resolver (e.g. team-scoped credentials); falls back to `credentials.getServiceSecret`. */
+  readonly resolveServiceSecret?: (
+    connector: string,
+    claims: CapabilityClaims,
+  ) => string | undefined;
+  /** Optional fail-closed Action Firewall hook evaluated before invoking an RPC tool. */
+  readonly authorizeToolCall?: (req: {
+    readonly tool: RpcToolDefinition;
+    readonly claims: CapabilityClaims;
+    readonly args: Record<string, unknown>;
+  }) => Promise<
+    | { readonly allowed: true }
+    | {
+        readonly allowed: false;
+        readonly status?: number;
+        readonly code: string;
+        readonly message: string;
+      }
+  >;
   readonly llmHandler: (
     request: LlmChatRequest,
     claims: CapabilityClaims,

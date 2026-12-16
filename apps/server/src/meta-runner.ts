@@ -431,9 +431,9 @@ export async function runTraceReplayedMetaLoop(
     ].join("\n");
     const ruleOk = !expectedRule || satisfiesRuleText(expectedRule, runCorpus);
     const passed = out.session.outcome?.passed === true && ruleOk;
-    const baseScore = out.session.outcome?.primaryScore ?? (passed ? 0.92 : 0.4);
+    const baseScore = out.session.outcome?.primaryScore ?? (passed ? 0.5 : 0.25);
     world.setState("runPassed", passed);
-    world.setState("runScore", passed ? Math.max(baseScore, 0.92) : Math.min(baseScore, 0.45));
+    world.setState("runScore", passed ? baseScore : Math.min(baseScore, 0.42));
     // Live runs report actual measured LLM token cost for both arms (never fabricated savings);
     // offline unit tests without a live LLM model a compiled script replacing the stub turn.
     const costUsd = live

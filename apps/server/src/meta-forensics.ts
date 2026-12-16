@@ -7,6 +7,7 @@ import type { Crew, HorizonWorkbenchState, MetaAgentKind, SessionRecord } from "
 import type { FeedbackMatchInput } from "@horizon/meta";
 import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import type { OrgWiki } from "@horizon/wiki";
+import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { crewSlug, loadCrewHarnessFiles } from "./daemon-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -175,11 +176,22 @@ export function buildForensicDigest(
     (a) => `- ${a.name} (${a.model}): ${a.role}`,
   );
   const planPath = join(crewDir, "PLAN.md");
-  const planExcerpt = existsSync(planPath) ? readFileSync(planPath, "utf8").slice(0, 1_200) : "";
+  const fullPlan = existsSync(planPath) ? readFileSync(planPath, "utf8") : "";
+  const planExcerpt = fullPlan.slice(0, 1_600);
   const memoryPath = join(crewDir, "MEMORY.md");
-  const memoryExcerpt = existsSync(memoryPath)
-    ? readFileSync(memoryPath, "utf8").slice(0, 1_200)
-    : "";
+  const fullMemory = existsSync(memoryPath) ? readFileSync(memoryPath, "utf8") : "";
+  const memoryExcerpt = fullMemory.slice(0, 1_600);
+  const backlogItems = readBacklog(crewDir);
+  const backlogDigest = backlogItems.length > 0 ? formatBacklogDigest(backlogItems, 2_400) : "";
+  const outcomeEntries = readOutcomeLog(crewDir, 20);
+  const learnedRules = [
+    ...state.proceduralMemory
+      .filter((r) => r.crewName === input.crew.name || r.scope === "shared-org")
+      .map((r) => r.rule),
+    ...state.inbox
+      .filter((i) => i.crewId === input.crew.id && i.status === "resolved" && i.resolutionNote)
+      .map((i) => `${i.title}: ${i.resolutionNote}`),
+  ];
   const wikiPages = input.wiki
     .listPages({ teamIds: [...input.crew.access.sharedTeams] })
     .slice(0, 10);
@@ -332,7 +344,21 @@ export function buildForensicDigest(
     .slice(0, 6)
     .map(([cmd, n]) => `(${n}x) ${cmd}`);
 
-  const recentTraces = input.sessions.slice(-5).map((s, idx) => {
+  const recentSessions = input.sessions.slice(-5);
+  const lowSignalLoopCount = recentSessions.filter(
+    (s) => s.outcome?.scoreLabel === "low-signal-research",
+  ).length;
+  const scoreTrendLines = recentSessions.map((s, idx) => {
+    const sc = s.outcome?.primaryScore;
+    const lbl = s.outcome?.scoreLabel ?? (s.outcome?.passed ? "passed" : "failed");
+    const bd = s.outcome?.scoreBreakdown;
+    const bdText = bd
+      ? ` (hygiene=${bd.executionHygiene}, discovery=${bd.discoveryRigor}, delivery=${bd.deliveryVerification}, feedback=${bd.outcomeFeedback})`
+      : "";
+    return `  - Run ${idx + 1} [${s.sessionId}]: score=${sc !== undefined ? sc.toFixed(2) : "n/a"} label=${lbl}${bdText}`;
+  });
+
+  const recentTraces = recentSessions.map((s, idx) => {
     const toolLines = s.events
       .filter((e): e is Extract<typeof e, { kind: "tool_call" }> => e.kind === "tool_call")
       .slice(0, 10)
@@ -342,8 +368,12 @@ export function buildForensicDigest(
       );
     const llmTurns = s.events.filter((e) => e.kind === "llm_turn").length;
     const totalCost = s.events.reduce((sum, e) => sum + (e.kind === "llm_turn" ? e.costUsd : 0), 0);
+    const scorePart =
+      s.outcome?.primaryScore !== undefined
+        ? ` score=${s.outcome.primaryScore.toFixed(2)}${s.outcome.scoreLabel ? ` (${s.outcome.scoreLabel})` : ""}`
+        : "";
     return [
-      `  Session ${idx + 1} [${s.sessionId}] passed=${Boolean(s.outcome?.passed)} llmTurns=${llmTurns} cost=$${totalCost.toFixed(3)}`,
+      `  Session ${idx + 1} [${s.sessionId}] passed=${Boolean(s.outcome?.passed)}${scorePart} llmTurns=${llmTurns} cost=$${totalCost.toFixed(3)}`,
       `  Summary: ${(s.outcome?.summary ?? "").slice(0, 200)}`,
       ...toolLines,
     ].join("\n");
@@ -364,6 +394,32 @@ export function buildForensicDigest(
     "",
     "Tracked KPIs:",
     ...(kpiLines.length > 0 ? kpiLines : ["- None"]),
+    "",
+    "Recent run score breakdown & quality trend:",
+    ...(scoreTrendLines.length > 0 ? scoreTrendLines : ["- None"]),
+    ...(lowSignalLoopCount >= 2
+      ? [
+          `  ⚠ ALERT: ${lowSignalLoopCount}/${recentSessions.length} recent runs scored as "low-signal-research" (0 backlog updates, 0 Code-Mode scripts, 0 code edits, 0 deliverables). Prioritize upgrading agents/lead.md or compiling a $0 Code-Mode analytics script under scripts/ to break the repetitive research loop!`,
+        ]
+      : []),
+    ...(outcomeEntries.length > 0
+      ? [
+          "",
+          "Real-world outcome log (OUTCOMES.jsonl — Inbox rulings, human steering, PR merges/reviews, measured outcomes):",
+          ...outcomeEntries.map(
+            (o) =>
+              `- [${o.kind}] ${o.timestamp.slice(0, 19)} ${o.summary}${o.prUrl ? ` (${o.prUrl})` : ""}`,
+          ),
+        ]
+      : []),
+    ...(backlogDigest ? ["", "Structured Work Backlog (BACKLOG.json):", backlogDigest] : []),
+    ...(learnedRules.length > 0
+      ? [
+          "",
+          "Authoritative Learned Rules & Inbox Rulings (check agents/*.md, PLAN.md, and MEMORY.md for any semantic drift against these and active steering nudges):",
+          ...learnedRules.slice(0, 10).map((r) => `- ${r}`),
+        ]
+      : []),
     "",
     `Tool frequency across ${input.sessions.length} runs: ${topTools.join(", ") || "none"}`,
     ...(workerLines.length > 0

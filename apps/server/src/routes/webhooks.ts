@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
 import type { InboundCrewTrigger } from "../crew-runner.js";
-import { type RouteContext, readJson, readRawBody, sendJson } from "./context.js";
+import { type RouteContext, readJson, readRawBody, requireRole, sendJson } from "./context.js";
 
 function verifyHmac(expected: string, actual: string): boolean {
   const a = Buffer.from(actual);
@@ -455,6 +455,9 @@ export async function handleWebhookAdminRoutes(
   }
 
   if (method === "POST" && path === "/api/webhooks/config") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     if (typeof body.publicUrl === "string" && body.publicUrl.trim()) {
       try {
@@ -503,6 +506,9 @@ export async function handleWebhookAdminRoutes(
   }
 
   if (method === "POST" && path === "/api/webhooks/poll") {
+    if (!requireRole(ctx, req, res, ["admin", "builder"])) {
+      return true;
+    }
     const result = await ctx.eventPoller.pollOnce();
     sendJson(res, 200, { ok: true, ...result, poller: ctx.eventPoller.status() });
     return true;

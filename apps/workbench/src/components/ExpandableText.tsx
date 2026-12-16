@@ -1,5 +1,5 @@
 import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 
 export type ClampLines = 2 | 3 | 4;
 
@@ -54,6 +54,7 @@ export function shouldCollapseCode(
 
 interface ExpandableTextProps {
   readonly text: string;
+  readonly renderContent?: (text: string) => ReactNode;
   readonly maxLines?: ClampLines;
   readonly maxChars?: number;
   readonly className?: string;
@@ -64,6 +65,7 @@ interface ExpandableTextProps {
 
 export function ExpandableText({
   text,
+  renderContent,
   maxLines = 3,
   maxChars,
   className = "",
@@ -81,7 +83,7 @@ export function ExpandableText({
           canExpand && !expanded ? CLAMP_CLASS[maxLines] : ""
         } ${className}`.trim()}
       >
-        {text}
+        {renderContent ? renderContent(text) : text}
       </div>
       {canExpand ? (
         <button

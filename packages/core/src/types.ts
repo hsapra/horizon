@@ -366,8 +366,26 @@ export interface OrgMember {
   readonly name: string;
   readonly role: string;
   readonly team: string;
+  readonly teams?: readonly string[];
   readonly personalConnectors: readonly string[];
   readonly subSessionPolicy: string;
+}
+
+export function memberTeams(member: Pick<OrgMember, "team" | "teams">): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [member.team, ...(member.teams ?? [])]) {
+    const clean = raw.trim();
+    if (!clean) {
+      continue;
+    }
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 export type WorkingNowKind = "crew-task" | "meta-agent" | "thread";

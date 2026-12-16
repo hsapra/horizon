@@ -216,7 +216,9 @@ export function SetupWizard(props: SetupWizardProps) {
                   api={api}
                   offline={!live}
                   team={org.teams[0] ?? "general"}
+                  teams={org.teams}
                   orgUrl={orgUrl}
+                  onTeamAdded={(nextTeams) => setOrg((o) => ({ ...o, teams: nextTeams }))}
                 />
               </Band>
             </div>

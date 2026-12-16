@@ -17,7 +17,75 @@ import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/
 import { runHostDoctor, testModelProvider, testOrgConnector } from "../doctor.js";
 import type { ModelSelection, OrgModelConfig } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
-import { type RouteContext, readJson, sendJson, toStringMap } from "./context.js";
+import { teamSlug } from "../sessions.js";
+import {
+  type RouteContext,
+  readJson,
+  requireRole,
+  requireTeamAccess,
+  sendJson,
+  toStringMap,
+} from "./context.js";
+
+type ConnectorScope = "service" | "team" | "personal";
+
+function parseConnectorScope(raw: unknown): ConnectorScope {
+  if (raw === "team" || raw === "personal") {
+    return raw;
+  }
+  return "service";
+}
+
+function connectorVaultKey(
+  connector: OrgConnectorId,
+  scope: ConnectorScope,
+  opts: { readonly userId?: string; readonly teamId?: string },
+): string {
+  if (scope === "team" && opts.teamId) {
+    return `team:${teamSlug(opts.teamId)}:${connector}`;
+  }
+  if (scope === "personal" && opts.userId) {
+    return `personal:${opts.userId}:${connector}`;
+  }
+  return connector;
+}
+
+function syncPersonalMemberConnector(
+  ctx: RouteContext,
+  userId: string,
+  connector: OrgConnectorId,
+  connected: boolean,
+): void {
+  const display = connector.charAt(0).toUpperCase() + connector.slice(1);
+  const state = ctx.getState();
+  const member = state.orgMembers.find((m) => m.id === userId);
+  if (!member) {
+    return;
+  }
+  const has = member.personalConnectors.some((c) => c.toLowerCase() === connector.toLowerCase());
+  if (connected && !has) {
+    ctx.setState({
+      ...state,
+      orgMembers: state.orgMembers.map((m) =>
+        m.id === userId ? { ...m, personalConnectors: [...m.personalConnectors, display] } : m,
+      ),
+    });
+  } else if (!connected && has) {
+    ctx.setState({
+      ...state,
+      orgMembers: state.orgMembers.map((m) =>
+        m.id === userId
+          ? {
+              ...m,
+              personalConnectors: m.personalConnectors.filter(
+                (c) => c.toLowerCase() !== connector.toLowerCase(),
+              ),
+            }
+          : m,
+      ),
+    });
+  }
+}
 
 function buildCleanState(
   orgName: string,
@@ -85,9 +153,17 @@ function buildCleanState(
 function connectorStatusEntry(
   ctx: RouteContext,
   id: OrgConnectorId,
+  scope: ConnectorScope = "service",
+  opts: { readonly userId?: string; readonly teamId?: string } = {},
 ): { readonly connected: boolean; readonly account?: string } {
-  const connected = Boolean(ctx.secretVault.getNamed(id));
-  const account = ctx.getConnectorAccounts()[id];
+  const key = connectorVaultKey(id, scope, opts);
+  const connected = Boolean(ctx.secretVault.getNamed(key));
+  const account =
+    scope === "team" && opts.teamId
+      ? ctx.getTeamConnectorAccounts(opts.teamId)[id]
+      : scope === "personal" && opts.userId
+        ? ctx.getPersonalConnectorAccounts(opts.userId)[id]
+        : ctx.getConnectorAccounts()[id];
   return connected && account ? { connected, account } : { connected };
 }
 
@@ -97,6 +173,7 @@ export async function handlePublicSetupRoutes(
   res: ServerResponse,
   method: string,
   path: string,
+  url?: URL,
 ): Promise<boolean> {
   if (method === "GET" && path === "/api/org") {
     sendJson(res, 200, ctx.getOrgMeta());
@@ -141,8 +218,12 @@ export async function handlePublicSetupRoutes(
     ctx.setState(nextState);
     ctx.persist();
 
-    const sessionToken = `hrz_ses_${randomBytes(16).toString("hex")}`;
-    ctx.validSessionTokens.add(sessionToken);
+    const sessionToken = ctx.sessionStore.issue({
+      userId: nextState.orgMembers[0]?.id ?? "usr_admin",
+      name: adminName,
+      role: "admin",
+      teams,
+    });
     await ctx.bus.publish({
       topic: "org.initialized",
       sourcePrincipal: "user/admin",
@@ -202,10 +283,41 @@ export async function handlePublicSetupRoutes(
   }
 
   if (method === "GET" && path === "/api/connectors/status") {
+    const scope = parseConnectorScope(url?.searchParams.get("scope"));
+    let userId: string | undefined;
+    let teamId: string | undefined;
+    if (scope === "team") {
+      const rawTeam = url?.searchParams.get("teamId")?.trim() ?? "";
+      if (!rawTeam || !teamSlug(rawTeam)) {
+        sendJson(res, 400, { error: "team_required" });
+        return true;
+      }
+      if (!requireTeamAccess(ctx, req, res, rawTeam)) {
+        return true;
+      }
+      teamId = rawTeam;
+    } else if (scope === "personal") {
+      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+      if (!caller) {
+        return true;
+      }
+      userId = caller.userId;
+    }
     const connected = Object.fromEntries(
-      DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [id, connectorStatusEntry(ctx, id)]),
+      DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [
+        id,
+        connectorStatusEntry(ctx, id, scope, {
+          ...(userId ? { userId } : {}),
+          ...(teamId ? { teamId } : {}),
+        }),
+      ]),
     );
-    sendJson(res, 200, { connected });
+    sendJson(res, 200, {
+      ...(scope !== "service" ? { scope } : {}),
+      ...(teamId ? { teamId } : {}),
+      ...(userId ? { userId } : {}),
+      connected,
+    });
     return true;
   }
 
@@ -238,6 +350,9 @@ export async function handleMutatingSetupRoutes(
   path: string,
 ): Promise<boolean> {
   if (method === "POST" && path === "/api/sandboxes/test") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId : "";
     const poolId = typeof body.poolId === "string" ? body.poolId.trim() : "";
@@ -270,6 +385,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/sandboxes/pairing") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const cpUrl =
       typeof body.controlPlaneUrl === "string" && body.controlPlaneUrl.trim()
@@ -280,6 +398,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/settings/default-sandbox") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const poolId = typeof body.poolId === "string" ? body.poolId : "";
     const state = ctx.getState();
@@ -294,6 +415,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/sandboxes/pools") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId : "";
     const plugin = ctx.sandboxRegistry.get(providerId);
@@ -375,6 +499,9 @@ export async function handleMutatingSetupRoutes(
 
   const patchPoolMatch = /^\/api\/sandboxes\/pools\/([^/]+)$/.exec(path);
   if (method === "PATCH" && patchPoolMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const poolId = decodeURIComponent(patchPoolMatch[1]);
     const state = ctx.getState();
     const existing = state.sandboxPools.find((p) => p.id === poolId);
@@ -468,6 +595,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/models/test") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const provider =
       body.provider === "anthropic" ||
@@ -508,6 +638,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/models/config") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const current = ctx.getOrgModel();
     const parseSelection = (
@@ -582,6 +715,29 @@ export async function handleMutatingSetupRoutes(
 
   if (method === "POST" && path === "/api/connectors/test") {
     const body = await readJson(req);
+    const scope = parseConnectorScope(body.scope);
+    let userId: string | undefined;
+    let teamId: string | undefined;
+    if (scope === "team") {
+      const rawTeam = typeof body.teamId === "string" ? body.teamId.trim() : "";
+      if (!rawTeam || !teamSlug(rawTeam)) {
+        sendJson(res, 400, { error: "team_required" });
+        return true;
+      }
+      if (!requireTeamAccess(ctx, req, res, rawTeam)) {
+        return true;
+      }
+      teamId = rawTeam;
+    } else if (scope === "personal") {
+      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+      if (!caller) {
+        return true;
+      }
+      userId = caller.userId;
+    } else if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+
     const plugin =
       typeof body.connector === "string"
         ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
@@ -606,18 +762,116 @@ export async function handleMutatingSetupRoutes(
     }
     const result = await testOrgConnector(connector, token, ctx.fetchImpl);
     if (result.healthy) {
-      ctx.secretVault.setNamed(connector, token);
-      ctx.setConnectorAccount(connector, result.account);
-      ctx.persist();
-      if (ctx.getOrgMeta().initialized) {
-        ctx.wikiLibrarian.enqueueConnectorSync(connector);
+      const vaultKey = connectorVaultKey(connector, scope, {
+        ...(userId ? { userId } : {}),
+        ...(teamId ? { teamId } : {}),
+      });
+      ctx.secretVault.setNamed(vaultKey, token);
+      if (scope === "team" && teamId) {
+        const slug = teamSlug(teamId);
+        ctx.setTeamConnectorAccount(teamId, connector, result.account);
+        ctx.persist();
+        await ctx.bus.publish({
+          topic: "connector.connected",
+          sourcePrincipal: `team/${slug}`,
+          targetScope: `team/${slug}`,
+          payload: {
+            scope: "team",
+            teamId,
+            teamSlug: slug,
+            connector,
+            ...(result.account ? { account: result.account } : {}),
+          },
+        });
+      } else if (scope === "personal" && userId) {
+        ctx.setPersonalConnectorAccount(userId, connector, result.account);
+        syncPersonalMemberConnector(ctx, userId, connector, true);
+        ctx.persist();
+        await ctx.bus.publish({
+          topic: "connector.connected",
+          sourcePrincipal: `user/${userId}`,
+          targetScope: `personal/${userId}`,
+          payload: {
+            scope: "personal",
+            ownerUserId: userId,
+            connector,
+            ...(result.account ? { account: result.account } : {}),
+          },
+        });
+      } else {
+        ctx.setConnectorAccount(connector, result.account);
+        ctx.persist();
+        if (ctx.getOrgMeta().initialized) {
+          ctx.wikiLibrarian.enqueueConnectorSync(connector);
+        }
       }
     }
     sendJson(res, 200, result);
     return true;
   }
 
+  if (method === "POST" && path === "/api/connectors/disconnect") {
+    const body = await readJson(req);
+    const scope = parseConnectorScope(body.scope);
+    let userId: string | undefined;
+    let teamId: string | undefined;
+    if (scope === "team") {
+      const rawTeam = typeof body.teamId === "string" ? body.teamId.trim() : "";
+      if (!rawTeam || !teamSlug(rawTeam)) {
+        sendJson(res, 400, { error: "team_required" });
+        return true;
+      }
+      if (!requireTeamAccess(ctx, req, res, rawTeam)) {
+        return true;
+      }
+      teamId = rawTeam;
+    } else if (scope === "personal") {
+      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+      if (!caller) {
+        return true;
+      }
+      userId = caller.userId;
+    } else if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+
+    const plugin =
+      typeof body.connector === "string"
+        ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
+        : undefined;
+    if (!plugin) {
+      sendJson(res, 400, { error: "unsupported_connector" });
+      return true;
+    }
+    const connector: OrgConnectorId = plugin.id;
+    const vaultKey = connectorVaultKey(connector, scope, {
+      ...(userId ? { userId } : {}),
+      ...(teamId ? { teamId } : {}),
+    });
+    const removed = ctx.secretVault.deleteNamed(vaultKey);
+    if (scope === "team" && teamId) {
+      ctx.setTeamConnectorAccount(teamId, connector, undefined);
+    } else if (scope === "personal" && userId) {
+      ctx.setPersonalConnectorAccount(userId, connector, undefined);
+      syncPersonalMemberConnector(ctx, userId, connector, false);
+    } else {
+      ctx.setConnectorAccount(connector, undefined);
+    }
+    ctx.persist();
+    sendJson(res, 200, {
+      ok: true,
+      disconnected: removed,
+      connector,
+      scope,
+      ...(teamId ? { teamId } : {}),
+    });
+    return true;
+  }
+
   if (method === "POST" && path === "/api/mcp/servers") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const preset = MCP_PRESETS.find((p) => p.id === body.presetId);
     const urlStr =
@@ -660,6 +914,9 @@ export async function handleMutatingSetupRoutes(
 
   const mcpPermMatch = /^\/api\/mcp\/servers\/([^/]+)\/permissions$/.exec(path);
   if (method === "POST" && mcpPermMatch?.[1]) {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const serverId = decodeURIComponent(mcpPermMatch[1]);
     const body = await readJson(req);
     const toolName = typeof body.toolName === "string" ? body.toolName : "";
@@ -694,6 +951,9 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/settings/org-url") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const body = await readJson(req);
     const raw = typeof body.url === "string" ? body.url.trim().replace(/\/+$/, "") : "";
     let parsed: URL;

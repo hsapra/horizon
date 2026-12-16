@@ -695,24 +695,64 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         nextArtifacts = upsertCrewArtifact(nextArtifacts, art);
       }
 
-      const freshInboxItems = runOut.createdInboxItems.filter((candidate) => {
-        if (candidate.category === "known_unknown") {
-          // Never spam multiple open questions for the same crew while waiting on a human answer.
-          return !latestState.inbox.some(
-            (existing) =>
-              existing.crewId === crewId &&
-              existing.status === "open" &&
-              existing.category === "known_unknown",
-          );
+      let mergedInbox = [...latestState.inbox];
+      const freshInboxItems: typeof runOut.createdInboxItems extends readonly (infer T)[]
+        ? T[]
+        : never = [];
+
+      for (const candidate of runOut.createdInboxItems) {
+        const normEntity = candidate.contextEntity.trim().toLowerCase();
+        const matchIdx = mergedInbox.findIndex((existing) => {
+          if (existing.crewId !== crewId || existing.status !== "open") {
+            return false;
+          }
+          if (candidate.category === "known_unknown" && existing.category === "known_unknown") {
+            return true;
+          }
+          if (existing.category !== candidate.category) {
+            return false;
+          }
+          if (normEntity && existing.contextEntity.trim().toLowerCase() === normEntity) {
+            return true;
+          }
+          return existing.title.trim().toLowerCase() === candidate.title.trim().toLowerCase();
+        });
+
+        if (matchIdx >= 0) {
+          const existing = mergedInbox[matchIdx];
+          if (existing) {
+            // Update the existing open Inbox item in place instead of piling up duplicates.
+            mergedInbox = mergedInbox.map((item, idx) =>
+              idx === matchIdx
+                ? {
+                    ...existing,
+                    title: candidate.title,
+                    summary: candidate.summary,
+                    proposedAction: candidate.proposedAction,
+                    createdAt: candidate.createdAt,
+                    ...(candidate.pausedBy ? { pausedBy: candidate.pausedBy } : {}),
+                    ...(candidate.sourceSessionId
+                      ? { sourceSessionId: candidate.sourceSessionId }
+                      : {}),
+                    ...(candidate.sourceEventSeq !== undefined
+                      ? { sourceEventSeq: candidate.sourceEventSeq }
+                      : {}),
+                    ...(candidate.previewDiff ? { previewDiff: candidate.previewDiff } : {}),
+                  }
+                : item,
+            );
+            const pending = options.pendingWrites.get(candidate.id);
+            if (pending) {
+              options.pendingWrites.delete(candidate.id);
+              options.pendingWrites.set(existing.id, { ...pending, itemId: existing.id });
+            }
+          }
+          continue;
         }
-        return !latestState.inbox.some(
-          (existing) =>
-            existing.crewId === crewId &&
-            existing.status === "open" &&
-            existing.category === candidate.category &&
-            existing.title.toLowerCase() === candidate.title.toLowerCase(),
-        );
-      });
+
+        freshInboxItems.push(candidate);
+        mergedInbox = [candidate, ...mergedInbox];
+      }
 
       const decision: DecisionRecord = {
         id: `dec_${runId}`,
@@ -734,7 +774,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         ...latestState,
         crews: nextCrews,
         artifacts: nextArtifacts,
-        inbox: [...freshInboxItems, ...latestState.inbox],
+        inbox: mergedInbox,
         modelRoutes: recordModelRouteSpend(latestState.modelRoutes, modelConfig, runOut.costUsd),
         workingNow: latestState.workingNow.filter((w) => w.id !== workId),
         decisionLedger: [decision, ...latestState.decisionLedger].slice(0, 80),

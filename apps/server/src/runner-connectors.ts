@@ -11,7 +11,32 @@ import {
 } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import { crewSlug } from "./daemon-helpers.js";
+import { teamSlug } from "./sessions.js";
 import type { EncryptedHostVault } from "./vault.js";
+
+/**
+ * Resolves a connector credential strictly within a crew's authorized boundary:
+ * 1. Matching team connector `team:<teamSlug>:<connectorId>` for teams in `teamIds`
+ * 2. Fallback to org-wide service connector `<connectorId>`
+ * Never accesses credentials belonging to teams outside `teamIds`.
+ */
+export function resolveScopedConnectorSecret(
+  secretVault: EncryptedHostVault,
+  connectorId: string,
+  teamIds?: readonly string[],
+): string | undefined {
+  for (const team of teamIds ?? []) {
+    const slug = teamSlug(team);
+    if (!slug) {
+      continue;
+    }
+    const teamSecret = secretVault.getNamed(`team:${slug}:${connectorId}`);
+    if (teamSecret) {
+      return teamSecret;
+    }
+  }
+  return secretVault.getNamed(connectorId) ?? secretVault.getById(connectorId);
+}
 
 export interface PendingToolWrite {
   readonly itemId: string;
@@ -39,10 +64,11 @@ export function buildLiveConnectorTools(params: {
   readonly mcpServers: readonly ConnectedMcpServer[];
   readonly fetchImpl: typeof fetch;
   readonly allowAskInbox?: boolean;
+  readonly teamIds?: readonly string[];
 }): Map<string, ResolvedToolEntry> {
   const map = new Map<string, ResolvedToolEntry>();
   for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
-    if (!params.secretVault.getNamed(plugin.id)) {
+    if (!resolveScopedConnectorSecret(params.secretVault, plugin.id, params.teamIds)) {
       continue;
     }
     for (const def of plugin.createTools({ fetchImpl: params.fetchImpl })) {
@@ -103,12 +129,13 @@ export async function invokeLiveTool(params: {
   readonly args: Record<string, unknown>;
   readonly secretVault: EncryptedHostVault;
   readonly nowSec: number;
+  readonly teamIds?: readonly string[];
 }): Promise<
   { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly error: string }
 > {
+  const effectiveTeams = params.teamIds ?? params.crew?.access.sharedTeams;
   const secret =
-    params.secretVault.getNamed(params.def.connector) ??
-    params.secretVault.getById(params.def.connector) ??
+    resolveScopedConnectorSecret(params.secretVault, params.def.connector, effectiveTeams) ??
     (params.def.name.startsWith("mcp.") ? "mcp_public" : undefined);
   if (!secret) {
     return { ok: false, error: `missing_credential:${params.def.connector}` };
@@ -348,11 +375,13 @@ export async function executeApprovedWrite(params: {
     params.pendingWrites.delete(params.itemId);
     return { tool: pending.tool, result: existing.result, alreadyExecuted: true };
   }
+  const crewTeamIds = params.crew?.access.sharedTeams;
   const tools = buildLiveConnectorTools({
     secretVault: params.secretVault,
     mcpServers: params.mcpServers,
     fetchImpl: params.fetchImpl,
     allowAskInbox: true,
+    ...(crewTeamIds ? { teamIds: crewTeamIds } : {}),
   });
   const entry = tools.get(pending.tool);
   if (!entry) {
@@ -370,6 +399,7 @@ export async function executeApprovedWrite(params: {
     args: resolvedArgs,
     secretVault: params.secretVault,
     nowSec: Math.floor(params.nowMs() / 1000),
+    ...(crewTeamIds ? { teamIds: crewTeamIds } : {}),
   });
   if (!invoked.ok) {
     throw new Error(invoked.error);

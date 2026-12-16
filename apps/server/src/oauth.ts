@@ -7,10 +7,14 @@ import {
   parseOAuthAccountPool,
   resolveOAuthAccessToken,
 } from "@horizon/proxy";
+import { teamSlug } from "./sessions.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 const PENDING_STATE_TTL_MS = 10 * 60 * 1_000;
 const PERSONAL_OWNERS_INDEX_KEY = "oauth:personal-owners";
+const TEAM_OWNERS_INDEX_KEY = "oauth:team-owners";
+
+export type OAuthScope = "service" | "team" | "personal";
 
 export interface OAuthConsoleLink {
   readonly label: string;
@@ -49,8 +53,9 @@ export interface OAuthConnectedAccount {
   readonly id: string;
   readonly email: string;
   readonly label?: string;
-  readonly scope: "service" | "personal";
+  readonly scope: OAuthScope;
   readonly ownerUserId?: string;
+  readonly teamId?: string;
   readonly services: readonly OrgConnectorId[];
   readonly isDefault: boolean;
   readonly hasRefreshToken: boolean;
@@ -61,8 +66,9 @@ export interface OAuthProviderStatus {
   readonly displayName: string;
   readonly description: string;
   readonly logoId: string;
-  readonly scope: "service" | "personal";
+  readonly scope: OAuthScope;
   readonly ownerUserId?: string;
+  readonly teamId?: string;
   readonly services: readonly (OAuthServiceOption & { readonly connected: boolean })[];
   readonly accounts: readonly OAuthConnectedAccount[];
   readonly redirectUri: string;
@@ -81,8 +87,9 @@ export interface ConnectedConnectorAccountRef {
   readonly id: string;
   readonly email: string;
   readonly label?: string;
-  readonly scope: "service" | "personal";
+  readonly scope: OAuthScope;
   readonly ownerUserId?: string;
+  readonly teamId?: string;
 }
 
 interface PendingOAuthFlow {
@@ -90,8 +97,9 @@ interface PendingOAuthFlow {
   readonly connectorIds: readonly OrgConnectorId[];
   readonly codeVerifier: string;
   readonly redirectUri: string;
-  readonly scope: "service" | "personal";
+  readonly scope: OAuthScope;
   readonly userId?: string;
+  readonly teamId?: string;
   readonly label?: string;
   readonly createdAtMs: number;
 }
@@ -108,8 +116,9 @@ export interface OAuthCallbackResult {
   readonly ok: boolean;
   readonly providerId: string;
   readonly connectorIds?: readonly OrgConnectorId[];
-  readonly scope?: "service" | "personal";
+  readonly scope?: OAuthScope;
   readonly userId?: string;
+  readonly teamId?: string;
   readonly accountId?: string;
   readonly account?: string;
   readonly label?: string;
@@ -117,15 +126,20 @@ export interface OAuthCallbackResult {
 }
 
 export interface OAuthManager {
-  listProviders(scope?: "service" | "personal", userId?: string): readonly OAuthProviderStatus[];
+  listProviders(
+    scope?: OAuthScope,
+    userId?: string,
+    teamId?: string,
+  ): readonly OAuthProviderStatus[];
   getProvider(providerId: string): OAuthProviderSpec | undefined;
   saveClientCredentials(providerId: string, clientId: string, clientSecret: string): void;
   startAuthorization(
     providerId: string,
     opts?: {
       readonly services?: readonly OrgConnectorId[];
-      readonly scope?: "service" | "personal";
+      readonly scope?: OAuthScope;
       readonly userId?: string;
+      readonly teamId?: string;
       readonly label?: string;
     },
   ): {
@@ -140,29 +154,33 @@ export interface OAuthManager {
   ): Promise<OAuthCallbackResult>;
   getValidAccessToken(
     connectorId: OrgConnectorId,
-    scope?: "service" | "personal",
+    scope?: OAuthScope,
     userId?: string,
     requestedAccount?: string,
+    teamId?: string,
   ): Promise<string | null>;
   listAllConnectedAccounts(connectorId: OrgConnectorId): readonly ConnectedConnectorAccountRef[];
   setDefaultAccount(
     providerId: string,
     accountId: string,
-    scope?: "service" | "personal",
+    scope?: OAuthScope,
     userId?: string,
+    teamId?: string,
   ): boolean;
   updateAccountLabel(
     providerId: string,
     accountId: string,
     label: string,
-    scope?: "service" | "personal",
+    scope?: OAuthScope,
     userId?: string,
+    teamId?: string,
   ): boolean;
   disconnect(
     providerId: string,
-    scope?: "service" | "personal",
+    scope?: OAuthScope,
     userId?: string,
     accountId?: string,
+    teamId?: string,
   ): readonly OrgConnectorId[];
 }
 
@@ -271,11 +289,18 @@ function maskClientId(clientId: string): string {
 
 function vaultTokenKey(
   connectorId: OrgConnectorId,
-  scope: "service" | "personal" = "service",
+  scope: OAuthScope = "service",
   userId?: string,
+  teamId?: string,
 ): string {
   if (scope === "personal" && userId?.trim()) {
     return `personal:${userId.trim()}:${connectorId}`;
+  }
+  if (scope === "team" && teamId?.trim()) {
+    const slug = teamSlug(teamId);
+    if (slug) {
+      return `team:${slug}:${connectorId}`;
+    }
   }
   return connectorId;
 }
@@ -335,22 +360,50 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
     }
   }
 
+  function readTeamOwners(): string[] {
+    const raw = options.secretVault.getNamed(TEAM_OWNERS_INDEX_KEY);
+    if (!raw) {
+      return [];
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function registerTeamOwner(teamId: string): void {
+    const slug = teamSlug(teamId);
+    if (!slug) {
+      return;
+    }
+    const existing = readTeamOwners();
+    if (!existing.includes(slug)) {
+      options.secretVault.setNamed(TEAM_OWNERS_INDEX_KEY, JSON.stringify([...existing, slug]));
+    }
+  }
+
   function readPool(
     connectorId: OrgConnectorId,
-    scope: "service" | "personal",
+    scope: OAuthScope,
     userId?: string,
+    teamId?: string,
   ): OAuthAccountPool | null {
-    const raw = options.secretVault.getNamed(vaultTokenKey(connectorId, scope, userId));
+    const raw = options.secretVault.getNamed(vaultTokenKey(connectorId, scope, userId, teamId));
     return raw ? parseOAuthAccountPool(raw) : null;
   }
 
   function writePool(
     connectorId: OrgConnectorId,
-    scope: "service" | "personal",
+    scope: OAuthScope,
     userId: string | undefined,
+    teamId: string | undefined,
     pool: OAuthAccountPool | null,
   ): void {
-    const key = vaultTokenKey(connectorId, scope, userId);
+    const key = vaultTokenKey(connectorId, scope, userId, teamId);
     if (!pool || pool.accounts.length === 0) {
       options.secretVault.deleteNamed(key);
       return;
@@ -404,8 +457,9 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       return providers.get(providerId);
     },
 
-    listProviders(scope, userId) {
-      const resolvedScope = scope ?? "service";
+    listProviders(scope, userId, teamId) {
+      const resolvedScope: OAuthScope =
+        scope === "personal" ? "personal" : scope === "team" ? "team" : "service";
       return [...providers.values()].map((spec) => {
         const { origin, redirectUri } = buildUrls(spec.id);
         const { clientId, clientSecret } = resolveClientCreds(spec);
@@ -416,8 +470,9 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
             id: string;
             email: string;
             label?: string;
-            scope: "service" | "personal";
+            scope: OAuthScope;
             ownerUserId?: string;
+            teamId?: string;
             services: OrgConnectorId[];
             isDefault: boolean;
             hasRefreshToken: boolean;
@@ -425,7 +480,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
         >();
 
         const serviceStatuses = spec.services.map((svc) => {
-          const pool = readPool(svc.connectorId, resolvedScope, userId);
+          const pool = readPool(svc.connectorId, resolvedScope, userId, teamId);
           if (pool && pool.accounts.length > 0) {
             connectedConnectors.push(svc.connectorId);
             for (const acct of pool.accounts) {
@@ -448,6 +503,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
                   ...(acct.label ? { label: acct.label } : {}),
                   scope: resolvedScope,
                   ...(resolvedScope === "personal" && userId ? { ownerUserId: userId } : {}),
+                  ...(resolvedScope === "team" && teamId ? { teamId } : {}),
                   services: [svc.connectorId],
                   isDefault: isDef,
                   hasRefreshToken: Boolean(acct.bundle.refreshToken),
@@ -470,6 +526,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
           logoId: spec.logoId,
           scope: resolvedScope,
           ...(resolvedScope === "personal" && userId ? { ownerUserId: userId } : {}),
+          ...(resolvedScope === "team" && teamId ? { teamId } : {}),
           services: serviceStatuses,
           accounts,
           redirectUri,
@@ -513,10 +570,15 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       if (!clientId || !clientSecret) {
         throw new Error(`Save ${spec.displayName} Client ID and Client Secret first.`);
       }
-      const scope = opts?.scope === "personal" ? "personal" : "service";
+      const scope: OAuthScope =
+        opts?.scope === "personal" ? "personal" : opts?.scope === "team" ? "team" : "service";
       const userId = opts?.userId?.trim() || undefined;
+      const teamId = opts?.teamId?.trim() || undefined;
       if (scope === "personal" && !userId) {
         throw new Error("Personal OAuth connections require a userId");
+      }
+      if (scope === "team" && (!teamId || !teamSlug(teamId))) {
+        throw new Error("Team OAuth connections require a teamId");
       }
       const requested = opts?.services?.length
         ? spec.services.filter((s) => opts.services?.includes(s.connectorId))
@@ -543,6 +605,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
         redirectUri,
         scope,
         ...(userId ? { userId } : {}),
+        ...(teamId ? { teamId } : {}),
         ...(label ? { label } : {}),
         createdAtMs: nowMs(),
       });
@@ -633,9 +696,12 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       if (pending.scope === "personal" && pending.userId) {
         registerPersonalOwner(pending.userId);
       }
+      if (pending.scope === "team" && pending.teamId) {
+        registerTeamOwner(pending.teamId);
+      }
 
       for (const connectorId of pending.connectorIds) {
-        const existingPool = readPool(connectorId, pending.scope, pending.userId);
+        const existingPool = readPool(connectorId, pending.scope, pending.userId, pending.teamId);
         const existingEntry = existingPool?.accounts.find((a) => a.id === accountId);
         const refreshToken = tokenData.refresh_token?.trim() || existingEntry?.bundle.refreshToken;
         const label = pending.label || existingEntry?.label;
@@ -656,6 +722,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
           ...(pending.scope === "personal" && pending.userId
             ? { ownerUserId: pending.userId }
             : {}),
+          ...(pending.scope === "team" && pending.teamId ? { teamId: pending.teamId } : {}),
           bundle,
         };
         const nextAccounts = existingPool
@@ -668,7 +735,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
           defaultAccountId: existingPool?.defaultAccountId ?? accountId,
           accounts: nextAccounts,
         };
-        writePool(connectorId, pending.scope, pending.userId, nextPool);
+        writePool(connectorId, pending.scope, pending.userId, pending.teamId, nextPool);
       }
 
       return {
@@ -677,6 +744,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
         connectorIds: pending.connectorIds,
         scope: pending.scope,
         ...(pending.userId ? { userId: pending.userId } : {}),
+        ...(pending.teamId ? { teamId: pending.teamId } : {}),
         accountId,
         account: email,
         ...(pending.label ? { label: pending.label } : {}),
@@ -688,9 +756,11 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       scope,
       userId,
       requestedAccount,
+      teamId,
     ): Promise<string | null> {
-      const resolvedScope = scope ?? "service";
-      const key = vaultTokenKey(connectorId, resolvedScope, userId);
+      const resolvedScope: OAuthScope =
+        scope === "personal" ? "personal" : scope === "team" ? "team" : "service";
+      const key = vaultTokenKey(connectorId, resolvedScope, userId, teamId);
       const raw = options.secretVault.getNamed(key);
       if (!raw) {
         return null;
@@ -716,6 +786,18 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
           scope: "service",
         });
       }
+      for (const slug of readTeamOwners()) {
+        const teamPool = readPool(connectorId, "team", undefined, slug);
+        for (const acct of teamPool?.accounts ?? []) {
+          refs.push({
+            id: acct.id,
+            email: acct.email,
+            ...(acct.label ? { label: acct.label } : {}),
+            scope: "team",
+            teamId: acct.teamId ?? slug,
+          });
+        }
+      }
       for (const ownerUserId of readPersonalOwners()) {
         const personalPool = readPool(connectorId, "personal", ownerUserId);
         for (const acct of personalPool?.accounts ?? []) {
@@ -731,18 +813,19 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       return refs;
     },
 
-    setDefaultAccount(providerId, accountId, scope, userId): boolean {
+    setDefaultAccount(providerId, accountId, scope, userId, teamId): boolean {
       const spec = providers.get(providerId);
       if (!spec) {
         return false;
       }
-      const resolvedScope = scope ?? "service";
+      const resolvedScope: OAuthScope =
+        scope === "personal" ? "personal" : scope === "team" ? "team" : "service";
       const norm = normalizeAccountId(accountId);
       let updated = false;
       for (const svc of spec.services) {
-        const pool = readPool(svc.connectorId, resolvedScope, userId);
+        const pool = readPool(svc.connectorId, resolvedScope, userId, teamId);
         if (pool?.accounts.some((a) => a.id === norm)) {
-          writePool(svc.connectorId, resolvedScope, userId, {
+          writePool(svc.connectorId, resolvedScope, userId, teamId, {
             ...pool,
             defaultAccountId: norm,
           });
@@ -752,19 +835,20 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       return updated;
     },
 
-    updateAccountLabel(providerId, accountId, label, scope, userId): boolean {
+    updateAccountLabel(providerId, accountId, label, scope, userId, teamId): boolean {
       const spec = providers.get(providerId);
       if (!spec) {
         return false;
       }
-      const resolvedScope = scope ?? "service";
+      const resolvedScope: OAuthScope =
+        scope === "personal" ? "personal" : scope === "team" ? "team" : "service";
       const norm = normalizeAccountId(accountId);
       const cleanLabel = label.trim().slice(0, 32);
       let updated = false;
       for (const svc of spec.services) {
-        const pool = readPool(svc.connectorId, resolvedScope, userId);
+        const pool = readPool(svc.connectorId, resolvedScope, userId, teamId);
         if (pool?.accounts.some((a) => a.id === norm)) {
-          writePool(svc.connectorId, resolvedScope, userId, {
+          writePool(svc.connectorId, resolvedScope, userId, teamId, {
             ...pool,
             accounts: pool.accounts.map((a) => {
               if (a.id !== norm) {
@@ -775,6 +859,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
                 email: a.email,
                 scope: a.scope,
                 ...(a.ownerUserId ? { ownerUserId: a.ownerUserId } : {}),
+                ...(a.teamId ? { teamId: a.teamId } : {}),
                 ...(cleanLabel ? { label: cleanLabel } : {}),
                 bundle: a.bundle,
               };
@@ -787,34 +872,35 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       return updated;
     },
 
-    disconnect(providerId, scope, userId, accountId): readonly OrgConnectorId[] {
+    disconnect(providerId, scope, userId, accountId, teamId): readonly OrgConnectorId[] {
       const spec = providers.get(providerId);
       if (!spec) {
         return [];
       }
-      const resolvedScope = scope ?? "service";
+      const resolvedScope: OAuthScope =
+        scope === "personal" ? "personal" : scope === "team" ? "team" : "service";
       const normTarget = accountId ? normalizeAccountId(accountId) : null;
       const removed: OrgConnectorId[] = [];
       for (const svc of spec.services) {
         if (!normTarget) {
-          const key = vaultTokenKey(svc.connectorId, resolvedScope, userId);
+          const key = vaultTokenKey(svc.connectorId, resolvedScope, userId, teamId);
           if (options.secretVault.deleteNamed(key)) {
             removed.push(svc.connectorId);
           }
           continue;
         }
-        const pool = readPool(svc.connectorId, resolvedScope, userId);
+        const pool = readPool(svc.connectorId, resolvedScope, userId, teamId);
         if (!pool || !pool.accounts.some((a) => a.id === normTarget)) {
           continue;
         }
         const remaining = pool.accounts.filter((a) => a.id !== normTarget);
         if (remaining.length === 0) {
-          writePool(svc.connectorId, resolvedScope, userId, null);
+          writePool(svc.connectorId, resolvedScope, userId, teamId, null);
           removed.push(svc.connectorId);
         } else {
           const nextDefault =
             pool.defaultAccountId === normTarget ? (remaining[0]?.id ?? "") : pool.defaultAccountId;
-          writePool(svc.connectorId, resolvedScope, userId, {
+          writePool(svc.connectorId, resolvedScope, userId, teamId, {
             kind: "oauth_account_pool",
             defaultAccountId: nextDefault,
             accounts: remaining,

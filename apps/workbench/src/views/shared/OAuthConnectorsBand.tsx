@@ -2,6 +2,7 @@ import { ExternalLink } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type {
   ConnectorId,
+  ConnectorScope,
   ControlPlane,
   GmailPollerStatus,
   OAuthProviderStatus,
@@ -15,6 +16,10 @@ interface OAuthConnectorsBandProps {
   readonly offline: boolean;
   readonly activeUserId?: string;
   readonly activeUserName?: string;
+  readonly scope?: ConnectorScope;
+  readonly teamId?: string;
+  readonly canManageOrgConfig?: boolean;
+  readonly defaultOpen?: boolean;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }
 
@@ -23,9 +28,14 @@ export function OAuthConnectorsBand({
   offline,
   activeUserId,
   activeUserName,
+  scope,
+  teamId,
+  canManageOrgConfig = true,
+  defaultOpen = false,
   onConnected,
 }: OAuthConnectorsBandProps) {
   const [orgProviders, setOrgProviders] = useState<readonly OAuthProviderStatus[]>([]);
+  const [teamProviders, setTeamProviders] = useState<readonly OAuthProviderStatus[]>([]);
   const [personalProviders, setPersonalProviders] = useState<readonly OAuthProviderStatus[]>([]);
   const [gmailPoller, setGmailPoller] = useState<GmailPollerStatus | null>(null);
 
@@ -33,20 +43,26 @@ export function OAuthConnectorsBand({
     if (offline) {
       return;
     }
-    const [orgRes, personalRes] = await Promise.all([
+    const [orgRes, teamRes, personalRes] = await Promise.all([
       api.listOAuthProviders("service"),
+      teamId ? api.listOAuthProviders("team", undefined, teamId) : Promise.resolve(null),
       activeUserId ? api.listOAuthProviders("personal", activeUserId) : Promise.resolve(null),
     ]);
     if (orgRes.ok) {
       setOrgProviders(orgRes.data.providers);
       setGmailPoller(orgRes.data.gmailPoller);
     }
+    if (teamRes?.ok) {
+      setTeamProviders(teamRes.data.providers);
+    } else if (!teamId) {
+      setTeamProviders([]);
+    }
     if (personalRes?.ok) {
       setPersonalProviders(personalRes.data.providers);
     } else if (!activeUserId) {
       setPersonalProviders([]);
     }
-  }, [api, offline, activeUserId]);
+  }, [api, offline, activeUserId, teamId]);
 
   useEffect(() => {
     void refresh();
@@ -75,12 +91,17 @@ export function OAuthConnectorsBand({
         <OAuthProviderRow
           key={orgProvider.id}
           orgProvider={orgProvider}
+          teamProvider={teamProviders.find((p) => p.id === orgProvider.id)}
           personalProvider={personalProviders.find((p) => p.id === orgProvider.id)}
           gmailPoller={orgProvider.id === "google" ? gmailPoller : null}
           api={api}
           offline={offline}
           activeUserId={activeUserId}
           activeUserName={activeUserName}
+          controlledScope={scope}
+          teamId={teamId}
+          canManageOrgConfig={canManageOrgConfig}
+          defaultOpen={defaultOpen}
           onRefresh={refresh}
           onConnected={onConnected}
         />
@@ -91,28 +112,38 @@ export function OAuthConnectorsBand({
 
 function OAuthProviderRow({
   orgProvider,
+  teamProvider,
   personalProvider,
   gmailPoller,
   api,
   offline,
   activeUserId,
   activeUserName,
+  controlledScope,
+  teamId,
+  canManageOrgConfig,
+  defaultOpen,
   onRefresh,
   onConnected,
 }: {
   readonly orgProvider: OAuthProviderStatus;
+  readonly teamProvider?: OAuthProviderStatus;
   readonly personalProvider?: OAuthProviderStatus;
   readonly gmailPoller: GmailPollerStatus | null;
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly activeUserId?: string;
   readonly activeUserName?: string;
+  readonly controlledScope?: ConnectorScope;
+  readonly teamId?: string;
+  readonly canManageOrgConfig: boolean;
+  readonly defaultOpen: boolean;
   readonly onRefresh: () => Promise<void>;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [activeScope, setActiveScope] = useState<"service" | "personal">(
-    activeUserId ? "personal" : "service",
+  const [open, setOpen] = useState(defaultOpen);
+  const [localScope, setLocalScope] = useState<ConnectorScope>(
+    controlledScope ?? (activeUserId ? "personal" : "service"),
   );
   const [showAppSetup, setShowAppSetup] = useState(!orgProvider.clientConfigured);
   const [selectedServices, setSelectedServices] = useState<readonly ConnectorId[]>(() =>
@@ -133,17 +164,37 @@ function OAuthProviderRow({
     }
   }, [orgProvider.clientConfigured]);
 
-  const effectiveScope: "service" | "personal" =
-    activeScope === "personal" && activeUserId ? "personal" : "service";
-  const current = effectiveScope === "personal" ? (personalProvider ?? orgProvider) : orgProvider;
+  const requestedScope = controlledScope ?? localScope;
+  const effectiveScope: ConnectorScope =
+    requestedScope === "personal" && activeUserId
+      ? "personal"
+      : requestedScope === "team" && teamId
+        ? "team"
+        : "service";
+  const current =
+    effectiveScope === "personal"
+      ? (personalProvider ?? orgProvider)
+      : effectiveScope === "team"
+        ? (teamProvider ?? orgProvider)
+        : orgProvider;
   const currentAccounts =
-    effectiveScope === "personal" ? (personalProvider?.accounts ?? []) : orgProvider.accounts;
-  const totalConnected = orgProvider.accounts.length + (personalProvider?.accounts.length ?? 0);
+    effectiveScope === "personal"
+      ? (personalProvider?.accounts ?? [])
+      : effectiveScope === "team"
+        ? (teamProvider?.accounts ?? [])
+        : orgProvider.accounts;
+  const totalConnected =
+    orgProvider.accounts.length +
+    (teamProvider?.accounts.length ?? 0) +
+    (personalProvider?.accounts.length ?? 0);
 
   const detailText =
     totalConnected > 0
       ? [
           orgProvider.accounts.length > 0 ? `${orgProvider.accounts.length} org shared` : null,
+          teamProvider && teamProvider.accounts.length > 0 && teamId
+            ? `${teamProvider.accounts.length} ${teamId}`
+            : null,
           personalProvider && personalProvider.accounts.length > 0
             ? `${personalProvider.accounts.length} personal (${activeUserName ?? "you"})`
             : null,
@@ -151,6 +202,12 @@ function OAuthProviderRow({
           .filter(Boolean)
           .join(" · ")
       : orgProvider.description;
+
+  const scopeTargetParams = () => ({
+    scope: effectiveScope,
+    ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
+    ...(effectiveScope === "team" && teamId ? { teamId } : {}),
+  });
 
   function toggleService(id: ConnectorId) {
     setSelectedServices((prev) => {
@@ -197,6 +254,10 @@ function OAuthProviderRow({
     setNote(null);
     setManualAuthUrl(null);
     if (clientId.trim() || clientSecret.trim() || !orgProvider.clientConfigured) {
+      if (!canManageOrgConfig && !orgProvider.clientConfigured) {
+        setError("Ask an org admin to configure the Google OAuth app credentials first.");
+        return;
+      }
       const saved = await saveClientOnly();
       if (!saved) {
         return;
@@ -205,8 +266,7 @@ function OAuthProviderRow({
     setBusy(true);
     const res = await api.startOAuth(orgProvider.id, {
       services: selectedServices,
-      scope: effectiveScope,
-      ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
+      ...scopeTargetParams(),
       ...(accountLabel.trim() ? { label: accountLabel.trim() } : {}),
     });
     setBusy(false);
@@ -233,8 +293,7 @@ function OAuthProviderRow({
     setError(null);
     const res = await api.setDefaultOAuthAccount(orgProvider.id, {
       accountId,
-      scope: effectiveScope,
-      ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
+      ...scopeTargetParams(),
     });
     setBusy(false);
     if (res.ok) {
@@ -249,8 +308,7 @@ function OAuthProviderRow({
     setError(null);
     setNote(null);
     const res = await api.disconnectOAuth(orgProvider.id, {
-      scope: effectiveScope,
-      ...(effectiveScope === "personal" && activeUserId ? { userId: activeUserId } : {}),
+      ...scopeTargetParams(),
       accountId,
     });
     setBusy(false);
@@ -280,10 +338,17 @@ function OAuthProviderRow({
   }
 
   useEffect(() => {
-    if (orgProvider.connected && onConnected) {
-      onConnected(orgProvider.connectedConnectors, orgProvider.account);
+    if (current.connected && onConnected) {
+      onConnected(current.connectedConnectors, current.account);
     }
-  }, [orgProvider.connected, orgProvider.connectedConnectors, orgProvider.account, onConnected]);
+  }, [current.connected, current.connectedConnectors, current.account, onConnected]);
+
+  const scopeDescription =
+    effectiveScope === "personal"
+      ? `Private to ${activeUserName ?? "this user"}'s scoped sub-sessions. Add work or personal Google accounts here.`
+      : effectiveScope === "team" && teamId
+        ? `Shared only with members of ${teamId} and crews assigned to ${teamId}.`
+        : "Shared across org crews (e.g. support@, sales@, ops@). Crews can target any connected account by email or label.";
 
   return (
     <div>
@@ -293,9 +358,9 @@ function OAuthProviderRow({
         detail={detailText}
         trailing={
           <div className="flex items-center gap-2">
-            {totalConnected > 0 ? <Ready /> : null}
+            {currentAccounts.length > 0 ? <Ready /> : null}
             <RowButton aria-expanded={open} disabled={offline} onClick={() => setOpen((v) => !v)}>
-              {open ? "Close" : totalConnected > 0 ? "Manage accounts" : "Set up"}
+              {open ? "Close" : currentAccounts.length > 0 ? "Manage accounts" : "Set up"}
             </RowButton>
           </div>
         }
@@ -303,35 +368,58 @@ function OAuthProviderRow({
       {open ? (
         <Panel>
           <div className="space-y-4">
-            {/* Scope switcher: Personal per-person multi-account vs Shared Org multi-account */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
-              <div className="inline-flex rounded-[7px] border border-[var(--border)] p-0.5 text-[12px]">
-                {activeUserId ? (
+              {!controlledScope ? (
+                <div className="inline-flex rounded-[7px] border border-[var(--border)] p-0.5 text-[12px]">
+                  {activeUserId ? (
+                    <button
+                      type="button"
+                      onClick={() => setLocalScope("personal")}
+                      className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+                        effectiveScope === "personal"
+                          ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                          : "text-[var(--muted)] hover:text-[var(--ink)]"
+                      }`}
+                    >
+                      Personal · {activeUserName ?? "You"} ({personalProvider?.accounts.length ?? 0}
+                      )
+                    </button>
+                  ) : null}
+                  {teamId ? (
+                    <button
+                      type="button"
+                      onClick={() => setLocalScope("team")}
+                      className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+                        effectiveScope === "team"
+                          ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                          : "text-[var(--muted)] hover:text-[var(--ink)]"
+                      }`}
+                    >
+                      Team · {teamId} ({teamProvider?.accounts.length ?? 0})
+                    </button>
+                  ) : null}
                   <button
                     type="button"
-                    onClick={() => setActiveScope("personal")}
+                    onClick={() => setLocalScope("service")}
                     className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                      effectiveScope === "personal"
+                      effectiveScope === "service"
                         ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
                         : "text-[var(--muted)] hover:text-[var(--ink)]"
                     }`}
                   >
-                    Personal · {activeUserName ?? "You"} ({personalProvider?.accounts.length ?? 0})
+                    Org shared ({orgProvider.accounts.length})
                   </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => setActiveScope("service")}
-                  className={`rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                    effectiveScope === "service"
-                      ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                      : "text-[var(--muted)] hover:text-[var(--ink)]"
-                  }`}
-                >
-                  Org shared ({orgProvider.accounts.length})
-                </button>
-              </div>
-              {orgProvider.clientConfigured ? (
+                </div>
+              ) : (
+                <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                  {effectiveScope === "personal"
+                    ? `Personal · ${activeUserName ?? "You"} (${personalProvider?.accounts.length ?? 0})`
+                    : effectiveScope === "team" && teamId
+                      ? `Team · ${teamId} (${teamProvider?.accounts.length ?? 0})`
+                      : `Org shared (${orgProvider.accounts.length})`}
+                </span>
+              )}
+              {orgProvider.clientConfigured && canManageOrgConfig ? (
                 <button
                   type="button"
                   onClick={() => setShowAppSetup((v) => !v)}
@@ -342,13 +430,8 @@ function OAuthProviderRow({
               ) : null}
             </div>
 
-            <p className="text-[12px] text-[var(--muted)]">
-              {effectiveScope === "personal"
-                ? `Private to ${activeUserName ?? "this user"}'s scoped sub-sessions. Add multiple work, personal, or side-project Google accounts here.`
-                : "Shared across org crews (e.g. support@, sales@, ops@). Crews can target any connected account by email or label."}
-            </p>
+            <p className="text-[12px] text-[var(--muted)]">{scopeDescription}</p>
 
-            {/* Connected accounts list for active scope */}
             {currentAccounts.length > 0 ? (
               <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
                 {currentAccounts.map((acct) => (
@@ -399,8 +482,7 @@ function OAuthProviderRow({
               </ul>
             ) : null}
 
-            {/* Guided Google Cloud OAuth App Setup (collapsed automatically once saved) */}
-            {showAppSetup ? (
+            {showAppSetup && canManageOrgConfig ? (
               <div className="space-y-4 border-b border-[var(--border)] pb-4">
                 <div className="space-y-2">
                   <div className="text-[12.5px] font-medium text-[var(--ink)]">
@@ -521,24 +603,40 @@ function OAuthProviderRow({
                   ) : null}
                 </div>
               </div>
+            ) : !orgProvider.clientConfigured ? (
+              <p className="border-b border-[var(--border)] pb-3 text-[12px] text-[var(--muted)]">
+                Google Workspace OAuth has not been configured by an org admin yet. Ask an admin to
+                add the org Google OAuth client in Workspace settings.
+              </p>
             ) : null}
 
-            {/* Add another Google account (reuses saved org OAuth app!) */}
             <div className="space-y-2.5">
               <div className="text-[12.5px] font-medium text-[var(--ink)]">
                 {currentAccounts.length > 0
-                  ? `Add another ${effectiveScope === "personal" ? "personal" : "shared org"} Google account`
-                  : `Connect ${effectiveScope === "personal" ? "your first personal" : "a shared org"} Google account`}
+                  ? `Add another ${
+                      effectiveScope === "personal"
+                        ? "personal"
+                        : effectiveScope === "team" && teamId
+                          ? `${teamId} team`
+                          : "shared org"
+                    } Google account`
+                  : `Connect ${
+                      effectiveScope === "personal"
+                        ? "your first personal"
+                        : effectiveScope === "team" && teamId
+                          ? `a ${teamId} team`
+                          : "a shared org"
+                    } Google account`}
               </div>
               <div className="flex flex-wrap items-center gap-4">
                 {orgProvider.services.map((svc) => (
                   <label
                     key={svc.connectorId}
-                    htmlFor={`oauth-svc-${svc.connectorId}`}
+                    htmlFor={`oauth-svc-${svc.connectorId}-${effectiveScope}`}
                     className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--ink)]"
                   >
                     <input
-                      id={`oauth-svc-${svc.connectorId}`}
+                      id={`oauth-svc-${svc.connectorId}-${effectiveScope}`}
                       type="checkbox"
                       checked={selectedServices.includes(svc.connectorId)}
                       onChange={() => toggleService(svc.connectorId)}
@@ -558,11 +656,18 @@ function OAuthProviderRow({
                   placeholder={
                     effectiveScope === "personal"
                       ? "Label (optional, e.g. work, personal)"
-                      : "Label (optional, e.g. support, sales)"
+                      : effectiveScope === "team"
+                        ? "Label (optional, e.g. team-inbox)"
+                        : "Label (optional, e.g. support, sales)"
                   }
                   className={`${INPUT} w-64`}
                 />
-                <RowButton disabled={offline || busy} onClick={() => void addAccount()}>
+                <RowButton
+                  disabled={
+                    offline || busy || (!orgProvider.clientConfigured && !canManageOrgConfig)
+                  }
+                  onClick={() => void addAccount()}
+                >
                   {busy
                     ? "Opening…"
                     : currentAccounts.length > 0

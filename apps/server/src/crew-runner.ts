@@ -262,6 +262,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         mcpServers: input.mcpServers,
         fetchImpl: input.fetchImpl,
         allowAskInbox: true,
+        teamIds: input.crew.access.sharedTeams,
       });
 
   const externalToolLines = isReplay
@@ -553,6 +554,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               args: toolArgs,
               secretVault: input.secretVault,
               nowSec: Math.floor(input.nowMs() / 1000),
+              teamIds: input.crew.access.sharedTeams,
             });
             return invoked.ok
               ? boundJsonValue(invoked.result, 30, 3_500)
@@ -709,6 +711,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           args: step.args,
           secretVault: input.secretVault,
           nowSec: Math.floor(stepAtMs / 1000),
+          teamIds: input.crew.access.sharedTeams,
         });
         const maxChars = entry.def.name === "github.getFile" ? 6_000 : 1_800;
         observation = invoked.ok
@@ -841,6 +844,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               args: writeArgs,
               secretVault: input.secretVault,
               nowSec: Math.floor(stepAtMs / 1000),
+              teamIds: input.crew.access.sharedTeams,
             });
             if (invoked.ok) {
               observation = boundJsonValue(invoked.result);

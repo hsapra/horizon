@@ -236,4 +236,56 @@ describe("@horizon/runtime durability, outbox, mailbox & goal loop", () => {
     expect(r3.status).toBe("dispatched");
     expect(dispatched).toHaveLength(4);
   });
+
+  it("deduplicates external writes across separate runId sessions when logicalOpKey is provided", async () => {
+    const store = createRuntimeStore();
+    const mailbox = new EntityMailbox();
+    let prCreates = 0;
+
+    const first = await runDurable(
+      store,
+      mailbox,
+      { runId: "sess_cycle_1", crewId: "crew/oss", entityKey: "crew/oss" },
+      (ctx) =>
+        ctx.outboxAction({
+          stepKey: "step_4",
+          logicalOpKey: "pr:hsapra/horizon:docs/gmail-oauth->main",
+          actionType: "github.createPullRequest",
+          args: { head: "docs/gmail-oauth", base: "main", title: "Docs: Gmail OAuth" },
+          idempotent: true,
+          async execute() {
+            prCreates += 1;
+            return { number: 42, url: "https://github.com/hsapra/horizon/pull/42" };
+          },
+        }),
+    );
+
+    // Next session with a DIFFERENT runId & stepKey attempting the same logical external write
+    const second = await runDurable(
+      store,
+      mailbox,
+      { runId: "sess_cycle_2", crewId: "crew/oss", entityKey: "crew/oss" },
+      (ctx) =>
+        ctx.outboxAction({
+          stepKey: "step_1",
+          logicalOpKey: "pr:hsapra/horizon:docs/gmail-oauth->main",
+          actionType: "github.createPullRequest",
+          args: { title: "Docs: Gmail OAuth", base: "main", head: "docs/gmail-oauth" },
+          idempotent: true,
+          async execute() {
+            prCreates += 1;
+            return { number: 99, url: "https://github.com/hsapra/horizon/pull/99" };
+          },
+        }),
+    );
+
+    expect(prCreates).toBe(1);
+    expect(first.deduped).toBe(false);
+    expect(second.deduped).toBe(true);
+    expect(second.idempotencyKey).toBe(first.idempotencyKey);
+    expect(second.result).toEqual({
+      number: 42,
+      url: "https://github.com/hsapra/horizon/pull/42",
+    });
+  });
 });

@@ -4,6 +4,7 @@ import type {
   AgentHarnessSpec,
   ArtifactKind,
   Crew,
+  FleetProgram,
   HarnessArtifact,
   ToolTransport,
   TraceEvent,
@@ -37,6 +38,7 @@ import {
   runDelegatedWorker,
 } from "./fleet-worker.js";
 import { type OrgModelConfig, boundJsonValue } from "./llm-adapter.js";
+import { computeProgramVersionHash, normalizeProgramTriggers } from "./program-runner.js";
 import {
   type RepoSkillDescriptor,
   boundHeadTail,
@@ -193,6 +195,7 @@ export interface BuiltInToolContext {
   readonly onProgress?: (label: string) => void;
   readonly recordEvent: (evt: TraceEvent) => void;
   readonly recordArtifact: (art: HarnessArtifact) => void;
+  readonly recordProgram?: (program: FleetProgram) => void;
   readonly recordSpecialist: (entry: {
     readonly role: string;
     readonly mode?: WorkerMode;
@@ -1034,6 +1037,95 @@ export async function executeBuiltInTool(
       handled: true,
       effect: "write",
       observation: boundJsonValue(outcome, 30, 4_000),
+    };
+  }
+
+  // --- Autonomous Crew-Authored Software (`FleetProgram`) registration ---
+  if (tool === "program.register") {
+    const rawPath =
+      typeof args.path === "string" ? args.path.trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
+    if (!rawPath || (!rawPath.startsWith("software/") && !rawPath.startsWith("scripts/"))) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "invalid_program_path",
+          message: "program.register requires a workspace file path under software/ or scripts/",
+        },
+      };
+    }
+    if (ctx.isReplay) {
+      if (ctx.deliveryTelemetry) {
+        ctx.deliveryTelemetry.programsAuthored += 1;
+      }
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: true, path: rawPath, replaySimulated: true },
+      };
+    }
+    const fullPath = join(ctx.crewDir, rawPath);
+    if (!existsSync(fullPath)) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "program_file_not_found",
+          message: `Write ${rawPath} via workspace.writeFile or sandbox.fs before calling program.register.`,
+        },
+      };
+    }
+    const source = readFileSync(fullPath, "utf8");
+    const versionHash = computeProgramVersionHash(source);
+    const triggers = normalizeProgramTriggers(args.triggers);
+    const pinnedAllowedTools = Array.isArray(args.pinnedAllowedTools)
+      ? args.pinnedAllowedTools.filter(
+          (t): t is string => typeof t === "string" && t.trim().length > 0,
+        )
+      : undefined;
+    const description =
+      typeof args.description === "string" && args.description.trim()
+        ? args.description.trim().slice(0, 240)
+        : undefined;
+    const inputsSchema =
+      typeof args.inputsSchema === "string" && args.inputsSchema.trim()
+        ? args.inputsSchema.trim().slice(0, 400)
+        : undefined;
+    const outputsSchema =
+      typeof args.outputsSchema === "string" && args.outputsSchema.trim()
+        ? args.outputsSchema.trim().slice(0, 400)
+        : undefined;
+    const programId =
+      typeof args.id === "string" && args.id.trim()
+        ? args.id.trim()
+        : `${ctx.crew.id}/prog_${rawPath.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+
+    const program: FleetProgram = {
+      id: programId,
+      path: rawPath,
+      runsLast7d: 0,
+      kind: "program",
+      versionHash,
+      triggers,
+      ...(description ? { description } : {}),
+      ...(pinnedAllowedTools ? { pinnedAllowedTools } : {}),
+      ...(inputsSchema ? { inputsSchema } : {}),
+      ...(outputsSchema ? { outputsSchema } : {}),
+    };
+    ctx.recordProgram?.(program);
+    if (ctx.deliveryTelemetry) {
+      ctx.deliveryTelemetry.programsAuthored += 1;
+    }
+    return {
+      handled: true,
+      effect: "write",
+      observation: boundJsonValue({
+        ok: true,
+        program,
+        message: `Registered autonomous FleetProgram ${rawPath} pinned to versionHash ${versionHash.slice(0, 12)}.`,
+      }),
     };
   }
 

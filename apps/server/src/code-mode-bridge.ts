@@ -25,7 +25,12 @@ export interface PreparedCodeModeSession {
 export interface CodeModeBridge {
   prepareRun(
     crew: Crew,
-    input: { readonly relPath: string; readonly timeoutSec: number },
+    input: {
+      readonly relPath: string;
+      readonly timeoutSec: number;
+      /** Optional explicit permission pin for a version-hashed FleetProgram. */
+      readonly pinnedAllowedTools?: readonly string[];
+    },
   ): Promise<PreparedCodeModeSession>;
   isRunRevoked(runId: string): boolean;
   close(): Promise<void>;
@@ -49,7 +54,7 @@ interface ActiveCodeModeRun {
 
 function isPromotedCrewScript(crew: Crew, state: HorizonWorkbenchState, relPath: string): boolean {
   const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!norm.startsWith("scripts/")) {
+  if (!norm.startsWith("scripts/") && !norm.startsWith("software/")) {
     return false;
   }
   if (crew.fleet?.scripts.some((s) => s.path === norm)) {
@@ -230,6 +235,12 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
         teamIds: crew.access.sharedTeams,
       });
 
+      const normPath = input.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+      const registeredProgram = crew.fleet?.scripts.find((s) => s.path === normPath);
+      const effectivePinnedTools =
+        input.pinnedAllowedTools ?? registeredProgram?.pinnedAllowedTools;
+      const pinnedSet = effectivePinnedTools ? new Set(effectivePinnedTools) : null;
+
       const toolsByName = new Map<string, RpcToolDefinition>();
       const allowedTools: string[] = [];
       const allowWritesInToken =
@@ -237,7 +248,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 
       for (const [name, entry] of resolvedTools.entries()) {
         toolsByName.set(name, entry.def);
-        if (entry.def.effect === "read" || allowWritesInToken) {
+        const permittedByEffect = entry.def.effect === "read" || allowWritesInToken;
+        const permittedByPin = pinnedSet ? pinnedSet.has(name) : true;
+        if (permittedByEffect && permittedByPin) {
           allowedTools.push(name);
         }
       }

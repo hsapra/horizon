@@ -148,6 +148,9 @@ type WorkerAction =
     };
 
 const READ_ONLY_SANDBOX_FS_OPS = new Set(["list", "read", "search"]);
+const CODER_DEV_ENV_OPS = new Set(["inspect", "bootstrap", "start", "status", "logs"]);
+const VERIFY_DEV_ENV_OPS = new Set(["inspect", "status", "logs", "preview"]);
+const READ_ONLY_DEV_ENV_OPS = new Set(["inspect", "status", "logs"]);
 
 export function parseWorkerMode(raw: unknown, depth: number): WorkerMode {
   const mode: WorkerMode =
@@ -190,6 +193,16 @@ export function isToolAllowedForWorker(
   if (tool === "sandbox.browser") {
     return mode === "verify" || mode === "coder";
   }
+  if (tool === "sandbox.devEnv") {
+    const op = typeof args.op === "string" ? args.op : "";
+    if (mode === "coder") {
+      return CODER_DEV_ENV_OPS.has(op);
+    }
+    if (mode === "verify" || mode === "manager") {
+      return VERIFY_DEV_ENV_OPS.has(op);
+    }
+    return READ_ONLY_DEV_ENV_OPS.has(op);
+  }
   if (tool === "sandbox.worktree") {
     if (mode === "read_only") {
       return args.op === "list";
@@ -221,9 +234,22 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
       "- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[] }",
       '- sandbox.worktree — Create/list/remove isolated git worktrees under worktrees/<name> so parallel workers never collide on branches | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
     );
+    if (mode === "coder") {
+      lines.push(
+        '- sandbox.devEnv — Inspect/bootstrap deps & synthetic data, start persistent local dev services, check status, and tail service/worker logs | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, services?: [{ id, name, command, cwd?, port?, healthUrl? }], serviceId?: string, tailLines?: number }',
+      );
+    } else if (mode === "verify" || mode === "manager") {
+      lines.push(
+        '- sandbox.devEnv — Inspect dev stack readiness, check active services, tail service/worker logs, or discover/healthcheck full-stack PR preview environments | args: { op: "inspect"|"status"|"logs"|"preview", repoDir?: string, serviceId?: string, tailLines?: number, repo?: string, prNumber?: number, branch?: string }',
+      );
+    } else {
+      lines.push(
+        '- sandbox.devEnv (read-only) — Inspect dev stack readiness, service status, or service logs | args: { op: "inspect"|"status"|"logs", repoDir?: string, serviceId?: string, tailLines?: number }',
+      );
+    }
     if (mode === "verify" || mode === "coder") {
       lines.push(
-        "- sandbox.browser — Headless Chromium UI check | args: { url: string, startCommand?: string, cwd?: string, port?: number }",
+        '- sandbox.browser — Headless Chromium verification with persistent login sessions (`storageStateName`), API/XHR network inspection (`networkRequests`), console/page error capture, and rich steps (`click`|"fill"|"select"|"press"|"wait"|"waitForSelector"|"waitForUrl"|"assertText"|"eval") | args: { url: string, startCommand?: string, cwd?: string, port?: number, storageStateName?: string, captureNetwork?: boolean, headers?: object, screenshotName?: string, steps?: [...] }',
       );
     }
   }
@@ -321,10 +347,10 @@ export async function runDelegatedWorker(
     read_only:
       "You are a READ-ONLY investigator. Inspect real files, tests, wiki pages, or docs directly with your tools, then return a compressed, exact report (file:line citations, concrete findings, zero filler). Never mutate files.",
     coder:
-      "You are a scoped IMPLEMENTATION worker. Read target files, apply clean minimal edits, run relevant tests/linters via sandbox.exec, and return exact modified paths, diff summary, and test output. Do not open PRs directly.",
+      "You are a scoped IMPLEMENTATION worker. Use sandbox.devEnv (inspect/bootstrap/start/status/logs) when needed to install dependencies, seed synthetic data, and run persistent local services; reproduce the target issue or workflow via tests or sandbox.browser; apply clean minimal edits inside an isolated sandbox.worktree; immediately exercise your changes, background workers/logs, and relevant tests/linters; and return exact modified paths, diff summary, and verification output. Do not open PRs directly.",
     verify:
-      'You are an INDEPENDENT VERIFIER in a fresh context window. You did NOT author the changes. Inspect git diff, run real tests/checks (e.g. make check), verify guardrails and zero bloat, and return strictly verdict "pass" or "fail" with concrete evidence. Never edit code.',
-    manager: `You are a WORKSTREAM MANAGER (depth ${depth}). Decompose this workstream, fan out parallel child workers via fleet.delegate (pass entityKey for continuity on specific branches/PRs/issues/accounts), optionally persist recurring specialist specs under agents/<role>.md, synthesize verified results, and return one high-signal report.`,
+      'You are an INDEPENDENT VERIFIER in a fresh context window. You did NOT author the changes. Inspect git diff, run real tests/checks, exercise real operator workflows via sandbox.browser (using storageStateName for login persistence and inspecting consoleErrors, pageErrors, failedRequests, and networkRequests), inspect service/worker logs via sandbox.devEnv (inspect/status/logs) and full-stack PR preview environments via sandbox.devEnv (op: "preview") when applicable, verify guardrails and zero bloat, and return strictly verdict "pass" or "fail" with concrete evidence. Never edit code.',
+    manager: `You are a WORKSTREAM MANAGER (depth ${depth}) owning a complete vertical slice from discovery to verified delivery. Do NOT only spawn read_only workers: keep discovery focused (1-2 targeted workers), then transition within this same workstream to "coder" (in an isolated sandbox.worktree using live sandbox.devEnv services) and fresh-context "verify" (tests + sandbox.browser / PR preview). Pass entityKey for continuity, optionally persist recurring specialist specs under agents/<role>.md, synthesize verified results, and return one high-signal report.`,
   };
 
   const evalHarnessPaths = ctx.harnessFiles
@@ -542,6 +568,14 @@ export async function runDelegatedWorker(
 
     const remaining = maxSteps - stepIdx - 1;
     const obsText = JSON.stringify(boundJsonValue(observation)).slice(0, 4_500);
+    const hasDeliveryWarning =
+      spec.mode === "manager" &&
+      typeof observation === "object" &&
+      observation !== null &&
+      "_deliveryCheckpoint" in (observation as Record<string, unknown>);
+    const deliveryReminder = hasDeliveryWarning
+      ? '\n[DELIVERY CHECKPOINT]: Stop expanding read_only discovery and spawn a "coder" worker (isolated sandbox.worktree + sandbox.devEnv) followed by a fresh "verify" worker now.'
+      : "";
     const drainedChildren = scopedPool ? scopedPool.drainCompleted() : [];
     const activeChildren = scopedPool ? scopedPool.activeHandles() : [];
     const childNotice =
@@ -556,8 +590,8 @@ export async function runDelegatedWorker(
       role: "user",
       content:
         remaining <= 1
-          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.`
-          : `Tool result for ${action.tool}:\n${obsText}${childNotice}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
+          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.`
+          : `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
     });
   }
 

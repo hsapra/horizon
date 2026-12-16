@@ -2,6 +2,7 @@ import type {
   AutonomyTier,
   Crew,
   CrewAccessConfig,
+  CrewDevEnvironment,
   CrewModelTier,
   CrewPlan,
   CrewStatus,
@@ -269,6 +270,7 @@ export interface CrewPatch {
   readonly personalToSharedPolicy?: CrewAccessConfig["personalToSharedPolicy"];
   readonly sandboxPoolId?: string;
   readonly responsibilities?: readonly Responsibility[];
+  readonly devEnvironment?: CrewDevEnvironment;
   readonly archived?: boolean;
   readonly rollbackProposalId?: string;
 }
@@ -718,6 +720,11 @@ export function mergeServerState(
           codeShareHistory: remote.codeShareHistory,
           codeShareTimestamps: remote.codeShareTimestamps,
           fleet: remote.fleet ?? c.fleet,
+          ...(remote.devEnvironment !== undefined
+            ? { devEnvironment: remote.devEnvironment }
+            : c.devEnvironment !== undefined
+              ? { devEnvironment: c.devEnvironment }
+              : {}),
         }
       : c;
   });

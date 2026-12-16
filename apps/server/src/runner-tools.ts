@@ -9,7 +9,12 @@ import type {
   TraceEvent,
 } from "@horizon/core";
 import { canonicalHarnessPath, parseAgentHarnessSpec } from "@horizon/core";
-import type { SandboxBrowserRequest, SandboxFsRequest } from "@horizon/sandbox";
+import type {
+  DevServiceSpec,
+  SandboxBrowserRequest,
+  SandboxDevEnvRequest,
+  SandboxFsRequest,
+} from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
 import {
@@ -27,6 +32,80 @@ import { listWorkspaceFiles, writeCrewMemory } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import { runWebFetch, runWebSearch } from "./web-research.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
+
+export interface DeliveryTelemetry {
+  readOnlyWorkers: number;
+  coderWorkers: number;
+  verifyWorkers: number;
+  managerWorkers: number;
+  codeEdits: number;
+  browserChecks: number;
+  lastCheckpointReadOnlyCount: number;
+}
+
+export interface DeliveryCheckpoint {
+  readonly status: "research_heavy_warning";
+  readonly readOnlyWorkers: number;
+  readonly coderWorkers: number;
+  readonly verifyWorkers: number;
+  readonly managerWorkers: number;
+  readonly codeEdits: number;
+  readonly browserChecks: number;
+  readonly guidance: string;
+}
+
+export function createDeliveryTelemetry(): DeliveryTelemetry {
+  return {
+    readOnlyWorkers: 0,
+    coderWorkers: 0,
+    verifyWorkers: 0,
+    managerWorkers: 0,
+    codeEdits: 0,
+    browserChecks: 0,
+    lastCheckpointReadOnlyCount: 0,
+  };
+}
+
+export function recordWorkerSpawnTelemetry(telemetry: DeliveryTelemetry, mode: WorkerMode): void {
+  if (mode === "read_only") {
+    telemetry.readOnlyWorkers += 1;
+  } else if (mode === "coder") {
+    telemetry.coderWorkers += 1;
+  } else if (mode === "verify") {
+    telemetry.verifyWorkers += 1;
+  } else if (mode === "manager") {
+    telemetry.managerWorkers += 1;
+  }
+}
+
+export function evaluateDeliveryCheckpoint(
+  telemetry: DeliveryTelemetry | undefined,
+): DeliveryCheckpoint | undefined {
+  if (!telemetry) {
+    return undefined;
+  }
+  if (telemetry.readOnlyWorkers < 4 || telemetry.coderWorkers > 0) {
+    return undefined;
+  }
+  if (
+    telemetry.lastCheckpointReadOnlyCount > 0 &&
+    telemetry.readOnlyWorkers - telemetry.lastCheckpointReadOnlyCount < 3
+  ) {
+    return undefined;
+  }
+  telemetry.lastCheckpointReadOnlyCount = telemetry.readOnlyWorkers;
+  return {
+    status: "research_heavy_warning",
+    readOnlyWorkers: telemetry.readOnlyWorkers,
+    coderWorkers: telemetry.coderWorkers,
+    verifyWorkers: telemetry.verifyWorkers,
+    managerWorkers: telemetry.managerWorkers,
+    codeEdits: telemetry.codeEdits,
+    browserChecks: telemetry.browserChecks,
+    guidance:
+      'Delivery-balance checkpoint: 4+ read_only workers have run with 0 coder workers. Stop expanding read-only discovery. Select the highest-impact confirmed finding, bootstrap/start the live dev environment via sandbox.devEnv if needed, spawn a "coder" worker in an isolated sandbox.worktree, and independently verify via a fresh "verify" worker using sandbox.browser, tests, or PR preview.',
+  };
+}
 
 export interface BuiltInToolContext {
   readonly runId: string;
@@ -66,6 +145,7 @@ export interface BuiltInToolContext {
   readonly delegationDepth?: number;
   readonly parentWorkerId?: string;
   readonly workerPool?: BackgroundWorkerPool;
+  readonly deliveryTelemetry?: DeliveryTelemetry;
   readonly isBudgetExhausted?: () => boolean;
   readonly onProgress?: (label: string) => void;
   readonly recordEvent: (evt: TraceEvent) => void;
@@ -150,6 +230,47 @@ function buildSandboxFsRequest(args: Record<string, unknown>): SandboxFsRequest 
   return null;
 }
 
+function buildSandboxDevEnvRequest(args: Record<string, unknown>): SandboxDevEnvRequest | null {
+  const op = args.op;
+  if (
+    op !== "inspect" &&
+    op !== "bootstrap" &&
+    op !== "start" &&
+    op !== "status" &&
+    op !== "logs" &&
+    op !== "stop" &&
+    op !== "preview"
+  ) {
+    return null;
+  }
+  const services = Array.isArray(args.services)
+    ? (args.services as readonly DevServiceSpec[])
+    : undefined;
+  const serviceIds = Array.isArray(args.serviceIds)
+    ? args.serviceIds.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    : undefined;
+  return {
+    op,
+    ...(typeof args.repoDir === "string" ? { repoDir: args.repoDir } : {}),
+    ...(typeof args.setupCommand === "string" ? { setupCommand: args.setupCommand } : {}),
+    ...(typeof args.seedCommand === "string" ? { seedCommand: args.seedCommand } : {}),
+    ...(typeof args.runSeed === "boolean" ? { runSeed: args.runSeed } : {}),
+    ...(typeof args.installBrowser === "boolean" ? { installBrowser: args.installBrowser } : {}),
+    ...(services && services.length > 0 ? { services } : {}),
+    ...(serviceIds && serviceIds.length > 0 ? { serviceIds } : {}),
+    ...(typeof args.serviceId === "string" ? { serviceId: args.serviceId } : {}),
+    ...(typeof args.tailLines === "number" ? { tailLines: args.tailLines } : {}),
+    ...(typeof args.repo === "string" ? { repo: args.repo } : {}),
+    ...(typeof args.prNumber === "number" ? { prNumber: args.prNumber } : {}),
+    ...(typeof args.branch === "string" ? { branch: args.branch } : {}),
+    ...(typeof args.previewCommand === "string" ? { previewCommand: args.previewCommand } : {}),
+    ...(typeof args.previewUrlPattern === "string"
+      ? { previewUrlPattern: args.previewUrlPattern }
+      : {}),
+    ...(typeof args.timeoutSec === "number" ? { timeoutSec: args.timeoutSec } : {}),
+  };
+}
+
 export async function executeBuiltInTool(
   ctx: BuiltInToolContext,
   step: { readonly tool: string; readonly args: Record<string, unknown>; readonly reason: string },
@@ -200,6 +321,17 @@ export async function executeBuiltInTool(
       }
       try {
         const observation = boundJsonValue(await ctx.sandboxManager.fs(ctx.crew, fsReq), 10_000);
+        if (
+          effect === "write" &&
+          ctx.deliveryTelemetry &&
+          !(
+            typeof observation === "object" &&
+            observation !== null &&
+            "error" in (observation as Record<string, unknown>)
+          )
+        ) {
+          ctx.deliveryTelemetry.codeEdits += 1;
+        }
         const reqPath = typeof args.path === "string" ? args.path.toLowerCase() : "";
         const memorySaved =
           (op === "write" || op === "patch") &&
@@ -256,6 +388,24 @@ export async function executeBuiltInTool(
           observation: { error: "sandbox.browser requires a url" },
         };
       }
+      const rawViewport =
+        args.viewport && typeof args.viewport === "object" && !Array.isArray(args.viewport)
+          ? (args.viewport as Record<string, unknown>)
+          : null;
+      const viewport =
+        rawViewport &&
+        typeof rawViewport.width === "number" &&
+        typeof rawViewport.height === "number"
+          ? { width: rawViewport.width, height: rawViewport.height }
+          : undefined;
+      const rawHeaders =
+        args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)
+          ? Object.fromEntries(
+              Object.entries(args.headers as Record<string, unknown>).filter(
+                (entry): entry is [string, string] => typeof entry[1] === "string",
+              ),
+            )
+          : undefined;
       const req: SandboxBrowserRequest = {
         url,
         ...(typeof args.startCommand === "string" ? { startCommand: args.startCommand } : {}),
@@ -263,20 +413,62 @@ export async function executeBuiltInTool(
         ...(typeof args.port === "number" ? { port: args.port } : {}),
         ...(typeof args.waitMs === "number" ? { waitMs: args.waitMs } : {}),
         ...(typeof args.screenshotName === "string" ? { screenshotName: args.screenshotName } : {}),
+        ...(typeof args.captureNetwork === "boolean"
+          ? { captureNetwork: args.captureNetwork }
+          : {}),
+        ...(typeof args.storageStateName === "string"
+          ? { storageStateName: args.storageStateName }
+          : {}),
+        ...(rawHeaders && Object.keys(rawHeaders).length > 0 ? { headers: rawHeaders } : {}),
+        ...(viewport ? { viewport } : {}),
         ...(Array.isArray(args.steps)
           ? { steps: args.steps as SandboxBrowserRequest["steps"] }
           : {}),
       };
       try {
+        if (ctx.deliveryTelemetry) {
+          ctx.deliveryTelemetry.browserChecks += 1;
+        }
         return {
           handled: true,
           effect: "read",
-          observation: boundJsonValue(await ctx.sandboxManager.browser(ctx.crew, req), 8_000),
+          observation: boundJsonValue(await ctx.sandboxManager.browser(ctx.crew, req), 10_000),
         };
       } catch (err) {
         return {
           handled: true,
           effect: "read",
+          observation: { error: err instanceof Error ? err.message : String(err) },
+        };
+      }
+    }
+    if (tool === "sandbox.devEnv") {
+      const devReq = buildSandboxDevEnvRequest(args);
+      if (!devReq) {
+        return {
+          handled: true,
+          effect: "read",
+          observation: {
+            error:
+              'sandbox.devEnv requires op ("inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview")',
+          },
+        };
+      }
+      const effect: "read" | "write" =
+        devReq.op === "bootstrap" || devReq.op === "start" || devReq.op === "stop"
+          ? "write"
+          : "read";
+      try {
+        const result = await ctx.sandboxManager.devEnv(ctx.crew, devReq);
+        return {
+          handled: true,
+          effect,
+          observation: boundJsonValue(result, 10_000),
+        };
+      } catch (err) {
+        return {
+          handled: true,
+          effect,
           observation: { error: err instanceof Error ? err.message : String(err) },
         };
       }
@@ -436,6 +628,11 @@ export async function executeBuiltInTool(
     if (specs.length === 0) {
       return { handled: true, effect: "read", observation: { error: "specialists_required" } };
     }
+    if (ctx.deliveryTelemetry) {
+      for (const spec of specs) {
+        recordWorkerSpawnTelemetry(ctx.deliveryTelemetry, spec.mode);
+      }
+    }
     const isAsync = args.async === true && !ctx.isReplay && Boolean(ctx.workerPool);
     if (isAsync && ctx.workerPool) {
       const launched = specs.map((spec) => {
@@ -455,6 +652,7 @@ export async function executeBuiltInTool(
         ctx.workerPool?.register(handle, promise);
         return handle;
       });
+      const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
       return {
         handled: true,
         effect: "read",
@@ -464,12 +662,14 @@ export async function executeBuiltInTool(
           async: true,
           launched,
           activeCount: ctx.workerPool.activeHandles().length,
+          ...(checkpoint ? { _deliveryCheckpoint: checkpoint } : {}),
         }),
       };
     }
     const results = await Promise.all(
       specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
     );
+    const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
     return {
       handled: true,
       effect: "read",
@@ -477,6 +677,7 @@ export async function executeBuiltInTool(
         delegatedCount: results.length,
         depth: childDepth,
         results,
+        ...(checkpoint ? { _deliveryCheckpoint: checkpoint } : {}),
       }),
     };
   }
@@ -493,10 +694,18 @@ export async function executeBuiltInTool(
       mode,
       ...(workerIds && workerIds.length > 0 ? { workerIds } : {}),
     });
+    const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
     return {
       handled: true,
       effect: "read",
-      observation: boundJsonValue(awaited, 30, 8_000),
+      observation: boundJsonValue(
+        {
+          ...awaited,
+          ...(checkpoint ? { _deliveryCheckpoint: checkpoint } : {}),
+        },
+        30,
+        8_000,
+      ),
     };
   }
 
@@ -739,6 +948,9 @@ export async function executeBuiltInTool(
       } else {
         persistCrewArtifactFile(ctx.dataDir, ctx.slug, canonical, content);
       }
+    }
+    if (ctx.deliveryTelemetry) {
+      ctx.deliveryTelemetry.codeEdits += 1;
     }
     ctx.recordArtifact({
       id: `${ctx.crew.id}/art_${canonical.replace(/[^a-z0-9]+/gi, "_")}`,

@@ -58,7 +58,7 @@ import {
   trimClean,
   writeCrewMemory,
 } from "./runner-helpers.js";
-import { executeBuiltInTool } from "./runner-tools.js";
+import { createDeliveryTelemetry, executeBuiltInTool } from "./runner-tools.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
@@ -157,7 +157,8 @@ function buildSystemPrompt(params: {
         "- sandbox.repoSync (read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth | args: { owner: string, repo: string, branch?: string, dir?: string }",
         '- sandbox.fs (read/write workspace) — list, read (startLine/endLine), write, patch, search, or delete files inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, replaceAll?: boolean, query?: string }',
         "- sandbox.exec (read) — Run terminal commands inside /workspace (tests, builds, linters, git diff) with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
-        '- sandbox.browser (read) — Headless Chromium verification: optionally boot an app server, load a URL, click/fill/wait/eval, collect errors, capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, steps?: [{ action: "click"|"fill"|"wait"|"eval", selector?: string, value?: string, script?: string, ms?: number }] }',
+        '- sandbox.browser (read) — Multi-runtime headless Chromium verification (Python or Node Playwright + system Chrome fallback): optionally boot a server, load a URL, persist auth sessions via `storageStateName`, inspect API/XHR `networkRequests` & `consoleErrors`, run steps (`click`|"fill"|"select"|"press"|"wait"|"waitForSelector"|"waitForUrl"|"assertText"|"eval"), capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, captureNetwork?: boolean, storageStateName?: string, headers?: object, viewport?: { width: number, height: number }, steps?: [...] }',
+        '- sandbox.devEnv (read/write workspace) — Real persistent dev environment & PR preview lifecycle: `inspect` stack/browser/services/`.horizon/dev-env.json`, `bootstrap` deps + synthetic seed + sandbox-local Playwright (`installBrowser: true`), `start` persistent background services (frontend, API, workers) with TCP/HTTP readiness checks, check `status`, read `logs`, `stop` services, or `preview` to launch/discover + healthcheck a full-stack PR preview environment | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [{ id, name, command, cwd?, port?, healthUrl?, readinessTimeoutSec? }], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
         "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh module inside /workspace | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
         '- sandbox.worktree (write workspace) — Create/list/remove isolated git worktrees under worktrees/<name> (optionally symlinking local caches via linkDirs) so parallel workstreams edit, build, and test on separate branches simultaneously | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
       ]
@@ -205,7 +206,12 @@ function buildSystemPrompt(params: {
           `- Active Independent Verifier policy (agents/verifier.md) is enforced automatically on every \`mode: "verify"\` worker: ${params.verifierAgentSpec.role}.`,
         ]
       : []),
-    "- END-TO-END OWNERSHIP OF IN-FLIGHT DELIVERABLES: Never fire-and-forget external deliverables (PRs, tickets, incidents, customer threads). Delegate a workstream `manager` or specialist tagged with that deliverable's `entityKey` to monitor status/checks/feedback via read-only connectors, spawn sub-specialists/verifiers if anything fails or changes, and return verified updates for you to push idempotently until resolved.",
+    "- END-TO-END OWNERSHIP LOOP (5 Stages — NEVER stall in research-only loops):",
+    "  1) Discover (max 1-2 targeted waves): Confirm the highest-impact problem or opportunity with concrete code/data evidence. Never spawn endless read_only workers without transitioning to delivery.",
+    "  2) Reproduce in Live Dev Env: Use `sandbox.devEnv` (`inspect` -> `bootstrap` with `installBrowser: true` / synthetic seed -> `start`) to run real frontend, API, and background worker services persistently across turns, and reproduce issues via `sandbox.browser` or tests.",
+    '  3) Implement via `coder` in Isolated Worktree: Delegate scoped code changes to `mode: "coder"` workers inside `sandbox.worktree` so they edit, test, exercise the live app, and check service logs.',
+    '  4) Independently Verify via `verify`: Always run a fresh-context `mode: "verify"` worker that exercises real operator workflows via `sandbox.browser` (`storageStateName` for login persistence, checking `consoleErrors` and `networkRequests`), inspects worker/service logs, and verifies full-stack PR preview environments via `sandbox.devEnv({ op: "preview" })` when available.',
+    "  5) Ship & Verify Production Outcomes: Open/update PRs with verified evidence, monitor CI/preview/merge status via a workstream `manager` or specialist tagged with `entityKey`, and push verified updates idempotently until resolved.",
     "- STAY single-threaded ONLY for trivial 1-2 step checks, plan/memory/wiki synthesis, and final external connector writes.",
     ...(params.specialistSpecs.length > 0
       ? [
@@ -484,6 +490,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const toolAuditLog: string[] = [];
   const dailyCap = input.crew.dailyBudgetUsd ?? 25;
   const workerPool = createBackgroundWorkerPool();
+  const deliveryTelemetry = createDeliveryTelemetry();
   const readOnlyEntries = new Map(
     [...liveTools.entries()].filter(([, entry]) => entry.def.effect === "read"),
   );
@@ -605,6 +612,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         nextSeq,
         delegationDepth: 0,
         workerPool,
+        deliveryTelemetry,
         isBudgetExhausted: () =>
           !isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap,
         ...(input.onProgress ? { onProgress: input.onProgress } : {}),
@@ -831,12 +839,19 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       sequentialDirectReads % 3 === 0
         ? " [Orchestrator nudge: 3+ direct tool calls in your own context — delegate remaining investigation, coding, or verification to parallel manager/specialist workers via fleet.delegate (with entityKey) to keep Lead context focused.]"
         : "";
+    const hasDeliveryCheckpoint =
+      typeof observation === "object" &&
+      observation !== null &&
+      "_deliveryCheckpoint" in (observation as Record<string, unknown>);
+    const deliveryCheckpointHint = hasDeliveryCheckpoint
+      ? ' [DELIVERY CHECKPOINT: 4+ read_only workers ran with 0 coder workers — stop expanding discovery, bootstrap/start dev env via sandbox.devEnv if needed, spawn a "coder" worker in an isolated sandbox.worktree, and verify with a fresh "verify" worker.]'
+      : "";
     const stepHint =
       remainingSteps === 0
         ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
         : remainingSteps <= 2
           ? ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write or return final JSON.]`
-          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]${delegationHint}`;
+          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]${delegationHint}${deliveryCheckpointHint}`;
     const drainedBg = workerPool.drainCompleted();
     const activeBg = workerPool.activeHandles();
     const bgNotice =

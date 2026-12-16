@@ -16,7 +16,7 @@ import {
   rollbackMetaPatch,
   updateCrewSettings,
 } from "@horizon/core";
-import { safeWorkspacePath } from "@horizon/sandbox";
+import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
 import { planCrewWithModel } from "../crew-planner.js";
 import { type RouteContext, readJson, sendJson } from "./context.js";
 
@@ -261,6 +261,10 @@ export async function handleMutatingCrewRoutes(
       body.personalToSharedPolicy === "allow-classified"
         ? (body.personalToSharedPolicy as CrewAccessConfig["personalToSharedPolicy"])
         : undefined;
+    const devEnvironment =
+      body.devEnvironment !== undefined
+        ? (sanitizeDevEnvironmentConfig(body.devEnvironment) ?? {})
+        : undefined;
 
     state = updateCrewSettings(state, crewId, {
       ...(status !== undefined ? { status } : {}),
@@ -269,6 +273,7 @@ export async function handleMutatingCrewRoutes(
       ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
       ...(sharedTeams !== undefined ? { sharedTeams } : {}),
       ...(personalToSharedPolicy !== undefined ? { personalToSharedPolicy } : {}),
+      ...(devEnvironment !== undefined ? { devEnvironment } : {}),
     });
 
     if (typeof body.sandboxPoolId === "string" && body.sandboxPoolId.trim()) {

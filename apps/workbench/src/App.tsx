@@ -467,6 +467,13 @@ export function App() {
       },
       onToggleCollaborator: (peerId) => apply((prev) => toggleCollaborator(prev, crewId, peerId)),
       onAssignPool: (poolId) => handleAssign(crewId, poolId),
+      onDevEnvironment: (devEnvironment) => {
+        sync(api.patchCrew(crewId, { devEnvironment }));
+        apply(
+          (prev) => updateCrewSettings(prev, crewId, { devEnvironment }),
+          "Dev environment saved.",
+        );
+      },
       onArchive: () => {
         sync(api.patchCrew(crewId, { archived: true }));
         apply((prev) => archiveCrew(prev, crewId), "Crew archived.");

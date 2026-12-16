@@ -62,7 +62,7 @@ flowchart TD
 
     subgraph Sandboxes["Plug-and-Play Sandbox Providers"]
         LocalSB["Local Host Container (Apple Container / Podman / Docker)"]
-        CloudSB["Cloud MicroVMs (E2B / Daytona / Custom HTTP MicroVM API)"]
+        CloudSB["Cloud MicroVMs (E2B / Daytona / Modal / Custom HTTP MicroVM API)"]
         RemoteSB["Private Remote Runner (Outbound-Only, Zero Inbound Ports)"]
     end
 

@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   type ArtifactKind,
   type Crew,
+  type FleetProgramTrigger,
   type HarnessArtifact,
   type HorizonWorkbenchState,
   type MetaProposal,
@@ -14,7 +15,10 @@ import {
   type ResponsibilityMetric,
   type SessionRecord,
   parseAgentHarnessSpec,
+  parseFleetTopologyJson,
+  rollbackMetaPatch,
 } from "@horizon/core";
+import { readFleetTopology, syncCrewFleetFromTopology } from "./fleet-topology-store.js";
 import { type OrgModelConfig, resolveFleetModels } from "./llm-adapter.js";
 
 const execFileAsync = promisify(execFile);
@@ -97,18 +101,31 @@ export function syncAgentSpecToFleet(
     ...crew,
     fleet: {
       ...crew.fleet,
-      agents: nextAgents.slice(0, 12),
+      agents: nextAgents,
     },
   };
 }
 
-export function attachScriptToFleet(crew: Crew, artifact: HarnessArtifact, scriptId: string): Crew {
+export function attachScriptToFleet(
+  crew: Crew,
+  artifact: HarnessArtifact,
+  scriptId: string,
+  programSpec?: {
+    readonly triggers?: readonly FleetProgramTrigger[];
+    readonly pinnedAllowedTools?: readonly string[];
+    readonly description?: string;
+  },
+): Crew {
   if (!crew.fleet) {
     return crew;
   }
   const versionHash = artifact.content
     ? createHash("sha256").update(artifact.content).digest("hex")
     : undefined;
+  const triggers =
+    programSpec?.triggers && programSpec.triggers.length > 0 ? programSpec.triggers : undefined;
+  const pinnedAllowedTools = programSpec?.pinnedAllowedTools;
+  const description = programSpec?.description || artifact.summary;
   const exists = crew.fleet.scripts.some((s) => s.path === artifact.path);
   return {
     ...crew,
@@ -119,8 +136,12 @@ export function attachScriptToFleet(crew: Crew, artifact: HarnessArtifact, scrip
             s.path === artifact.path
               ? {
                   ...s,
+                  kind: "program" as const,
                   runsLast7d: s.runsLast7d + 1,
+                  ...(description ? { description } : {}),
                   ...(versionHash ? { versionHash } : {}),
+                  ...(triggers ? { triggers } : {}),
+                  ...(pinnedAllowedTools ? { pinnedAllowedTools } : {}),
                 }
               : s,
           )
@@ -130,8 +151,11 @@ export function attachScriptToFleet(crew: Crew, artifact: HarnessArtifact, scrip
               id: scriptId,
               path: artifact.path,
               runsLast7d: artifact.runsLast7d,
-              kind: "program",
+              kind: "program" as const,
+              ...(description ? { description } : {}),
               ...(versionHash ? { versionHash } : {}),
+              ...(triggers ? { triggers } : {}),
+              ...(pinnedAllowedTools ? { pinnedAllowedTools } : {}),
             },
           ],
     },
@@ -578,10 +602,19 @@ export async function persistHarnessPatchToDisk(options: {
   readonly targetKind: PatchTargetKind;
   readonly targetPath: string;
   readonly content: string;
+  readonly companionFiles?: readonly { readonly path: string; readonly content: string }[];
   readonly allowSandboxExec: boolean;
 }): Promise<PersistedHarnessPatch> {
   const slug = crewSlug(options.crewId);
   const normPath = options.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (options.companionFiles) {
+    for (const comp of options.companionFiles) {
+      const compNorm = comp.path.replace(/\\/g, "/").replace(/^\/+/, "");
+      if (compNorm && !compNorm.includes("..")) {
+        persistCrewArtifactFile(options.dataDir, slug, compNorm, comp.content);
+      }
+    }
+  }
   if (options.targetKind === "script" && !normPath.startsWith("software/")) {
     const scriptRes = await persistAndVerifyCrewScript(
       options.dataDir,
@@ -605,9 +638,9 @@ export async function persistHarnessPatchToDisk(options: {
 }
 
 /**
- * Pure state materializer: upserts a promoted Meta-Proposal artifact into `state.artifacts`
- * and syncs `crew.fleet` (`scripts` for scripts, `agents` for specialists excluding `lead.md`
- * and `verifier.md`).
+ * Pure state materializer: upserts a promoted Meta-Proposal artifact into `state.artifacts`,
+ * graduates promoted scripts into runnable `$0` `FleetProgram`s (pinned hash + triggers +
+ * pinnedAllowedTools), and syncs `fleet.json` / `agents/*.md` into `crew.fleet`.
  */
 export function applyMaterializedHarnessPatch(options: {
   readonly state: HorizonWorkbenchState;
@@ -636,26 +669,58 @@ export function applyMaterializedHarnessPatch(options: {
     content,
   };
   const fleetModels = resolveFleetModels(orgModel, crew?.modelTier ?? "balanced");
+  const parsedTopology =
+    persisted.targetKind === "fleet_topology" ? parseFleetTopologyJson(content) : null;
+
   const nextCrews =
-    persisted.targetKind === "script"
+    persisted.targetKind === "fleet_topology" && parsedTopology?.ok
       ? state.crews.map((c) =>
           c.id === proposal.crewId
-            ? attachScriptToFleet(c, artifact, `${proposal.crewId}/s_meta_${suffix}`)
+            ? syncCrewFleetFromTopology(c, parsedTopology.topology, orgModel)
             : c,
         )
-      : persisted.targetKind === "agent" || persisted.targetKind === "strategy_arm"
+      : persisted.targetKind === "script"
         ? state.crews.map((c) =>
             c.id === proposal.crewId
-              ? syncAgentSpecToFleet(c, persisted.persistedPath, content, fleetModels)
+              ? attachScriptToFleet(c, artifact, `${proposal.crewId}/s_meta_${suffix}`, {
+                  triggers: proposal.programTriggers ?? [{ kind: "schedule", intervalSec: 300 }],
+                  ...(proposal.pinnedAllowedTools
+                    ? { pinnedAllowedTools: proposal.pinnedAllowedTools }
+                    : {}),
+                  description: proposal.title,
+                })
               : c,
           )
-        : state.crews;
+        : persisted.targetKind === "agent" || persisted.targetKind === "strategy_arm"
+          ? state.crews.map((c) =>
+              c.id === proposal.crewId
+                ? syncAgentSpecToFleet(c, persisted.persistedPath, content, fleetModels)
+                : c,
+            )
+          : state.crews;
+
+  let nextArtifacts = upsertCrewArtifact(state.artifacts, artifact);
+  for (const [idx, comp] of (proposal.companionFiles ?? []).entries()) {
+    const compKind = targetKindToArtifactKind(inferTargetKindFromPath(comp.path));
+    nextArtifacts = upsertCrewArtifact(nextArtifacts, {
+      id: `${proposal.crewId}/art_meta_${suffix}_c${idx}`,
+      crewId: proposal.crewId,
+      kind: compKind,
+      path: comp.path,
+      authoredBy: "meta-agent",
+      updatedAt: "just now",
+      runsLast7d: 0,
+      tokenCostUsd: 0,
+      summary: `${proposal.title} (${comp.path})`,
+      content: comp.content,
+    });
+  }
 
   return {
     artifact,
     nextState: {
       ...state,
-      artifacts: upsertCrewArtifact(state.artifacts, artifact),
+      artifacts: nextArtifacts,
       crews: nextCrews,
     },
   };
@@ -663,8 +728,8 @@ export function applyMaterializedHarnessPatch(options: {
 
 /**
  * Shared promotion materializer used by BOTH automatic Meta-Loop promotion and
- * Human Inbox approval (`POST /api/inbox/:id/resolve`): writes the promoted file to disk,
- * upserts `state.artifacts`, and syncs `crew.fleet`.
+ * Human Inbox approval (`POST /api/inbox/:id/resolve`): writes the promoted file (and any
+ * companion files) to disk, upserts `state.artifacts`, and syncs `crew.fleet`.
  */
 export async function materializePromotedHarnessPatch(options: {
   readonly state: HorizonWorkbenchState;
@@ -689,17 +754,50 @@ export async function materializePromotedHarnessPatch(options: {
   }
   const targetKind =
     options.proposal.targetKind ?? inferTargetKindFromPath(options.proposal.targetPath);
+  const crewRoot = join(options.dataDir, "crews", crewSlug(options.proposal.crewId));
+  const targetDiskPath = join(crewRoot, options.proposal.targetPath.replace(/^\/+/, ""));
+  const previousContent =
+    options.proposal.previousContent !== undefined
+      ? options.proposal.previousContent
+      : existsSync(targetDiskPath)
+        ? readFileSync(targetDiskPath, "utf8")
+        : null;
+  const enrichedCompanions = options.proposal.companionFiles?.map((c) => {
+    const p = join(crewRoot, c.path.replace(/^\/+/, ""));
+    return {
+      ...c,
+      previousContent:
+        c.previousContent !== undefined
+          ? c.previousContent
+          : existsSync(p)
+            ? readFileSync(p, "utf8")
+            : null,
+    };
+  });
+  const proposalWithSnapshot: MetaProposal = {
+    ...options.proposal,
+    previousContent,
+    ...(enrichedCompanions ? { companionFiles: enrichedCompanions } : {}),
+  };
+
   const persisted = await persistHarnessPatchToDisk({
     dataDir: options.dataDir,
-    crewId: options.proposal.crewId,
+    crewId: proposalWithSnapshot.crewId,
     targetKind,
-    targetPath: options.proposal.targetPath,
+    targetPath: proposalWithSnapshot.targetPath,
     content,
+    ...(enrichedCompanions ? { companionFiles: enrichedCompanions } : {}),
     allowSandboxExec: options.allowSandboxExec,
   });
+  const stateWithSnapshot: HorizonWorkbenchState = {
+    ...options.state,
+    metaProposals: options.state.metaProposals.map((p) =>
+      p.id === proposalWithSnapshot.id ? proposalWithSnapshot : p,
+    ),
+  };
   const applied = applyMaterializedHarnessPatch({
-    state: options.state,
-    proposal: options.proposal,
+    state: stateWithSnapshot,
+    proposal: proposalWithSnapshot,
     persisted,
     content,
     orgModel: options.orgModel,
@@ -710,4 +808,99 @@ export async function materializePromotedHarnessPatch(options: {
     persistedPath: persisted.persistedPath,
     artifact: applied.artifact,
   };
+}
+
+/**
+ * True disk + state rollback for a promoted `MetaProposal` (used by both the live Reality
+ * Watchdog and manual rollback): reverts `state.metaProposals` & `crew.harnessVersion`,
+ * restores `previousContent` (or removes newly created files) on disk for both `targetPath`
+ * and `companionFiles`, updates `state.artifacts`, and re-syncs `crew.fleet`.
+ */
+export function rollbackMaterializedHarnessPatch(options: {
+  readonly state: HorizonWorkbenchState;
+  readonly proposalId: string;
+  readonly dataDir: string;
+  readonly orgModel: OrgModelConfig;
+}): {
+  readonly nextState: HorizonWorkbenchState;
+  readonly revertedPaths: readonly string[];
+} {
+  const proposal = options.state.metaProposals.find((p) => p.id === options.proposalId);
+  if (!proposal) {
+    return { nextState: options.state, revertedPaths: [] };
+  }
+  const crewRoot = join(options.dataDir, "crews", crewSlug(proposal.crewId));
+  const revertedPaths: string[] = [];
+
+  const revertOneFile = (relPath: string, prev: string | null | undefined): void => {
+    const cleanRel = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!cleanRel || cleanRel.includes("..")) {
+      return;
+    }
+    const full = resolve(crewRoot, cleanRel);
+    const rootAbs = resolve(crewRoot);
+    if (!full.startsWith(`${rootAbs}/`) && full !== rootAbs) {
+      return;
+    }
+    if (typeof prev === "string") {
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, prev, "utf8");
+    } else if (existsSync(full)) {
+      rmSync(full, { force: true });
+    }
+    revertedPaths.push(cleanRel);
+  };
+
+  revertOneFile(proposal.targetPath, proposal.previousContent);
+  for (const comp of proposal.companionFiles ?? []) {
+    revertOneFile(comp.path, comp.previousContent);
+  }
+
+  let nextState = rollbackMetaPatch(options.state, proposal.id);
+
+  // Revert/remove rolled-back artifacts in state so prompts never re-inject them
+  const pathsToRevert = new Map<string, string | null | undefined>([
+    [proposal.targetPath, proposal.previousContent],
+    ...(proposal.companionFiles ?? []).map((c) => [c.path, c.previousContent] as const),
+  ]);
+  const nextArtifacts = nextState.artifacts.flatMap((art) => {
+    if (art.crewId !== proposal.crewId || !pathsToRevert.has(art.path)) {
+      return [art];
+    }
+    const prev = pathsToRevert.get(art.path);
+    return typeof prev === "string" ? [{ ...art, content: prev, updatedAt: "rolled back" }] : [];
+  });
+
+  // Remove newly promoted scripts/programs from crew.fleet.scripts and resync fleet.json
+  const restoredTopology = readFleetTopology(crewRoot);
+  const nextCrews = nextState.crews.map((c) => {
+    if (c.id !== proposal.crewId) {
+      return c;
+    }
+    let updated = c;
+    if (
+      updated.fleet &&
+      (proposal.targetKind === "script" || proposal.targetPath.endsWith(".py")) &&
+      typeof proposal.previousContent !== "string"
+    ) {
+      updated = {
+        ...updated,
+        fleet: {
+          ...updated.fleet,
+          scripts: updated.fleet.scripts.filter((s) => s.path !== proposal.targetPath),
+        },
+      };
+    }
+    if (restoredTopology) {
+      updated = syncCrewFleetFromTopology(updated, restoredTopology, options.orgModel);
+    }
+    return updated;
+  });
+
+  nextState = {
+    ...nextState,
+    artifacts: nextArtifacts,
+    crews: nextCrews,
+  };
+  return { nextState, revertedPaths };
 }

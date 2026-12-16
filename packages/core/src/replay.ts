@@ -281,6 +281,10 @@ export interface PromotionGatePolicy {
   readonly guardRegressionTolerance?: number; // default 0 (paired candidate vs control arm)
   readonly minHoldoutAccuracy?: number; // optional floor; routes to inbox if mock drifts
   readonly maxInferredFieldRatio?: number; // optional cap; routes to inbox if too synthetic
+  /** Minimum primary-score lift required to promote on KPI gain alone (default 0.02). */
+  readonly minPrimaryScoreLift?: number;
+  /** Minimum relative cost reduction required to promote on cost savings alone (default 0.15 = 15%). */
+  readonly minCostReductionRatio?: number;
 }
 
 const HUMAN_GATED_KINDS = new Set<PatchTargetKind>([
@@ -388,9 +392,14 @@ export function evaluatePromotionGate(
     };
   }
 
+  const minScoreLift = policy.minPrimaryScoreLift ?? 0.02;
+  const minCostDrop = policy.minCostReductionRatio ?? 0.15;
   const kpiHeld = verdict.avgPrimaryScore >= verdict.controlAvgPrimaryScore - 1e-6;
-  const kpiImproved = verdict.avgPrimaryScore > verdict.controlAvgPrimaryScore + 1e-6;
-  const costImproved = verdict.avgCostUsd < verdict.controlAvgCostUsd - 1e-6;
+  const kpiImproved =
+    verdict.avgPrimaryScore >= verdict.controlAvgPrimaryScore + minScoreLift - 1e-6;
+  const costImproved =
+    verdict.controlAvgCostUsd > 0 &&
+    verdict.avgCostUsd <= verdict.controlAvgCostUsd * (1 - minCostDrop) + 1e-6;
   const targetsFixed = targetCases.some(
     (c) =>
       c.runsTotal > 0 &&
@@ -402,7 +411,7 @@ export function evaluatePromotionGate(
     return {
       proposalId: verdict.proposalId,
       outcome: "revise",
-      reason: "Candidate did not fix target cases, lift KPI, or reduce cost relative to control.",
+      reason: `Candidate did not fix target cases, lift KPI by >=${(minScoreLift * 100).toFixed(0)}%, or cut cost by >=${Math.round(minCostDrop * 100)}% relative to control.`,
       verdict,
       evaluatedAtMs,
     };

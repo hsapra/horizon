@@ -243,6 +243,10 @@ export async function resolveInboxItemServerSide(
 
   if (item) {
     const crewDir = join(ctx.dataDir, "crews", crewSlug(item.crewId));
+    const targetCrew = state.crews.find((c) => c.id === item.crewId);
+    const sourceSession = item.sourceSessionId
+      ? ctx.daemon.listSessions(item.crewId).find((s) => s.sessionId === item.sourceSessionId)
+      : undefined;
     const outcomeKind =
       decision === "reject"
         ? "inbox_rejected"
@@ -255,6 +259,10 @@ export async function resolveInboxItemServerSide(
       summary: `[${item.category}] ${item.title}: ${finalResolutionNote}`,
       actor: input.actorName,
       refId: item.id,
+      ...(sourceSession?.configVersion || targetCrew?.harnessVersion
+        ? { harnessVersion: sourceSession?.configVersion ?? targetCrew?.harnessVersion }
+        : {}),
+      ...(sourceSession?.activeAgentId ? { agentId: sourceSession.activeAgentId } : {}),
       ...(item.contextEntity ? { entityKey: item.contextEntity } : {}),
     });
     attachFeedbackToMatchingBacklogItem(

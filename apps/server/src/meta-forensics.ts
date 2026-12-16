@@ -15,6 +15,7 @@ import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/pr
 import type { OrgWiki } from "@horizon/wiki";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { crewSlug, loadCrewHarnessFiles } from "./daemon-helpers.js";
+import { readFleetTopology } from "./fleet-topology-store.js";
 import { deriveExternalWriteIdentity } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -297,7 +298,142 @@ export function buildForensicDigest(
   const memoryExcerpt = fullMemory.slice(0, 1_600);
   const backlogItems = readBacklog(crewDir);
   const backlogDigest = backlogItems.length > 0 ? formatBacklogDigest(backlogItems, 2_400) : "";
-  const outcomeEntries = readOutcomeLog(crewDir, 20);
+  const outcomeEntries = readOutcomeLog(crewDir, 50);
+  const fleetTopology = readFleetTopology(crewDir) ?? input.crew.fleet?.topology ?? null;
+  const topologyAgentLines = fleetTopology
+    ? fleetTopology.agents.map(
+        (a) =>
+          `- [${a.status}] ${a.id} (${a.name}) mode=${a.mode} tier=${a.modelTier} spec=${a.specPath} skills=[${a.boundSkills.join(", ")}] tools=[${a.allowedTools.join(", ") || "default"}]`,
+      )
+    : [];
+  const topologyRouteLines = fleetTopology
+    ? fleetTopology.routes.map((r) => {
+        const trig =
+          r.trigger.kind === "event"
+            ? `event:${r.trigger.topic}`
+            : r.trigger.kind === "stage"
+              ? `stage:${r.trigger.stage}`
+              : "schedule";
+        const par =
+          r.parallelTargetIds && r.parallelTargetIds.length > 0
+            ? ` + parallel=[${r.parallelTargetIds.join(", ")}]`
+            : "";
+        return `- ${r.id}: ${trig} -> ${r.targetKind}:${r.targetId}${par}`;
+      })
+    : [];
+
+  // Collect unmet role requests emitted by strict-roster `fleet.delegate` rejections
+  const roleRequests = new Map<string, { label: string; count: number; sampleTask: string }>();
+  for (const s of input.sessions) {
+    for (const evt of s.events) {
+      if (evt.kind === "inbound_trigger" && evt.topic === "fleet.role_request") {
+        const reqRole =
+          typeof evt.payload.requestedRole === "string" ? evt.payload.requestedRole.trim() : "";
+        if (!reqRole) {
+          continue;
+        }
+        const key = reqRole.toLowerCase();
+        const prev = roleRequests.get(key) ?? {
+          label: reqRole,
+          count: 0,
+          sampleTask:
+            typeof evt.payload.taskPreview === "string"
+              ? evt.payload.taskPreview.slice(0, 140)
+              : "",
+        };
+        prev.count += 1;
+        roleRequests.set(key, prev);
+      }
+    }
+  }
+  const roleRequestLines = [...roleRequests.values()]
+    .sort((a, b) => b.count - a.count)
+    .map(
+      (info) =>
+        `- "${info.label}" requested ${info.count}x (unregistered in fleet.json)${info.sampleTask ? ` — e.g. ${info.sampleTask}` : ""}`,
+    );
+
+  // Per-harnessVersion & per-agentId live outcome scorecards (sessions + OUTCOMES.jsonl)
+  interface ScorecardBucket {
+    sessions: number;
+    passed: number;
+    scoreSum: number;
+    costUsd: number;
+    positiveOutcomes: number;
+    negativeOutcomes: number;
+  }
+  const emptyBucket = (): ScorecardBucket => ({
+    sessions: 0,
+    passed: 0,
+    scoreSum: 0,
+    costUsd: 0,
+    positiveOutcomes: 0,
+    negativeOutcomes: 0,
+  });
+  const versionScorecards = new Map<string, ScorecardBucket>();
+  const agentScorecards = new Map<string, ScorecardBucket>();
+  for (const s of input.sessions) {
+    const sessCost = s.events.reduce((sum, e) => sum + (e.kind === "llm_turn" ? e.costUsd : 0), 0);
+    const sessScore = s.outcome?.primaryScore ?? (s.outcome?.passed ? 0.85 : 0.25);
+    const sessPassed = s.outcome?.passed === true ? 1 : 0;
+
+    const vKey = s.configVersion || "unknown";
+    const vb = versionScorecards.get(vKey) ?? emptyBucket();
+    vb.sessions += 1;
+    vb.passed += sessPassed;
+    vb.scoreSum += sessScore;
+    vb.costUsd += sessCost;
+    versionScorecards.set(vKey, vb);
+
+    if (s.activeAgentId) {
+      const ab = agentScorecards.get(s.activeAgentId) ?? emptyBucket();
+      ab.sessions += 1;
+      ab.passed += sessPassed;
+      ab.scoreSum += sessScore;
+      ab.costUsd += sessCost;
+      agentScorecards.set(s.activeAgentId, ab);
+    }
+  }
+  for (const o of outcomeEntries) {
+    const isPos =
+      o.kind === "pr_merged" || o.kind === "inbox_approved" || o.kind === "measured_outcome";
+    const isNeg =
+      o.kind === "pr_closed_unmerged" ||
+      o.kind === "inbox_rejected" ||
+      o.kind === "steering_correction";
+    if (!isPos && !isNeg) {
+      continue;
+    }
+    if (o.harnessVersion) {
+      const vb = versionScorecards.get(o.harnessVersion) ?? emptyBucket();
+      if (isPos) {
+        vb.positiveOutcomes += 1;
+      } else {
+        vb.negativeOutcomes += 1;
+      }
+      versionScorecards.set(o.harnessVersion, vb);
+    }
+    if (o.agentId) {
+      const ab = agentScorecards.get(o.agentId) ?? emptyBucket();
+      if (isPos) {
+        ab.positiveOutcomes += 1;
+      } else {
+        ab.negativeOutcomes += 1;
+      }
+      agentScorecards.set(o.agentId, ab);
+    }
+  }
+  const formatScorecard = (label: string, b: ScorecardBucket): string => {
+    const avgScore = b.sessions > 0 ? (b.scoreSum / b.sessions).toFixed(2) : "n/a";
+    const passPct = b.sessions > 0 ? `${Math.round((b.passed / b.sessions) * 100)}%` : "n/a";
+    return `- ${label}: ${b.sessions} run(s), pass=${passPct}, avgScore=${avgScore}, cost=$${b.costUsd.toFixed(3)}, outcomes=+${b.positiveOutcomes}/-${b.negativeOutcomes}`;
+  };
+  const versionScorecardLines = [...versionScorecards.entries()].map(([ver, b]) =>
+    formatScorecard(ver, b),
+  );
+  const agentScorecardLines = [...agentScorecards.entries()].map(([aid, b]) =>
+    formatScorecard(aid, b),
+  );
   const learnedRules = [
     ...state.proceduralMemory
       .filter((r) => r.crewName === input.crew.name || r.scope === "shared-org")
@@ -510,6 +646,27 @@ export function buildForensicDigest(
     "",
     "Active fleet agents:",
     ...(fleetAgentLines.length > 0 ? fleetAgentLines : ["- Default crew lead only"]),
+    ...(topologyAgentLines.length > 0
+      ? [
+          "",
+          `Persistent fleet topology (fleet.json · strictRoster=${Boolean(fleetTopology?.strictRoster)}):`,
+          ...topologyAgentLines,
+          ...(topologyRouteLines.length > 0 ? ["Routes:", ...topologyRouteLines] : []),
+        ]
+      : []),
+    ...(roleRequestLines.length > 0
+      ? [
+          "",
+          "Unmet persistent role requests (fleet.role_request — consider adding a persistent agent to fleet.json + agents/<id>.md if recurring):",
+          ...roleRequestLines,
+        ]
+      : []),
+    ...(versionScorecardLines.length > 0
+      ? ["", "Harness version outcome scorecards:", ...versionScorecardLines]
+      : []),
+    ...(agentScorecardLines.length > 0
+      ? ["", "Per-agent persistent outcome scorecards:", ...agentScorecardLines]
+      : []),
     "",
     "Tracked KPIs:",
     ...(kpiLines.length > 0 ? kpiLines : ["- None"]),
@@ -524,11 +681,13 @@ export function buildForensicDigest(
     ...(outcomeEntries.length > 0
       ? [
           "",
-          "Real-world outcome log (OUTCOMES.jsonl — Inbox rulings, human steering, PR merges/reviews, measured outcomes):",
-          ...outcomeEntries.map(
-            (o) =>
-              `- [${o.kind}] ${o.timestamp.slice(0, 19)} ${o.summary}${o.prUrl ? ` (${o.prUrl})` : ""}`,
-          ),
+          "Real-world outcome log (OUTCOMES.jsonl — Inbox rulings, human steering, PR merges/closed-unmerged, measured outcomes):",
+          ...outcomeEntries
+            .slice(-20)
+            .map(
+              (o) =>
+                `- [${o.kind}] ${o.timestamp.slice(0, 19)}${o.harnessVersion ? ` (${o.harnessVersion}${o.agentId ? ` · ${o.agentId}` : ""})` : ""} ${o.summary}${o.prUrl ? ` (${o.prUrl})` : ""}`,
+            ),
         ]
       : []),
     ...(backlogDigest ? ["", "Structured Work Backlog (BACKLOG.json):", backlogDigest] : []),

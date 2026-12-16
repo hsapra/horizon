@@ -250,6 +250,18 @@ export interface MetaProposal {
   readonly status: "ready_to_promote" | "needs_review" | "promoted" | "dismissed" | "rolled_back";
   readonly targetKind?: PatchTargetKind;
   readonly proposedContent?: string;
+  /** Exact prior content on disk before promotion (`null` if newly created) for true disk rollback. */
+  readonly previousContent?: string | null;
+  /** Companion files applied atomically with this patch (e.g. `agents/<id>.md` alongside `fleet.json`). */
+  readonly companionFiles?: readonly {
+    readonly path: string;
+    readonly content: string;
+    readonly previousContent?: string | null;
+  }[];
+  /** Autonomous dispatch triggers when graduating a script into a $0 FleetProgram. */
+  readonly programTriggers?: readonly FleetProgramTrigger[];
+  /** Explicit read-only tool allowlist pinned to a graduated $0 FleetProgram's SHA-256 versionHash. */
+  readonly pinnedAllowedTools?: readonly string[];
   readonly baseVersion?: string;
   readonly candidateVersion?: string;
   readonly replayVerdict?: ReplayVerdict;

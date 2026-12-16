@@ -709,6 +709,24 @@ describe("@horizon/server live control plane integration", () => {
             { status: 200 },
           );
         }
+        if (reqBody.includes("replay trace compliance judge")) {
+          const compliant = reqBody.includes(
+            "Observable run summary: Always mention reproduction steps",
+          );
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  compliant,
+                  reason: compliant
+                    ? "Observable trace summary includes reproduction steps."
+                    : "Observable trace summary omitted reproduction steps.",
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
         llmStep += 1;
         const content =
           llmStep === 1

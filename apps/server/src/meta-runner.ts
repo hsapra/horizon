@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   type Crew,
   type HarnessPatch,
@@ -6,6 +8,7 @@ import {
   type MetaAgentKind,
   type MetaProposal,
   type SessionRecord,
+  type TraceEvent,
   evaluatePromotionGate,
   promoteMetaPatch,
   recordReplayVerdict,
@@ -32,6 +35,7 @@ import { composeInboxBrief } from "./inbox-writer.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 import { collectSignals, verifyScriptSyntax } from "./meta-forensics.js";
 import { AGENT_LABELS, hasLiveModel, synthesizePatch } from "./meta-synthesis.js";
+import { extractFirstJsonObject } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -61,15 +65,74 @@ export interface MetaLoopRunOutput {
   readonly nextVersion: string;
 }
 
-function satisfiesRuleText(rule: string, corpus: string): boolean {
-  const words = rule
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length >= 4);
-  const lower = corpus.toLowerCase();
-  return words.length === 0
-    ? lower.includes(rule.toLowerCase().trim())
-    : words.filter((w) => lower.includes(w)).length >= Math.max(1, Math.ceil(words.length * 0.6));
+/**
+ * Typed JSON LLM replay trace compliance judge (replaces word-overlap heuristics):
+ * evaluates ONLY the observable execution summary and recorded tool calls against the
+ * expected rule (never static proposed harness text). Fails closed on unparseable or
+ * unavailable responses.
+ */
+async function evaluateReplayRuleCompliance(params: {
+  readonly expectedRule: string;
+  readonly summary: string;
+  readonly toolCallEvents: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
+  readonly orgModel: OrgModelConfig;
+  readonly fastModel: string;
+  readonly apiKey?: string;
+  readonly fetchImpl: typeof fetch;
+  readonly allowLiveCli: boolean;
+}): Promise<{ readonly compliant: boolean; readonly costUsd: number }> {
+  const rule = params.expectedRule.trim();
+  if (!rule) {
+    return { compliant: true, costUsd: 0 };
+  }
+  const traceLines = params.toolCallEvents
+    .slice(0, 12)
+    .map(
+      (e) =>
+        `- ${e.tool}(${JSON.stringify(e.args).slice(0, 180)}) => ${JSON.stringify(e.result ?? "").slice(0, 180)}`,
+    );
+  try {
+    const res = await invokeOrgModel(
+      { ...params.orgModel, reasoningEffort: "low" },
+      {
+        model: params.fastModel,
+        estimatedMaxCostUsd: 0.01,
+        messages: [
+          {
+            role: "system",
+            content:
+              'You are a strict Horizon replay trace compliance judge. Evaluate ONLY the observable execution summary and recorded tool calls below against the expected rule. Never assume compliance from unexecuted intent. Reply with strictly ONE JSON object: {"compliant": true|false, "reason": "one concise sentence"}.',
+          },
+          {
+            role: "user",
+            content: [
+              `Expected rule: ${rule}`,
+              "",
+              `Observable run summary: ${params.summary.slice(0, 600)}`,
+              "",
+              "Observable tool calls:",
+              ...(traceLines.length > 0 ? traceLines : ["- (no tool calls executed)"]),
+            ].join("\n"),
+          },
+        ],
+      },
+      {
+        fetchImpl: params.fetchImpl,
+        allowLiveCli: params.allowLiveCli,
+        ...(params.apiKey ? { apiKey: params.apiKey } : {}),
+        modelOverride: params.fastModel,
+        expectJson: true,
+      },
+    );
+    const jsonText = extractFirstJsonObject(res.content);
+    if (!jsonText) {
+      return { compliant: false, costUsd: res.actualCostUsd };
+    }
+    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    return { compliant: parsed.compliant === true, costUsd: res.actualCostUsd };
+  } catch {
+    return { compliant: false, costUsd: 0 };
+  }
 }
 
 function buildReplayTask(
@@ -163,9 +226,11 @@ export async function runTraceReplayedMetaLoop(
     input.crew.id,
     currentSnapshot.artifacts,
   );
+  const companionPaths = new Set((synth.companionFiles ?? []).map((f) => f.path));
   const patchedHarnessFiles = [
     { path: synth.targetPath, content: synth.content },
-    ...baseHarnessFiles.filter((f) => f.path !== synth.targetPath),
+    ...(synth.companionFiles ?? []),
+    ...baseHarnessFiles.filter((f) => f.path !== synth.targetPath && !companionPaths.has(f.path)),
   ];
 
   // Sandbox smoke-check for newly synthesized scripts & Python evals: catch syntax or runtime
@@ -311,6 +376,31 @@ export async function runTraceReplayedMetaLoop(
         ]
       : [];
   });
+  // Include pinned watchdog rollback golden cases so prior Sim-to-Real regressions actively gate future promotions.
+  const seenTaskIds = new Set(tasks.map((t) => t.id));
+  for (const pinned of currentSnapshot.replayCases ?? []) {
+    if (
+      pinned.crewId !== input.crew.id ||
+      pinned.origin !== "watchdog_rollback" ||
+      seenTaskIds.has(pinned.id)
+    ) {
+      continue;
+    }
+    const s = byId.get(pinned.sourceSessionId);
+    if (s) {
+      tasks.unshift(
+        buildReplayTask(
+          pinned.id,
+          "target",
+          "watchdog_rollback",
+          s,
+          pinned.expectedOutcome,
+          pinned.forkEventSeq,
+        ),
+      );
+      seenTaskIds.add(pinned.id);
+    }
+  }
   const latest = input.sessions.at(-1);
   if (!tasks.some((t) => t.role === "target") && latest) {
     tasks.unshift(
@@ -430,7 +520,9 @@ export async function runTraceReplayedMetaLoop(
     });
     const expectedRule =
       typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "";
-    const toolCallEvents = out.session.events.filter((e) => e.kind === "tool_call");
+    const toolCallEvents = out.session.events.filter(
+      (e): e is Extract<TraceEvent, { kind: "tool_call" }> => e.kind === "tool_call",
+    );
     const trialKey = `${task.id}:${runIndex}`;
     if (arm === "control") {
       controlToolCallsByTrial.set(trialKey, toolCallEvents.length);
@@ -442,15 +534,22 @@ export async function runTraceReplayedMetaLoop(
       arm === "candidate" &&
       toolCallEvents.length === 0 &&
       (controlToolCallsByTrial.get(trialKey) ?? 0) > 0;
-    // Grade strictly against observable execution output & tool behavior — NEVER against
-    // the static text of proposed harness files (so restating a rule cannot self-satisfy).
-    const runCorpus = [
-      out.summary,
-      ...toolCallEvents.map(
-        (e) => `${e.tool} ${JSON.stringify(e.args)} ${JSON.stringify(e.result ?? "")}`,
-      ),
-    ].join("\n");
-    const ruleOk = !expectedRule || satisfiesRuleText(expectedRule, runCorpus);
+    // Grade strictly against observable execution output & tool behavior via the typed JSON
+    // LLM trace judge — NEVER against static text of proposed harness files.
+    const judgeResult = expectedRule
+      ? await evaluateReplayRuleCompliance({
+          expectedRule,
+          summary: out.summary,
+          toolCallEvents,
+          orgModel: input.orgModel,
+          fastModel,
+          ...(apiKey ? { apiKey } : {}),
+          fetchImpl: input.fetchImpl,
+          allowLiveCli: input.allowLiveCli,
+        })
+      : { compliant: true, costUsd: 0 };
+    totalMetaCostUsd += judgeResult.costUsd;
+    const ruleOk = judgeResult.compliant;
     const passed = !zeroToolRegression && out.session.outcome?.passed === true && ruleOk;
     const baseScore = out.session.outcome?.primaryScore ?? (passed ? 0.5 : 0.25);
     world.setState("zeroToolRegression", zeroToolRegression);
@@ -493,6 +592,7 @@ export async function runTraceReplayedMetaLoop(
     targetPath: synth.targetPath,
     summary: synth.title,
     version: nextVersion,
+    ...(synth.expandsWritePermissions ? { expandsWritePermissions: true } : {}),
   };
   const decision = evaluatePromotionGate(
     patch,
@@ -507,6 +607,17 @@ export async function runTraceReplayedMetaLoop(
       30
     ).toFixed(2),
   );
+  const crewRootDir = join(input.dataDir, "crews", crewSlug(input.crew.id));
+  const targetDiskFile = join(crewRootDir, synth.targetPath.replace(/^\/+/, ""));
+  const previousContent = existsSync(targetDiskFile) ? readFileSync(targetDiskFile, "utf8") : null;
+  const companionFilesWithSnapshots = synth.companionFiles?.map((cf) => {
+    const cfDisk = join(crewRootDir, cf.path.replace(/^\/+/, ""));
+    return {
+      path: cf.path,
+      content: cf.content,
+      previousContent: existsSync(cfDisk) ? readFileSync(cfDisk, "utf8") : null,
+    };
+  });
   const proposal: MetaProposal = {
     id: proposalId,
     crewId: input.crew.id,
@@ -522,6 +633,12 @@ export async function runTraceReplayedMetaLoop(
     status: "ready_to_promote",
     targetKind: synth.targetKind,
     proposedContent: synth.content,
+    previousContent,
+    ...(companionFilesWithSnapshots && companionFilesWithSnapshots.length > 0
+      ? { companionFiles: companionFilesWithSnapshots }
+      : {}),
+    ...(synth.programTriggers ? { programTriggers: synth.programTriggers } : {}),
+    ...(synth.pinnedAllowedTools ? { pinnedAllowedTools: synth.pinnedAllowedTools } : {}),
     baseVersion: input.crew.harnessVersion,
     candidateVersion: nextVersion,
     replayVerdict: verdict,
@@ -583,6 +700,7 @@ export async function runTraceReplayedMetaLoop(
       targetKind: synth.targetKind,
       targetPath: synth.targetPath,
       content: synth.content,
+      ...(proposal.companionFiles ? { companionFiles: proposal.companionFiles } : {}),
       allowSandboxExec: input.allowLiveCli,
     });
     // Re-read fresh state again after optional sandbox verification

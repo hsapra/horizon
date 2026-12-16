@@ -154,6 +154,16 @@ export async function handleWebhookRoutes(
       const now = ctx.nowMs();
       for (const crew of matched) {
         const crewDir = join(ctx.dataDir, "crews", crewSlug(crew.id));
+        const recentSessions = ctx.daemon.listSessions(crew.id);
+        const matchingSession = [...recentSessions]
+          .reverse()
+          .find(
+            (s) =>
+              (prUrl && JSON.stringify(s.events).includes(prUrl)) ||
+              (entityKey && JSON.stringify(s.events).includes(entityKey)),
+          );
+        const attributedVersion = matchingSession?.configVersion ?? crew.harnessVersion;
+        const attributedAgentId = matchingSession?.activeAgentId;
         if (event === "pull_request" && action === "closed" && prMerged) {
           const summary = `Merged PR${prNumber !== undefined ? ` #${prNumber}` : ""}${repo ? ` (${repo})` : ""}${prTitle ? `: ${prTitle}` : ""}`;
           recordOutcomeEntry(crewDir, {
@@ -161,6 +171,8 @@ export async function handleWebhookRoutes(
             kind: "pr_merged",
             summary,
             actor,
+            harnessVersion: attributedVersion,
+            ...(attributedAgentId ? { agentId: attributedAgentId } : {}),
             ...(entityKey ? { entityKey } : {}),
             ...(prUrl ? { prUrl } : {}),
           });
@@ -169,7 +181,26 @@ export async function handleWebhookRoutes(
             `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
             summary,
             now,
-            { status: "shipped", ...(prUrl ? { prUrl } : {}) },
+            { status: "completed", ...(prUrl ? { prUrl } : {}) },
+          );
+        } else if (event === "pull_request" && action === "closed" && !prMerged) {
+          const summary = `Closed PR without merge${prNumber !== undefined ? ` #${prNumber}` : ""}${repo ? ` (${repo})` : ""}${prTitle ? `: ${prTitle}` : ""}`;
+          recordOutcomeEntry(crewDir, {
+            atMs: now,
+            kind: "pr_closed_unmerged",
+            summary,
+            actor,
+            harnessVersion: attributedVersion,
+            ...(attributedAgentId ? { agentId: attributedAgentId } : {}),
+            ...(entityKey ? { entityKey } : {}),
+            ...(prUrl ? { prUrl } : {}),
+          });
+          attachFeedbackToMatchingBacklogItem(
+            crewDir,
+            `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
+            summary,
+            now,
+            prUrl ? { prUrl } : undefined,
           );
         } else if (event === "pull_request_review") {
           const summary = `PR review${reviewState ? ` (${reviewState})` : ""}${prNumber !== undefined ? ` on #${prNumber}` : ""}${feedbackText ? `: ${feedbackText}` : ""}`;
@@ -178,6 +209,8 @@ export async function handleWebhookRoutes(
             kind: "pr_review_feedback",
             summary,
             actor,
+            harnessVersion: attributedVersion,
+            ...(attributedAgentId ? { agentId: attributedAgentId } : {}),
             ...(entityKey ? { entityKey } : {}),
             ...(prUrl ? { prUrl } : {}),
           });

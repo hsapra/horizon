@@ -487,7 +487,8 @@ export function recordBacklogOutcome(
 
 /**
  * Matches a human feedback note (e.g. from Inbox resolution or PR review) against an existing
- * backlog item by ID, PR URL, or significant title keyword overlap and appends it cleanly.
+ * backlog item strictly by deterministic identifier (exact backlog item ID or PR URL) — never
+ * fuzzy word overlap. Unmatched feedback is still recorded in OUTCOMES.jsonl for semantic review.
  */
 export function attachFeedbackToMatchingBacklogItem(
   crewDir: string,
@@ -501,40 +502,20 @@ export function attachFeedbackToMatchingBacklogItem(
     return false;
   }
   const hintLower = matchHint.toLowerCase();
-  const hintWords = normalizeKey(matchHint)
-    .split(" ")
-    .filter((w) => w.length >= 4);
+  const normalizedPrHint = extra?.prUrl?.trim().replace(/\/+$/, "").toLowerCase();
 
-  let bestIdx = -1;
-  let bestScore = 0;
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
-    if (!item) {
-      continue;
-    }
+  let target: BacklogItem | undefined;
+  for (const item of items) {
     if (hintLower.includes(item.id.toLowerCase())) {
-      bestIdx = i;
-      bestScore = 100;
+      target = item;
       break;
     }
-    if (item.prUrl && hintLower.includes(item.prUrl.toLowerCase())) {
-      bestIdx = i;
-      bestScore = 90;
+    const itemPr = item.prUrl?.trim().replace(/\/+$/, "").toLowerCase();
+    if (itemPr && (normalizedPrHint === itemPr || hintLower.includes(itemPr))) {
+      target = item;
       break;
     }
-    const titleWords = normalizeKey(item.title)
-      .split(" ")
-      .filter((w) => w.length >= 4);
-    const overlap = titleWords.filter((w) => hintWords.includes(w)).length;
-    if (overlap >= 2 && overlap > bestScore) {
-      bestScore = overlap;
-      bestIdx = i;
-    }
   }
-  if (bestIdx < 0) {
-    return false;
-  }
-  const target = items[bestIdx];
   if (!target) {
     return false;
   }

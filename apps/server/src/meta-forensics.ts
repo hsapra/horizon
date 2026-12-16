@@ -148,6 +148,125 @@ function summarizeToolResult(result: unknown): string {
  * Builds a bounded forensic dossier from live traces, workspace files, Org LLM Wiki,
  * connector availability, fleet agents, KPIs, and prior Meta-Proposals.
  */
+export interface MinedSoftwareCandidate {
+  readonly tools: readonly string[];
+  readonly sessionCount: number;
+  readonly totalCalls: number;
+  readonly suggestedTrigger: "schedule" | "event";
+}
+
+export interface TracePatternReport {
+  readonly totalSessions: number;
+  readonly idleWakeupSessions: number;
+  readonly duplicateExternalWrites: number;
+  readonly unverifiedDeliverySessions: number;
+  readonly softwareCandidates: readonly MinedSoftwareCandidate[];
+}
+
+/**
+ * Pure deterministic trace-pattern miner (zero NL heuristics):
+ * inspects typed `TraceEvent` tool calls across sessions to detect idle LLM polling wakeups,
+ * cross-session duplicate external writes, unverified deliveries, and recurring read-only
+ * tool patterns eligible for graduation into $0 autonomous `FleetProgram`s.
+ */
+export function mineRecurringToolPatterns(sessions: readonly SessionRecord[]): TracePatternReport {
+  let idleWakeupSessions = 0;
+  let duplicateExternalWrites = 0;
+  let unverifiedDeliverySessions = 0;
+
+  const seenExternalWriteKeys = new Set<string>();
+  const toolSessionCounts = new Map<string, number>();
+  const toolTotalCalls = new Map<string, number>();
+
+  for (const s of sessions) {
+    const toolEvents = s.events.filter(
+      (e): e is Extract<typeof e, { kind: "tool_call" }> => e.kind === "tool_call",
+    );
+    const writes = toolEvents.filter((e) => e.effect === "write");
+    const readToolsInSession = new Set<string>();
+    let hasExternalWrite = false;
+    let hasVerifyPass = false;
+
+    for (const evt of s.events) {
+      if (evt.kind === "worker_status" && evt.mode === "verify" && evt.verdict === "pass") {
+        hasVerifyPass = true;
+      }
+      if (evt.kind !== "tool_call") {
+        continue;
+      }
+      if (evt.tool === "fleet.delegate" && Array.isArray(evt.args.specialists)) {
+        const list = evt.args.specialists as { mode?: unknown }[];
+        if (list.some((sp) => sp?.mode === "verify")) {
+          hasVerifyPass = true;
+        }
+      }
+      if (evt.effect === "read") {
+        const isInternalControl =
+          evt.tool.startsWith("fleet.") ||
+          evt.tool.startsWith("work.") ||
+          evt.tool.startsWith("backlog.") ||
+          evt.tool.startsWith("workspace.") ||
+          evt.tool === "sandbox.status";
+        if (!isInternalControl) {
+          readToolsInSession.add(evt.tool);
+          toolTotalCalls.set(evt.tool, (toolTotalCalls.get(evt.tool) ?? 0) + 1);
+        }
+      } else if (
+        evt.effect === "write" &&
+        !evt.tool.startsWith("sandbox.") &&
+        !evt.tool.startsWith("crew.") &&
+        !evt.tool.startsWith("workspace.") &&
+        !evt.tool.startsWith("backlog.") &&
+        !evt.tool.startsWith("work.") &&
+        !evt.tool.startsWith("program.") &&
+        !evt.tool.startsWith("wiki.")
+      ) {
+        hasExternalWrite = true;
+        const targetSig =
+          evt.tool === "github.createPullRequest"
+            ? `${String(evt.args.owner ?? "")}/${String(evt.args.repo ?? "")}:${String(evt.args.head ?? evt.args.branch ?? "")}`
+            : JSON.stringify(evt.args);
+        const key = `${evt.tool}::${targetSig}`;
+        if (seenExternalWriteKeys.has(key)) {
+          duplicateExternalWrites += 1;
+        } else {
+          seenExternalWriteKeys.add(key);
+        }
+      }
+    }
+
+    for (const t of readToolsInSession) {
+      toolSessionCounts.set(t, (toolSessionCounts.get(t) ?? 0) + 1);
+    }
+
+    if (writes.length === 0 && toolEvents.length <= 1) {
+      idleWakeupSessions += 1;
+    }
+    if (hasExternalWrite && !hasVerifyPass) {
+      unverifiedDeliverySessions += 1;
+    }
+  }
+
+  const softwareCandidates: MinedSoftwareCandidate[] = [...toolSessionCounts.entries()]
+    .filter(([, count]) => count >= 3)
+    .sort((a, b) => (toolTotalCalls.get(b[0]) ?? 0) - (toolTotalCalls.get(a[0]) ?? 0))
+    .slice(0, 5)
+    .map(([tool, sessionCount]) => ({
+      tools: [tool],
+      sessionCount,
+      totalCalls: toolTotalCalls.get(tool) ?? sessionCount,
+      suggestedTrigger: idleWakeupSessions >= 3 ? "schedule" : "event",
+    }));
+
+  return {
+    totalSessions: sessions.length,
+    idleWakeupSessions,
+    duplicateExternalWrites,
+    unverifiedDeliverySessions,
+    softwareCandidates,
+  };
+}
+
 export function buildForensicDigest(
   input: MetaForensicsContext,
   feedback: readonly FeedbackMatchInput[],
@@ -348,14 +467,19 @@ export function buildForensicDigest(
   const lowSignalLoopCount = recentSessions.filter(
     (s) => s.outcome?.scoreLabel === "low-signal-research",
   ).length;
+  const patternReport = mineRecurringToolPatterns(input.sessions);
   const scoreTrendLines = recentSessions.map((s, idx) => {
     const sc = s.outcome?.primaryScore;
     const lbl = s.outcome?.scoreLabel ?? (s.outcome?.passed ? "passed" : "failed");
+    const ax = s.outcome?.outcomeAxes;
+    const axText = ax
+      ? ` [exec=${ax.executionScore.toFixed(2)}, delivery=${ax.deliveryScore.toFixed(2)}, objective=${ax.objectiveScore !== null ? ax.objectiveScore.toFixed(2) : "pending"}]`
+      : "";
     const bd = s.outcome?.scoreBreakdown;
     const bdText = bd
       ? ` (hygiene=${bd.executionHygiene}, discovery=${bd.discoveryRigor}, delivery=${bd.deliveryVerification}, feedback=${bd.outcomeFeedback})`
       : "";
-    return `  - Run ${idx + 1} [${s.sessionId}]: score=${sc !== undefined ? sc.toFixed(2) : "n/a"} label=${lbl}${bdText}`;
+    return `  - Run ${idx + 1} [${s.sessionId}]: score=${sc !== undefined ? sc.toFixed(2) : "n/a"} label=${lbl}${axText}${bdText}`;
   });
 
   const recentTraces = recentSessions.map((s, idx) => {
@@ -422,6 +546,28 @@ export function buildForensicDigest(
       : []),
     "",
     `Tool frequency across ${input.sessions.length} runs: ${topTools.join(", ") || "none"}`,
+    ...(patternReport.idleWakeupSessions >= 3 ||
+    patternReport.softwareCandidates.length > 0 ||
+    patternReport.unverifiedDeliverySessions > 0
+      ? [
+          "",
+          "Mined Meta-Harness Opportunities (evolve BOTH Intelligence AND Autonomous $0 Software):",
+          ...(patternReport.idleWakeupSessions >= 3
+            ? [
+                `- Idle LLM wakeups detected: ${patternReport.idleWakeupSessions}/${patternReport.totalSessions} sessions performed <=1 read call and 0 writes. Convert recurring polling checks into an autonomous $0 FleetProgram under software/ that prints {"status": "complete"} when quiet and {"status": "needs_judgment", "workItem": {...}} when action is needed.`,
+              ]
+            : []),
+          ...(patternReport.unverifiedDeliverySessions > 0
+            ? [
+                `- Unverified deliveries detected: ${patternReport.unverifiedDeliverySessions} session(s) executed external writes without a passing independent verifier. Harden agents/verifier.md or agents/lead.md.`,
+              ]
+            : []),
+          ...patternReport.softwareCandidates.map(
+            (c) =>
+              `- Software graduation candidate: ${c.tools.join(" -> ")} appeared across ${c.sessionCount} sessions (${c.totalCalls} total calls; suggested trigger: ${c.suggestedTrigger}).`,
+          ),
+        ]
+      : []),
     ...(workerLines.length > 0
       ? [
           "Delegated worker performance (promote high-value ad-hoc roles into agents/<role>.md, re-tier/prune expensive roles, or compile repeated read_only audits into scripts/):",

@@ -1,4 +1,4 @@
-import type { RunScoreBreakdown } from "./scoring.js";
+import type { RunOutcomeAxes, RunScoreBreakdown } from "./scoring.js";
 import type {
   ExecutionPlane,
   FleetTriggerKind,
@@ -140,6 +140,7 @@ export interface SessionOutcome {
   readonly counterMetric: number;
   readonly summary?: string;
   readonly scoreBreakdown?: RunScoreBreakdown;
+  readonly outcomeAxes?: RunOutcomeAxes;
   readonly scoreLabel?: string;
   readonly kpiReadings?: Readonly<
     Record<

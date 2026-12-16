@@ -18,9 +18,22 @@ export type RunScoreLabel =
   | "execution-failed"
   | "progress";
 
+export interface RunOutcomeAxes {
+  /** Axis 1 — Execution succeeded (0..1): operations executed cleanly without errors or crashes. */
+  readonly executionScore: number;
+  /** Axis 2 — Delivery succeeded (0..1): live (`provenance: "recorded"`), independently verified delivery confirmed. Strictly 0 during replay/simulation. */
+  readonly deliveryScore: number;
+  /** Axis 3 — Objective succeeded (0..1 | null): measured downstream real-world impact; null until post-delivery outcomes are observed. */
+  readonly objectiveScore: number | null;
+  readonly liveDeliveryConfirmed: boolean;
+  readonly independentVerificationPassed: boolean;
+}
+
 export interface RunScoreInput {
   readonly validFinal: boolean;
   readonly status: "progressed" | "needs_human_input";
+  /** True during counterfactual replay/simulation — simulated outputs NEVER establish live delivery. */
+  readonly isReplay?: boolean;
   readonly toolErrorCount: number;
   readonly totalToolCalls: number;
   readonly backlogUpdates: number;
@@ -40,6 +53,7 @@ export interface RunScoreResult {
   readonly score: number;
   readonly label: RunScoreLabel;
   readonly breakdown: RunScoreBreakdown;
+  readonly axes: RunOutcomeAxes;
 }
 
 function round3(n: number): number {
@@ -158,6 +172,27 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
             ? "grounded-discovery"
             : "progress";
 
+  // 5. Three-axis outcome decomposition: Execution vs. Live Delivery vs. Objective Impact.
+  //    Simulated/replayed sessions NEVER establish live delivery (deliveryScore strictly 0).
+  const executionScore = clamp(
+    (input.validFinal ? (input.status === "progressed" ? 1 : 0.7) : 0.2) -
+      input.toolErrorCount * 0.25,
+    0,
+    1,
+  );
+  const liveDeliveryConfirmed = !input.isReplay && input.externalDeliverables > 0;
+  const independentVerificationPassed = !input.isReplay && input.verifyPassCount > 0;
+  const deliveryScore = input.isReplay
+    ? 0
+    : clamp(
+        (liveDeliveryConfirmed ? 0.55 : 0) +
+          (independentVerificationPassed ? 0.45 : input.verifyFailCount > 0 ? 0.05 : 0),
+        0,
+        1,
+      );
+  const totalFeedback = pos + neg;
+  const objectiveScore = totalFeedback > 0 ? round3(clamp(pos / totalFeedback, 0, 1)) : null;
+
   return {
     score: round3(total),
     label,
@@ -166,6 +201,13 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
       discoveryRigor: round3(discoveryRigor),
       deliveryVerification: round3(deliveryVerification),
       outcomeFeedback: round3(outcomeFeedback),
+    },
+    axes: {
+      executionScore: round3(executionScore),
+      deliveryScore: round3(deliveryScore),
+      objectiveScore,
+      liveDeliveryConfirmed,
+      independentVerificationPassed,
     },
   };
 }
@@ -188,6 +230,7 @@ export function extractRunScoreSignalsFromEvents(params: {
   readonly events: readonly TraceEvent[];
   readonly validFinal: boolean;
   readonly status: "progressed" | "needs_human_input";
+  readonly isReplay?: boolean;
   readonly groundedKpiReadings: number;
   readonly authoredArtifactCount?: number;
   readonly positiveFeedbackCount?: number;
@@ -275,10 +318,24 @@ export function extractRunScoreSignalsFromEvents(params: {
       !evt.tool.startsWith("crew.") &&
       !evt.tool.startsWith("workspace.") &&
       !evt.tool.startsWith("backlog.") &&
+      !evt.tool.startsWith("work.") &&
+      !evt.tool.startsWith("program.") &&
       !evt.tool.startsWith("wiki.")
     ) {
-      // External deliverable (e.g. github.createPullRequest, slack.postMessage, etc.)
-      externalDeliverables += 1;
+      // External deliverable (e.g. github.createPullRequest, slack.postMessage, gmail.sendEmail).
+      // Only count live recorded writes (skip dry_run_drafted, deduped_already_executed, or replayed mocks).
+      const resRec =
+        typeof evt.result === "object" && evt.result !== null
+          ? (evt.result as Record<string, unknown>)
+          : null;
+      const isLiveProvenance =
+        !params.isReplay &&
+        evt.provenance.some((p) => p.kind === "recorded") &&
+        resRec?.status !== "dry_run_drafted" &&
+        resRec?.status !== "deduped_already_executed";
+      if (isLiveProvenance) {
+        externalDeliverables += 1;
+      }
     } else if (
       (evt.tool === "fleet.delegate" || evt.tool === "fleet.await") &&
       typeof evt.result === "object" &&
@@ -312,6 +369,7 @@ export function extractRunScoreSignalsFromEvents(params: {
   return {
     validFinal: params.validFinal,
     status: params.status,
+    ...(params.isReplay ? { isReplay: true } : {}),
     toolErrorCount,
     totalToolCalls,
     backlogUpdates,

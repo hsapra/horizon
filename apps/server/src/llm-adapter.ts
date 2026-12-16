@@ -217,9 +217,51 @@ interface AgyCliJson {
 
 interface ClaudeCliJson {
   readonly result?: string;
+  readonly structured_output?: unknown;
   readonly total_cost_usd?: number;
   readonly usage?: { readonly input_tokens?: number; readonly output_tokens?: number };
 }
+
+/**
+ * JSON Schema for Horizon Lead Orchestrator turns (`tool_call` or `final`).
+ * Passed to providers supporting native schema enforcement (e.g. Claude CLI `--json-schema`).
+ */
+export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  required: ["type"],
+  properties: {
+    type: { type: "string", enum: ["tool_call", "final"] },
+    tool: { type: "string" },
+    args: { type: "object" },
+    reason: { type: "string" },
+    status: { type: "string", enum: ["progressed", "waiting", "needs_human_input", "blocked"] },
+    action: { type: "string" },
+    summary: { type: "string" },
+    overallProgress: { type: "string" },
+    nextMilestone: { type: "string" },
+    nextCheckSeconds: { type: "number" },
+    inboxQuestion: { type: "string" },
+    kpiReadings: { type: "object" },
+  },
+};
+
+/**
+ * JSON Schema for Horizon delegated worker turns (`tool_call` or `final`).
+ */
+export const WORKER_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  required: ["type"],
+  properties: {
+    type: { type: "string", enum: ["tool_call", "final"] },
+    tool: { type: "string" },
+    args: { type: "object" },
+    reason: { type: "string" },
+    summary: { type: "string" },
+    output: { type: "string" },
+    verdict: { type: "string", enum: ["pass", "fail"] },
+    findings: { type: "array", items: { type: "string" } },
+  },
+};
 
 /**
  * Structurally bounds arbitrary JSON tool results without slicing mid-object.
@@ -311,10 +353,13 @@ export async function invokeOrgModel(
     readonly allowLiveCli?: boolean;
     readonly apiKey?: string;
     readonly modelOverride?: string;
+    readonly expectJson?: boolean;
+    readonly jsonSchema?: Readonly<Record<string, unknown>>;
   },
 ): Promise<LlmChatResponse> {
   const fetchImpl = options?.fetchImpl ?? fetch;
   const { system, turns } = splitSystemMessages(request.messages);
+  const wantJson = Boolean(options?.expectJson || options?.jsonSchema);
 
   if (config.provider === "ollama" || config.mode === "local") {
     const model = options?.modelOverride || config.model || request.model || "qwen2.5-coder:14b";
@@ -322,7 +367,12 @@ export async function invokeOrgModel(
       const res = await fetchImpl("http://127.0.0.1:11434/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model, messages: request.messages, stream: false }),
+        body: JSON.stringify({
+          model,
+          messages: request.messages,
+          stream: false,
+          ...(wantJson ? { format: "json" } : {}),
+        }),
         signal: AbortSignal.timeout(45_000),
       });
       if (res.ok) {
@@ -390,6 +440,7 @@ export async function invokeOrgModel(
               role: m.role === "assistant" ? "model" : "user",
               parts: [{ text: m.content }],
             })),
+            ...(wantJson ? { generationConfig: { responseMimeType: "application/json" } } : {}),
           }),
           signal: AbortSignal.timeout(60_000),
         });
@@ -430,6 +481,7 @@ export async function invokeOrgModel(
               config.model ||
               (config.provider === "openrouter" ? "anthropic/claude-haiku-4-5" : "gpt-4o-mini"),
             messages: [{ role: "system", content: system }, ...turns],
+            ...(wantJson ? { response_format: { type: "json_object" } } : {}),
           }),
           signal: AbortSignal.timeout(60_000),
         });
@@ -516,6 +568,7 @@ export async function invokeOrgModel(
       "--model",
       model,
       ...(effort ? ["--effort", effort] : []),
+      ...(options?.jsonSchema ? ["--json-schema", JSON.stringify(options.jsonSchema)] : []),
     ];
     const timeoutMs =
       model.includes("opus") || effort === "high" || effort === "xhigh" || effort === "max"
@@ -524,8 +577,12 @@ export async function invokeOrgModel(
     try {
       const stdout = await runCliWithStdin(resolveCliBin("claude"), args, prompt, timeoutMs);
       const parsed = JSON.parse(stdout) as ClaudeCliJson;
+      const structured =
+        parsed.structured_output && typeof parsed.structured_output === "object"
+          ? JSON.stringify(parsed.structured_output)
+          : "";
       return {
-        content: (parsed.result ?? "").trim(),
+        content: structured || (parsed.result ?? "").trim(),
         actualCostUsd: typeof parsed.total_cost_usd === "number" ? parsed.total_cost_usd : 0.01,
         inputTokens: parsed.usage?.input_tokens ?? 0,
         outputTokens: parsed.usage?.output_tokens ?? 0,

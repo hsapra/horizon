@@ -30,6 +30,7 @@ import { createBackgroundWorkerPool } from "./fleet-worker.js";
 import { evaluateWriteGuardrails } from "./guardrail-gate.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import {
+  LEAD_STEP_JSON_SCHEMA,
   type OrgModelConfig,
   boundJsonValue,
   invokeOrgModel,
@@ -233,7 +234,7 @@ function buildSystemPrompt(params: {
     '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
     "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
     "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
-    "- workspace.writeFile (write workspace) — Write reusable code/specs under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
+    "- workspace.writeFile (write workspace) — Write workspace notes/drafts/reports to their requested relative path (e.g. notes/, drafts/, reports/), OR explicitly promote reusable harness files under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
     '- program.register (write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
   ];
 
@@ -769,6 +770,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         allowLiveCli: input.allowLiveCli,
         ...(apiKey ? { apiKey } : {}),
         modelOverride: leadModel,
+        expectJson: true,
+        jsonSchema: LEAD_STEP_JSON_SCHEMA,
       },
     );
     const llmFinishedAt = input.nowMs();

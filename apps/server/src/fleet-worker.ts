@@ -1,8 +1,8 @@
 import { type AgentHarnessSpec, crewMode, evaluateVerificationFreshness } from "@horizon/core";
-import { readBacklog, recordWorkVerification } from "./crew-backlog.js";
+import { formatBacklogDigest, readBacklog, recordWorkVerification } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { computeWorkspaceFingerprint, formatEvidenceLedgerDigest } from "./evidence-ledger.js";
-import { boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
+import { WORKER_STEP_JSON_SCHEMA, boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
 import {
   formatPersistentOwnerResumeBrief,
   readPersistentOwnerState,
@@ -13,12 +13,15 @@ import {
   appendEntityMemory,
   appendUserNotice,
   extractFirstJsonObject,
+  readCrewMemory,
+  readCrewPlan,
   readEntityMemory,
   trimClean,
 } from "./runner-helpers.js";
 import type { BuiltInToolContext, BuiltInToolOutcome } from "./runner-tools.js";
 
 export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
+export type WorkerCompletionStatus = "completed" | "malformed" | "exhausted" | "failed";
 
 export const MAX_DELEGATION_DEPTH = 3;
 export const MAX_PARALLEL_WORKERS = 6;
@@ -51,6 +54,7 @@ export interface DelegatedWorkerResult {
   readonly stepsUsed: number;
   readonly maxSteps?: number;
   readonly hitStepLimit?: boolean;
+  readonly completionStatus: WorkerCompletionStatus;
   readonly extensionsUsed?: number;
   readonly toolCalls: number;
   readonly costUsd: number;
@@ -115,6 +119,7 @@ export function createBackgroundWorkerPool(): BackgroundWorkerPool {
             tier: "specialist",
             model: "worker",
             stepsUsed: 0,
+            completionStatus: "failed",
             toolCalls: 0,
             costUsd: 0,
             ...(handle.entityKey ? { entityKey: handle.entityKey } : {}),
@@ -615,16 +620,26 @@ export async function runDelegatedWorker(
     .map((n) => n.trim())
     .filter(Boolean);
 
+  // Re-read authoritative workspace state at delegation time so subagents spawned
+  // mid-run inherit live plan, memory, and backlog updates instead of stale Turn-0 snapshots.
+  const freshPlan = !ctx.isReplay ? readCrewPlan(ctx.crewDir) || ctx.currentPlan : ctx.currentPlan;
+  const freshMemory = !ctx.isReplay
+    ? readCrewMemory(ctx.crewDir) || ctx.currentMemory
+    : ctx.currentMemory;
+  const freshBacklogDigest = !ctx.isReplay
+    ? formatBacklogDigest(readBacklog(ctx.crewDir))
+    : (ctx.backlogSummary ?? "");
+
   const authoritativeBrief = buildAuthoritativeCrewBrief({
     crew: ctx.crew,
     goalHeadline: ctx.goalHeadline,
     autonomyMode: crewMode(ctx.crew),
     nudges: initialNudges,
     ...(ctx.learnedRules ? { learnedRules: ctx.learnedRules } : {}),
-    ...(ctx.backlogSummary ? { backlogDigest: ctx.backlogSummary } : {}),
+    ...(freshBacklogDigest ? { backlogDigest: freshBacklogDigest } : {}),
     ...(ctx.repoSkills ? { repoSkills: ctx.repoSkills } : {}),
-    currentPlan: ctx.currentPlan,
-    currentMemory: ctx.currentMemory,
+    currentPlan: freshPlan,
+    currentMemory: freshMemory,
     ...(ctx.getLiveBudgetStatus ? { liveBudget: ctx.getLiveBudgetStatus() } : {}),
     maxContextChars: 8_000,
   });
@@ -679,6 +694,7 @@ export async function runDelegatedWorker(
   let currentMaxSteps = maxSteps;
   let extensionsUsed = 0;
   let completedWithFinal = false;
+  let exitedMalformed = false;
   const workerSeenNudges = new Set<string>(initialNudges);
   let lastWorkerDailyCap = ctx.getLiveBudgetStatus?.().dailyCapUsd;
 
@@ -748,6 +764,8 @@ export async function runDelegatedWorker(
         allowLiveCli: ctx.allowLiveCli,
         ...(ctx.apiKey ? { apiKey: ctx.apiKey } : {}),
         modelOverride: model,
+        expectJson: true,
+        jsonSchema: WORKER_STEP_JSON_SCHEMA,
       },
     );
     const turnEnd = ctx.nowMs();
@@ -779,7 +797,8 @@ export async function runDelegatedWorker(
         continue;
       }
       completedWithFinal = !action.parseFailed;
-      finalVerdict = action.verdict;
+      exitedMalformed = Boolean(action.parseFailed);
+      finalVerdict = action.parseFailed && spec.mode === "verify" ? "fail" : action.verdict;
       finalOutput = action.parseFailed
         ? "Worker ended after malformed output; retry with explicit JSON."
         : action.output;
@@ -943,7 +962,7 @@ export async function runDelegatedWorker(
     await scopedPool.awaitWorkers({ mode: "all" });
   }
 
-  const hitStepLimit = !completedWithFinal && stepsUsed >= currentMaxSteps;
+  const hitStepLimit = !completedWithFinal && !exitedMalformed && stepsUsed >= currentMaxSteps;
   if (!finalOutput) {
     finalOutput = `Completed ${stepsUsed}/${currentMaxSteps} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
@@ -952,8 +971,15 @@ export async function runDelegatedWorker(
     finalVerdict = "fail";
     finalOutput = `Verification rejected: verifier declared "pass" without executing any inspection/verification tool.\n${finalOutput}`;
   }
+  const completionStatus: WorkerCompletionStatus = exitedMalformed
+    ? "malformed"
+    : finalVerdict === "fail"
+      ? "failed"
+      : hitStepLimit
+        ? "exhausted"
+        : "completed";
 
-  if (!ctx.isReplay && spec.entityKey) {
+  if (!ctx.isReplay && spec.entityKey && !exitedMalformed) {
     const finishNow = ctx.nowMs();
     const stamp = new Date(finishNow).toISOString().slice(0, 19);
     const endRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
@@ -1014,7 +1040,9 @@ export async function runDelegatedWorker(
     mode: spec.mode,
     depth,
     model,
-    status: finalVerdict === "fail" ? "failed" : "completed",
+    status:
+      completionStatus === "malformed" || completionStatus === "failed" ? "failed" : "completed",
+    completionStatus,
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
     stepsUsed,
     toolCalls,
@@ -1044,6 +1072,7 @@ export async function runDelegatedWorker(
     stepsUsed,
     maxSteps: currentMaxSteps,
     ...(hitStepLimit ? { hitStepLimit: true } : {}),
+    completionStatus,
     ...(extensionsUsed > 0 ? { extensionsUsed } : {}),
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),

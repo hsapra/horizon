@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   type Crew,
   type HarnessPatch,
@@ -80,11 +81,13 @@ function buildReplayTask(
   forkEventSeq?: number,
 ): SimTask {
   const cassettes: Record<string, unknown> = {};
+  let baselineToolCalls = 0;
   for (const evt of s.events) {
-    if (evt.kind === "tool_call" && evt.effect === "read") {
-      cassettes[`${evt.tool}:${JSON.stringify(evt.args)}`] = evt.result;
-      if (!(evt.tool in cassettes)) {
-        cassettes[evt.tool] = evt.result;
+    if (evt.kind === "tool_call") {
+      baselineToolCalls += 1;
+      if (evt.effect === "read") {
+        // Exact (tool, args) cassette key ONLY — never wildcard-match mismatched arguments.
+        cassettes[`${evt.tool}:${JSON.stringify(evt.args)}`] = evt.result;
       }
     }
   }
@@ -99,13 +102,15 @@ function buildReplayTask(
     initialState: {
       baselinePassed: s.outcome?.passed ?? true,
       baselineScore: s.outcome?.primaryScore ?? 0.85,
+      baselineToolCalls,
       ...(expectedRule ? { expectedRule } : {}),
     },
     triggerPayload: { sessionId: s.sessionId, ...(expectedRule ? { expectedRule } : {}) },
     gradeOutcome(snap) {
       const passed = snap.state.runPassed === true;
       const score = Number(snap.state.runScore ?? (passed ? 0.92 : 0.4));
-      return { passed, primaryScore: score, negativeCounterMetric: 0 };
+      const negativeCounterMetric = snap.state.zeroToolRegression === true ? 0.5 : 0;
+      return { passed, primaryScore: score, negativeCounterMetric };
     },
   };
 }
@@ -121,7 +126,7 @@ export async function runTraceReplayedMetaLoop(
 ): Promise<MetaLoopRunOutput> {
   const { feedback, kind, errorTools } = collectSignals(input);
   const nextVersion = bumpPatchVersion(input.crew.harnessVersion);
-  const proposalId = `meta_${crewSlug(input.crew.id)}_${input.cycleNumber}`;
+  const proposalId = `meta_${crewSlug(input.crew.id)}_${input.cycleNumber}_${randomUUID().slice(0, 8)}`;
   const observedToolEffects = new Map<string, "read" | "write">();
   for (const s of input.sessions) {
     for (const e of s.events) {
@@ -384,14 +389,16 @@ export async function runTraceReplayedMetaLoop(
   const assignee = currentSnapshot.orgMembers[0];
 
   let totalMetaCostUsd = 0;
+  const controlToolCallsByTrial = new Map<string, number>();
   const executeArm = async (
     world: Parameters<Parameters<typeof evaluateWithControlArm>[0]["runCandidate"]>[0],
     task: SimTask,
     arm: "control" | "candidate",
+    runIndex: number,
   ): Promise<{ readonly costUsd: number }> => {
     const armFiles = arm === "candidate" ? patchedHarnessFiles : baseHarnessFiles;
     const out = await executeCrewRun({
-      runId: `replay_${proposalId}_${task.id}_${arm}`,
+      runId: `replay_${proposalId}_${task.id}_${arm}_${runIndex}`,
       crew: arm === "candidate" ? { ...input.crew, harnessVersion: nextVersion } : input.crew,
       assignee: {
         name: assignee?.name ?? "Org Admin",
@@ -423,18 +430,35 @@ export async function runTraceReplayedMetaLoop(
     });
     const expectedRule =
       typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "";
+    const toolCallEvents = out.session.events.filter((e) => e.kind === "tool_call");
+    const trialKey = `${task.id}:${runIndex}`;
+    if (arm === "control") {
+      controlToolCallsByTrial.set(trialKey, toolCallEvents.length);
+    }
+    // Behavioral Zero-Tool Regression Guard: if the unpatched control arm executed real
+    // tool calls on this task and the candidate patch caused the agent to execute 0 tool calls
+    // (e.g. a stop-work routine), unconditionally reject the candidate.
+    const zeroToolRegression =
+      arm === "candidate" &&
+      toolCallEvents.length === 0 &&
+      (controlToolCallsByTrial.get(trialKey) ?? 0) > 0;
+    // Grade strictly against observable execution output & tool behavior — NEVER against
+    // the static text of proposed harness files (so restating a rule cannot self-satisfy).
     const runCorpus = [
       out.summary,
-      ...out.session.events
-        .filter((e) => e.kind === "tool_call")
-        .map((e) => JSON.stringify(e.args)),
-      ...armFiles.map((f) => f.content),
+      ...toolCallEvents.map(
+        (e) => `${e.tool} ${JSON.stringify(e.args)} ${JSON.stringify(e.result ?? "")}`,
+      ),
     ].join("\n");
     const ruleOk = !expectedRule || satisfiesRuleText(expectedRule, runCorpus);
-    const passed = out.session.outcome?.passed === true && ruleOk;
+    const passed = !zeroToolRegression && out.session.outcome?.passed === true && ruleOk;
     const baseScore = out.session.outcome?.primaryScore ?? (passed ? 0.5 : 0.25);
+    world.setState("zeroToolRegression", zeroToolRegression);
     world.setState("runPassed", passed);
-    world.setState("runScore", passed ? baseScore : Math.min(baseScore, 0.42));
+    world.setState(
+      "runScore",
+      zeroToolRegression ? 0.15 : passed ? baseScore : Math.min(baseScore, 0.42),
+    );
     // Live runs report actual measured LLM token cost for both arms (never fabricated savings);
     // offline unit tests without a live LLM model a compiled script replacing the stub turn.
     totalMetaCostUsd += out.costUsd;
@@ -456,8 +480,8 @@ export async function runTraceReplayedMetaLoop(
     recordedSessions: input.sessions,
     ...(toolMock ? { toolMock } : {}),
     ...(holdout.sessionsTested > 0 ? { holdout } : {}),
-    runControl: (w, t) => executeArm(w, t, "control"),
-    runCandidate: (w, t) => executeArm(w, t, "candidate"),
+    runControl: (w, t, idx) => executeArm(w, t, "control", idx),
+    runCandidate: (w, t, idx) => executeArm(w, t, "candidate", idx),
   });
   if (totalMetaCostUsd > 0) {
     input.store.recordSpend(input.crew.id, totalMetaCostUsd, input.nowMs, "meta_loop");

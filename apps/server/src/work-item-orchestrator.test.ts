@@ -1,14 +1,15 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Crew, createInitialWorkbenchState } from "@horizon/core";
+import {
+  type Crew,
+  createInitialWorkbenchState,
+  formatCapabilityRegistryPrompt,
+} from "@horizon/core";
 import { createRuntimeStore } from "@horizon/runtime";
 import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  buildComposableCapabilityPlaybooks,
-  detectCrewCapabilityProfile,
-} from "./capability-playbooks.js";
+import { buildCrewCapabilityRegistry } from "./capability-registry.js";
 import { readBacklog } from "./crew-backlog.js";
 import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
@@ -88,29 +89,46 @@ function makeEngineeringCrew(): Crew {
   };
 }
 
-describe("Domain-agnostic orchestrator & runtime-enforced WorkItem transitions", () => {
-  it("keeps software engineering playbooks out of non-engineering crews and loads them cleanly when code capabilities exist", () => {
+describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-enforced WorkItem transitions", () => {
+  it("composes self-describing capabilities with readiness dynamically without any hardcoded domain playbooks", () => {
     const nonEng = makeNonEngineeringCrew();
-    const nonEngProfile = detectCrewCapabilityProfile({
+    const nonEngSnap = buildCrewCapabilityRegistry({
       crew: nonEng,
       hasSandbox: true,
       workspaceFiles: [],
-      externalToolNames: ["gmail.listMessages", "gmail.sendEmail", "slack.postMessage"],
+      externalTools: [
+        { name: "gmail.listMessages", effect: "read", description: "List emails" },
+        { name: "gmail.sendEmail", effect: "write", description: "Send email" },
+        { name: "slack.postMessage", effect: "write", description: "Post Slack message" },
+      ],
     });
-    expect(nonEngProfile.hasCodeCapabilities).toBe(false);
-    expect(buildComposableCapabilityPlaybooks(nonEngProfile)).toEqual([]);
+    expect(nonEngSnap.hasRepoTools).toBe(false);
+    expect(nonEngSnap.capabilities.some((c) => c.id === "sandbox.repo")).toBe(false);
+    expect(nonEngSnap.capabilities.some((c) => c.id === "ext.gmail.read")).toBe(true);
+    expect(nonEngSnap.capabilities.some((c) => c.id === "ext.slack.write")).toBe(true);
+    const nonEngPrompt = formatCapabilityRegistryPrompt(nonEngSnap.capabilities);
+    expect(nonEngPrompt).toContain("AVAILABLE CAPABILITIES & READINESS");
+    expect(nonEngPrompt).toContain("Gmail (read)");
+    expect(nonEngPrompt).not.toContain("sandbox.devEnv");
+    expect(nonEngPrompt).not.toContain("OPTIONAL PLAYBOOK");
 
     const eng = makeEngineeringCrew();
-    const engProfile = detectCrewCapabilityProfile({
+    const engSnap = buildCrewCapabilityRegistry({
       crew: eng,
       hasSandbox: true,
       workspaceFiles: [],
-      externalToolNames: ["github.listIssues", "github.createPullRequest"],
+      externalTools: [
+        { name: "github.listIssues", effect: "read", description: "List issues" },
+        { name: "github.createPullRequest", effect: "write", description: "Open PR" },
+      ],
     });
-    expect(engProfile.hasCodeCapabilities).toBe(true);
-    const engLines = buildComposableCapabilityPlaybooks(engProfile).join("\n");
-    expect(engLines).toContain("OPTIONAL PLAYBOOK — SOFTWARE ENGINEERING");
-    expect(engLines).toContain("sandbox.devEnv");
+    expect(engSnap.hasRepoTools).toBe(true);
+    const repoCap = engSnap.capabilities.find((c) => c.id === "sandbox.repo");
+    expect(repoCap?.readiness).toBe("needs_setup");
+    const engPrompt = formatCapabilityRegistryPrompt(engSnap.capabilities);
+    expect(engPrompt).toContain("GitHub (actions)");
+    expect(engPrompt).toContain("Repository & Dev Environment Isolation");
+    expect(engPrompt).not.toContain("OPTIONAL PLAYBOOK — SOFTWARE ENGINEERING");
   });
 
   it("runs a non-engineering crew through runtime-enforced WorkItem gates (blocks unverified delivery, auto-records verify worker receipt, records live delivery, rejects replay delivery)", async () => {
@@ -275,10 +293,12 @@ describe("Domain-agnostic orchestrator & runtime-enforced WorkItem transitions",
 
     expect(runResult.status).toBe("progressed");
 
-    // 1. Non-engineering crew system prompt MUST NOT contain universal engineering instructions
+    // 1. Non-engineering crew system prompt MUST NOT contain repo/devEnv tools or hardcoded playbooks
     const leadSys = leadSystemPrompts[0] ?? "";
     expect(leadSys).toContain("DURABLE WORK-ITEM LIFECYCLE");
-    expect(leadSys).not.toContain("OPTIONAL PLAYBOOK — SOFTWARE ENGINEERING");
+    expect(leadSys).toContain("AVAILABLE CAPABILITIES & READINESS");
+    expect(leadSys).not.toContain("OPTIONAL PLAYBOOK");
+    expect(leadSys).not.toContain("GIT & PR WORKFLOW");
     expect(leadSys).not.toContain("sandbox.devEnv");
     expect(leadSys).not.toContain("sandbox.worktree");
     expect(leadSys).not.toContain("Playwright");
@@ -349,7 +369,7 @@ describe("Domain-agnostic orchestrator & runtime-enforced WorkItem transitions",
     }
   });
 
-  it("dynamically injects the optional Engineering Playbook on the exact same orchestrator for a software crew", async () => {
+  it("dynamically composes GitHub/repo capabilities on the exact same orchestrator without hardcoded domain playbooks", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-eng-workitem-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -369,8 +389,8 @@ describe("Domain-agnostic orchestrator & runtime-enforced WorkItem transitions",
         JSON.stringify({
           type: "final",
           status: "progressed",
-          action: "Checked engineering capabilities",
-          summary: "Confirmed software playbook loaded cleanly.",
+          action: "Checked composed capabilities",
+          summary: "Confirmed capability registry composed cleanly.",
           nextCheckSeconds: 300,
         }),
       );
@@ -395,7 +415,8 @@ describe("Domain-agnostic orchestrator & runtime-enforced WorkItem transitions",
 
     expect(res.status).toBe("progressed");
     expect(capturedSys).toContain("DURABLE WORK-ITEM LIFECYCLE");
-    expect(capturedSys).toContain("OPTIONAL PLAYBOOK — SOFTWARE ENGINEERING");
-    expect(capturedSys).toContain("sandbox.worktree");
+    expect(capturedSys).toContain("AVAILABLE CAPABILITIES & READINESS");
+    expect(capturedSys).not.toContain("OPTIONAL PLAYBOOK");
+    expect(capturedSys).not.toContain("GIT & PR WORKFLOW");
   });
 });

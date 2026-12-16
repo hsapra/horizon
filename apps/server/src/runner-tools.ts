@@ -106,7 +106,6 @@ export function recordWorkerSpawnTelemetry(telemetry: DeliveryTelemetry, mode: W
 
 export function evaluateDeliveryCheckpoint(
   telemetry: DeliveryTelemetry | undefined,
-  options?: { readonly hasCodeCapabilities?: boolean },
 ): DeliveryCheckpoint | undefined {
   if (!telemetry) {
     return undefined;
@@ -126,9 +125,6 @@ export function evaluateDeliveryCheckpoint(
     return undefined;
   }
   telemetry.lastCheckpointReadOnlyCount = telemetry.readOnlyWorkers;
-  const guidance = options?.hasCodeCapabilities
-    ? 'Action-balance checkpoint: 4+ read_only workers have run with 0 concrete execution or delivery steps. Stop expanding read-only discovery. Select the highest-priority WorkItem (`work.list`), advance it into "executing" (bootstrap/start the live dev environment via sandbox.devEnv if needed and spawn a "coder" worker in an isolated sandbox.worktree), and independently verify via a fresh "verify" worker before delivering.'
-    : 'Action-balance checkpoint: 4+ read_only workers have run with 0 concrete execution, program authoring, or delivery steps. Stop expanding read-only discovery. Select the highest-priority WorkItem (`work.list`), advance it into "executing" using your connected capabilities or by authoring a reusable program under software/, independently verify the result via a fresh "verify" worker, and deliver it.';
   return {
     status: "research_heavy_warning",
     readOnlyWorkers: telemetry.readOnlyWorkers,
@@ -137,7 +133,8 @@ export function evaluateDeliveryCheckpoint(
     managerWorkers: telemetry.managerWorkers,
     codeEdits: telemetry.codeEdits,
     browserChecks: telemetry.browserChecks,
-    guidance,
+    guidance:
+      'Action-balance checkpoint: 4+ read_only workers have run with 0 concrete execution, program authoring, or delivery steps. Stop expanding read-only discovery. Select the highest-priority WorkItem (`work.list`), advance it into "executing" using your ready capabilities or by authoring a reusable program under software/, independently verify the result via a fresh "verify" worker, and deliver it.',
   };
 }
 
@@ -160,7 +157,6 @@ export interface BuiltInToolContext {
   readonly learnedRules?: readonly string[];
   readonly backlogSummary?: string;
   readonly repoSkills?: readonly RepoSkillDescriptor[];
-  readonly hasCodeCapabilities?: boolean;
   readonly harnessFiles: readonly { readonly path: string; readonly content: string }[];
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly verifierAgentSpec?: AgentHarnessSpec;
@@ -700,11 +696,7 @@ export async function executeBuiltInTool(
         ctx.workerPool?.register(handle, promise);
         return handle;
       });
-      const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry, {
-        ...(ctx.hasCodeCapabilities !== undefined
-          ? { hasCodeCapabilities: ctx.hasCodeCapabilities }
-          : {}),
-      });
+      const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
       return {
         handled: true,
         effect: "read",
@@ -721,11 +713,7 @@ export async function executeBuiltInTool(
     const results = await Promise.all(
       specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
     );
-    const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry, {
-      ...(ctx.hasCodeCapabilities !== undefined
-        ? { hasCodeCapabilities: ctx.hasCodeCapabilities }
-        : {}),
-    });
+    const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
     return {
       handled: true,
       effect: "read",
@@ -754,11 +742,7 @@ export async function executeBuiltInTool(
       mode,
       ...(workerIds && workerIds.length > 0 ? { workerIds } : {}),
     });
-    const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry, {
-      ...(ctx.hasCodeCapabilities !== undefined
-        ? { hasCodeCapabilities: ctx.hasCodeCapabilities }
-        : {}),
-    });
+    const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
     return {
       handled: true,
       effect: "read",

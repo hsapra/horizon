@@ -30,8 +30,8 @@ afterEach(async () => {
 });
 
 describe("Discovery-to-Delivery Loop & sandbox.devEnv permissions", () => {
-  it("injects domain-agnostic _deliveryCheckpoint for generic crews and engineering guidance when code capabilities exist", async () => {
-    // 1a. Generic crew (no code capabilities): never leaks sandbox.devEnv / coder-only prompts
+  it("injects domain-agnostic _deliveryCheckpoint after 4+ read_only workers and suppresses once concrete execution or delivery starts", async () => {
+    // 1a. Generic action-balance checkpoint (never hardcodes domain-specific tools like sandbox.devEnv)
     const genericTelemetry = createDeliveryTelemetry();
     for (let i = 0; i < 3; i += 1) {
       recordWorkerSpawnTelemetry(genericTelemetry, "read_only");
@@ -45,6 +45,10 @@ describe("Discovery-to-Delivery Loop & sandbox.devEnv permissions", () => {
     expect(genericCheckpoint?.guidance).not.toContain("sandbox.devEnv");
     expect(genericCheckpoint?.guidance).toContain("work.list");
 
+    // Not re-emitted immediately on 5th read_only worker
+    recordWorkerSpawnTelemetry(genericTelemetry, "read_only");
+    expect(evaluateDeliveryCheckpoint(genericTelemetry)).toBeUndefined();
+
     // Suppressed once durable work progresses (external delivery or program authored)
     genericTelemetry.externalDeliveries += 1;
     for (let i = 0; i < 4; i += 1) {
@@ -52,27 +56,17 @@ describe("Discovery-to-Delivery Loop & sandbox.devEnv permissions", () => {
     }
     expect(evaluateDeliveryCheckpoint(genericTelemetry)).toBeUndefined();
 
-    // 1b. Engineering crew (hasCodeCapabilities: true): surfaces sandbox.devEnv + suppresses on coder
+    // 1b. Also suppressed permanently once a coder worker runs
     const telemetry = createDeliveryTelemetry();
     for (let i = 0; i < 4; i += 1) {
       recordWorkerSpawnTelemetry(telemetry, "read_only");
     }
-    const checkpoint = evaluateDeliveryCheckpoint(telemetry, { hasCodeCapabilities: true });
-    expect(checkpoint?.status).toBe("research_heavy_warning");
-    expect(checkpoint?.readOnlyWorkers).toBe(4);
-    expect(checkpoint?.coderWorkers).toBe(0);
-    expect(checkpoint?.guidance).toContain("sandbox.devEnv");
-
-    // Not re-emitted immediately on 5th read_only worker
-    recordWorkerSpawnTelemetry(telemetry, "read_only");
-    expect(evaluateDeliveryCheckpoint(telemetry, { hasCodeCapabilities: true })).toBeUndefined();
-
-    // Suppressed permanently once a coder worker runs
+    expect(evaluateDeliveryCheckpoint(telemetry)?.status).toBe("research_heavy_warning");
     recordWorkerSpawnTelemetry(telemetry, "coder");
     recordWorkerSpawnTelemetry(telemetry, "read_only");
     recordWorkerSpawnTelemetry(telemetry, "read_only");
     recordWorkerSpawnTelemetry(telemetry, "read_only");
-    expect(evaluateDeliveryCheckpoint(telemetry, { hasCodeCapabilities: true })).toBeUndefined();
+    expect(evaluateDeliveryCheckpoint(telemetry)).toBeUndefined();
 
     // 2. End-to-end through executeBuiltInTool fleet.delegate (async + await)
     const dir = mkdtempSync(join(tmpdir(), "horizon-delivery-"));

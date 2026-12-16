@@ -15,15 +15,13 @@ import {
   computeRunOutcomeScore,
   crewMode,
   extractRunScoreSignalsFromEvents,
+  formatCapabilityRegistryPrompt,
   parseAgentHarnessSpec,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
-import {
-  buildComposableCapabilityPlaybooks,
-  detectCrewCapabilityProfile,
-} from "./capability-playbooks.js";
+import { buildCrewCapabilityRegistry } from "./capability-registry.js";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { crewSlug } from "./daemon-helpers.js";
@@ -183,8 +181,8 @@ function buildSystemPrompt(params: {
   readonly verifierAgentSpec?: AgentHarnessSpec;
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly hasSandbox: boolean;
-  readonly hasCodeCapabilities: boolean;
-  readonly optionalPlaybooks: readonly string[];
+  readonly hasRepoTools: boolean;
+  readonly capabilitySummary: string;
   readonly externalToolLines: readonly string[];
   readonly harnessContext: string;
   readonly maxSteps: number;
@@ -196,7 +194,7 @@ function buildSystemPrompt(params: {
         "- sandbox.exec (read) — Run terminal commands inside /workspace with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
         "- sandbox.browser (read) — Multi-runtime headless Chromium automation & verification: load URLs, persist auth sessions via `storageStateName`, inspect API/XHR `networkRequests` & `consoleErrors`, run interactive steps, capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, captureNetwork?: boolean, storageStateName?: string, headers?: object, viewport?: { width: number, height: number }, steps?: [...] }",
         "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh program inside /workspace. Python programs can `import horizon_rpc; horizon_rpc.call(...)` and `horizon_rpc.list_tools()` to query connected read-only systems, aggregate data, and emit compact JSON | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
-        ...(params.hasCodeCapabilities
+        ...(params.hasRepoTools
           ? [
               "- sandbox.repoSync (read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth | args: { owner: string, repo: string, branch?: string, dir?: string }",
               '- sandbox.devEnv (read/write workspace) — Persistent dev environment & PR preview lifecycle (`inspect`, `bootstrap`, `start`, `status`, `logs`, `stop`, `preview`) | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [...], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
@@ -260,7 +258,7 @@ function buildSystemPrompt(params: {
     "  3) Execute with Composable Capabilities: Use whichever connected tools, scripts/programs (`sandbox.runCode`), or delegated specialists the work requires. Convert recurring data collection, checks, or workflows into reusable software under `software/` or `scripts/`.",
     '  4) Independently Verify: Confirm the intended result was actually achieved (via a fresh `mode: "verify"` worker tagged with `entityKey: <workItemId>` or independent read-back). The runtime enforces live verification & delivery receipts — simulated/replayed receipts never establish live delivery.',
     "  5) Deliver & Measure Impact: Deliver the verified output and record it via `work.recordDelivery`, then move the item to `measuring` until real downstream outcomes are observed via `work.recordOutcome`.",
-    ...(params.optionalPlaybooks.length > 0 ? ["", ...params.optionalPlaybooks] : []),
+    ...(params.capabilitySummary ? ["", params.capabilitySummary] : []),
     "- STAY single-threaded ONLY for trivial 1-2 step checks, plan/memory/wiki synthesis, and final external connector writes.",
     ...(params.specialistSpecs.length > 0
       ? [
@@ -270,12 +268,12 @@ function buildSystemPrompt(params: {
       : []),
     "You run continuously across segments bounded by daily spend budget, NOT short turn limits. Your persistent workspace (/workspace) has four memory layers: (1) BACKLOG.json / BACKLOG.md (structured work items with prior-art audits & anti-reopen gate), (2) PLAN.md (living roadmap), (3) MEMORY.md & notes/ (working scratchpad for durable findings, file maps, commands, test results — update incrementally so you NEVER repeat investigation), and (4) Org LLM Wiki (wiki.write/read/list for durable playbooks). MEMORY HYGIENE: NEVER write transient runtime control-plane states (daily spend caps reached, user pauses, turn limits, or temporary rate limits) into MEMORY.md or PLAN.md — those are ephemeral and tracked by the Control Plane. Use sandbox.* AND web.search/web.fetch to inspect repos, look up docs/errors online, run tests, verify UI flows, and build reusable software under software/.",
     "PRIOR-ART & DIRECT-EVIDENCE DISCIPLINE (Universal across all domains):",
-    "1. Check Repo Skills & `BACKLOG.json` first: Inspect any auto-discovered repo `SKILL.md` files and call `backlog.list` before starting investigation. Respect the anti-reopen gate on `already_covered`, `rejected`, or `shipped` items — never rediscover closed work without genuinely new evidence or a different hypothesis.",
-    "2. Audit Prior Art & Existing Mechanisms Before Proposing Anything New: Before proposing or building a new feature, script, or workflow, inspect existing code, configuration, feature flags, jobs, or playbooks and record `existingPriorArt` via `backlog.upsert`. If something already exists but is disabled or unreliable, diagnose *why* instead of duplicating it.",
-    "3. Use Executable Code-Mode Scripts (`sandbox.runCode` + `import horizon_rpc`) for multi-source data joins, cohort/funnel breakdowns, and large aggregations instead of running dozens of individual LLM tool queries.",
+    "1. Check Skills & Durable Work Queue first: Inspect any discovered `SKILL.md` files and call `work.list` before starting investigation. Respect the anti-reopen gate on `already_covered`, `rejected`, `delivered`, or `completed` items — never rediscover closed work without genuinely new evidence or a different hypothesis.",
+    "2. Audit Prior Art & Existing Mechanisms Before Proposing Anything New: Before proposing or building a new script, automation, or workflow, inspect existing mechanisms, configuration, jobs, or playbooks and record `existingPriorArt` via `work.upsert`. If something already exists but is disabled or unreliable, diagnose *why* instead of duplicating it.",
+    "3. Use Executable Code-Mode Programs (`sandbox.runCode` + `import horizon_rpc`) for multi-source data joins, cohort breakdowns, and recurring aggregations instead of running dozens of individual LLM tool queries.",
     "4. Follow Authoritative Steering Precedence: Active human steering nudges and learned Inbox rulings ALWAYS override conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md — reconcile stale files immediately rather than perpetuating contradictions.",
-    'AUTONOMY: Solve technical, library, and architecture questions yourself using web.search, web.fetch, sandbox.browser, and sandbox.exec. Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep shipping other unblocked work.',
-    "GIT & PR WORKFLOW: The sandbox intentionally has zero git/API credentials — NEVER run `git push`, `git fetch`, or `git pull` inside `sandbox.exec` (they will fail). Use `sandbox.repoSync` to sync remote branches via host auth, commit verified changes to a local feature branch in `repos/<repo>`, then call `github.createPullRequest` (passing `files: [{ path, content }]` or referencing your committed branch) so the host proxy creates/updates the remote branch and opens the PR.",
+    'AUTONOMY: Solve technical and research questions yourself using your ready capabilities (`web.search`, `web.fetch`, `sandbox.*`, connected tools). Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep advancing other unblocked work.',
+    "SANDBOX CREDENTIAL BOUNDARY: The sandbox intentionally holds zero raw credentials or API tokens. Always route authenticated external reads and writes through host proxy tools (or `import horizon_rpc` inside Python programs) — never attempt credentialed network pushes directly from shell commands.",
     "",
     "Available tools:",
     ...builtInToolLines,
@@ -426,13 +424,24 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const harnessContext = harnessSections.join("\n\n");
 
   const hasSandbox = !isReplay && Boolean(input.sandboxManager);
-  const capabilityProfile = detectCrewCapabilityProfile({
+  const externalCapabilityTools = isReplay
+    ? (input.replayTools ?? []).map((t) => ({
+        name: t.name,
+        effect: t.effect,
+        description: t.description,
+      }))
+    : [...liveTools.values()].map((entry) => ({
+        name: entry.def.name,
+        effect: entry.def.effect,
+        description: entry.def.description,
+      }));
+  const capabilitySnapshot = buildCrewCapabilityRegistry({
     crew: input.crew,
     hasSandbox,
     workspaceFiles,
-    externalToolNames: [...liveTools.keys()],
+    externalTools: externalCapabilityTools,
   });
-  const optionalPlaybooks = buildComposableCapabilityPlaybooks(capabilityProfile);
+  const capabilitySummary = formatCapabilityRegistryPrompt(capabilitySnapshot.capabilities);
 
   const systemPrompt = buildSystemPrompt({
     crew: input.crew,
@@ -442,8 +451,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     ...(verifierAgentSpec ? { verifierAgentSpec } : {}),
     specialistSpecs,
     hasSandbox,
-    hasCodeCapabilities: capabilityProfile.hasCodeCapabilities,
-    optionalPlaybooks,
+    hasRepoTools: capabilitySnapshot.hasRepoTools,
+    capabilitySummary,
     externalToolLines,
     harnessContext,
     maxSteps,
@@ -873,7 +882,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
         ...(backlogSummary ? { backlogSummary } : {}),
         ...(repoSkills.length > 0 ? { repoSkills } : {}),
-        hasCodeCapabilities: capabilityProfile.hasCodeCapabilities,
         harnessFiles: input.harnessFiles ?? [],
         specialistSpecs,
         ...(verifierAgentSpec ? { verifierAgentSpec } : {}),

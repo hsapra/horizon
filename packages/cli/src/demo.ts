@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { createGlobalEventBus } from "@horizon/bus";
+import { extractJsonObjectString } from "@horizon/core";
 import { HorizonProxyClient, createHorizonProxyServer } from "@horizon/proxy";
 import { EntityMailbox, createFleetKernel, createRuntimeStore, runDurable } from "@horizon/runtime";
 import { createContainerDriver, writePythonSdk } from "@horizon/sandbox";
@@ -108,9 +109,7 @@ export async function runEngineeringCrewDemo(options: DemoOptions): Promise<void
     },
   });
 
-  const sockBase = process.platform === "win32" ? tmpdir() : "/tmp";
-  const sockDir = mkdtempSync(join(sockBase, "hrz-"));
-  const socketPath = join(sockDir, "p.sock");
+  const socketPath = join(tmpdir(), `horizon-${runId}.sock`);
   const proxyTarget = options.useDocker
     ? await proxy.listen({ port: 0, host: "0.0.0.0" })
     : await proxy.listen({ unixSocket: socketPath });
@@ -411,15 +410,14 @@ export async function runEngineeringCrewDemo(options: DemoOptions): Promise<void
       await dockerDriver.stop(containerHandle);
     }
     await proxy.close();
-    rmSync(sockDir, { recursive: true, force: true });
+    rmSync(socketPath, { force: true });
   }
 }
 
 function extractJsonObject(raw: string): string {
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start === -1 || end === -1 || end <= start) {
+  const slice = extractJsonObjectString(raw);
+  if (slice === null) {
     throw new Error(`Expected JSON object, received: ${raw.slice(0, 200)}`);
   }
-  return raw.slice(start, end + 1);
+  return slice;
 }

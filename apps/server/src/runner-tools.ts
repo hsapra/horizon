@@ -107,6 +107,12 @@ export function evaluateDeliveryCheckpoint(
   };
 }
 
+export interface LiveBudgetStatus {
+  readonly dailyCapUsd: number;
+  readonly spentTodayUsd: number;
+  readonly remainingUsd: number;
+}
+
 export interface BuiltInToolContext {
   readonly runId: string;
   readonly crew: Crew;
@@ -147,6 +153,7 @@ export interface BuiltInToolContext {
   readonly workerPool?: BackgroundWorkerPool;
   readonly deliveryTelemetry?: DeliveryTelemetry;
   readonly isBudgetExhausted?: () => boolean;
+  readonly getLiveBudgetStatus?: () => LiveBudgetStatus;
   readonly isCrewPaused?: () => boolean;
   readonly getLiveNudges?: () => readonly string[];
   readonly onProgress?: (label: string) => void;

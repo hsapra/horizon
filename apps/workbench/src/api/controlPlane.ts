@@ -315,6 +315,7 @@ export interface SlackDirectoryResponse {
   readonly connected: boolean;
   readonly members: readonly SlackDirectoryMember[];
   readonly channels: readonly SlackDirectoryChannel[];
+  readonly warnings?: readonly string[];
 }
 
 export interface CrewChatResponse {

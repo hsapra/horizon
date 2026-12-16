@@ -857,4 +857,93 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     expect(refined.plan.kpis[0]).toEqual({ label: "First response time", target: "< 5m" });
     expect(refined.plan.dailyBudgetUsd).toBe(40);
   });
+
+  it("auto-links existing members on Slack connect, falls back to public channels on missing groups:read, and surfaces scope warnings", async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("slack.com/api/auth.test")) {
+        return new Response(JSON.stringify({ ok: true, team: "Northstar", user: "horizon-bot" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("slack.com/api/users.list")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            members: [
+              {
+                id: "U_ADMIN_1",
+                name: "admin",
+                profile: { real_name: "Maya Chen", email: "maya@northstar.dev" },
+              },
+              {
+                id: "U_NEW_2",
+                name: "alex",
+                profile: { real_name: "Alex Rivera", email: "alex@northstar.dev" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("types=public_channel,private_channel")) {
+        return new Response(
+          JSON.stringify({ ok: false, error: "missing_scope", needed: "groups:read" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("types=public_channel")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            channels: [{ id: "C_GENERAL", name: "general", is_private: false, is_archived: false }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), "horizon-slack-sync-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const cp = createHorizonControlPlane({
+      dataDir: dir,
+      fetchImpl: mockFetch,
+      skipCliProbes: true,
+      allowLiveCli: false,
+      autoStartDaemon: false,
+      enableEventPoller: false,
+    });
+    cleanups.push(() => cp.close());
+    const baseUrl = await cp.listen(0);
+
+    // Connect Slack via POST /api/connectors/test
+    const connectRes = await fetch(`${baseUrl}/api/connectors/test`, {
+      method: "POST",
+      headers: authHeaders(cp.adminToken),
+      body: JSON.stringify({ connector: "slack", token: "xoxb-test-token", scope: "service" }),
+    });
+    expect(connectRes.status).toBe(200);
+    const connectJson = (await connectRes.json()) as { healthy: boolean };
+    expect(connectJson.healthy).toBe(true);
+
+    // Directory returns members, falls back to public channels, and reports groups:read warning
+    const dirRes = await fetch(`${baseUrl}/api/connectors/slack/directory`, {
+      headers: authHeaders(cp.adminToken),
+    });
+    expect(dirRes.status).toBe(200);
+    const dirJson = (await dirRes.json()) as {
+      connected: boolean;
+      members: readonly { slackUserId: string; name: string }[];
+      channels: readonly { id: string; name: string }[];
+      warnings: readonly string[];
+    };
+    expect(dirJson.connected).toBe(true);
+    expect(dirJson.members.map((m) => m.slackUserId)).toEqual(["U_ADMIN_1", "U_NEW_2"]);
+    expect(dirJson.channels.map((c) => c.name)).toEqual(["general"]);
+    expect(dirJson.warnings.some((w) => w.includes("groups:read"))).toBe(true);
+  });
 });

@@ -382,9 +382,22 @@ export async function handlePublicOrgRoutes(
     if (!caller) {
       return true;
     }
-    const botToken = ctx.secretVault.getNamed("slack");
+    let botToken = ctx.secretVault.getNamed("slack");
     if (!botToken) {
-      sendJson(res, 200, { connected: false, members: [], channels: [] });
+      for (const team of caller.teams) {
+        const slug = teamSlug(team);
+        const teamToken = slug ? ctx.secretVault.getNamed(`team:${slug}:slack`) : undefined;
+        if (teamToken) {
+          botToken = teamToken;
+          break;
+        }
+      }
+    }
+    if (!botToken) {
+      botToken = ctx.secretVault.getNamed(`personal:${caller.userId}:slack`);
+    }
+    if (!botToken) {
+      sendJson(res, 200, { connected: false, members: [], channels: [], warnings: [] });
       return true;
     }
     const directory = await fetchSlackDirectory(botToken, ctx.fetchImpl);
@@ -392,6 +405,7 @@ export async function handlePublicOrgRoutes(
       connected: true,
       members: directory.members,
       channels: directory.channels,
+      warnings: directory.warnings,
     });
     return true;
   }

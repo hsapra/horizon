@@ -18,6 +18,7 @@ import { runHostDoctor, testModelProvider, testOrgConnector } from "../doctor.js
 import type { ModelSelection, OrgModelConfig } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
 import { teamSlug } from "../sessions.js";
+import { fetchSlackDirectory } from "../slack-bridge.js";
 import {
   type RouteContext,
   readJson,
@@ -800,7 +801,46 @@ export async function handleMutatingSetupRoutes(
         });
       } else {
         ctx.setConnectorAccount(connector, result.account);
+        if (connector === "slack") {
+          const directory = await fetchSlackDirectory(token, ctx.fetchImpl);
+          if (directory.members.length > 0) {
+            const state = ctx.getState();
+            let linkedAny = false;
+            const nextMembers = state.orgMembers.map((m) => {
+              if (m.slackUserId) {
+                return m;
+              }
+              const match = directory.members.find(
+                (sm) =>
+                  (sm.email && m.email && sm.email.toLowerCase() === m.email.toLowerCase()) ||
+                  sm.name.trim().toLowerCase() === m.name.trim().toLowerCase(),
+              );
+              if (!match) {
+                return m;
+              }
+              linkedAny = true;
+              return {
+                ...m,
+                slackUserId: match.slackUserId,
+                ...(!m.email && match.email ? { email: match.email } : {}),
+              };
+            });
+            if (linkedAny) {
+              ctx.setState({ ...state, orgMembers: nextMembers });
+            }
+          }
+        }
         ctx.persist();
+        await ctx.bus.publish({
+          topic: "connector.connected",
+          sourcePrincipal: "org/admin",
+          targetScope: "org",
+          payload: {
+            scope: "service",
+            connector,
+            ...(result.account ? { account: result.account } : {}),
+          },
+        });
         if (ctx.getOrgMeta().initialized) {
           ctx.wikiLibrarian.enqueueConnectorSync(connector);
         }

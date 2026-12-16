@@ -1,5 +1,6 @@
 import type {
   Crew,
+  CrewDevEnvironment,
   CrewMode,
   CrewModelTier,
   OrgMember,
@@ -19,6 +20,7 @@ import {
 } from "../../components/MentionInput";
 import { SettingRow } from "../../components/SettingRow";
 import { Switch } from "../../components/Switch";
+import { DevEnvironmentEditor } from "./DevEnvironmentEditor";
 import { GuardrailTests } from "./GuardrailTests";
 
 const MODES: readonly { readonly id: CrewMode; readonly label: string; readonly hint: string }[] = [
@@ -41,6 +43,7 @@ export interface ControlsActions {
   readonly onPrivacy: (keepPrivate: boolean) => void;
   readonly onToggleCollaborator: (crewId: string) => void;
   readonly onAssignPool: (poolId: string) => void;
+  readonly onDevEnvironment: (devEnvironment: CrewDevEnvironment) => void;
   readonly onArchive: () => void;
 }
 
@@ -330,6 +333,11 @@ export function ControlsTab({
                 ))}
               </select>
             </label>
+            <DevEnvironmentEditor
+              key={crew.id}
+              {...(crew.devEnvironment ? { value: crew.devEnvironment } : {})}
+              onSave={actions.onDevEnvironment}
+            />
             <div>
               <div className="text-[12.5px] text-[var(--muted)]">Peer contracts</div>
               <ul className="font-mono-code mt-1 space-y-0.5 text-[12px] text-[var(--ink-secondary)]">

@@ -2,6 +2,7 @@ import type {
   AutonomyTier,
   Crew,
   CrewAccessConfig,
+  CrewDevEnvironment,
   CrewMode,
   CrewModelTier,
   CrewStatus,
@@ -71,6 +72,7 @@ export interface CrewSettingsPatch {
   readonly dailyBudgetUsd?: number;
   readonly sharedTeams?: readonly string[];
   readonly personalToSharedPolicy?: CrewAccessConfig["personalToSharedPolicy"];
+  readonly devEnvironment?: CrewDevEnvironment;
 }
 
 export function updateCrewSettings(
@@ -82,11 +84,15 @@ export function updateCrewSettings(
     state,
     crewId,
     (crew) => {
-      const changed = (Object.keys(patch) as (keyof CrewSettingsPatch)[]).some((key) =>
-        key === "sharedTeams" || key === "personalToSharedPolicy"
-          ? JSON.stringify(patch[key]) !== JSON.stringify(crew.access[key])
-          : patch[key] !== crew[key],
-      );
+      const changed = (Object.keys(patch) as (keyof CrewSettingsPatch)[]).some((key) => {
+        if (key === "sharedTeams" || key === "personalToSharedPolicy") {
+          return JSON.stringify(patch[key]) !== JSON.stringify(crew.access[key]);
+        }
+        if (key === "devEnvironment") {
+          return JSON.stringify(patch.devEnvironment) !== JSON.stringify(crew.devEnvironment);
+        }
+        return patch[key] !== crew[key];
+      });
       if (!changed || (patch.dailyBudgetUsd !== undefined && patch.dailyBudgetUsd < 0)) {
         return crew;
       }
@@ -96,6 +102,11 @@ export function updateCrewSettings(
         autonomy: patch.autonomy ?? crew.autonomy,
         modelTier: patch.modelTier ?? crew.modelTier,
         dailyBudgetUsd: patch.dailyBudgetUsd ?? crew.dailyBudgetUsd,
+        ...(patch.devEnvironment !== undefined
+          ? { devEnvironment: patch.devEnvironment }
+          : crew.devEnvironment !== undefined
+            ? { devEnvironment: crew.devEnvironment }
+            : {}),
         access: {
           ...crew.access,
           sharedTeams: patch.sharedTeams ?? crew.access.sharedTeams,

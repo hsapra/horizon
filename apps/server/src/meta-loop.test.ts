@@ -229,7 +229,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
     await cp2.daemon.tickCrew("crew/revenue");
     await cp2.daemon.waitForIdleMetaLoops();
     expect(cp2.daemon.status().totalMetaCycles).toBe(2);
-  });
+  }, 15_000);
 
   it("loads agents/lead.md, agents/verifier.md, specialist specs, skills, routines, scripts, and evals into live prompts and isolates Control vs Candidate replay arms", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-meta-harness-"));

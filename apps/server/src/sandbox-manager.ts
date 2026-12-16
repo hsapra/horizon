@@ -8,17 +8,27 @@ import {
   type SandboxBrowserRequest,
   type SandboxBrowserResult,
   type SandboxCapabilities,
+  type SandboxDevEnvRequest,
   type SandboxDriver,
   type SandboxFsRequest,
   type SandboxHandle,
   type SandboxProviderRegistry,
+  bootstrapDevEnvironment,
   boundOutput,
   createScopedWorkspaceDriver,
+  detectBrowserRuntimes,
   detectLocalSandboxDriver,
+  discoverOrLaunchPreviewEnv,
   executeFsOperation,
+  getDevServicesStatus,
+  inspectDevEnvironment,
+  loadRepoDevEnvConfig,
   probeSandboxCapabilities,
+  readDevServiceLogs,
   runSandboxBrowser,
   safeWorkspacePath,
+  startDevServices,
+  stopDevServices,
   writePythonSdk,
 } from "@horizon/sandbox";
 import { crewSlug } from "./daemon-helpers.js";
@@ -51,6 +61,7 @@ export interface SandboxManagerOptions {
   readonly getPools: () => readonly SandboxPool[];
   readonly getPoolConfig?: (poolId: string, providerId: string) => Record<string, string>;
   readonly getControlPlaneUrl: () => string;
+  readonly fetchImpl?: typeof fetch;
   /** Disables container daemon probing in unit tests for deterministic fast execution. */
   readonly skipContainerProbes?: boolean;
 }
@@ -122,6 +133,7 @@ export interface SandboxManager {
   repoSync(crew: Crew, input: SandboxRepoSyncInput): Promise<Record<string, unknown>>;
   worktree(crew: Crew, input: SandboxWorktreeInput): Promise<Record<string, unknown>>;
   browser(crew: Crew, req: SandboxBrowserRequest): Promise<SandboxBrowserResult>;
+  devEnv(crew: Crew, req: SandboxDevEnvRequest): Promise<Record<string, unknown>>;
   runCode(crew: Crew, input: SandboxRunCodeInput): Promise<Record<string, unknown>>;
   status(crew: Crew): Promise<Record<string, unknown>>;
   pauseIdle(crewId: string): Promise<void>;
@@ -498,6 +510,98 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       );
     },
 
+    async devEnv(crew, req): Promise<Record<string, unknown>> {
+      const lease = await acquire(crew);
+      const fetchImpl = options.fetchImpl ?? fetch;
+      const isContainer = lease.isolation === "container";
+      if (req.op === "inspect") {
+        const inspected = await inspectDevEnvironment(
+          lease.workspaceDir,
+          req.repoDir,
+          crew.devEnvironment,
+          fetchImpl,
+        );
+        return inspected as unknown as Record<string, unknown>;
+      }
+      if (req.op === "bootstrap") {
+        const result = await bootstrapDevEnvironment(
+          lease.driver,
+          lease.handle,
+          lease.workspaceDir,
+          crew.devEnvironment,
+          {
+            ...(req.repoDir ? { repoDir: req.repoDir } : {}),
+            ...(req.setupCommand ? { setupCommand: req.setupCommand } : {}),
+            ...(req.seedCommand ? { seedCommand: req.seedCommand } : {}),
+            ...(req.runSeed !== undefined ? { runSeed: req.runSeed } : {}),
+            ...(req.installBrowser !== undefined ? { installBrowser: req.installBrowser } : {}),
+            ...(req.timeoutSec !== undefined ? { timeoutSec: req.timeoutSec } : {}),
+          },
+          isContainer,
+        );
+        return result as unknown as Record<string, unknown>;
+      }
+      if (req.op === "start") {
+        const { repoRelDir, mergedConfig } = loadRepoDevEnvConfig(
+          lease.workspaceDir,
+          req.repoDir,
+          crew.devEnvironment,
+        );
+        const services =
+          req.services && req.services.length > 0 ? req.services : (mergedConfig.services ?? []);
+        const started = await startDevServices(lease.workspaceDir, services, {
+          defaultCwd: repoRelDir,
+          fetchImpl,
+        });
+        return started as unknown as Record<string, unknown>;
+      }
+      if (req.op === "status") {
+        return {
+          services: await getDevServicesStatus(lease.workspaceDir, fetchImpl),
+          browser: detectBrowserRuntimes(lease.workspaceDir),
+        };
+      }
+      if (req.op === "logs") {
+        if (!req.serviceId?.trim()) {
+          return { error: "sandbox.devEnv logs requires a serviceId" };
+        }
+        return readDevServiceLogs(
+          lease.workspaceDir,
+          req.serviceId,
+          req.tailLines ?? 80,
+        ) as unknown as Record<string, unknown>;
+      }
+      if (req.op === "stop") {
+        return (await stopDevServices(lease.workspaceDir, req.serviceIds)) as unknown as Record<
+          string,
+          unknown
+        >;
+      }
+      if (req.op === "preview") {
+        const ghToken = options.secretVault.getNamed("github");
+        const discovered = await discoverOrLaunchPreviewEnv({
+          driver: lease.driver,
+          handle: lease.handle,
+          workspaceRoot: lease.workspaceDir,
+          ...(crew.devEnvironment ? { crewConfig: crew.devEnvironment } : {}),
+          request: {
+            ...(req.repoDir ? { repoDir: req.repoDir } : {}),
+            ...(req.repo ? { repo: req.repo } : {}),
+            ...(req.prNumber !== undefined ? { prNumber: req.prNumber } : {}),
+            ...(req.branch ? { branch: req.branch } : {}),
+            ...(req.previewCommand ? { previewCommand: req.previewCommand } : {}),
+            ...(req.previewUrlPattern ? { previewUrlPattern: req.previewUrlPattern } : {}),
+            ...(req.timeoutSec !== undefined ? { timeoutSec: req.timeoutSec } : {}),
+          },
+          ...(ghToken ? { githubToken: ghToken } : {}),
+          fetchImpl,
+          isContainer,
+        });
+        return discovered as unknown as Record<string, unknown>;
+      }
+      return { error: `Unsupported sandbox.devEnv op "${String(req.op)}"` };
+    },
+
     async runCode(crew, input): Promise<Record<string, unknown>> {
       const lease = await acquire(crew);
       if (lease.isolation === "cloud-microvm") {
@@ -670,9 +774,19 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       }
       const reposDir = join(lease.workspaceDir, "repos");
       const screenshotsDir = join(lease.workspaceDir, ".artifacts", "screenshots");
+      const browser = detectBrowserRuntimes(lease.workspaceDir);
+      const devServices = await getDevServicesStatus(
+        lease.workspaceDir,
+        options.fetchImpl ?? fetch,
+      );
       return {
         isolation: lease.isolation,
-        capabilities: lease.capabilities,
+        capabilities: {
+          ...lease.capabilities,
+          playwright: lease.capabilities.playwright || browser.ready,
+        },
+        browser,
+        devServices,
         repos: existsSync(reposDir) ? readdirSync(reposDir) : [],
         screenshots: existsSync(screenshotsDir)
           ? readdirSync(screenshotsDir).map((f) => `.artifacts/screenshots/${f}`)
@@ -694,6 +808,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
     async disposeAll(): Promise<void> {
       for (const lease of leases.values()) {
+        try {
+          await stopDevServices(lease.workspaceDir);
+        } catch {
+          // Ignore dev service teardown errors on shutdown.
+        }
         try {
           await lease.driver.stop(lease.handle);
         } catch {

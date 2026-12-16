@@ -119,6 +119,8 @@ export interface CrewRunInput {
   readonly getLiveNudges?: () => readonly string[];
   /** Live polling callback for crew status so pausing mid-run halts cleanly between turns. */
   readonly getCrewStatus?: () => CrewStatus;
+  /** Live polling callback for crew daily budget cap so mid-run budget changes propagate immediately to Lead & workers. */
+  readonly getLiveDailyBudgetUsd?: () => number;
   readonly maxSteps?: number;
 }
 
@@ -176,6 +178,7 @@ function buildSystemPrompt(params: {
     "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
     '- fleet.delegate (read) — PRIMARY EXECUTION ENGINE: spawn 1-6 parallel tool-using workers in isolated contexts (any ad-hoc role or persistent agents/*.md spec, up to depth 3). Set `async: true` to launch workers in the background without blocking so you can act as soon as the first ones finish while slower workers keep running. Pass `entityKey` (e.g. "branch/fix-auth", "pr/12", "account/acme") so Horizon automatically loads & persists `entities/<key>.md` across cycles. Modes: "manager" (workstream lead that spawns child managers/specialists and can author agents/*.md roles), "read_only" (parallel investigation/compression), "coder" (scoped implementation + tests), "verify" (independent fresh-context diff + test gate returning pass/fail) | args: { specialists: [{ role: string, mode?: "manager"|"read_only"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }',
     '- fleet.await (read) — Collect background workers launched with `async: true`. `mode: "any"` (default) returns immediately as soon as the next worker finishes so you can act on it while others keep running; `mode: "all"` waits for all active workers | args: { mode?: "any"|"all", workerIds?: string[] }',
+    "- fleet.extendTurns (read) — Adaptively extend this cycle's turn budget (up to +8 steps per extension, max 2 extensions, ceiling 30 steps) when actively closing out unmet goal work or waiting on finishing workers (gated by live daily budget & real tool progress) | args: { extraSteps: number, reason: string }",
     "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
     "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
     "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
@@ -527,7 +530,57 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
   };
   const toolAuditLog: string[] = [];
-  const dailyCap = input.crew.dailyBudgetUsd ?? 25;
+  const getCurrentDailyCap = (): number => {
+    const live =
+      !isReplay && input.getLiveDailyBudgetUsd ? input.getLiveDailyBudgetUsd() : undefined;
+    return typeof live === "number" && Number.isFinite(live) && live >= 0
+      ? live
+      : (input.crew.dailyBudgetUsd ?? 25);
+  };
+  let lastObservedDailyCap = getCurrentDailyCap();
+  const getLiveBudgetStatus = () => {
+    const dailyCapUsd = getCurrentDailyCap();
+    const spentTodayUsd = spentBeforeRun + totalCostUsd;
+    const remainingUsd =
+      dailyCapUsd > 0 ? Math.max(0, dailyCapUsd - spentTodayUsd) : Number.POSITIVE_INFINITY;
+    return { dailyCapUsd, spentTodayUsd, remainingUsd };
+  };
+  const pollAndInjectLiveBudget = (): void => {
+    if (isReplay || !input.getLiveDailyBudgetUsd) {
+      return;
+    }
+    const nextCap = getCurrentDailyCap();
+    if (nextCap === lastObservedDailyCap) {
+      return;
+    }
+    const prevCap = lastObservedDailyCap;
+    lastObservedDailyCap = nextCap;
+    const spentNow = spentBeforeRun + totalCostUsd;
+    const remainingNow = nextCap > 0 ? Math.max(0, nextCap - spentNow) : Number.POSITIVE_INFINITY;
+    const capLabel = nextCap > 0 ? `$${nextCap.toFixed(2)}/day` : "unlimited";
+    const remLabel = nextCap > 0 ? `$${remainingNow.toFixed(2)} remaining today` : "no daily cap";
+    pushEvent({
+      seq: nextSeq(),
+      atMs: input.nowMs(),
+      kind: "inbound_trigger",
+      triggerKind: "event",
+      actor: "human",
+      topic: "crew.budget.live_updated",
+      payload: {
+        previousDailyCapUsd: prevCap,
+        dailyCapUsd: nextCap,
+        spentTodayUsd: Number(spentNow.toFixed(4)),
+        ...(nextCap > 0 ? { remainingUsd: Number(remainingNow.toFixed(4)) } : {}),
+      },
+      scope: "service",
+      provenance: "recorded",
+    });
+    input.onProgress?.(`Budget updated to ${capLabel}`);
+    appendUserNotice(
+      messages,
+      `[LIVE BUDGET UPDATE]: Daily budget cap changed from $${prevCap.toFixed(2)} to ${capLabel} (${remLabel}). Adjust turn budget, delegation parallelism, and scope accordingly.`,
+    );
+  };
   const workerPool = createBackgroundWorkerPool();
   const deliveryTelemetry = createDeliveryTelemetry();
   const readOnlyEntries = new Map(
@@ -564,25 +617,35 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       : undefined;
   const spentBeforeRun = input.crew.spentTodayUsd ?? 0;
 
-  for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+  const MAX_LEAD_ADAPTIVE_STEPS = 30;
+  const MAX_LEAD_EXTENSIONS = 2;
+  const MAX_LEAD_STEPS_PER_EXTENSION = 8;
+  let currentMaxSteps = maxSteps;
+  let leadExtensionsUsed = 0;
+
+  for (let stepIdx = 0; stepIdx < currentMaxSteps; stepIdx += 1) {
     if (!isReplay && input.getCrewStatus?.() === "paused") {
       pausedMidRun = true;
       input.onProgress?.("Paused by user — saving checkpoint");
       break;
     }
-    if (!isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
+    pollAndInjectLiveBudget();
+    const activeDailyCap = getCurrentDailyCap();
+    if (!isReplay && activeDailyCap > 0 && spentBeforeRun + totalCostUsd >= activeDailyCap) {
       hitDailyBudgetMidRun = true;
       break;
     }
     pollAndInjectLiveNudges();
-    if (!isReplay && maxSteps >= 3 && stepIdx === maxSteps - 2) {
+    if (!isReplay && currentMaxSteps >= 3 && stepIdx === currentMaxSteps - 2) {
+      const canExtendLead =
+        leadExtensionsUsed < MAX_LEAD_EXTENSIONS && currentMaxSteps < MAX_LEAD_ADAPTIVE_STEPS;
       appendUserNotice(
         messages,
-        "Checkpoint approaching: wrap up any in-flight workers and emit a clean final JSON summary with updated overallProgress, nextMilestone, and PLAN.md so the next cycle resumes seamlessly.",
+        `Checkpoint approaching: wrap up any in-flight workers (${stepIdx + 1}/${currentMaxSteps}) and emit a clean final JSON summary with updated overallProgress, nextMilestone, and PLAN.md so the next cycle resumes seamlessly.${canExtendLead ? " If you are actively finishing an unmet goal step and have budget headroom, you may call fleet.extendTurns first." : ""}`,
       );
     }
     const llmStartedAt = input.nowMs();
-    input.onProgress?.(`Step ${stepIdx + 1}/${maxSteps} · Thinking (${leadModel})`);
+    input.onProgress?.(`Step ${stepIdx + 1}/${currentMaxSteps} · Thinking (${leadModel})`);
     const modelMessages = buildModelMessages(messages);
     const lastPrompt = modelMessages.at(-1)?.content ?? "";
     const llmRes = await invokeOrgModel(
@@ -612,7 +675,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
     const step = parseRunnerStep(llmRes.content);
     if (step.type === "final") {
-      if (step.parseFailed && consecutiveParseFailures < 2 && stepIdx + 1 < maxSteps) {
+      if (step.parseFailed && consecutiveParseFailures < 2 && stepIdx + 1 < currentMaxSteps) {
         consecutiveParseFailures += 1;
         messages.push({ role: "assistant", content: llmRes.content.slice(0, 600) });
         messages.push({
@@ -629,11 +692,87 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
     messages.push({ role: "assistant", content: llmRes.content });
     input.onProgress?.(
-      `Step ${stepIdx + 1}/${maxSteps} · ${step.tool} — ${trimClean(step.reason, 64)}`,
+      `Step ${stepIdx + 1}/${currentMaxSteps} · ${step.tool} — ${trimClean(step.reason, 64)}`,
     );
     const stepAtMs = input.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";
+
+    if (step.tool === "fleet.extendTurns") {
+      const requested = Math.floor(Number(step.args.extraSteps ?? 5));
+      const reason = typeof step.args.reason === "string" ? step.args.reason.trim() : "";
+      const budget = getLiveBudgetStatus();
+      const budgetHeadroomOk =
+        budget.dailyCapUsd === 0 || budget.spentTodayUsd < budget.dailyCapUsd * 0.92;
+      if (!reason) {
+        observation = {
+          granted: false,
+          reason: "fleet.extendTurns requires a concrete reason explaining what goal work remains.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (toolAuditLog.length === 0) {
+        observation = {
+          granted: false,
+          reason: "Execute at least one real tool call before requesting extra turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (
+        leadExtensionsUsed >= MAX_LEAD_EXTENSIONS ||
+        currentMaxSteps >= MAX_LEAD_ADAPTIVE_STEPS
+      ) {
+        observation = {
+          granted: false,
+          reason: `Lead adaptive turn ceiling reached (${currentMaxSteps}/${MAX_LEAD_ADAPTIVE_STEPS} steps, ${leadExtensionsUsed}/${MAX_LEAD_EXTENSIONS} extensions). Emit a clean checkpoint now.`,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+        };
+      } else if (!budgetHeadroomOk) {
+        observation = {
+          granted: false,
+          reason: "Insufficient remaining daily budget headroom (< 8% left) to extend turns.",
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)),
+        };
+      } else {
+        const clamped = Math.max(
+          1,
+          Math.min(MAX_LEAD_STEPS_PER_EXTENSION, Number.isFinite(requested) ? requested : 5),
+        );
+        const added = Math.min(clamped, MAX_LEAD_ADAPTIVE_STEPS - currentMaxSteps);
+        currentMaxSteps += added;
+        leadExtensionsUsed += 1;
+        input.onProgress?.(
+          `Step ${stepIdx + 1}/${currentMaxSteps} · Extended turn budget (+${added})`,
+        );
+        observation = {
+          granted: true,
+          addedSteps: added,
+          newMaxSteps: currentMaxSteps,
+          remainingSteps: currentMaxSteps - stepIdx - 1,
+          extensionsUsed: leadExtensionsUsed,
+          extensionsLeft: MAX_LEAD_EXTENSIONS - leadExtensionsUsed,
+          ...(budget.dailyCapUsd > 0
+            ? { remainingBudgetUsd: Number(budget.remainingUsd.toFixed(2)) }
+            : {}),
+        };
+      }
+      pushEvent({
+        seq: nextSeq(),
+        atMs: stepAtMs,
+        kind: "tool_call",
+        tool: step.tool,
+        effect: "read",
+        scope: "service",
+        args: step.args,
+        result: boundJsonValue(observation),
+        durationMs: Math.max(0, input.nowMs() - stepAtMs),
+        provenance: [{ path: "/", kind: "recorded" }],
+      });
+      messages.push({
+        role: "user",
+        content: `Tool result for ${step.tool}:\n${JSON.stringify(observation)}\n\nContinue toward your goal (${currentMaxSteps - stepIdx - 1} step(s) left).`,
+      });
+      continue;
+    }
 
     const builtIn = await executeBuiltInTool(
       {
@@ -665,8 +804,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         delegationDepth: 0,
         workerPool,
         deliveryTelemetry,
-        isBudgetExhausted: () =>
-          !isReplay && dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap,
+        isBudgetExhausted: () => {
+          const cap = getCurrentDailyCap();
+          return !isReplay && cap > 0 && spentBeforeRun + totalCostUsd >= cap;
+        },
+        getLiveBudgetStatus,
         ...(input.getCrewStatus
           ? { isCrewPaused: () => !isReplay && input.getCrewStatus?.() === "paused" }
           : {}),
@@ -833,7 +975,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               tool: entry.def.name,
               pausedBy,
             };
-          } else if (dailyCap > 0 && spentBeforeRun + totalCostUsd >= dailyCap) {
+          } else if (
+            getCurrentDailyCap() > 0 &&
+            spentBeforeRun + totalCostUsd >= getCurrentDailyCap()
+          ) {
             observation = { error: "daily_budget_exceeded", tool: entry.def.name };
           } else {
             const invoked = await invokeLiveTool({
@@ -885,10 +1030,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     } else {
       sequentialDirectReads += 1;
     }
-    const remainingSteps = maxSteps - (stepIdx + 1);
+    const remainingSteps = currentMaxSteps - (stepIdx + 1);
+    const liveCapForTag = getCurrentDailyCap();
     const budgetTag =
-      !isReplay && dailyCap > 0
-        ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${dailyCap.toFixed(0)} daily budget`
+      !isReplay && liveCapForTag > 0
+        ? ` · $${(spentBeforeRun + totalCostUsd).toFixed(2)}/$${liveCapForTag.toFixed(0)} daily budget`
         : "";
     const delegationHint =
       !isReplay &&
@@ -908,8 +1054,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       remainingSteps === 0
         ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
         : remainingSteps <= 2
-          ? ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write or return final JSON.]`
-          : ` [Step ${stepIdx + 1}/${maxSteps}${budgetTag}]${delegationHint}${deliveryCheckpointHint}`;
+          ? ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write, call fleet.extendTurns if actively finishing an unmet goal, or return final JSON.]`
+          : ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag}]${delegationHint}${deliveryCheckpointHint}`;
     const drainedBg = workerPool.drainCompleted();
     const activeBg = workerPool.activeHandles();
     const bgNotice =
@@ -987,7 +1133,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     const stamp = new Date(input.nowMs()).toISOString();
     const pauseReason = pausedMidRun
       ? "paused mid-run by user"
-      : `paused at $${dailyCap.toFixed(0)}/day budget cap`;
+      : `paused at $${getCurrentDailyCap().toFixed(0)}/day budget cap`;
     writeCrewMemory(
       crewDir,
       [
@@ -1014,7 +1160,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       : pausedMidRun
         ? "Paused mid-run by user; progress checkpointed."
         : hitDailyBudgetMidRun
-          ? `Paused mid-run at $${dailyCap.toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
+          ? `Paused mid-run at $${getCurrentDailyCap().toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
           : createdInboxItems.length > 0
             ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
             : "Completed continuous crew cycle.");

@@ -525,6 +525,10 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             const latest = options.getState().crews.find((c) => c.id === crewId);
             return latest ? crewStatus(latest) : "paused";
           },
+          getLiveDailyBudgetUsd: () => {
+            const latest = options.getState().crews.find((c) => c.id === crewId);
+            return latest?.dailyBudgetUsd ?? activeCrew.dailyBudgetUsd ?? 25;
+          },
           onTraceEvent: (evt) => {
             liveSessions.get(crewId)?.events.push(evt);
             const snap = activeRunSnapshots.get(crewId);

@@ -1,3 +1,4 @@
+import type { FleetTopology } from "./fleet-topology.js";
 import type {
   PatchTargetKind,
   PromotionGateDecision,
@@ -133,6 +134,8 @@ export interface CrewFleet {
   readonly scripts: readonly FleetScript[];
   readonly agents: readonly FleetAgent[];
   readonly actions: readonly FleetAction[];
+  /** Authoritative persistent fleet topology (`fleet.json`) evolved by Meta-Loops. */
+  readonly topology?: FleetTopology;
 }
 
 export interface CanaryExperiment {

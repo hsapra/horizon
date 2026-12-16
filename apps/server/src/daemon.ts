@@ -9,6 +9,7 @@ import {
   type TraceEvent,
   crewStatus,
   memberTeams,
+  resolveFleetRoute,
   selectActionableWorkItems,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
@@ -33,6 +34,7 @@ import {
   syncAgentSpecToFleet,
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
+import { readFleetTopology, syncCrewFleetFromTopology } from "./fleet-topology-store.js";
 import {
   LiveModelUnavailableError,
   type OrgModelConfig,
@@ -826,6 +828,31 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             authorizedTeams: activeCrew.access.sharedTeams,
           };
           const harnessFiles = loadCrewHarnessFiles(options.dataDir, crewId, state.artifacts);
+          const diskTopology = readFleetTopology(crewDir) ?? activeCrew.fleet?.topology ?? null;
+          const refreshedWorkItems = readBacklog(crewDir);
+          const routeDecision = diskTopology
+            ? resolveFleetRoute(diskTopology, {
+                ...(effectiveTrigger ? { trigger: { topic: effectiveTrigger.topic } } : {}),
+                activeWorkItems: refreshedWorkItems,
+              })
+            : null;
+          if (routeDecision) {
+            await options.bus.publish({
+              topic: "crew.route.selected",
+              sourcePrincipal: crewId,
+              targetScope: crewId,
+              payload: {
+                agentId: routeDecision.primaryAgent.id,
+                agentName: routeDecision.primaryAgent.name,
+                mode: routeDecision.primaryAgent.mode,
+                routeId: routeDecision.routeId,
+                routeReason: routeDecision.routeReason,
+                ...(routeDecision.focusWorkItem
+                  ? { workItemId: routeDecision.focusWorkItem.id }
+                  : {}),
+              },
+            });
+          }
           const pendingInboxItems = state.inbox
             .filter((i) => i.crewId === crewId && i.status === "open")
             .map((i) => ({
@@ -883,6 +910,8 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                 allowLiveCli: options.allowLiveCli ?? false,
                 pendingWrites: options.pendingWrites,
                 harnessFiles,
+                ...(diskTopology ? { fleetTopology: diskTopology } : {}),
+                ...(routeDecision ? { routedAgent: routeDecision.primaryAgent } : {}),
                 learnedRules,
                 ...(pendingInboxItems.length > 0 ? { pendingInboxItems } : {}),
                 getLiveNudges: () =>
@@ -1086,10 +1115,14 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                   ...updated,
                   fleet: {
                     ...updated.fleet,
-                    agents: [...updated.fleet.agents, ...addedAgents].slice(0, 12),
+                    agents: [...updated.fleet.agents, ...addedAgents],
                   },
                 };
               }
+            }
+            const latestDiskTopology = readFleetTopology(crewDir);
+            if (latestDiskTopology) {
+              updated = syncCrewFleetFromTopology(updated, latestDiskTopology, modelConfig);
             }
             return updated;
           });

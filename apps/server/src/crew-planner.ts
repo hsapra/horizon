@@ -1,8 +1,11 @@
 import {
+  type AgentTier,
   type CrewDomain,
   type CrewPlan,
   type FleetTriggerKind,
   type OrgMember,
+  type PersistentAgentMode,
+  type PlanAgent,
   addPlanChannel,
   addPlanGuardrail,
   draftCrewPlan,
@@ -217,30 +220,56 @@ function normalizePlan(
   const triggerLabel = asNonEmptyString(rawTrigger?.label) ?? fallback.trigger.label;
 
   const rawScripts = Array.isArray(raw.scripts) ? raw.scripts : [];
-  const scripts = rawScripts
-    .flatMap((s) => {
-      if (!s || typeof s !== "object") {
-        return [];
-      }
-      const rec = s as Record<string, unknown>;
-      const path = asNonEmptyString(rec.path);
-      const does = asNonEmptyString(rec.does);
-      return path && does ? [{ path, does }] : [];
-    })
-    .slice(0, 5);
+  const scripts = rawScripts.flatMap((s) => {
+    if (!s || typeof s !== "object") {
+      return [];
+    }
+    const rec = s as Record<string, unknown>;
+    const path = asNonEmptyString(rec.path);
+    const does = asNonEmptyString(rec.does);
+    return path && does ? [{ path, does }] : [];
+  });
 
+  const validModes = new Set<PersistentAgentMode>(["read_only", "coder", "verify", "coordinator"]);
+  const validTiers = new Set<AgentTier>(["lead", "specialist", "fast"]);
   const rawAgents = Array.isArray(raw.agents) ? raw.agents : [];
-  const agents = rawAgents
-    .flatMap((a) => {
-      if (!a || typeof a !== "object") {
-        return [];
-      }
-      const rec = a as Record<string, unknown>;
-      const agentName = asNonEmptyString(rec.name);
-      const role = asNonEmptyString(rec.role);
-      return agentName && role ? [{ name: agentName, role }] : [];
-    })
-    .slice(0, 8);
+  const agents: PlanAgent[] = rawAgents.flatMap((a) => {
+    if (!a || typeof a !== "object") {
+      return [];
+    }
+    const rec = a as Record<string, unknown>;
+    const agentName = asNonEmptyString(rec.name);
+    const role = asNonEmptyString(rec.role);
+    if (!agentName || !role) {
+      return [];
+    }
+    const id = asNonEmptyString(rec.id) ?? undefined;
+    const mode =
+      typeof rec.mode === "string" && validModes.has(rec.mode as PersistentAgentMode)
+        ? (rec.mode as PersistentAgentMode)
+        : undefined;
+    const tier =
+      typeof rec.tier === "string" && validTiers.has(rec.tier as AgentTier)
+        ? (rec.tier as AgentTier)
+        : undefined;
+    const prompt = asNonEmptyString(rec.prompt) ?? undefined;
+    const allowedTools = Array.isArray(rec.allowedTools)
+      ? rec.allowedTools
+          .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          .map((t) => t.trim())
+      : undefined;
+    return [
+      {
+        ...(id ? { id } : {}),
+        name: agentName,
+        role,
+        ...(mode ? { mode } : {}),
+        ...(tier ? { tier } : {}),
+        ...(prompt ? { prompt } : {}),
+        ...(allowedTools && allowedTools.length > 0 ? { allowedTools } : {}),
+      },
+    ];
+  });
 
   const rawGuardrails = Array.isArray(raw.guardrails)
     ? raw.guardrails
@@ -378,8 +407,8 @@ export async function planCrewWithModel(
             '- "kpis": array of 2-3 objects { "label": string, "target": string } matching the exact targets requested (e.g. "< 20m", "≥ 95%", "≥ 80%")',
             '- "sources": array of 1-3 real context sources actually connected or referenced above',
             '- "trigger": { "kind": "webhook" | "schedule" | "event" | "slack", "label": string }',
-            '- "scripts": array of 1-4 reusable, structured deterministic software modules this crew will build & maintain under software/ (e.g. { "path": "software/test_runner.py", "does": "short 6-10 word description" }) — size dynamically to the goal complexity, never verbose paragraphs',
-            '- "agents": array of 2-8 initial specialist & verifier roles (e.g. include an Independent Verifier + focused domain roles sized to scope; the Lead can also dynamically spawn ad-hoc workers and depth-2 workstream leads at runtime) { "name": string, "role": "short 6-10 word description" }',
+            '- "scripts": array of reusable deterministic software modules this crew will build & maintain under software/ ({ "path": "software/...", "does": "short 6-10 word description" }) — include as many or as few as the goal genuinely warrants',
+            '- "agents": array of persistent fleet agents forming this crew\'s starting topology ({ "name": string, "role": "short 6-10 word description", "mode": "read_only" | "coder" | "verify" | "coordinator", "tier": "lead" | "specialist" | "fast", "prompt": "1-2 crisp sentences of operating focus" }) — design the exact persistent fleet this goal naturally requires (never pad with filler roles and never artificially shrink a complex multi-stream fleet; Meta-Loops evolve the fleet structure over time from live traces)',
             '- "guardrails": array of 2-3 short, plain-English guardrails honoring every constraint the user asked for',
             '- "scenarios": array of 2 concise, plain-English dry-run checks { "account": "4-7 word situation title (never just the repo name)", "situation": "1 plain-English sentence: what happened", "action": "1 plain-English sentence: what the crew will do (NO internal filenames or sub-agent names)", "copy": "1-2 sentence example message/PR comment it would post" } grounded in THIS exact repo/goal',
             '- "dailyBudgetUsd": number if the user mentioned a daily spend cap (e.g. 15)',

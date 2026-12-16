@@ -30,6 +30,7 @@ import { recordOutcomeEntry } from "../crew-backlog.js";
 import { answerCrewChat } from "../crew-chat.js";
 import { planCrewWithModel, refineCrewPlanWithModel } from "../crew-planner.js";
 import { crewSlug } from "../daemon-helpers.js";
+import { ensureCrewFleetTopology, syncCrewFleetFromTopology } from "../fleet-topology-store.js";
 import { trimClean } from "../runner-helpers.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
@@ -462,7 +463,7 @@ export async function handleMutatingCrewRoutes(
       hasSlackChannel && !rawCrew.access.surfaces.includes("Slack")
         ? ([...rawCrew.access.surfaces, "Slack"] as const)
         : rawCrew.access.surfaces;
-    const crew: Crew = {
+    const baseCrew: Crew = {
       ...rawCrew,
       sandboxPoolId: validPoolId,
       ...(ownerId !== undefined ? { ownerId } : {}),
@@ -478,6 +479,9 @@ export async function handleMutatingCrewRoutes(
         surfaces: nextSurfaces,
       },
     };
+    const crewDir = join(ctx.dataDir, "crews", crewSlug(baseCrew.id));
+    const topology = ensureCrewFleetTopology(crewDir, baseCrew);
+    const crew = syncCrewFleetFromTopology(baseCrew, topology, ctx.getOrgModel());
     const exists = state.crews.some((c) => c.id === crew.id);
     const incomingArtifacts = Array.isArray(body.artifacts)
       ? (body.artifacts as HorizonWorkbenchState["artifacts"])

@@ -5,6 +5,8 @@ import {
   normalizeCollaboratorIds,
 } from "./controls.js";
 import { createCrew } from "./engine.js";
+import { type PersistentAgentMode, buildStarterFleetTopology } from "./fleet-topology.js";
+import type { AgentTier } from "./replay.js";
 import type {
   Crew,
   CrewDomain,
@@ -26,8 +28,13 @@ export interface PlanScript {
 }
 
 export interface PlanAgent {
+  readonly id?: string;
   readonly name: string;
   readonly role: string;
+  readonly mode?: PersistentAgentMode;
+  readonly tier?: AgentTier;
+  readonly prompt?: string;
+  readonly allowedTools?: readonly string[];
 }
 
 export interface PlanGuardrail {
@@ -450,6 +457,10 @@ export function launchCrew(
         costPerRunUsd: 0.01,
       })),
       actions: [{ id: `${crew.id}/x-1`, kind: "connector", label: "Connected tools" }],
+      topology: buildStarterFleetTopology({
+        starterAgents: plan.agents,
+        strictRoster: true,
+      }),
     },
   };
 

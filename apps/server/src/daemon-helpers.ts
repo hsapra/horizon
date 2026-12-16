@@ -465,11 +465,11 @@ export async function persistAndVerifyCrewScript(
   return { safeName, ranInSandbox: false, stdout: "" };
 }
 
-const HARNESS_DIRS = ["agents", "skills", "routines", "scripts", "evals"] as const;
+const HARNESS_DIRS = ["agents", "skills", "routines", "scripts", "software", "evals"] as const;
 
 /**
  * Loads the complete harness inventory for a crew by combining non-trace `state.artifacts`
- * with any persisted harness files on disk under `crews/<slug>/{agents,skills,routines,scripts,evals}`.
+ * with persisted harness files on disk under `crews/<slug>/{fleet.json,agents,skills,routines,scripts,software,evals}`.
  * State artifacts take precedence when the same path exists in both places.
  */
 export function loadCrewHarnessFiles(
@@ -484,6 +484,14 @@ export function loadCrewHarnessFiles(
     }
   }
   const crewRoot = join(dataDir, "crews", crewSlug(crewId));
+  const topologyFile = join(crewRoot, "fleet.json");
+  if (!byPath.has("fleet.json") && existsSync(topologyFile)) {
+    try {
+      byPath.set("fleet.json", readFileSync(topologyFile, "utf8"));
+    } catch {
+      // Ignore unreadable fleet.json.
+    }
+  }
   for (const dirName of HARNESS_DIRS) {
     const absDir = join(crewRoot, dirName);
     if (!existsSync(absDir)) {
@@ -517,6 +525,9 @@ export function loadCrewHarnessFiles(
 
 export function inferTargetKindFromPath(targetPath: string): PatchTargetKind {
   const norm = targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (norm === "fleet.json") {
+    return "fleet_topology";
+  }
   if (norm.startsWith("agents/")) {
     return "agent";
   }

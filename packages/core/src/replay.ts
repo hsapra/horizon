@@ -162,6 +162,8 @@ export interface SessionRecord {
   readonly startedAtMs: number;
   readonly mode: "live" | "replay";
   readonly scope: ToolScope;
+  /** Persistent fleet agent ID (`fleet.json`) that executed this session, if routed. */
+  readonly activeAgentId?: string;
   readonly fork?: ReplayForkMetadata;
   readonly events: readonly TraceEvent[];
   readonly outcome?: SessionOutcome;
@@ -211,6 +213,7 @@ export type PatchTargetKind =
   | "skill"
   | "routine"
   | "eval"
+  | "fleet_topology"
   | "strategy_arm"
   | "hard_policy"
   | "budget_cap"
@@ -222,6 +225,8 @@ export interface HarnessPatch {
   readonly targetPath: string;
   readonly summary: string;
   readonly version: string;
+  /** True when a topology or program patch expands external write-tool permissions (always human-gated). */
+  readonly expandsWritePermissions?: boolean;
 }
 
 export interface CaseRunSummary {
@@ -299,11 +304,14 @@ export function evaluatePromotionGate(
   policy: PromotionGatePolicy,
   evaluatedAtMs = 0,
 ): PromotionGateDecision {
-  if (HUMAN_GATED_KINDS.has(patch.targetKind)) {
+  if (HUMAN_GATED_KINDS.has(patch.targetKind) || patch.expandsWritePermissions === true) {
+    const reason = patch.expandsWritePermissions
+      ? "Safety floor: expanding external write-tool permissions never auto-promotes and requires human Inbox approval."
+      : `Safety floor: ${patch.targetKind} edits never auto-promote and require human Inbox approval.`;
     return {
       proposalId: verdict.proposalId,
       outcome: "route_to_inbox",
-      reason: `Safety floor: ${patch.targetKind} edits never auto-promote and require human Inbox approval.`,
+      reason,
       verdict,
       evaluatedAtMs,
     };
@@ -545,6 +553,7 @@ const HARNESS_LAYOUT: Record<PatchTargetKind, { readonly dir: string; readonly e
   skill: { dir: "skills", ext: ".md" },
   routine: { dir: "routines", ext: ".md" },
   eval: { dir: "evals", ext: ".py" },
+  fleet_topology: { dir: "", ext: ".json" },
   strategy_arm: { dir: "agents", ext: ".md" },
   hard_policy: { dir: "policies", ext: ".md" },
   budget_cap: { dir: "policies", ext: ".json" },
@@ -659,6 +668,9 @@ export function parseAgentHarnessSpec(path: string, content: string): AgentHarne
  * tool-specific directories (such as `.claude/`).
  */
 export function canonicalHarnessPath(kind: PatchTargetKind, rawPath: string): string {
+  if (kind === "fleet_topology") {
+    return "fleet.json";
+  }
   const layout = HARNESS_LAYOUT[kind];
   const segments = rawPath
     .replace(/\\/g, "/")

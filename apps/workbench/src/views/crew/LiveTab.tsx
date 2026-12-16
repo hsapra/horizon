@@ -8,6 +8,7 @@ import {
 } from "@horizon/core";
 import { ArrowUp, CirclePause, MessageCircle, Play, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { ExpandableText } from "../../components/ExpandableText";
 import { LiveSpinner } from "../../components/LiveSpinner";
 import { GoalsPanel } from "./GoalsPanel";
 
@@ -104,18 +105,18 @@ export function LiveTab(props: LiveTabProps) {
             Nudge
           </button>
         </form>
-        <div className="mt-2 flex flex-wrap items-center gap-2">
+        <div className="mt-2 flex flex-wrap items-start gap-2">
           {nudges.map((n) => (
             <span
               key={n}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] py-1 pr-1 pl-2.5 text-[12.5px] text-[var(--ink)]"
+              className="inline-flex max-w-full items-start gap-1.5 rounded-[12px] border border-[var(--border)] py-1 pr-1 pl-2.5 text-[12.5px] leading-snug text-[var(--ink)]"
             >
-              Steering: {n}
+              <span className="min-w-0 break-words">Steering: {n}</span>
               <button
                 type="button"
                 aria-label={`Stop steering: ${n}`}
                 onClick={() => props.onClearNudge(n)}
-                className="flex h-5 w-5 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--surface-hover)]"
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--surface-hover)]"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -146,7 +147,9 @@ export function LiveTab(props: LiveTabProps) {
                         strokeWidth={1.75}
                       />
                       <span className="min-w-0 flex-1">
-                        <span className="block text-[13px] text-[var(--ink)]">{item.title}</span>
+                        <span className="block break-words text-[13px] leading-snug text-[var(--ink)]">
+                          {item.title}
+                        </span>
                       </span>
                       <span className="shrink-0 text-[12.5px] font-medium text-[var(--ink)]">
                         Review
@@ -172,8 +175,10 @@ export function LiveTab(props: LiveTabProps) {
             </h2>
             <ul className="mt-2 space-y-1.5">
               {props.upcoming.slice(0, 2).map((u) => (
-                <li key={u.id} className="flex items-baseline justify-between gap-3 text-[12.5px]">
-                  <span className="truncate text-[var(--ink)]">{u.label}</span>
+                <li key={u.id} className="flex items-start justify-between gap-3 text-[12.5px]">
+                  <span className="min-w-0 flex-1 break-words leading-snug text-[var(--ink)]">
+                    {u.label}
+                  </span>
                   <span className="tabular-nums shrink-0 text-[var(--muted)]">
                     {u.scheduledFor}
                   </span>
@@ -288,17 +293,27 @@ function GoalProgressSummary({
         <p className="text-[14.5px] leading-[1.45] font-medium text-[var(--ink)]">{goalText}</p>
         <dl className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-[var(--border)] pt-3 text-[13px] leading-[1.5] sm:grid-cols-[118px_minmax(0,1fr)]">
           <dt className="text-[var(--muted)]">Overall progress</dt>
-          <dd className="text-[var(--ink-secondary)]">{progressText}</dd>
+          <dd className="min-w-0">
+            <ExpandableText
+              text={progressText}
+              maxLines={3}
+              className="text-[var(--ink-secondary)]"
+            />
+          </dd>
           {nextStep ? (
             <>
               <dt className="text-[var(--muted)]">Next milestone</dt>
-              <dd className="text-[var(--ink)]">{nextStep}</dd>
+              <dd className="min-w-0">
+                <ExpandableText text={nextStep} maxLines={3} className="text-[var(--ink)]" />
+              </dd>
             </>
           ) : null}
           {statsLine ? (
             <>
               <dt className="text-[var(--muted)]">Activity</dt>
-              <dd className="tabular-nums text-[12.5px] text-[var(--muted)]">{statsLine}</dd>
+              <dd className="tabular-nums break-words text-[12.5px] text-[var(--muted)]">
+                {statsLine}
+              </dd>
             </>
           ) : null}
         </dl>
@@ -341,19 +356,25 @@ function WorkingOnNow({
       </div>
       <ul className={`mt-2 space-y-2 ${paused ? "opacity-45" : ""}`}>
         {items.map((item) => (
-          <li key={item.id} className="flex items-start gap-2 text-[12.5px]">
-            {paused ? (
-              <span
-                aria-hidden="true"
-                className="mt-[3px] h-3 w-3 shrink-0 rounded-full border-[1.5px] border-dashed border-[var(--faint)]"
-              />
-            ) : (
-              <LiveSpinner />
-            )}
-            <span className="min-w-0 flex-1">
-              <span className="block text-[var(--ink)]">{item.label}</span>
+          <li key={item.id} className="flex items-start gap-2.5 text-[12.5px]">
+            <span className="mt-0.5 shrink-0">
+              {paused ? (
+                <span
+                  aria-hidden="true"
+                  className="block h-3 w-3 rounded-full border-[1.5px] border-dashed border-[var(--faint)]"
+                />
+              ) : (
+                <LiveSpinner />
+              )}
             </span>
-            <span className="tabular-nums shrink-0 text-[11.5px] text-[var(--muted)]">
+            <div className="min-w-0 flex-1">
+              <ExpandableText
+                text={item.label}
+                maxLines={2}
+                className="leading-[1.45] text-[var(--ink)]"
+              />
+            </div>
+            <span className="tabular-nums w-[54px] shrink-0 text-right text-[11.5px] text-[var(--muted)]">
               {paused
                 ? "—"
                 : formatElapsed(

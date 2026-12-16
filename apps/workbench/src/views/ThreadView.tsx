@@ -85,23 +85,26 @@ export function ThreadView({
 
   return (
     <div className="mx-auto flex min-h-[calc(100vh-44px)] w-full max-w-[720px] flex-col px-8 pt-8 pb-6">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3 text-[12px] text-[var(--muted)]">
-        <div className="flex items-center gap-1.5">
+      <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] pb-3 text-[12px] text-[var(--muted)]">
+        <div className="flex min-w-0 shrink-0 items-center gap-1.5">
           {personal ? (
-            <Lock aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
+            <Lock aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.75} />
           ) : (
-            <Users aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
+            <Users aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.75} />
           )}
-          <span>
+          <span className="truncate">
             {personal
               ? `Personal thread · visible only to ${owner?.name ?? "the owner"}`
               : `Shared with ${crew?.name ?? "this crew"}`}
           </span>
         </div>
         {runningLabel ? (
-          <div className="flex max-w-[340px] items-center gap-1.5 text-[12px] text-[var(--ink-secondary)]">
+          <div
+            title={runningLabel}
+            className="flex min-w-0 max-w-[340px] items-center gap-1.5 text-[12px] text-[var(--ink-secondary)]"
+          >
             <LiveSpinner />
-            <span className="truncate">{runningLabel}</span>
+            <span className="min-w-0 truncate">{runningLabel}</span>
           </div>
         ) : null}
       </div>
@@ -124,8 +127,8 @@ export function ThreadView({
               </div>
               <RichMessageBody text={m.text} />
               {appliedNudges?.[m.id] ? (
-                <div className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] px-2.5 py-0.5 text-[12px] text-[var(--ink-secondary)]">
-                  Live steering applied: {appliedNudges[m.id]}
+                <div className="mt-2 inline-flex max-w-full items-start gap-1.5 rounded-[12px] border border-[var(--border)] px-2.5 py-1 text-[12px] leading-snug text-[var(--ink-secondary)]">
+                  <span className="break-words">Live steering applied: {appliedNudges[m.id]}</span>
                 </div>
               ) : null}
             </li>

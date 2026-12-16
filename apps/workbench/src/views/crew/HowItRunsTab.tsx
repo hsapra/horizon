@@ -10,6 +10,7 @@ import { ChevronDown, ChevronRight, Code2, Shield, Sparkles, Zap } from "lucide-
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../../components/Button";
 import { DiffReview, parseDiff } from "../../components/DiffReview";
+import { ExpandableText } from "../../components/ExpandableText";
 import { LineChart } from "../../components/LineChart";
 import { FilesPanel } from "./FilesPanel";
 import { TraceViewer } from "./TraceViewer";
@@ -140,6 +141,7 @@ export function HowItRunsTab({
         return {
           id: p.id,
           title: p.title,
+          rationale: p.rationale,
           detail: replay ? `${p.metaAgentName} · ${p.metricImpact} · ${replay}` : p.metricImpact,
           rolledBack: p.status === "rolled_back",
           needsReview: p.status === "needs_review",
@@ -153,6 +155,7 @@ export function HowItRunsTab({
     ...(crew.canaries ?? []).map((c) => ({
       id: c.id,
       title: `Testing: ${c.label}`,
+      rationale: undefined as string | undefined,
       detail: `${c.trafficPercent}% of traffic · ${c.metric}`,
       rolledBack: c.status === "rolled_back",
       needsReview: false,
@@ -252,7 +255,7 @@ export function HowItRunsTab({
             const open = expandedProposalId === item.id;
             return (
               <li key={item.id} className="py-2.5">
-                <div className="flex items-center gap-4">
+                <div className="flex items-start gap-4">
                   <button
                     type="button"
                     aria-expanded={open}
@@ -260,11 +263,11 @@ export function HowItRunsTab({
                     className="min-w-0 flex-1 text-left"
                   >
                     <div
-                      className={`text-[13px] ${item.rolledBack ? "text-[var(--muted)] line-through" : "text-[var(--ink)]"}`}
+                      className={`break-words text-[13px] leading-snug ${item.rolledBack ? "text-[var(--muted)] line-through" : "text-[var(--ink)]"}`}
                     >
                       {item.title}
                     </div>
-                    <div className="tabular-nums text-[12px] text-[var(--muted)]">
+                    <div className="tabular-nums mt-0.5 break-words text-[12px] leading-snug text-[var(--muted)]">
                       {item.detail}
                     </div>
                   </button>
@@ -284,17 +287,29 @@ export function HowItRunsTab({
                     </Button>
                   )}
                 </div>
-                {open && item.diffPreview ? (
-                  <div className="mt-3 space-y-2">
-                    <DiffReview
-                      title={item.targetPath ?? "patch"}
-                      lines={parseDiff(item.diffPreview)}
-                    />
+                {open && (item.rationale || item.diffPreview) ? (
+                  <div className="mt-3 space-y-2.5">
+                    {item.rationale ? (
+                      <ExpandableText
+                        text={item.rationale}
+                        maxLines={3}
+                        className="text-[12.5px] leading-[1.5] text-[var(--ink-secondary)]"
+                      />
+                    ) : null}
+                    {item.diffPreview ? (
+                      <DiffReview
+                        title={item.targetPath ?? "patch"}
+                        lines={parseDiff(item.diffPreview)}
+                      />
+                    ) : null}
                     {item.verdict ? (
                       <div className="tabular-nums space-y-1 text-[12px] text-[var(--muted)]">
                         {item.verdict.cases.map((c) => (
                           <div key={c.caseId} className="flex items-center justify-between gap-4">
-                            <span className="truncate font-mono-code text-[11.5px]">
+                            <span
+                              title={`${c.role} · ${c.caseId}`}
+                              className="truncate font-mono-code text-[11.5px]"
+                            >
                               {c.role} · {c.caseId}
                             </span>
                             <span className="shrink-0">
@@ -380,16 +395,21 @@ function Step({
         </span>
         {title}
       </div>
-      <ul className="mt-1.5 space-y-0.5">
+      <ul className="mt-1.5 space-y-1">
         {items.slice(0, 4).map((item) => (
           <li
             key={item}
             title={item}
-            className={`truncate text-[12px] text-[var(--muted)] ${mono ? "font-mono-code text-[11.5px]" : ""}`}
+            className={`line-clamp-2 break-words text-[12px] leading-snug text-[var(--muted)] ${mono ? "font-mono-code text-[11.5px]" : ""}`}
           >
             {item}
           </li>
         ))}
+        {items.length > 4 ? (
+          <li className="tabular-nums text-[11.5px] text-[var(--muted)]">
+            +{items.length - 4} more
+          </li>
+        ) : null}
       </ul>
       {last ? null : (
         <ChevronRight

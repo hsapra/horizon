@@ -578,6 +578,7 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
                         <li key={p.path}>
                           <button
                             type="button"
+                            title={p.path}
                             aria-current={active ? "page" : undefined}
                             onClick={() => setSelectedPath(p.path)}
                             className={`flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left text-[12.5px] transition-colors duration-150 ${
@@ -722,7 +723,7 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
               </summary>
               <ul className="font-mono-code mt-2 space-y-1 text-[11.5px] text-[var(--muted)]">
                 {log.slice(0, 15).map((entry) => (
-                  <li key={entry} className="truncate">
+                  <li key={entry} className="break-words leading-snug">
                     {entry}
                   </li>
                 ))}

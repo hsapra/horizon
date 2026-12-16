@@ -604,8 +604,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       inputTokens: llmRes.inputTokens,
       outputTokens: llmRes.outputTokens,
       costUsd: llmRes.actualCostUsd,
-      promptPreview: lastPrompt.slice(0, 1_200),
-      responsePreview: llmRes.content.slice(0, 1_800),
+      promptPreview: lastPrompt.slice(0, 8_000),
+      responsePreview: llmRes.content.slice(0, 12_000),
     });
 
     const step = parseRunnerStep(llmRes.content);
@@ -959,7 +959,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       outputTokens: wrapRes.outputTokens,
       costUsd: wrapRes.actualCostUsd,
       promptPreview: "Checkpoint summary, PLAN.md & MEMORY.md persistence",
-      responsePreview: wrapRes.content.slice(0, 1_800),
+      responsePreview: wrapRes.content.slice(0, 12_000),
     });
     const parsedWrap = parseRunnerStep(wrapRes.content);
     if (parsedWrap.type === "final") {

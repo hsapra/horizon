@@ -2,6 +2,7 @@ import type { GlobalBusEvent } from "@horizon/core";
 import { ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { Button } from "../../components/Button";
+import { ExpandableCodeBlock, ExpandableText } from "../../components/ExpandableText";
 import { StatusDot } from "../../components/StatusDot";
 
 type BusFilter = "all" | GlobalBusEvent["boundaryStatus"];
@@ -64,17 +65,24 @@ export function EventBusPanel({
           <li key={event.id} className="border-t border-[var(--border)] last:border-b">
             <details className="group">
               <summary className="flex cursor-pointer list-none items-start gap-4 rounded-[6px] px-1 py-3 transition-colors duration-150 hover:bg-[var(--surface-subtle)] [&::-webkit-details-marker]:hidden">
-                <span className="tabular-nums font-mono-code w-16 shrink-0 pt-px text-[12px] text-[var(--muted)]">
+                <span className="tabular-nums font-mono-code w-[72px] shrink-0 pt-px text-[12px] text-[var(--muted)]">
                   {event.timestamp}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] text-[var(--ink)]">{event.summary}</div>
-                  <div className="font-mono-code mt-0.5 truncate text-[11.5px] text-[var(--muted)]">
+                  <ExpandableText
+                    text={event.summary}
+                    maxLines={2}
+                    className="text-[13px] leading-[1.45] text-[var(--ink)]"
+                  />
+                  <div
+                    title={`${event.topic} · ${event.sourcePrincipal} → ${event.targetScope}`}
+                    className="font-mono-code mt-0.5 break-all text-[11.5px] leading-snug text-[var(--muted)]"
+                  >
                     {event.topic} · {event.sourcePrincipal} → {event.targetScope}
                   </div>
                 </div>
                 <span
-                  className={`inline-flex shrink-0 items-center gap-1.5 text-[12.5px] capitalize ${
+                  className={`inline-flex w-[88px] shrink-0 items-center justify-end gap-1.5 text-[12.5px] capitalize ${
                     event.boundaryStatus === "blocked"
                       ? "text-[var(--danger)]"
                       : "text-[var(--ink-secondary)]"
@@ -84,9 +92,14 @@ export function EventBusPanel({
                   {event.boundaryStatus}
                 </span>
               </summary>
-              <pre className="font-mono-code mb-3 ml-[84px] overflow-x-auto rounded-[8px] bg-[var(--surface-subtle)] px-3 py-2 text-[12px] text-[var(--ink-secondary)]">
-                {event.payloadPreview}
-              </pre>
+              <div className="mb-3 rounded-[8px] bg-[var(--surface-subtle)] px-3 py-2 sm:ml-[88px]">
+                <ExpandableCodeBlock
+                  content={event.payloadPreview}
+                  defaultMaxLines={12}
+                  collapsedMaxHeightClass="max-h-[280px]"
+                  contentClassName="text-[12px] text-[var(--ink-secondary)]"
+                />
+              </div>
             </details>
           </li>
         ))}

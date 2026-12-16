@@ -1,5 +1,6 @@
 import type { BoundaryAuditEntry, Crew } from "@horizon/core";
 import { ArrowLeftRight, ArrowRight } from "lucide-react";
+import { ExpandableText } from "../../components/ExpandableText";
 import { StatusDot } from "../../components/StatusDot";
 
 export function BoundariesPanel({
@@ -43,11 +44,11 @@ export function BoundariesPanel({
                   )}
                   {c.peerCrewName}
                 </div>
-                <div className="font-mono-code mt-0.5 truncate text-[11.5px] text-[var(--muted)]">
-                  {c.allowedTopics.join("  ")}
+                <div className="font-mono-code mt-0.5 break-words text-[11.5px] leading-snug text-[var(--muted)]">
+                  {c.allowedTopics.join(" · ")}
                 </div>
               </div>
-              <div className="font-mono-code text-[12px] text-[var(--ink-secondary)] md:text-right">
+              <div className="font-mono-code break-words text-[12px] text-[var(--ink-secondary)] md:text-right">
                 {c.contractSchema}
               </div>
             </li>
@@ -65,22 +66,30 @@ export function BoundariesPanel({
             return (
               <li
                 key={a.id}
-                className="flex gap-4 border-t border-[var(--border)] py-3 text-[13px] last:border-b"
+                className="flex items-start gap-4 border-t border-[var(--border)] py-3 text-[13px] last:border-b"
               >
-                <span className="tabular-nums font-mono-code w-16 shrink-0 text-[12px] text-[var(--muted)]">
+                <span className="tabular-nums font-mono-code w-[72px] shrink-0 pt-px text-[12px] text-[var(--muted)]">
                   {a.timestamp}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="text-[var(--ink)]">
-                    {a.fromCrew} → {a.toCrew}
-                    <span className="font-mono-code ml-2 text-[11.5px] text-[var(--muted)]">
+                  <div className="flex flex-wrap items-baseline gap-x-2 text-[var(--ink)]">
+                    <span>
+                      {a.fromCrew} → {a.toCrew}
+                    </span>
+                    <span className="font-mono-code break-all text-[11.5px] text-[var(--muted)]">
                       {a.topic}
                     </span>
                   </div>
-                  <div className="mt-0.5 text-[12.5px] text-[var(--muted)]">{a.detail}</div>
+                  <div className="mt-0.5">
+                    <ExpandableText
+                      text={a.detail}
+                      maxLines={3}
+                      className="text-[12.5px] leading-[1.45] text-[var(--muted)]"
+                    />
+                  </div>
                 </div>
                 <span
-                  className={`inline-flex shrink-0 items-center gap-1.5 text-[12.5px] ${
+                  className={`inline-flex w-[84px] shrink-0 items-center justify-end gap-1.5 text-[12.5px] ${
                     blocked ? "text-[var(--danger)]" : "text-[var(--ink-secondary)]"
                   }`}
                 >

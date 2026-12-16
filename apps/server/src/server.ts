@@ -198,6 +198,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     getPools: () => state.sandboxPools,
     getPoolConfig: getSandboxPoolConfig,
     getControlPlaneUrl: () => publicUrlOverride || controlPlaneUrl,
+    fetchImpl,
     skipContainerProbes: options.skipCliProbes ?? false,
   });
   const pendingWrites = new Map<string, PendingToolWrite>();

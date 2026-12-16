@@ -125,6 +125,26 @@ export interface CrewGoal {
 
 export type CrewModelTier = "economy" | "balanced" | "frontier";
 
+export interface DevServiceSpec {
+  readonly id: string;
+  readonly name: string;
+  readonly command: string;
+  readonly cwd?: string;
+  readonly port?: number;
+  readonly healthUrl?: string;
+  readonly readinessTimeoutSec?: number;
+}
+
+export interface CrewDevEnvironment {
+  readonly repoDir?: string;
+  readonly setupCommand?: string;
+  readonly seedCommand?: string;
+  readonly testCommand?: string;
+  readonly services?: readonly DevServiceSpec[];
+  readonly previewCommand?: string;
+  readonly previewUrlPattern?: string;
+}
+
 export interface Crew {
   readonly id: string;
   readonly name: string;
@@ -150,6 +170,7 @@ export interface Crew {
   readonly modelTier?: CrewModelTier;
   readonly dailyBudgetUsd?: number;
   readonly spentTodayUsd?: number;
+  readonly devEnvironment?: CrewDevEnvironment;
 }
 
 export type ArtifactKind = "agent" | "script" | "skill" | "routine" | "eval" | "trace";

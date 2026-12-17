@@ -339,6 +339,31 @@ export function resolveWriterModel(config: OrgModelConfig): string | undefined {
   return config.model;
 }
 
+export function buildClaudeCliArgs(params: {
+  readonly system: string;
+  readonly model: string;
+  readonly effort?: ReasoningEffort;
+  readonly jsonSchema?: Readonly<Record<string, unknown>>;
+}): string[] {
+  return [
+    "-p",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--system-prompt",
+    params.system,
+    "--model",
+    params.model,
+    ...(params.effort ? ["--effort", params.effort] : []),
+    ...(params.jsonSchema ? ["--json-schema", JSON.stringify(params.jsonSchema)] : []),
+  ];
+}
+
 /**
  * Unified host-side model adapter used by `@horizon/proxy`, crew runs, and Meta-Loops.
  * Honors `role: "system"` uniformly across local CLI (`claude`), local Ollama,
@@ -350,6 +375,12 @@ export async function invokeOrgModel(
   request: LlmChatRequest,
   options?: {
     readonly fetchImpl?: typeof fetch;
+    readonly runCliImpl?: (
+      bin: string,
+      args: readonly string[],
+      stdinText: string,
+      timeoutMs: number,
+    ) => Promise<string>;
     readonly allowLiveCli?: boolean;
     readonly apiKey?: string;
     readonly modelOverride?: string;
@@ -554,28 +585,19 @@ export async function invokeOrgModel(
       config.model ||
       (request.model !== "default" ? request.model : "haiku");
     const effort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
-    const args = [
-      "-p",
-      "--output-format",
-      "json",
-      "--no-session-persistence",
-      "--setting-sources",
-      "",
-      "--tools",
-      "",
-      "--system-prompt",
+    const args = buildClaudeCliArgs({
       system,
-      "--model",
       model,
-      ...(effort ? ["--effort", effort] : []),
-      ...(options?.jsonSchema ? ["--json-schema", JSON.stringify(options.jsonSchema)] : []),
-    ];
+      ...(effort ? { effort } : {}),
+      ...(options?.jsonSchema ? { jsonSchema: options.jsonSchema } : {}),
+    });
     const timeoutMs =
       model.includes("opus") || effort === "high" || effort === "xhigh" || effort === "max"
         ? 300_000
         : 120_000;
     try {
-      const stdout = await runCliWithStdin(resolveCliBin("claude"), args, prompt, timeoutMs);
+      const runCli = options?.runCliImpl ?? runCliWithStdin;
+      const stdout = await runCli(resolveCliBin("claude"), args, prompt, timeoutMs);
       const parsed = JSON.parse(stdout) as ClaudeCliJson;
       const structured =
         parsed.structured_output && typeof parsed.structured_output === "object"

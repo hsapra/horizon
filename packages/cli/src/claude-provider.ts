@@ -14,10 +14,11 @@ interface ClaudeJsonOutput {
 }
 
 /**
- * Isolated host-side adapter invoking the local authenticated `claude` CLI in pure
- * completion mode (`--tools ""` disables all host tools so execution stays inside Horizon's sandbox).
+ * Builds isolated CLI argv for host-managed `claude` completion turns:
+ * `--tools ""` disables built-in tools and `--strict-mcp-config` (with no `--mcp-config`)
+ * blocks host/plugin MCP servers so execution stays inside Horizon's host boundary.
  */
-export async function callLocalClaudeCli(request: LlmChatRequest): Promise<LlmChatResponse> {
+export function buildLocalClaudeCliArgs(request: LlmChatRequest): string[] {
   const prompt = request.messages
     .map((m) => `[${m.role.toUpperCase()}]\n${m.content}`)
     .join("\n\n");
@@ -32,12 +33,22 @@ export async function callLocalClaudeCli(request: LlmChatRequest): Promise<LlmCh
     "",
     "--tools",
     "",
+    "--strict-mcp-config",
     "--system-prompt",
     "You are a concise, precise Horizon crew agent. Follow output format instructions strictly.",
   ];
   if (request.model && request.model !== "default") {
     args.push("--model", request.model);
   }
+  return args;
+}
+
+/**
+ * Isolated host-side adapter invoking the local authenticated `claude` CLI in pure
+ * completion mode (`--tools ""` and `--strict-mcp-config` keep execution inside Horizon's boundary).
+ */
+export async function callLocalClaudeCli(request: LlmChatRequest): Promise<LlmChatResponse> {
+  const args = buildLocalClaudeCliArgs(request);
 
   const { stdout } = await execFileAsync("claude", args, {
     timeout: 90_000,

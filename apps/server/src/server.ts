@@ -536,17 +536,12 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       const queryToken = path === "/api/events" ? url.searchParams.get("token") : null;
       const caller = resolveCaller(req, queryToken);
-      const oauthScope = url.searchParams.get("scope");
       const isBootstrapPublic =
         path === "/api/org" ||
         path === "/api/org/setup" ||
         path === "/api/auth/join" ||
         path === "/api/doctor" ||
-        path === "/api/sandboxes/providers" ||
-        (method === "GET" &&
-          path === "/api/oauth/providers" &&
-          oauthScope !== "personal" &&
-          oauthScope !== "team");
+        path === "/api/sandboxes/providers";
       if (!isBootstrapPublic && !caller) {
         sendJson(res, 401, { error: "unauthorized" });
         return;

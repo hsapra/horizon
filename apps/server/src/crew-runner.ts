@@ -174,7 +174,7 @@ export interface CrewRunOutput {
   readonly action: string;
   readonly summary: string;
   readonly overallProgress?: string;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: "progressed" | "waiting" | "blocked" | "needs_human_input";
   readonly costUsd: number;
   readonly nextCheckSeconds: number;
   readonly authoredArtifacts: readonly HarnessArtifact[];

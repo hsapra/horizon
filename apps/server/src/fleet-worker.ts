@@ -12,6 +12,12 @@ import { computeWorkspaceFingerprint, formatEvidenceLedgerDigest } from "./evide
 import { readAgentCraftMemory } from "./fleet-topology-store.js";
 import { WORKER_STEP_JSON_SCHEMA, boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
 import {
+  type ToolDescription,
+  buildNativeTools,
+  nativeToolInstructions,
+  supportsNativeTools,
+} from "./native-tools.js";
+import {
   formatPersistentOwnerResumeBrief,
   readPersistentOwnerState,
   recordOwnerVerificationFeedback,
@@ -28,12 +34,17 @@ import {
 } from "./runner-helpers.js";
 import type { BuiltInToolContext, BuiltInToolOutcome } from "./runner-tools.js";
 import {
-  BUILTIN_TOOL_IDS,
+  builtInDescriptions,
+  builtInToolCatalog,
+  formatToolLine,
+  hasToolRuntime,
+  passesRosterAllowlist,
+} from "./tool-descriptions.js";
+import {
   type ToolBlockerClaim,
   type ToolBlockerValidationResult,
   type ToolBlockerVerdict,
   createToolBlockerGate,
-  isBuiltinAvailable,
   parseToolBlockerClaims,
 } from "./tool-receipts.js";
 
@@ -215,13 +226,12 @@ export function parseWorkerMode(raw: unknown, depth: number): WorkerMode {
   return mode;
 }
 
-export function isToolAllowedForWorker(
-  tool: string,
-  args: Record<string, unknown>,
-  mode: WorkerMode,
-  depth: number,
-): boolean {
+// Discovery is name-level only. Dispatch additionally checks the actual operation and path.
+function workerModeIncludes(tool: string, mode: WorkerMode, depth: number): boolean {
   if (
+    tool === "sandbox.fs" ||
+    tool === "sandbox.devEnv" ||
+    tool === "sandbox.worktree" ||
     tool === "sandbox.status" ||
     tool === "sandbox.exec" ||
     tool === "sandbox.runCode" ||
@@ -245,20 +255,33 @@ export function isToolAllowedForWorker(
   ) {
     return true;
   }
-  if (tool === "sandbox.repoSync") {
+  if (tool === "sandbox.repoSync" || tool === "workspace.writeFile") {
     return mode === "coder" || mode === "manager";
   }
   if (tool === "program.register") {
     return mode === "coder";
   }
-  if (tool === "sandbox.fs") {
-    if (mode === "coder") {
-      return true;
-    }
-    return typeof args.op === "string" && READ_ONLY_SANDBOX_FS_OPS.has(args.op);
-  }
   if (tool === "sandbox.browser") {
     return mode === "verify" || mode === "coder";
+  }
+  if (tool === "fleet.extendTurns") {
+    return true;
+  }
+  if (tool === "fleet.delegate" || tool === "fleet.await") {
+    return mode === "manager" && depth < MAX_DELEGATION_DEPTH;
+  }
+  return false;
+}
+
+export function isToolAllowedForWorker(
+  tool: string,
+  args: Record<string, unknown>,
+  mode: WorkerMode,
+  depth: number,
+): boolean {
+  if (!workerModeIncludes(tool, mode, depth)) return false;
+  if (tool === "sandbox.fs" && mode !== "coder") {
+    return typeof args.op === "string" && READ_ONLY_SANDBOX_FS_OPS.has(args.op);
   }
   if (tool === "sandbox.devEnv") {
     const op = typeof args.op === "string" ? args.op : "";
@@ -270,32 +293,20 @@ export function isToolAllowedForWorker(
     }
     return READ_ONLY_DEV_ENV_OPS.has(op);
   }
-  if (tool === "sandbox.worktree") {
-    if (mode === "read_only") {
-      return args.op === "list";
-    }
-    return true;
+  if (tool === "sandbox.worktree" && mode === "read_only") {
+    return args.op === "list";
   }
-  if (tool === "workspace.writeFile") {
-    if (mode === "coder") {
-      return true;
-    }
+  if (tool === "workspace.writeFile" && mode === "manager") {
     const targetPath = typeof args.path === "string" ? args.path.trim().replace(/^\/+/, "") : "";
-    return mode === "manager" && targetPath.startsWith("agents/");
+    return targetPath.startsWith("agents/");
   }
-  if (tool === "fleet.extendTurns") {
-    return true;
-  }
-  if (tool === "fleet.delegate" || tool === "fleet.await") {
-    return mode === "manager" && depth < MAX_DELEGATION_DEPTH;
-  }
-  return false;
+  return true;
 }
 
 let cachedCanonicalToolIds: ReadonlySet<string> | null = null;
 function getCanonicalToolIds(): ReadonlySet<string> {
   if (!cachedCanonicalToolIds) {
-    const ids = new Set<string>(BUILTIN_TOOL_IDS);
+    const ids = new Set(Object.keys(builtInDescriptions));
     for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
       for (const tool of plugin.createTools()) {
         ids.add(tool.name);
@@ -329,31 +340,19 @@ export interface WorkerAssignmentValidation {
   readonly message?: string;
 }
 
-function probeArgsFor(tool: string, mode: WorkerMode): Record<string, unknown> {
-  if (tool === "sandbox.fs") {
-    return { op: mode === "coder" ? "write" : "read" };
-  }
-  if (tool === "sandbox.devEnv") {
-    return { op: "inspect" };
-  }
-  if (tool === "sandbox.worktree") {
-    return { op: mode === "read_only" ? "list" : "create" };
-  }
-  if (tool === "workspace.writeFile") {
-    return { path: "agents/probe.md" };
-  }
-  return {};
-}
-
 /**
  * Deterministic pre-dispatch capability validation: verifies BEFORE spawning a worker that
  * every required/referenced Horizon tool ID is actually permitted for `spec.mode` and available
  * in this runtime context. Prevents burning minutes spawning workers that cannot complete their task.
  */
 export function validateWorkerAssignment(input: {
-  readonly spec: Pick<DelegatedWorkerSpec, "role" | "mode" | "task" | "requiredTools">;
+  readonly spec: Pick<
+    DelegatedWorkerSpec,
+    "role" | "mode" | "task" | "requiredTools" | "persistentAgent"
+  >;
   readonly depth: number;
   readonly hasSandbox: boolean;
+  readonly hasRepoTools?: boolean;
   readonly readOnlyConnectorNames?: ReadonlySet<string>;
 }): WorkerAssignmentValidation {
   const { spec, depth, hasSandbox, readOnlyConnectorNames } = input;
@@ -368,30 +367,16 @@ export function validateWorkerAssignment(input: {
     return { ok: true, disallowedTools: [] };
   }
 
-  const disallowed: string[] = [];
-  for (const tool of requested) {
-    if (tool.startsWith("sandbox.") && !hasSandbox) {
-      disallowed.push(tool);
-      continue;
-    }
-    const allowed =
-      isToolAllowedForWorker(tool, probeArgsFor(tool, spec.mode), spec.mode, depth) ||
-      Boolean(readOnlyConnectorNames?.has(tool));
-    if (!allowed) {
-      disallowed.push(tool);
-    }
-  }
-
+  const allowed = (tool: string, mode: WorkerMode) =>
+    passesRosterAllowlist(tool, spec.persistentAgent) &&
+    hasToolRuntime(tool, hasSandbox, input.hasRepoTools) &&
+    (workerModeIncludes(tool, mode, depth) || Boolean(readOnlyConnectorNames?.has(tool)));
+  const disallowed = [...requested].filter((tool) => !allowed(tool, spec.mode));
   if (disallowed.length === 0) {
     return { ok: true, disallowedTools: [] };
   }
 
-  const allAllowedInCoder = disallowed.every(
-    (t) =>
-      (!t.startsWith("sandbox.") || hasSandbox) &&
-      (isToolAllowedForWorker(t, probeArgsFor(t, "coder"), "coder", depth) ||
-        Boolean(readOnlyConnectorNames?.has(t))),
-  );
+  const allAllowedInCoder = disallowed.every((tool) => allowed(tool, "coder"));
   const suggestedMode: WorkerMode | "lead" = allAllowedInCoder ? "coder" : "lead";
 
   return {
@@ -406,107 +391,68 @@ export function validateWorkerAssignment(input: {
   };
 }
 
-function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean): string[] {
-  const lines: string[] = [];
-  if (hasSandbox) {
-    lines.push(
-      "- sandbox.status — Inspect sandbox runtimes & cloned repos | args: {}",
-      ...(mode === "coder" || mode === "manager"
-        ? [
-            "- sandbox.repoSync — Shallow-clone or refresh remote repository branch via host auth into repos/<repo> | args: { owner: string, repo: string, branch?: string, dir?: string }",
-          ]
-        : []),
-      mode === "coder"
-        ? '- sandbox.fs — list, read, write, patch, search, delete inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, query?: string }'
-        : '- sandbox.fs (read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
-      "- sandbox.exec — Run commands/tests/git diff inside /workspace | args: { command: string, cwd?: string, timeoutSec?: number }",
-      '- sandbox.runCode — Execute a .py/.mjs/.js/.sh module inside /workspace (Python scripts can `import horizon_rpc; horizon_rpc.call("tool.name", {...})` for read-only Code-Mode multi-source joins/aggregations and print compact JSON!) | args: { path: string, args?: string[], input?: object, timeoutSec?: number }',
-      '- sandbox.worktree — Create/list/remove isolated git worktrees under worktrees/<name> so parallel workers never collide on branches | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
-    );
-    if (mode === "coder") {
-      lines.push(
-        '- sandbox.devEnv — Inspect/bootstrap deps & synthetic data, start persistent local dev services, check status, and tail service/worker logs | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, services?: [{ id, name, command, cwd?, port?, healthUrl? }], serviceId?: string, tailLines?: number }',
-      );
-    } else if (mode === "verify" || mode === "manager") {
-      lines.push(
-        '- sandbox.devEnv — Inspect dev stack readiness, check active services, tail service/worker logs, or discover/healthcheck full-stack PR preview environments | args: { op: "inspect"|"status"|"logs"|"preview", repoDir?: string, serviceId?: string, tailLines?: number, repo?: string, prNumber?: number, branch?: string }',
-      );
-    } else {
-      lines.push(
-        '- sandbox.devEnv (read-only) — Inspect dev stack readiness, service status, or service logs | args: { op: "inspect"|"status"|"logs", repoDir?: string, serviceId?: string, tailLines?: number }',
-      );
-    }
-    if (mode === "verify" || mode === "coder") {
-      lines.push(
-        '- sandbox.browser — Headless Chromium verification with persistent login sessions (`storageStateName`), API/XHR network inspection (`networkRequests`), console/page error capture, and rich steps (`click`|"fill"|"select"|"press"|"wait"|"waitForSelector"|"waitForUrl"|"assertText"|"eval") | args: { url: string, startCommand?: string, cwd?: string, port?: number, storageStateName?: string, captureNetwork?: boolean, headers?: object, screenshotName?: string, steps?: [...] }',
-      );
-    }
-  }
-  lines.push(
-    "- fleet.extendTurns — Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
-    '- work.list — Read durable work items (`BACKLOG.json`, alias `backlog.list`) | args: { status?: "discovered"|"investigating"|"ready"|"executing"|"verifying"|"delivered"|"measuring"|"completed"|"blocked"|"waiting"|"rejected"|"already_covered" }',
-    "- work.upsert — Create/update a durable work item with objective, hypothesis, evidence, successCriteria, existingPriorArt, blockers, and nextAction (runtime enforces anti-reopen & live delivery/verification gates) | args: { id?, title, status, objective?, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, successCriteria?, blocker?, waitingOn?, nextAction?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, priority?, entityKey?, newEvidence?, newHypothesis? }",
-    '- work.recordAttempt — Record what approach was tried on a work item so future sessions never repeat dead ends | args: { id, summary, outcome: "succeeded"|"failed"|"inconclusive", actor? }',
-    "- work.recordDelivery — Record a live delivery receipt on a work item (never succeeds in simulated/replayed runs) | args: { id, kind, target, summary, url?, markDelivered?: boolean }",
-    "- work.recordOutcome — Record measured post-delivery impact or human feedback on a work item | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
-    "- work.getEvidence — Inspect recorded execution/check receipts and incremental verification freshness for an entity/work item (REUSE passing receipts at unchanged revisions instead of re-running commands) | args: { entityKey?: string, workItemId?: string, changedScopes?: string[] }",
-    "- wiki.search / wiki.read / wiki.list — Query Company LLM Wiki | args: { query?: string, path?: string }",
-    "- web.search / web.fetch — Public web docs & references | args: { query?: string, url?: string }",
-    "- workspace.listFiles / workspace.readFile — Read crew workspace files | args: { path?: string }",
-  );
-  if (mode === "coder") {
-    lines.push(
-      "- workspace.writeFile — Write reusable code under software/ or scripts/ | args: { path: string, content: string }",
-      "- program.register — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash | args: { path, description?, triggers, pinnedAllowedTools? }",
-    );
-  }
-  if (mode === "manager" && depth < MAX_DELEGATION_DEPTH) {
-    lines.push(
-      "- workspace.writeFile (agents/* only) — Persist a reusable specialist blueprint under agents/<role>.md | args: { path: string, content: string }",
-      `- fleet.delegate — Spawn 1-4 parallel child workers (${depth + 1 < MAX_DELEGATION_DEPTH ? "manager, " : ""}read_only, coder, or verify; set async: true to run non-blocking) with optional entityKey continuity | args: { specialists: [{ role: string, mode?: "${depth + 1 < MAX_DELEGATION_DEPTH ? 'manager"|"read_only' : "read_only"}"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }`,
-      '- fleet.await — Collect completed async background workers (mode: "any" returns as soon as the next finishes; "all" waits for all) | args: { mode?: "any"|"all", workerIds?: string[] }',
-    );
-  }
-  return lines;
-}
-
-const WORKER_CORE_ALWAYS_ALLOWED = new Set([
-  "work.list",
-  "work.getEvidence",
-  "agent.updateMemory",
-  "fleet.extendTurns",
-]);
-
-export function buildWorkerToolCatalog(params: {
-  readonly mode: WorkerMode;
-  readonly depth: number;
-  readonly isReplay: boolean;
-  readonly hasSandbox: boolean;
-  readonly readOnlyConnectorNames?: Iterable<string>;
-  readonly explicitAllowlist?: readonly string[];
-}): ReadonlySet<string> {
-  const allowlist = params.explicitAllowlist ?? [];
-  const passesAllowlist = (tool: string): boolean =>
-    allowlist.length === 0 || WORKER_CORE_ALWAYS_ALLOWED.has(tool) || allowlist.includes(tool);
-  const catalog = new Set<string>();
-  for (const tool of BUILTIN_TOOL_IDS) {
-    if (
-      isBuiltinAvailable(tool, params) &&
-      passesAllowlist(tool) &&
-      isToolAllowedForWorker(tool, probeArgsFor(tool, params.mode), params.mode, params.depth)
-    ) {
-      catalog.add(tool);
-    }
-  }
-  if (params.readOnlyConnectorNames) {
-    for (const tool of params.readOnlyConnectorNames) {
-      const clean = tool.trim();
-      if (clean && passesAllowlist(clean)) {
-        catalog.add(clean);
+function workerToolCatalog(
+  spec: DelegatedWorkerSpec,
+  depth: number,
+  ctx: BuiltInToolContext,
+): ToolDescription[] {
+  const { mode } = spec;
+  const builtIns = builtInToolCatalog(
+    !ctx.isReplay && Boolean(ctx.sandboxManager),
+    ctx.hasRepoTools ?? true,
+  )
+    .filter(({ name }) => workerModeIncludes(name, mode, depth))
+    .map(({ name, description }) => {
+      if (name === "sandbox.fs" && mode !== "coder") {
+        return {
+          name,
+          description:
+            '(read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
+        };
       }
-    }
-  }
-  return catalog;
+      if (name === "sandbox.worktree" && mode === "read_only") {
+        return {
+          name,
+          description:
+            '(read-only) — List existing worktrees | args: { op: "list", repoDir: string }',
+        };
+      }
+      if (name === "sandbox.devEnv") {
+        return {
+          name,
+          description:
+            mode === "coder"
+              ? '— Inspect/bootstrap deps & synthetic data, start persistent local dev services, check status, and tail service/worker logs | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, services?: [{ id, name, command, cwd?, port?, healthUrl? }], serviceId?: string, tailLines?: number }'
+              : mode === "read_only"
+                ? '(read-only) — Inspect dev stack readiness, service status, or service logs | args: { op: "inspect"|"status"|"logs", repoDir?: string, serviceId?: string, tailLines?: number }'
+                : '— Inspect dev stack readiness, check active services, tail service/worker logs, or discover/healthcheck full-stack PR preview environments | args: { op: "inspect"|"status"|"logs"|"preview", repoDir?: string, serviceId?: string, tailLines?: number, repo?: string, prNumber?: number, branch?: string }',
+        };
+      }
+      if (name === "workspace.writeFile" && mode === "manager") {
+        return {
+          name,
+          description:
+            "(agents/* only) — Persist a reusable specialist blueprint under agents/<role>.md | args: { path: string, content: string }",
+        };
+      }
+      if (name === "fleet.delegate") {
+        return {
+          name,
+          description: `— Spawn 1-4 parallel child workers (${depth + 1 < MAX_DELEGATION_DEPTH ? "manager, " : ""}read_only, coder, or verify; set async: true to run non-blocking) with optional entityKey continuity | args: { specialists: [{ role: string, mode?: "${depth + 1 < MAX_DELEGATION_DEPTH ? 'manager"|"read_only' : "read_only"}"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }`,
+        };
+      }
+      if (name === "fleet.extendTurns") {
+        return {
+          name,
+          description:
+            "— Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
+        };
+      }
+      return { name, description };
+    });
+  return [...builtIns, ...(ctx.readOnlyConnectors?.tools ?? [])].filter(({ name }) =>
+    passesRosterAllowlist(name, spec.persistentAgent),
+  );
 }
 
 export function parseWorkerAction(raw: string): WorkerAction {
@@ -574,7 +520,11 @@ export async function runDelegatedWorker(
   preallocated?: { readonly workerId: string; readonly spawnSeq: number },
 ): Promise<DelegatedWorkerResult> {
   const model = ctx.fleetModels[spec.tier];
-  const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
+  const catalog = workerToolCatalog(spec, depth, ctx);
+  const nativeTools =
+    !ctx.isReplay && supportsNativeTools(ctx.orgModel)
+      ? buildNativeTools(catalog, WORKER_STEP_JSON_SCHEMA)
+      : undefined;
   const canUseWorkspaceDisk = !ctx.isReplay || Boolean(ctx.hasReplayWorkspace);
   const spawnSeq = preallocated?.spawnSeq ?? ctx.nextSeq();
   const workerId = preallocated?.workerId ?? `w_${depth}_${spawnSeq}`;
@@ -603,7 +553,9 @@ export async function runDelegatedWorker(
     spec.agentSpec?.prompt
       ? `You are "${spec.agentSpec.name}" (${spec.agentSpec.role}), a specialized worker in a Horizon crew fleet.\n\n${spec.agentSpec.prompt.slice(0, 2_200)}`
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
-    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
+    nativeTools
+      ? nativeToolInstructions
+      : "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
     "OPERATING DISCIPLINE: (1) Follow Authoritative Operating Brief precedence — active human steering & learned Inbox rulings ALWAYS supersede conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md. (2) Inspect discovered SKILL.md files and preloaded Durable Work Queue state before starting; respect the anti-reopen gate on closed (`already_covered`/`rejected`/`delivered`/`completed`) items. (3) Audit existing prior art before building anything new and record `existingPriorArt` via `work.upsert`. (4) REUSE Recorded Execution Evidence: never re-run identical passing checks/tests on an unchanged revision — inspect recorded receipts (`work.getEvidence`) and only verify what changed. (5) For recurring data joins or checks, author reusable Python software under `software/` (`import horizon_rpc`) and run via `sandbox.runCode`.",
     modeInstructions[spec.mode],
     ...(spec.mode === "verify" && ctx.verifierAgentSpec?.prompt
@@ -624,17 +576,20 @@ export async function runDelegatedWorker(
         ]
       : []),
     "",
-    `Available tools (max ${maxSteps} steps):`,
-    ...workerToolCatalog(spec.mode, depth, hasSandbox),
-    ...(ctx.readOnlyConnectors && ctx.readOnlyConnectors.toolLines.length > 0
-      ? ["", "Connected read-only external tools:", ...ctx.readOnlyConnectors.toolLines]
-      : []),
-    "",
-    "Respond with strictly ONE JSON object per turn:",
-    '- Tool call: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"}',
-    spec.mode === "verify"
-      ? '- Final verdict: {"type":"final","verdict":"pass"|"fail","summary":"concise evidence","findings":["exact file:line or test result"]}'
-      : '- Final deliverable: {"type":"final","summary":"compressed high-signal deliverable","findings":["exact file:line, diff, or verified fact"]}',
+    ...(nativeTools
+      ? [
+          `You have up to ${maxSteps} steps. Use paths relative to the workspace root (repos/<repo>, worktrees/<name>).`,
+        ]
+      : [
+          `Available tools (max ${maxSteps} steps):`,
+          ...catalog.map(formatToolLine),
+          "",
+          "Respond with strictly ONE JSON object per turn:",
+          '- Tool call: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"}',
+          spec.mode === "verify"
+            ? '- Final verdict: {"type":"final","verdict":"pass"|"fail","summary":"concise evidence","findings":["exact file:line or test result"]}'
+            : '- Final deliverable: {"type":"final","summary":"compressed high-signal deliverable","findings":["exact file:line, diff, or verified fact"]}',
+        ]),
     'If you believe a tool blocked you, list it in toolBlockers with its exact receiptSeq (e.g. [{"tool":"sandbox.exec","receiptSeq":7}]); the host verifies every toolBlockers claim against your recorded receipts.',
   ].join("\n");
 
@@ -780,17 +735,7 @@ export async function runDelegatedWorker(
   let workerBlockerSummary: string | null = null;
   let finalToolBlockers: readonly ToolBlockerClaim[] | undefined;
   const workerEvents: TraceEvent[] = [];
-  const readOnlyConnectorNames = ctx.readOnlyConnectors?.names ?? [];
-  const workerCatalog = buildWorkerToolCatalog({
-    mode: spec.mode,
-    depth,
-    isReplay: ctx.isReplay,
-    hasSandbox,
-    readOnlyConnectorNames,
-    ...(spec.persistentAgent?.allowedTools
-      ? { explicitAllowlist: spec.persistentAgent.allowedTools }
-      : {}),
-  });
+  const workerCatalog = new Set(catalog.map(({ name }) => name));
   const blockerGate = createToolBlockerGate({
     catalog: workerCatalog,
     getEvents: () => workerEvents,
@@ -866,7 +811,7 @@ export async function runDelegatedWorker(
         ...(ctx.apiKey ? { apiKey: ctx.apiKey } : {}),
         modelOverride: model,
         expectJson: true,
-        jsonSchema: WORKER_STEP_JSON_SCHEMA,
+        ...(nativeTools ? { nativeTools } : { jsonSchema: WORKER_STEP_JSON_SCHEMA }),
       },
     );
     const turnEnd = ctx.nowMs();
@@ -892,8 +837,9 @@ export async function runDelegatedWorker(
         messages.push({ role: "assistant", content: res.content.slice(0, 500) });
         messages.push({
           role: "user",
-          content:
-            'FORMAT ERROR: Never emit XML <invoke> tags. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","summary":"...","findings":[...]}.',
+          content: nativeTools
+            ? nativeToolInstructions
+            : 'FORMAT ERROR: Never emit XML <invoke> tags. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","summary":"...","findings":[...]}.',
         });
         continue;
       }
@@ -924,14 +870,17 @@ export async function runDelegatedWorker(
       completedWithFinal = !action.parseFailed;
       exitedMalformed = Boolean(action.parseFailed);
       finalVerdict = action.parseFailed && spec.mode === "verify" ? "fail" : action.verdict;
-      finalOutput = action.parseFailed
-        ? "Worker ended after malformed output; retry with explicit JSON."
-        : action.output;
+      finalOutput = action.parseFailed ? "Worker ended after malformed output." : action.output;
       break;
     }
     parseRetries = 0;
 
-    messages.push({ role: "assistant", content: res.content });
+    messages.push({
+      role: "assistant",
+      content: nativeTools
+        ? `Requested ${action.tool} with ${JSON.stringify(action.args)}. ${action.reason}`
+        : res.content,
+    });
     ctx.onProgress?.(`${spec.role} (${spec.mode}) · ${action.tool}`);
 
     const toolStartMs = ctx.nowMs();
@@ -991,13 +940,8 @@ export async function runDelegatedWorker(
         };
       }
     } else {
-      const explicitAllowlist = spec.persistentAgent?.allowedTools ?? [];
-      const passesExplicitAllowlist =
-        explicitAllowlist.length === 0 ||
-        WORKER_CORE_ALWAYS_ALLOWED.has(action.tool) ||
-        explicitAllowlist.includes(action.tool);
       const isAllowed =
-        passesExplicitAllowlist &&
+        passesRosterAllowlist(action.tool, spec.persistentAgent) &&
         (isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
           Boolean(ctx.readOnlyConnectors?.has(action.tool)));
       if (!isAllowed) {
@@ -1084,12 +1028,13 @@ export async function runDelegatedWorker(
     const extendHint = canExtend
       ? " Or call fleet.extendTurns if actively finishing an unmet goal step."
       : "";
+    const finish = nativeTools ? "finish" : 'return {"type":"final",...}';
     messages.push({
       role: "user",
       content:
         remaining <= 1
-          ? `Tool result (${action.tool}, receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.${extendHint}`
-          : `Tool result (${action.tool}, receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
+          ? `Tool result for ${action.tool} (receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: ${finish} now with your compressed deliverable.${extendHint}`
+          : `Tool result for ${action.tool} (receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or ${finish}.`,
     });
   }
 

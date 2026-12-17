@@ -19,6 +19,7 @@ import { crewSlug } from "./daemon-helpers.js";
 import { mergeInboxItemsForCrew } from "./daemon-parking.js";
 import { createCrewDaemon } from "./daemon.js";
 import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -140,14 +141,11 @@ function makeInboxQuestion(crew: Crew, overrides: Partial<InboxItem> = {}): Inbo
   };
 }
 
-function openAiJson(payload: unknown): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content: JSON.stringify(payload) } }],
-      usage: { prompt_tokens: 120, completion_tokens: 40 },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+function openAiJson(init: RequestInit | undefined, payload: unknown): Response {
+  return scriptedOpenAiReply(init, JSON.stringify(payload), {
+    prompt_tokens: 120,
+    completion_tokens: 40,
+  });
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -421,7 +419,7 @@ describe("Daemon Parking (Contract Item 7)", () => {
       };
       const sys = body.messages?.[0]?.content ?? "";
       if (sys.includes("You write short, crystal-clear Inbox messages")) {
-        return openAiJson({
+        return openAiJson(init, {
           title: "Clarify base branch for audit",
           summary: "The checkout is missing the base commit needed for diff review.",
           proposedAction: "Reply with the base branch name so the crew can continue.",
@@ -429,7 +427,7 @@ describe("Daemon Parking (Contract Item 7)", () => {
       }
       llmLeadCalls += 1;
       if (phase === "ask_question") {
-        return openAiJson({
+        return openAiJson(init, {
           type: "final",
           status: "needs_human_input",
           action: "Clarify base branch",
@@ -439,7 +437,7 @@ describe("Daemon Parking (Contract Item 7)", () => {
         });
       }
       if (phase === "after_answer_blocked") {
-        return openAiJson({
+        return openAiJson(init, {
           type: "final",
           status: "blocked",
           action: "Re-checked after answer",
@@ -447,7 +445,7 @@ describe("Daemon Parking (Contract Item 7)", () => {
           nextCheckSeconds: 300,
         });
       }
-      return openAiJson({
+      return openAiJson(init, {
         type: "final",
         status: "progressed",
         action: "Completed audit after human answer",
@@ -764,21 +762,21 @@ describe("Daemon Parking (Contract Item 7)", () => {
       };
       const sys = body.messages?.[0]?.content ?? "";
       if (sys.includes("You write short, crystal-clear Inbox messages")) {
-        return openAiJson({
+        return openAiJson(init, {
           title: "Confirm deployment window",
           summary: "Need operator confirmation before deploying.",
           proposedAction: "Reply with the target window.",
         });
       }
       if (sys.includes("trigger_crew_run")) {
-        return openAiJson({
+        return openAiJson(init, {
           reply: "Triggered a fresh run.",
           actions: [{ type: "trigger_crew_run", crewId: "crew/operator-force" }],
           references: [],
         });
       }
       leadCalls += 1;
-      return openAiJson({
+      return openAiJson(init, {
         type: "final",
         status: "needs_human_input",
         action: "Wait for window confirmation",

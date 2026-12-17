@@ -10,6 +10,7 @@ import { type CrewRunInput, type CrewRunOutput, executeCrewRun } from "./crew-ru
 import { crewSlug } from "./daemon-helpers.js";
 import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
 import type { SandboxExecInput, SandboxExecOutput, SandboxManager } from "./sandbox-manager.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -74,19 +75,14 @@ interface HarnessOptions {
 }
 
 function openAiResponse(
+  init: RequestInit | undefined,
   content: string,
   usage: { readonly prompt_tokens: number; readonly completion_tokens: number } = {
     prompt_tokens: 240,
     completion_tokens: 90,
   },
 ): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage,
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+  return scriptedOpenAiReply(init, content, usage);
 }
 
 function normalizeReply(reply: ScriptedTurnReply): {
@@ -341,6 +337,7 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
 
     if (sys.includes("crystal-clear Inbox messages")) {
       return openAiResponse(
+        init,
         JSON.stringify({
           title: "Crew follow-up needed",
           summary: "The crew paused for human input.",
@@ -356,7 +353,7 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
         throw new Error(`Unexpected worker LLM turn ${turn}`);
       }
       const normalized = normalizeReply(options.workerScript({ turn, messages }));
-      return openAiResponse(normalized.content, normalized.usage);
+      return openAiResponse(init, normalized.content, normalized.usage);
     }
 
     const turn = leadRequests.length + 1;
@@ -365,7 +362,7 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
       throw new Error(`Unexpected lead LLM turn ${turn}`);
     }
     const normalized = normalizeReply(options.leadScript({ turn, messages }));
-    return openAiResponse(normalized.content, normalized.usage);
+    return openAiResponse(init, normalized.content, normalized.usage);
   };
 
   async function runLead(overrides: Partial<CrewRunInput> = {}): Promise<CrewRunOutput> {
@@ -643,18 +640,18 @@ describe("Tool receipts and blocker claim validation E2E", () => {
       workerScript: ({ turn, messages }) => {
         if (turn === 1) {
           return toolCall(
-            "sandbox.repoSync",
-            { owner: "acme", repo: "app" },
-            "Attempt repo sync from read_only worker",
+            "sandbox.fs",
+            { op: "write", path: "repos/app/README.md", content: "x" },
+            "Attempt a write from read_only worker",
           );
         }
-        deniedReceipt = extractReceiptSeq(messages, "sandbox.repoSync");
+        deniedReceipt = extractReceiptSeq(messages, "sandbox.fs");
         return {
           type: "final",
           verdict: "fail",
-          summary: "Blocked because sandbox.repoSync is denied in read_only worker mode.",
-          findings: ["sandbox.repoSync returned tool_disallowed_for_worker_mode"],
-          toolBlockers: [blockerClaim("sandbox.repoSync", deniedReceipt)],
+          summary: "Blocked because a sandbox.fs write is denied in read_only worker mode.",
+          findings: ["sandbox.fs write returned tool_disallowed_for_worker_mode"],
+          toolBlockers: [blockerClaim("sandbox.fs", deniedReceipt)],
         };
       },
       leadScript: ({ turn, messages }) => {
@@ -697,7 +694,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
 
     expect(deniedReceipt).toBeDefined();
     expect(harness.workerRequests).toHaveLength(2);
-    const workerDenialEvt = toolCallEvents(out).find((e) => e.tool === "sandbox.repoSync");
+    const workerDenialEvt = toolCallEvents(out).find((e) => e.tool === "sandbox.fs");
     expect((workerDenialEvt?.result as Record<string, unknown> | undefined)?.error).toBe(
       "tool_disallowed_for_worker_mode",
     );

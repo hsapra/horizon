@@ -52,6 +52,7 @@ import {
   validateWorkerAssignment,
 } from "./fleet-worker.js";
 import { type OrgModelConfig, boundJsonValue } from "./llm-adapter.js";
+import type { ToolDescription } from "./native-tools.js";
 import { readPersistentOwnerState } from "./owner-continuity.js";
 import { computeProgramVersionHash, normalizeProgramTriggers } from "./program-runner.js";
 import {
@@ -192,10 +193,10 @@ export interface BuiltInToolContext {
   readonly wikiCaller: { readonly teamIds: string[] };
   readonly wikiLibrarian?: WikiLibrarian;
   readonly sandboxManager?: SandboxManager;
+  readonly hasRepoTools?: boolean;
   readonly replayTransport?: ToolTransport;
   readonly readOnlyConnectors?: {
-    readonly names: readonly string[];
-    readonly toolLines: readonly string[];
+    readonly tools: readonly ToolDescription[];
     readonly has: (tool: string) => boolean;
     readonly invoke: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
   };
@@ -890,7 +891,7 @@ export async function executeBuiltInTool(
     // Pre-dispatch capability validation: fail fast BEFORE spawning any worker whose assignment
     // requires tools unavailable or disallowed for its requested mode.
     const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
-    const readOnlyNames = new Set(ctx.readOnlyConnectors?.names ?? []);
+    const readOnlyNames = new Set(ctx.readOnlyConnectors?.tools.map(({ name }) => name));
     const capabilityErrors = specs
       .map((spec) => ({
         role: spec.role,
@@ -899,6 +900,7 @@ export async function executeBuiltInTool(
           spec,
           depth: childDepth,
           hasSandbox,
+          hasRepoTools: ctx.hasRepoTools ?? true,
           readOnlyConnectorNames: readOnlyNames,
         }),
       }))

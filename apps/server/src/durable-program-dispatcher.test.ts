@@ -15,6 +15,7 @@ import { createCrewDaemon } from "./daemon.js";
 import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
 import { computeProgramVersionHash, executeFleetProgram } from "./program-runner.js";
 import { createSandboxManager } from "./sandbox-manager.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -115,23 +116,18 @@ describe("PR #32: Durable Runtime Dispatcher, Autonomous $0 FleetPrograms & Cros
     const wiki = createOrgWiki(join(dir, "org-wiki"));
 
     let llmCalls = 0;
-    const mockFetch: typeof fetch = async () => {
+    const mockFetch: typeof fetch = async (_url, init) => {
       llmCalls += 1;
-      return Response.json({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: "final",
-                status: "progressed",
-                action: "Handled escalated anomaly",
-                summary: "Triaged queue anomaly escalated by software/monitor.py",
-                nextCheckSeconds: 120,
-              }),
-            },
-          },
-        ],
-      });
+      return scriptedOpenAiReply(
+        init,
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Handled escalated anomaly",
+          summary: "Triaged queue anomaly escalated by software/monitor.py",
+          nextCheckSeconds: 120,
+        }),
+      );
     };
 
     const bridge = createCodeModeBridge({
@@ -347,36 +343,26 @@ describe("PR #32: Durable Runtime Dispatcher, Autonomous $0 FleetPrograms & Cros
         sessionObservations.push(lastMsg);
         turn += 1;
         if (turn === 1) {
-          return Response.json({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    type: "tool_call",
-                    tool: "slack.postMessage",
-                    reason: "Send weekly ops summary",
-                    args: { channel: "C_OPS", text: "Weekly Ops Digest #42" },
-                  }),
-                },
-              },
-            ],
-          });
+          return scriptedOpenAiReply(
+            init,
+            JSON.stringify({
+              type: "tool_call",
+              tool: "slack.postMessage",
+              reason: "Send weekly ops summary",
+              args: { channel: "C_OPS", text: "Weekly Ops Digest #42" },
+            }),
+          );
         }
-        return Response.json({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  type: "final",
-                  status: "progressed",
-                  action: "Posted weekly digest",
-                  summary: "Done",
-                  nextCheckSeconds: 60,
-                }),
-              },
-            },
-          ],
-        });
+        return scriptedOpenAiReply(
+          init,
+          JSON.stringify({
+            type: "final",
+            status: "progressed",
+            action: "Posted weekly digest",
+            summary: "Done",
+            nextCheckSeconds: 60,
+          }),
+        );
       };
     };
 

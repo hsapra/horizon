@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { savePersistedData } from "./persistence.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -22,14 +23,8 @@ afterEach(async () => {
   }
 });
 
-function openAiResponse(content: string): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage: { prompt_tokens: 300, completion_tokens: 120 },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+function openAiResponse(init: RequestInit | undefined, content: string): Response {
+  return scriptedOpenAiReply(init, content, { prompt_tokens: 300, completion_tokens: 120 });
 }
 
 function makeTestCrew(overrides?: Partial<Crew>): Crew {
@@ -79,6 +74,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
         workerPrompts.push(lastUser);
         if (workerCall === 1) {
           return openAiResponse(
+            init,
             JSON.stringify({
               type: "tool_call",
               tool: "workspace.listFiles",
@@ -91,6 +87,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
           // Simulate human raising the daily budget mid-worker!
           liveBudget = 120;
           return openAiResponse(
+            init,
             JSON.stringify({
               type: "tool_call",
               tool: "fleet.extendTurns",
@@ -101,6 +98,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
         }
         if (workerCall === 3) {
           return openAiResponse(
+            init,
             JSON.stringify({
               type: "tool_call",
               tool: "workspace.listFiles",
@@ -110,6 +108,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
           );
         }
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "final",
             summary: "Finished after adaptive turn extension and live budget update.",
@@ -122,6 +121,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
       leadPrompts.push(lastUser);
       if (leadCall === 1) {
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -141,6 +141,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
       }
       if (leadCall === 2) {
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.extendTurns",
@@ -150,6 +151,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
         );
       }
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -220,6 +222,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
       leadUserPrompts.push(lastUser);
       if (leadCall === 1) {
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.extendTurns",
@@ -229,6 +232,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
         );
       }
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -354,6 +358,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
         // Drop live cap mid-run so the run halts for daily budget after executing 1 tool call
         liveCap = 25;
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "workspace.listFiles",
@@ -363,6 +368,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
         );
       }
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -437,8 +443,9 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
       },
     });
 
-    const mockFetch: typeof fetch = async () =>
+    const mockFetch: typeof fetch = async (_url, init) =>
       openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",

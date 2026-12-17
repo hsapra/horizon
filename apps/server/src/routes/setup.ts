@@ -15,7 +15,12 @@ import {
 } from "@horizon/proxy";
 import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/sandbox";
 import { runHostDoctor, testModelProvider, testOrgConnector } from "../doctor.js";
-import type { ModelSelection, OrgModelConfig } from "../llm-adapter.js";
+import {
+  type ModelSelection,
+  type OrgModelConfig,
+  REASONING_EFFORTS,
+  type ReasoningEffort,
+} from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
 import { teamSlug } from "../sessions.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
@@ -660,13 +665,11 @@ export async function handleMutatingSetupRoutes(
         raw.mode === "cli" || raw.mode === "api_key" || raw.mode === "local"
           ? raw.mode
           : fallback.mode;
-      const reasoningEffort =
-        raw.reasoningEffort === "low" ||
-        raw.reasoningEffort === "medium" ||
-        raw.reasoningEffort === "high" ||
-        raw.reasoningEffort === "xhigh" ||
-        raw.reasoningEffort === "max"
-          ? raw.reasoningEffort
+      // A newly picked model without an effort has none, so the old one must not carry over.
+      const reasoningEffort = REASONING_EFFORTS.includes(raw.reasoningEffort as ReasoningEffort)
+        ? (raw.reasoningEffort as ReasoningEffort)
+        : "model" in raw
+          ? undefined
           : fallback.reasoningEffort;
       const speedMode =
         raw.speedMode === "standard" || raw.speedMode === "fast"

@@ -6,15 +6,11 @@ import { createRuntimeStore } from "@horizon/runtime";
 import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
 import { executeCrewRun } from "./crew-runner.js";
-import {
-  buildWorkerToolCatalog,
-  parseWorkerAction,
-  validateWorkerAssignment,
-} from "./fleet-worker.js";
+import { parseWorkerAction } from "./fleet-worker.js";
 import { LEAD_STEP_JSON_SCHEMA, WORKER_STEP_JSON_SCHEMA } from "./llm-adapter.js";
 import { parseRunnerStep } from "./runner-helpers.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import {
-  buildLeadToolCatalog,
   classifyToolCallOutcome,
   parseToolBlockerClaims,
   validateToolBlockerClaims,
@@ -32,14 +28,8 @@ afterEach(() => {
   }
 });
 
-function openAiResponse(content: string): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage: { prompt_tokens: 200, completion_tokens: 80 },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+function openAiResponse(init: RequestInit | undefined, content: string): Response {
+  return scriptedOpenAiReply(init, content, { prompt_tokens: 200, completion_tokens: 80 });
 }
 
 function makeTestCrew(overrides?: Partial<Crew>): Crew {
@@ -393,41 +383,6 @@ describe("tool-receipts classification and validation", () => {
     expect(workerOwn.verdicts[1]?.supported).toBe(false);
     expect(workerOwn.verdicts[1]?.classification).toBe("never_dispatched");
   });
-
-  it("builds accurate effective catalogs for lead and worker modes", () => {
-    const leadCatalog = buildLeadToolCatalog({
-      isReplay: false,
-      hasSandbox: true,
-      liveToolNames: ["github.getFile"],
-    });
-    expect(leadCatalog.has("sandbox.exec")).toBe(true);
-    expect(leadCatalog.has("web.search")).toBe(true);
-    expect(leadCatalog.has("github.getFile")).toBe(true);
-    expect(leadCatalog.has("slack.postMessage")).toBe(false);
-
-    const readOnlyWorker = buildWorkerToolCatalog({
-      mode: "read_only",
-      depth: 1,
-      isReplay: false,
-      hasSandbox: true,
-      readOnlyConnectorNames: ["github.getFile"],
-    });
-    expect(readOnlyWorker.has("sandbox.exec")).toBe(true);
-    expect(readOnlyWorker.has("github.getFile")).toBe(true);
-    expect(readOnlyWorker.has("sandbox.repoSync")).toBe(false);
-    expect(readOnlyWorker.has("workspace.writeFile")).toBe(false);
-
-    const managerAssignment = validateWorkerAssignment({
-      spec: {
-        role: "Fleet Manager",
-        mode: "manager",
-        task: "Persist specialist blueprint via workspace.writeFile under agents/.",
-      },
-      depth: 1,
-      hasSandbox: true,
-    });
-    expect(managerAssignment.ok).toBe(true);
-  });
 });
 
 describe("executeCrewRun status preservation and receipt seq formatting", () => {
@@ -454,6 +409,7 @@ describe("executeCrewRun status preservation and receipt seq formatting", () => 
       turn += 1;
       if (turn === 1) {
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "workspace.listFiles",
@@ -463,6 +419,7 @@ describe("executeCrewRun status preservation and receipt seq formatting", () => 
         );
       }
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "waiting",
@@ -492,6 +449,6 @@ describe("executeCrewRun status preservation and receipt seq formatting", () => 
 
     expect(out.status).toBe("waiting");
     expect(out.session.outcome?.passed).toBe(false);
-    expect(seenUserMessages[1]).toMatch(/Tool result \(workspace\.listFiles, receipt #\d+\):/);
+    expect(seenUserMessages[1]).toMatch(/Tool result \(workspace\.listFiles\) receipt #\d+:/);
   });
 });

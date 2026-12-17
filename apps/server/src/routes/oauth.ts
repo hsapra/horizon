@@ -1,21 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { OrgConnectorId } from "@horizon/proxy";
-import type { OAuthScope } from "../oauth.js";
-import { teamSlug } from "../sessions.js";
-import {
-  type RouteContext,
-  readJson,
-  requireRole,
-  requireTeamAccess,
-  sendJson,
-} from "./context.js";
-
-function parseOAuthScope(raw: unknown): OAuthScope {
-  if (raw === "personal" || raw === "team") {
-    return raw;
-  }
-  return "service";
-}
+import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
 function syncMemberPersonalConnector(
   ctx: RouteContext,
@@ -54,40 +39,12 @@ function syncMemberPersonalConnector(
   }
 }
 
-function authorizeOAuthScope(
+function resolvePersonalOAuthUser(
   ctx: RouteContext,
   req: IncomingMessage,
   res: ServerResponse,
-  scope: OAuthScope,
-  _requestedUserId: unknown,
-  requestedTeamId: unknown,
-):
-  | { readonly ok: true; readonly userId?: string; readonly teamId?: string }
-  | { readonly ok: false } {
-  if (scope === "personal") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
-      return { ok: false };
-    }
-    return { ok: true, userId: caller.userId };
-  }
-  if (scope === "team") {
-    const teamId = typeof requestedTeamId === "string" ? requestedTeamId.trim() : "";
-    if (!teamId || !teamSlug(teamId)) {
-      sendJson(res, 400, { error: "team_required" });
-      return { ok: false };
-    }
-    const caller = requireTeamAccess(ctx, req, res, teamId);
-    if (!caller) {
-      return { ok: false };
-    }
-    return { ok: true, teamId };
-  }
-  const caller = requireRole(ctx, req, res, ["admin"]);
-  if (!caller) {
-    return { ok: false };
-  }
-  return { ok: true };
+): string | null {
+  return requireRole(ctx, req, res, ["admin", "builder", "member"])?.userId ?? null;
 }
 
 function escapeHtml(text: string): string {
@@ -174,60 +131,26 @@ export async function handlePublicOAuthRoutes(
       ...(error ? { error } : {}),
     });
 
-    if (result.ok && result.connectorIds && result.connectorIds.length > 0) {
-      const isPersonal = result.scope === "personal" && Boolean(result.userId);
-      const isTeam = result.scope === "team" && Boolean(result.teamId);
-      if (isTeam && result.teamId) {
-        for (const connectorId of result.connectorIds) {
-          if (result.account) {
-            ctx.setTeamConnectorAccount(result.teamId, connectorId, result.account);
-          }
+    if (result.ok && result.connectorIds && result.connectorIds.length > 0 && result.userId) {
+      for (const connectorId of result.connectorIds) {
+        if (result.account) {
+          ctx.setPersonalConnectorAccount(result.userId, connectorId, result.account);
         }
-        ctx.persist();
-      } else if (isPersonal && result.userId) {
-        for (const connectorId of result.connectorIds) {
-          if (result.account) {
-            ctx.setPersonalConnectorAccount(result.userId, connectorId, result.account);
-          }
-          syncMemberPersonalConnector(ctx, result.userId, connectorId, true);
-        }
-        ctx.persist();
-      } else if (result.account) {
-        for (const connectorId of result.connectorIds) {
-          ctx.setConnectorAccount(connectorId, result.account);
-        }
-        ctx.persist();
+        syncMemberPersonalConnector(ctx, result.userId, connectorId, true);
       }
-
-      const targetSlug = isTeam && result.teamId ? teamSlug(result.teamId) : undefined;
+      ctx.persist();
       await ctx.bus.publish({
         topic: "connector.oauth.connected",
-        sourcePrincipal: isPersonal
-          ? `user/${result.userId ?? "member"}`
-          : isTeam
-            ? `team/${targetSlug ?? "team"}`
-            : "user/admin",
-        targetScope: isPersonal
-          ? `personal/${result.userId}`
-          : isTeam && targetSlug
-            ? `team/${targetSlug}`
-            : "org",
+        sourcePrincipal: `user/${result.userId}`,
+        targetScope: `personal/${result.userId}`,
         payload: {
           providerId: result.providerId,
           connectorIds: result.connectorIds,
-          scope: result.scope ?? "service",
-          ...(isPersonal ? { ownerUserId: result.userId } : {}),
-          ...(isTeam && result.teamId && targetSlug
-            ? { teamId: result.teamId, teamSlug: targetSlug }
-            : {}),
+          scope: "personal",
+          ownerUserId: result.userId,
           ...(result.account ? { account: result.account } : {}),
         },
       });
-      if (!isPersonal && !isTeam) {
-        for (const connectorId of result.connectorIds) {
-          ctx.wikiLibrarian.enqueueConnectorSync(connectorId);
-        }
-      }
     }
 
     const html = renderCallbackPage({
@@ -242,28 +165,12 @@ export async function handlePublicOAuthRoutes(
   }
 
   if (method === "GET" && path === "/api/oauth/providers") {
-    const scope = parseOAuthScope(url.searchParams.get("scope"));
-    let userId: string | undefined;
-    let teamId: string | undefined;
-    if (scope === "personal") {
-      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-      if (!caller) {
-        return true;
-      }
-      userId = caller.userId;
-    } else if (scope === "team") {
-      const rawTeam = url.searchParams.get("teamId")?.trim() ?? "";
-      if (!rawTeam || !teamSlug(rawTeam)) {
-        sendJson(res, 400, { error: "team_required" });
-        return true;
-      }
-      if (!requireTeamAccess(ctx, req, res, rawTeam)) {
-        return true;
-      }
-      teamId = rawTeam;
+    const userId = resolvePersonalOAuthUser(ctx, req, res);
+    if (!userId) {
+      return true;
     }
     sendJson(res, 200, {
-      providers: ctx.oauthManager.listProviders(scope, userId, teamId),
+      providers: ctx.oauthManager.listProviders("personal", userId),
       gmailPoller: ctx.gmailPoller.status(),
     });
     return true;
@@ -283,7 +190,8 @@ export async function handleMutatingOAuthRoutes(
   path: string,
 ): Promise<boolean> {
   if (method === "POST" && path === "/api/oauth/config") {
-    if (!requireRole(ctx, req, res, ["admin"])) {
+    const caller = requireRole(ctx, req, res, ["admin"]);
+    if (!caller) {
       return true;
     }
     const body = await readJson(req);
@@ -294,7 +202,9 @@ export async function handleMutatingOAuthRoutes(
       ctx.oauthManager.saveClientCredentials(providerId, clientId, clientSecret);
       sendJson(res, 200, {
         ok: true,
-        provider: ctx.oauthManager.listProviders().find((p) => p.id === providerId),
+        provider: ctx.oauthManager
+          .listProviders("personal", caller.userId)
+          .find((p) => p.id === providerId),
       });
     } catch (err) {
       sendJson(res, 400, {
@@ -308,12 +218,10 @@ export async function handleMutatingOAuthRoutes(
   if (method === "POST" && path === "/api/oauth/start") {
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
-    const scope = parseOAuthScope(body.scope);
-    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId, body.teamId);
-    if (!authz.ok) {
+    const userId = resolvePersonalOAuthUser(ctx, req, res);
+    if (!userId) {
       return true;
     }
-    const { userId, teamId } = authz;
     const services = Array.isArray(body.services)
       ? body.services.filter(
           (s): s is OrgConnectorId => typeof s === "string" && s.trim().length > 0,
@@ -323,9 +231,8 @@ export async function handleMutatingOAuthRoutes(
       typeof body.label === "string" && body.label.trim() ? body.label.trim() : undefined;
     try {
       const started = ctx.oauthManager.startAuthorization(providerId, {
-        scope,
-        ...(userId ? { userId } : {}),
-        ...(teamId ? { teamId } : {}),
+        scope: "personal",
+        userId,
         ...(label ? { label } : {}),
         ...(services && services.length > 0 ? { services } : {}),
       });
@@ -344,39 +251,27 @@ export async function handleMutatingOAuthRoutes(
     const providerId = decodeURIComponent(defMatch[1]);
     const body = await readJson(req);
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
-    const scope = parseOAuthScope(body.scope);
-    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId, body.teamId);
-    if (!authz.ok) {
+    const userId = resolvePersonalOAuthUser(ctx, req, res);
+    if (!userId) {
       return true;
     }
-    const { userId, teamId } = authz;
     const updated = Boolean(
-      accountId && ctx.oauthManager.setDefaultAccount(providerId, accountId, scope, userId, teamId),
+      accountId && ctx.oauthManager.setDefaultAccount(providerId, accountId, "personal", userId),
     );
     if (!updated) {
       sendJson(res, 404, { error: "account_not_found" });
       return true;
     }
-    if (scope === "service") {
-      const prov = ctx.oauthManager.listProviders("service").find((p) => p.id === providerId);
-      for (const svc of prov?.connectedConnectors ?? []) {
-        ctx.setConnectorAccount(svc, prov?.account);
-      }
-      ctx.persist();
-    } else if (scope === "team" && teamId) {
-      const prov = ctx.oauthManager
-        .listProviders("team", undefined, teamId)
-        .find((p) => p.id === providerId);
-      for (const svc of prov?.connectedConnectors ?? []) {
-        ctx.setTeamConnectorAccount(teamId, svc, prov?.account);
-      }
-      ctx.persist();
+    const prov = ctx.oauthManager
+      .listProviders("personal", userId)
+      .find((p) => p.id === providerId);
+    for (const svc of prov?.connectedConnectors ?? []) {
+      ctx.setPersonalConnectorAccount(userId, svc, prov?.account);
     }
+    ctx.persist();
     sendJson(res, 200, {
       ok: true,
-      provider: ctx.oauthManager
-        .listProviders(scope, userId, teamId)
-        .find((p) => p.id === providerId),
+      provider: prov,
     });
     return true;
   }
@@ -387,15 +282,13 @@ export async function handleMutatingOAuthRoutes(
     const body = await readJson(req);
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
     const label = typeof body.label === "string" ? body.label : "";
-    const scope = parseOAuthScope(body.scope);
-    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId, body.teamId);
-    if (!authz.ok) {
+    const userId = resolvePersonalOAuthUser(ctx, req, res);
+    if (!userId) {
       return true;
     }
-    const { userId, teamId } = authz;
     const updated = Boolean(
       accountId &&
-        ctx.oauthManager.updateAccountLabel(providerId, accountId, label, scope, userId, teamId),
+        ctx.oauthManager.updateAccountLabel(providerId, accountId, label, "personal", userId),
     );
     if (!updated) {
       sendJson(res, 404, { error: "account_not_found" });
@@ -403,9 +296,7 @@ export async function handleMutatingOAuthRoutes(
     }
     sendJson(res, 200, {
       ok: true,
-      provider: ctx.oauthManager
-        .listProviders(scope, userId, teamId)
-        .find((p) => p.id === providerId),
+      provider: ctx.oauthManager.listProviders("personal", userId).find((p) => p.id === providerId),
     });
     return true;
   }
@@ -414,59 +305,33 @@ export async function handleMutatingOAuthRoutes(
   if (method === "POST" && discMatch?.[1]) {
     const providerId = decodeURIComponent(discMatch[1]);
     const body = await readJson(req);
-    const scope = parseOAuthScope(body.scope);
-    const authz = authorizeOAuthScope(ctx, req, res, scope, body.userId, body.teamId);
-    if (!authz.ok) {
+    const userId = resolvePersonalOAuthUser(ctx, req, res);
+    if (!userId) {
       return true;
     }
-    const { userId, teamId } = authz;
     const accountId =
       typeof body.accountId === "string" && body.accountId.trim()
         ? body.accountId.trim()
         : undefined;
-    const removed = ctx.oauthManager.disconnect(providerId, scope, userId, accountId, teamId);
-    if (scope === "service") {
-      const prov = ctx.oauthManager.listProviders("service").find((p) => p.id === providerId);
-      for (const connectorId of removed) {
-        const stillConnected = prov?.connectedConnectors.includes(connectorId);
-        ctx.setConnectorAccount(connectorId, stillConnected ? prov?.account : undefined);
-      }
-      ctx.persist();
-    } else if (scope === "team" && teamId) {
-      const prov = ctx.oauthManager
-        .listProviders("team", undefined, teamId)
-        .find((p) => p.id === providerId);
-      for (const connectorId of removed) {
-        const stillConnected = prov?.connectedConnectors.includes(connectorId);
-        ctx.setTeamConnectorAccount(
-          teamId,
-          connectorId,
-          stillConnected ? prov?.account : undefined,
-        );
-      }
-      ctx.persist();
-    } else if (scope === "personal" && userId) {
-      const prov = ctx.oauthManager
-        .listProviders("personal", userId)
-        .find((p) => p.id === providerId);
-      for (const connectorId of removed) {
-        const stillConnected = Boolean(prov?.connectedConnectors.includes(connectorId));
-        ctx.setPersonalConnectorAccount(
-          userId,
-          connectorId,
-          stillConnected ? prov?.account : undefined,
-        );
-        syncMemberPersonalConnector(ctx, userId, connectorId, stillConnected);
-      }
-      ctx.persist();
+    const removed = ctx.oauthManager.disconnect(providerId, "personal", userId, accountId);
+    const prov = ctx.oauthManager
+      .listProviders("personal", userId)
+      .find((p) => p.id === providerId);
+    for (const connectorId of removed) {
+      const stillConnected = Boolean(prov?.connectedConnectors.includes(connectorId));
+      ctx.setPersonalConnectorAccount(
+        userId,
+        connectorId,
+        stillConnected ? prov?.account : undefined,
+      );
+      syncMemberPersonalConnector(ctx, userId, connectorId, stillConnected);
     }
+    ctx.persist();
     sendJson(res, 200, {
       ok: true,
       disconnected: removed.length > 0,
       removed,
-      provider: ctx.oauthManager
-        .listProviders(scope, userId, teamId)
-        .find((p) => p.id === providerId),
+      provider: prov,
     });
     return true;
   }

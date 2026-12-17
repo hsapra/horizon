@@ -13,13 +13,21 @@ import { McpPanel } from "./McpPanel";
 import { OAuthConnectorsBand } from "./OAuthConnectorsBand";
 import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
 
-const SURFACES: readonly {
+interface SurfaceItem {
   readonly id: ConnectorId;
   readonly name: string;
   readonly detail: string;
   readonly placeholder: string;
-}[] = [
-  { id: "slack", name: "Slack", detail: "Approvals and updates", placeholder: "xoxb-…" },
+}
+
+const SLACK_SURFACE: SurfaceItem = {
+  id: "slack",
+  name: "Slack",
+  detail: "Workspace bot for approvals and updates",
+  placeholder: "xoxb-…",
+};
+
+const PERSONAL_SURFACES: readonly SurfaceItem[] = [
   { id: "github", name: "GitHub", detail: "Repos and pull requests", placeholder: "ghp_…" },
   {
     id: "teams",
@@ -29,12 +37,7 @@ const SURFACES: readonly {
   },
 ];
 
-const OBSERVABILITY: readonly {
-  readonly id: ConnectorId;
-  readonly name: string;
-  readonly detail: string;
-  readonly placeholder: string;
-}[] = [
+const OBSERVABILITY: readonly SurfaceItem[] = [
   {
     id: "sentry",
     name: "Sentry",
@@ -55,12 +58,7 @@ const OBSERVABILITY: readonly {
   },
 ];
 
-const BUSINESS: readonly {
-  readonly id: ConnectorId;
-  readonly name: string;
-  readonly detail: string;
-  readonly placeholder: string;
-}[] = [
+const BUSINESS: readonly SurfaceItem[] = [
   { id: "notion", name: "Notion", detail: "Docs, wikis, and team databases", placeholder: "ntn_…" },
   {
     id: "airtable",
@@ -224,14 +222,9 @@ function slackCreateAppUrl(manifestYaml: string): string {
   return `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(manifestYaml)}`;
 }
 
-const ORG_SCOPE_OPTS = { scope: "service" as const };
-
 /**
- * Cleanly separates workspace connectors into two non-overlapping groups:
- * 1. Organization connectors (`scope: "service"`): GitHub, Slack, Teams, observability,
- *    business/knowledge apps, and custom MCP servers.
- * 2. Personal connectors (`scope: "personal"`): Google Workspace accounts (Gmail, Calendar,
- *    Drive) scoped strictly to the active user's private sub-session.
+ * Renders the signed-in user's own account connectors (crews you own act as you),
+ * plus workspace-level Slack bot and MCP tools when not hidden.
  */
 export function ConnectorsAndMcpPanel({
   api,
@@ -239,10 +232,8 @@ export function ConnectorsAndMcpPanel({
   doctor,
   controlPlaneUrl,
   activeUserId,
-  activeUserName,
   activeUserRole = "admin",
-  hideOrgScope = false,
-  hideMcp = false,
+  hideWorkspace = false,
   onConnectorChanged,
 }: {
   readonly api: ControlPlane;
@@ -250,170 +241,162 @@ export function ConnectorsAndMcpPanel({
   readonly doctor?: Doctor | null;
   readonly controlPlaneUrl?: string;
   readonly activeUserId?: string;
-  readonly activeUserName?: string;
   readonly activeUserRole?: InviteRole;
-  readonly hideOrgScope?: boolean;
-  readonly hideMcp?: boolean;
+  readonly hideWorkspace?: boolean;
   readonly onConnectorChanged?: (id: ConnectorId, connected: boolean) => void;
 }) {
   const isAdmin = activeUserRole === "admin";
-  const [orgStatus, setOrgStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>(
-    {},
-  );
+  const [status, setStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>({});
   const [statusError, setStatusError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (offline || hideOrgScope) {
+    if (offline) {
       return;
     }
     let cancelled = false;
     setStatusError(null);
-    void api.getConnectorStatus(ORG_SCOPE_OPTS).then((result) => {
+    void api.getConnectorStatus().then((result) => {
       if (cancelled) {
         return;
       }
       if (result.ok) {
-        setOrgStatus(result.data.connected);
+        setStatus(result.data.connected);
       } else {
-        setOrgStatus({});
+        setStatus({});
         setStatusError(result.message ?? null);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [api, offline, hideOrgScope]);
+  }, [api, offline]);
 
-  async function handleOrgDisconnect(id: ConnectorId) {
-    const res = await api.disconnectConnector(id, ORG_SCOPE_OPTS);
+  async function handleDisconnect(id: ConnectorId) {
+    const res = await api.disconnectConnector(id);
     if (res.ok) {
-      setOrgStatus((prev) => ({ ...prev, [id]: { connected: false } }));
+      setStatus((prev) => ({ ...prev, [id]: { connected: false } }));
       onConnectorChanged?.(id, false);
     }
   }
 
-  const orgOffline = offline || !isAdmin;
+  function handleConnected(id: ConnectorId, account?: string) {
+    setStatus((prev) => ({
+      ...prev,
+      [id]: account ? { connected: true, account } : { connected: true },
+    }));
+    onConnectorChanged?.(id, true);
+  }
+
+  const workspaceOffline = offline || !isAdmin;
 
   return (
     <div className="space-y-8">
-      {!hideOrgScope ? (
-        <section aria-labelledby="org-connectors-heading">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] pb-3">
-            <div>
-              <h2
-                id="org-connectors-heading"
-                className="text-[14.5px] font-semibold text-[var(--ink)]"
-              >
-                Organization connectors
-              </h2>
-              <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-                {isAdmin
-                  ? "Shared service accounts and MCP tools available across org crews."
-                  : "Org-wide service accounts managed by workspace admins."}
-              </p>
-            </div>
-          </div>
-
-          {statusError ? (
-            <p
-              role="alert"
-              className="border-b border-[var(--border)] py-2.5 text-[12.5px] text-[var(--danger)]"
-            >
-              {statusError}
-            </p>
-          ) : null}
-
-          <Band title="Surfaces">
-            {SURFACES.map((s) => (
-              <SurfaceRow
-                key={`service:${s.id}`}
-                surface={s}
-                api={api}
-                offline={orgOffline}
-                doctor={doctor}
-                controlPlaneUrl={controlPlaneUrl}
-                entry={orgStatus[s.id]}
-                onDisconnect={() => void handleOrgDisconnect(s.id)}
-                onConnected={(account) => {
-                  setOrgStatus((prev) => ({
-                    ...prev,
-                    [s.id]: account ? { connected: true, account } : { connected: true },
-                  }));
-                  onConnectorChanged?.(s.id, true);
-                }}
-              />
-            ))}
-          </Band>
-          <Band title="Observability">
-            {OBSERVABILITY.map((s) => (
-              <SurfaceRow
-                key={`service:${s.id}`}
-                surface={s}
-                api={api}
-                offline={orgOffline}
-                doctor={doctor}
-                controlPlaneUrl={controlPlaneUrl}
-                entry={orgStatus[s.id]}
-                onDisconnect={() => void handleOrgDisconnect(s.id)}
-                onConnected={(account) => {
-                  setOrgStatus((prev) => ({
-                    ...prev,
-                    [s.id]: account ? { connected: true, account } : { connected: true },
-                  }));
-                  onConnectorChanged?.(s.id, true);
-                }}
-              />
-            ))}
-          </Band>
-          <Band title="Business">
-            {BUSINESS.map((s) => (
-              <SurfaceRow
-                key={`service:${s.id}`}
-                surface={s}
-                api={api}
-                offline={orgOffline}
-                doctor={doctor}
-                controlPlaneUrl={controlPlaneUrl}
-                entry={orgStatus[s.id]}
-                onDisconnect={() => void handleOrgDisconnect(s.id)}
-                onConnected={(account) => {
-                  setOrgStatus((prev) => ({
-                    ...prev,
-                    [s.id]: account ? { connected: true, account } : { connected: true },
-                  }));
-                  onConnectorChanged?.(s.id, true);
-                }}
-              />
-            ))}
-          </Band>
-          {!hideMcp ? <McpPanel api={api} offline={orgOffline} /> : null}
-        </section>
-      ) : null}
-
-      <section aria-labelledby="personal-connectors-heading">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] pb-3">
-          <div>
+      <section aria-labelledby={hideWorkspace ? undefined : "your-accounts-heading"}>
+        {!hideWorkspace ? (
+          <div className="border-b border-[var(--border)] pb-3">
             <h2
-              id="personal-connectors-heading"
+              id="your-accounts-heading"
               className="text-[14.5px] font-semibold text-[var(--ink)]"
             >
-              Personal connectors{activeUserName ? ` · ${activeUserName}` : ""}
+              Your accounts
             </h2>
-            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-              Private Google Workspace accounts (Gmail, Calendar, Drive) scoped strictly to{" "}
-              {activeUserName ? `${activeUserName}'s` : "your"} sub-session.
-            </p>
+            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">Crews you own act as you.</p>
           </div>
-        </div>
+        ) : null}
+
+        {statusError ? (
+          <p
+            role="alert"
+            className="border-b border-[var(--border)] py-2.5 text-[12.5px] text-[var(--danger)]"
+          >
+            {statusError}
+          </p>
+        ) : null}
+
+        <Band title="Surfaces">
+          {PERSONAL_SURFACES.map((s) => (
+            <SurfaceRow
+              key={s.id}
+              surface={s}
+              api={api}
+              offline={offline}
+              doctor={doctor}
+              controlPlaneUrl={controlPlaneUrl}
+              entry={status[s.id]}
+              onDisconnect={() => void handleDisconnect(s.id)}
+              onConnected={(account) => handleConnected(s.id, account)}
+            />
+          ))}
+        </Band>
 
         <OAuthConnectorsBand
           api={api}
           offline={offline}
           activeUserId={activeUserId}
-          activeUserName={activeUserName}
           canManageOrgConfig={isAdmin}
         />
+
+        <Band title="Observability">
+          {OBSERVABILITY.map((s) => (
+            <SurfaceRow
+              key={s.id}
+              surface={s}
+              api={api}
+              offline={offline}
+              doctor={doctor}
+              controlPlaneUrl={controlPlaneUrl}
+              entry={status[s.id]}
+              onDisconnect={() => void handleDisconnect(s.id)}
+              onConnected={(account) => handleConnected(s.id, account)}
+            />
+          ))}
+        </Band>
+
+        <Band title="Business">
+          {BUSINESS.map((s) => (
+            <SurfaceRow
+              key={s.id}
+              surface={s}
+              api={api}
+              offline={offline}
+              doctor={doctor}
+              controlPlaneUrl={controlPlaneUrl}
+              entry={status[s.id]}
+              onDisconnect={() => void handleDisconnect(s.id)}
+              onConnected={(account) => handleConnected(s.id, account)}
+            />
+          ))}
+        </Band>
       </section>
+
+      {!hideWorkspace ? (
+        <section aria-labelledby="workspace-connectors-heading">
+          <div className="border-b border-[var(--border)] pb-3">
+            <h2
+              id="workspace-connectors-heading"
+              className="text-[14.5px] font-semibold text-[var(--ink)]"
+            >
+              Workspace
+            </h2>
+            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
+              {isAdmin ? "Shared Slack bot and MCP tools." : "Managed by workspace admins."}
+            </p>
+          </div>
+          <Band title="Slack">
+            <SurfaceRow
+              surface={SLACK_SURFACE}
+              api={api}
+              offline={workspaceOffline}
+              doctor={doctor}
+              controlPlaneUrl={controlPlaneUrl}
+              entry={status.slack}
+              onDisconnect={() => void handleDisconnect("slack")}
+              onConnected={(account) => handleConnected("slack", account)}
+            />
+          </Band>
+          <McpPanel api={api} offline={workspaceOffline} />
+        </section>
+      ) : null}
     </div>
   );
 }
@@ -428,7 +411,7 @@ function SurfaceRow({
   onConnected,
   onDisconnect,
 }: {
-  readonly surface: (typeof SURFACES)[number];
+  readonly surface: SurfaceItem;
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly doctor?: Doctor | null | undefined;
@@ -470,13 +453,13 @@ function SurfaceRow({
               ) : null}
             </span>
           ) : (
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               {ghCli ? (
                 <RowButton
                   disabled={offline || check.kind === "running"}
                   onClick={() =>
                     runCheck(async () => {
-                      const result = await api.connectGitHubCli(ORG_SCOPE_OPTS);
+                      const result = await api.connectGitHubCli();
                       if (result.ok && result.data.healthy) {
                         onConnected(result.data.account ?? ghLogin);
                       }
@@ -498,11 +481,11 @@ function SurfaceRow({
         <Panel>
           {open ? (
             <form
-              className="flex items-center gap-2"
+              className="flex flex-wrap items-center gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
                 runCheck(async () => {
-                  const result = await api.testConnector(surface.id, secret, ORG_SCOPE_OPTS);
+                  const result = await api.testConnector(surface.id, secret);
                   if (result.ok && result.data.healthy) {
                     setSecret("");
                     setOpen(false);

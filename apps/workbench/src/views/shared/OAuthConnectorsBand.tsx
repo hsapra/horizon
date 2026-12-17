@@ -14,22 +14,18 @@ interface OAuthConnectorsBandProps {
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly activeUserId?: string;
-  readonly activeUserName?: string;
   readonly canManageOrgConfig?: boolean;
   readonly defaultOpen?: boolean;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }
 
 /**
- * Personal OAuth connectors band (strictly `scope: "personal"`).
- * Manages Google Workspace personal accounts (Gmail, Google Calendar, Google Drive)
- * with multi-account support scoped privately to the active person's sub-session.
+ * Personal OAuth connectors band for Google Workspace accounts (Gmail, Calendar, Drive).
  */
 export function OAuthConnectorsBand({
   api,
   offline,
   activeUserId,
-  activeUserName,
   canManageOrgConfig = true,
   defaultOpen = false,
   onConnected,
@@ -42,7 +38,7 @@ export function OAuthConnectorsBand({
     if (offline) {
       return;
     }
-    const personalRes = await api.listOAuthProviders("personal", resolvedUserId);
+    const personalRes = await api.listOAuthProviders(resolvedUserId);
     if (personalRes.ok) {
       setProviders(personalRes.data.providers);
       setGmailPoller(personalRes.data.gmailPoller);
@@ -80,7 +76,6 @@ export function OAuthConnectorsBand({
           api={api}
           offline={offline}
           activeUserId={resolvedUserId}
-          activeUserName={activeUserName}
           canManageOrgConfig={canManageOrgConfig}
           defaultOpen={defaultOpen}
           onRefresh={refresh}
@@ -97,7 +92,6 @@ function PersonalOAuthProviderRow({
   api,
   offline,
   activeUserId,
-  activeUserName,
   canManageOrgConfig,
   defaultOpen,
   onRefresh,
@@ -108,7 +102,6 @@ function PersonalOAuthProviderRow({
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly activeUserId: string;
-  readonly activeUserName?: string;
   readonly canManageOrgConfig: boolean;
   readonly defaultOpen: boolean;
   readonly onRefresh: () => Promise<void>;
@@ -137,13 +130,10 @@ function PersonalOAuthProviderRow({
   const accounts = provider.accounts;
   const detailText =
     accounts.length > 0
-      ? `${accounts.length} personal ${accounts.length === 1 ? "account" : "accounts"} for ${activeUserName ?? "you"}`
+      ? `${accounts.length} connected`
       : "Gmail, Google Calendar, and Google Drive";
 
-  const scopeTargetParams = () => ({
-    scope: "personal" as const,
-    userId: activeUserId,
-  });
+  const userParams = () => ({ userId: activeUserId });
 
   function toggleService(id: ConnectorId) {
     setSelectedServices((prev) => {
@@ -202,7 +192,7 @@ function PersonalOAuthProviderRow({
     setBusy(true);
     const res = await api.startOAuth(provider.id, {
       services: selectedServices,
-      ...scopeTargetParams(),
+      ...userParams(),
       ...(accountLabel.trim() ? { label: accountLabel.trim() } : {}),
     });
     setBusy(false);
@@ -218,7 +208,7 @@ function PersonalOAuthProviderRow({
     );
     if (!popup) {
       setManualAuthUrl(res.data.authorizeUrl);
-      setNote("Popup was blocked by your browser — open the sign-in link below.");
+      setNote("Popup was blocked by your browser. Open the sign-in link below.");
     } else {
       setNote("Choose the Google account to connect; Horizon will update automatically.");
     }
@@ -229,7 +219,7 @@ function PersonalOAuthProviderRow({
     setError(null);
     const res = await api.setDefaultOAuthAccount(provider.id, {
       accountId,
-      ...scopeTargetParams(),
+      ...userParams(),
     });
     setBusy(false);
     if (res.ok) {
@@ -244,7 +234,7 @@ function PersonalOAuthProviderRow({
     setError(null);
     setNote(null);
     const res = await api.disconnectOAuth(provider.id, {
-      ...scopeTargetParams(),
+      ...userParams(),
       accountId,
     });
     setBusy(false);
@@ -265,7 +255,7 @@ function PersonalOAuthProviderRow({
       setNote(
         res.data.newMessages > 0
           ? `Synced ${res.data.newMessages} new thread(s) across ${res.data.polledAccounts.length} inbox(es).`
-          : `Checked ${res.data.polledAccounts.length} inbox(es) — all up to date.`,
+          : `Checked ${res.data.polledAccounts.length} inbox(es). All up to date.`,
       );
       await onRefresh();
     } else {
@@ -297,11 +287,8 @@ function PersonalOAuthProviderRow({
       {open ? (
         <Panel>
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
-              <span className="tabular-nums text-[12px] font-medium text-[var(--ink-secondary)]">
-                Personal · {activeUserName ?? "You"} ({accounts.length})
-              </span>
-              {provider.clientConfigured && canManageOrgConfig ? (
+            {provider.clientConfigured && canManageOrgConfig ? (
+              <div className="flex justify-end">
                 <button
                   type="button"
                   onClick={() => setShowAppSetup((v) => !v)}
@@ -309,13 +296,8 @@ function PersonalOAuthProviderRow({
                 >
                   {showAppSetup ? "Hide Google Cloud app setup" : "Google Cloud app settings"}
                 </button>
-              ) : null}
-            </div>
-
-            <p className="text-[12px] text-[var(--muted)]">
-              Private to {activeUserName ?? "your"} scoped sub-sessions. Add one or more personal or
-              work Google accounts for Gmail, Calendar, and Drive.
-            </p>
+              </div>
+            ) : null}
 
             {accounts.length > 0 ? (
               <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
@@ -328,9 +310,7 @@ function PersonalOAuthProviderRow({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium text-[var(--ink)]">{acct.email}</span>
                         {acct.label ? (
-                          <span className="rounded-[5px] border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)]">
-                            {acct.label}
-                          </span>
+                          <span className="text-[12px] text-[var(--muted)]">· {acct.label}</span>
                         ) : null}
                         {acct.isDefault ? (
                           <span className="text-[11.5px] text-[var(--muted)]">· default</span>
@@ -373,7 +353,7 @@ function PersonalOAuthProviderRow({
               <div className="space-y-4 border-b border-[var(--border)] pb-4">
                 <div className="space-y-2">
                   <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                    1. Enable Google APIs you want to connect
+                    Enable Google APIs
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
                     {provider.services.map((svc) =>
@@ -396,7 +376,7 @@ function PersonalOAuthProviderRow({
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[12.5px] font-medium text-[var(--ink)]">
-                      2. Paste these allowlist URLs into your Google Web OAuth client
+                      Allowlist URLs for your Google Web OAuth client
                     </span>
                     <div className="flex flex-wrap items-center gap-3">
                       {provider.consoleLinks
@@ -439,7 +419,7 @@ function PersonalOAuthProviderRow({
 
                 <div className="space-y-2">
                   <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                    3. Save your Google OAuth Client ID and Client Secret (one time)
+                    Google OAuth Client ID and Client Secret
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div>
@@ -499,9 +479,7 @@ function PersonalOAuthProviderRow({
 
             <div className="space-y-2.5">
               <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                {accounts.length > 0
-                  ? "Add another personal Google account"
-                  : "Connect your first personal Google account"}
+                {accounts.length > 0 ? "Add another Google account" : "Connect a Google account"}
               </div>
               <div className="flex flex-wrap items-center gap-4">
                 {provider.services.map((svc) => (
@@ -529,7 +507,7 @@ function PersonalOAuthProviderRow({
                   onChange={(e) => setAccountLabel(e.target.value)}
                   aria-label="Account label"
                   placeholder="Label (optional, e.g. work, personal)"
-                  className={`${INPUT} w-64`}
+                  className={`${INPUT} w-full sm:w-64`}
                 />
                 <RowButton
                   disabled={offline || busy || (!provider.clientConfigured && !canManageOrgConfig)}

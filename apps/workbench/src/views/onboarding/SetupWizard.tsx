@@ -29,8 +29,8 @@ const TITLES: Record<SetupStep, readonly [string, string]> = {
   ],
   models: ["Connect models", "One pool for the whole org, with a monthly ceiling."],
   access: [
-    "Connect tools and invite your team",
-    "Everything here is optional. You can add it later in settings.",
+    "Connect your accounts and invite your team",
+    "Crews you own act as you. Everything here is optional.",
   ],
   crew: ["Launch your first crew", "Describe a goal. It simulates before it acts."],
 };
@@ -102,7 +102,6 @@ export function SetupWizard(props: SetupWizardProps) {
   const activeMember =
     props.members?.find((m) => m.id === props.activeUserId) ?? props.members?.[0];
   const resolvedUserId = props.activeUserId ?? activeMember?.id ?? "usr_admin";
-  const resolvedUserName = org.adminName.trim() || activeMember?.name;
 
   return (
     <div className="min-h-screen bg-[var(--bg)]">
@@ -224,7 +223,6 @@ export function SetupWizard(props: SetupWizardProps) {
                 doctor={host.doctor}
                 controlPlaneUrl={orgUrl}
                 activeUserId={resolvedUserId}
-                {...(resolvedUserName ? { activeUserName: resolvedUserName } : {})}
               />
               <div className="border-t border-[var(--border)]">
                 <Band title="Reach this host">

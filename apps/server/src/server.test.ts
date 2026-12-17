@@ -617,7 +617,9 @@ describe("@horizon/server live control plane integration", () => {
     const rawBody = await testRes.text();
     expect(rawBody).not.toContain("gho_secret_cli_token");
     expect(JSON.parse(rawBody)).toMatchObject({ healthy: true, account: "octocat-ops" });
-    expect(cp.secretVault.getNamed("github")).toBe("gho_secret_cli_token");
+    const ownerId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:github`)).toBe("gho_secret_cli_token");
+    expect(cp.secretVault.getNamed("github")).toBeUndefined();
 
     const afterStatus = (await (
       await fetch(`${baseUrl}/api/connectors/status`, { headers: authHeaders(cp.adminToken) })
@@ -1903,8 +1905,8 @@ describe("@horizon/server live control plane integration", () => {
     cp1.wikiLibrarian.enqueueConnectorSync("github", adminUserId);
     // Drain the librarian queue deterministically via lint()
     await cp1.wikiLibrarian.lint();
-    expect(cp1.wiki.hasRaw("onboarding/github.md")).toBe(true);
-    expect(seenConnectorReads).toContain("github:repos");
+    expect(cp1.wiki.hasRaw("onboarding/slack.md")).toBe(true);
+    expect(seenConnectorReads).toContain("slack:channels");
     expect(seenWikiModels).toContain("qwen2.5:7b-wiki");
     expect(seenWikiModels).not.toContain("qwen2.5:14b");
 
@@ -1918,7 +1920,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(resetBody.orgModel.wikiModel).toBeUndefined();
 
     // Add personal Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
-    cp1.secretVault.setNamed(`personal:${adminUserId}:slack`, "xoxb-test-boot");
+    cp1.secretVault.setNamed("slack", "xoxb-test-boot");
     await cp1.close();
 
     seenConnectorReads.length = 0;
@@ -2761,16 +2763,18 @@ describe("@horizon/server live control plane integration", () => {
     expect(authorizeUrl).toContain("calendar");
     expect(authorizeUrl).toContain("drive");
 
-    // 3. Complete OAuth callback -> verifies PKCE, stores encrypted bundles for gmail/gcal/gdrive
+    // 3. Complete OAuth callback -> verifies PKCE, stores encrypted bundles under caller's personal key
     const cbRes = await fetch(
       `${baseUrl}/api/oauth/google/callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
     );
     expect(cbRes.status).toBe(200);
     expect(await cbRes.text()).toContain("alex@northstar.dev");
     expect(exchangedCodeVerifier.length).toBeGreaterThan(20);
-    expect(cp.secretVault.getNamed("gmail")).toBeDefined();
-    expect(cp.secretVault.getNamed("gcal")).toBeDefined();
-    expect(cp.secretVault.getNamed("gdrive")).toBeDefined();
+    const ownerId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gmail`)).toBeDefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gcal`)).toBeDefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gdrive`)).toBeDefined();
+    expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
 
     // Reusing the same OAuth state must fail closed
     const replayCb = await fetch(
@@ -2789,7 +2793,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(p2.historyId).toBe("505");
     const gmailEvents = cp.bus.replay(1).filter((e) => e.topic === "webhook.gmail");
     expect(gmailEvents).toHaveLength(1);
-    expect(gmailEvents[0]?.targetScope).toBe("email/alex@northstar.dev/thread/th_77");
+    expect(gmailEvents[0]?.targetScope).toBe(`personal/${ownerId}`);
 
     // Pub/Sub push webhook marks push active
     const pubsubData = Buffer.from(
@@ -2811,16 +2815,14 @@ describe("@horizon/server live control plane integration", () => {
       body: JSON.stringify({}),
     });
     expect(discRes.status).toBe(200);
-    expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
-    expect(cp.secretVault.getNamed("gcal")).toBeUndefined();
-    expect(cp.secretVault.getNamed("gdrive")).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gmail`)).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gcal`)).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gdrive`)).toBeUndefined();
   }, 15_000);
 
-  it("supports multiple accounts per person AND multiple org shared accounts with strict user isolation", async () => {
+  it("supports multiple personal accounts per person with strict user isolation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-multi-oauth-"));
     const codeToEmail: Record<string, string> = {
-      code_support: "support@acme.dev",
-      code_sales: "sales@acme.dev",
       code_h_work: "hritik@acme.dev",
       code_h_pers: "hritik@gmail.com",
       code_s_work: "sarah@acme.dev",
@@ -2886,7 +2888,7 @@ describe("@horizon/server live control plane integration", () => {
     const connectOne = async (
       code: string,
       token: string,
-      opts: { scope: "service" | "personal"; label?: string },
+      opts: { label?: string },
     ) => {
       const start = await fetch(`${baseUrl}/api/oauth/start`, {
         method: "POST",
@@ -2900,50 +2902,38 @@ describe("@horizon/server live control plane integration", () => {
       expect(cb.status).toBe(200);
     };
 
-    // 2 org shared accounts + 2 personal accounts for Hritik + 1 personal account for Sarah
-    await connectOne("code_support", cp.adminToken, { scope: "service", label: "support" });
-    await connectOne("code_sales", cp.adminToken, { scope: "service", label: "sales" });
-    await connectOne("code_h_work", hritikToken, { scope: "personal", label: "work" });
-    await connectOne("code_h_pers", hritikToken, { scope: "personal", label: "personal" });
-    await connectOne("code_s_work", sarahToken, { scope: "personal", label: "work" });
+    // 2 personal accounts for Hritik + 1 personal account for Sarah
+    await connectOne("code_h_work", hritikToken, { label: "work" });
+    await connectOne("code_h_pers", hritikToken, { label: "personal" });
+    await connectOne("code_s_work", sarahToken, { label: "work" });
 
-    const orgList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=service`)
-    ).json()) as {
-      providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
-    };
     const hritikList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal`, {
+      await fetch(`${baseUrl}/api/oauth/providers`, {
         headers: authHeaders(hritikToken),
       })
     ).json()) as {
       providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
     };
     const sarahList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal`, {
+      await fetch(`${baseUrl}/api/oauth/providers`, {
         headers: authHeaders(sarahToken),
       })
     ).json()) as {
       providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
     };
 
-    expect(orgList.providers[0]?.accounts.map((a) => a.email)).toEqual([
-      "support@acme.dev",
-      "sales@acme.dev",
-    ]);
     expect(hritikList.providers[0]?.accounts.map((a) => a.email)).toEqual([
       "hritik@acme.dev",
       "hritik@gmail.com",
     ]);
     expect(sarahList.providers[0]?.accounts.map((a) => a.email)).toEqual(["sarah@acme.dev"]);
 
-    // Switch Hritik's default personal account & rename label
+    // Switch Hritik's default personal account
     const defRes = await fetch(`${baseUrl}/api/oauth/google/default`, {
       method: "POST",
       headers: authHeaders(hritikToken),
       body: JSON.stringify({
         accountId: "hritik@gmail.com",
-        scope: "personal",
       }),
     });
     expect(defRes.status).toBe(200);
@@ -2954,20 +2944,19 @@ describe("@horizon/server live control plane integration", () => {
       headers: authHeaders(hritikToken),
       body: JSON.stringify({
         accountId: "hritik@acme.dev",
-        scope: "personal",
       }),
     });
     expect(rmRes.status).toBe(200);
 
     const hritikAfter = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal`, {
+      await fetch(`${baseUrl}/api/oauth/providers`, {
         headers: authHeaders(hritikToken),
       })
     ).json()) as {
       providers: { accounts: { email: string; isDefault: boolean }[] }[];
     };
     expect(hritikAfter.providers[0]?.accounts.map((a) => a.email)).toEqual(["hritik@gmail.com"]);
-    expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(4);
+    expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(2);
   }, 15_000);
 
   it("enforces read/write auth, persists adminToken & pool configs, enforces signed webhooks, and polls GitHub with ETags", async () => {

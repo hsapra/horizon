@@ -15,7 +15,7 @@ import type { EncryptedHostVault } from "./vault.js";
 
 /**
  * Resolves a connector credential strictly from the specified user's personal vault slot
- * (`personal:<userId>:<connectorId>`). Fails closed (returns `undefined`) when no userId
+ * (`personal:<userId>:<connectorId>`), except the org-level Slack bot. Fails closed (returns `undefined`) when no userId
  * is provided or when that user has not connected the connector.
  */
 export function resolveScopedConnectorSecret(
@@ -23,6 +23,10 @@ export function resolveScopedConnectorSecret(
   connectorId: string,
   userId?: string,
 ): string | undefined {
+  // Slack is the workspace bot app, not a person; every other connector acts as the user.
+  if (connectorId === "slack") {
+    return secretVault.getNamed("slack");
+  }
   const cleanUserId = userId?.trim();
   if (!cleanUserId) {
     return undefined;

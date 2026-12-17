@@ -59,7 +59,7 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
     <div className="mx-auto w-full max-w-[1080px] px-8 pt-8 pb-16">
       <PageHeader
         title="Workspace settings"
-        description="Set up once for the whole org. Crews run on the default sandbox and share these models and connectors unless a crew overrides them."
+        description="Sandboxes and models are shared across the org. Crews you own act as your connected accounts."
       />
       <div className="glass-sheet mt-5">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-[var(--border)] py-2.5 text-[13px]">

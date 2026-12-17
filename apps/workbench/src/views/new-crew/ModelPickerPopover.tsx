@@ -26,9 +26,12 @@ export interface ModelFamily {
   }[];
 }
 
+export type ProviderStatus = "connected" | "disconnected" | "unknown";
+
 export interface ResolvedProvider {
   readonly id: ModelProvider;
   readonly name: string;
+  readonly status: ProviderStatus;
   readonly connected: boolean;
   readonly mode: ModelMode;
   readonly statusLabel: string;
@@ -142,14 +145,26 @@ export function resolveModelProviders(
 ): readonly ResolvedProvider[] {
   return STATIC_CATALOG.map((entry) => {
     if (entry.id === "ollama") {
-      const connected = Boolean(doctor?.ollamaReachable);
+      if (!doctor) {
+        return {
+          id: entry.id,
+          name: entry.name,
+          status: "unknown",
+          connected: false,
+          mode: "local",
+          statusLabel: "",
+          families: entry.families,
+        };
+      }
+      const connected = Boolean(doctor.ollamaReachable);
       const localFamilies =
-        doctor && doctor.ollamaModels.length > 0
+        doctor.ollamaModels.length > 0
           ? doctor.ollamaModels.map((m) => makeUniformFamily("ollama", m, m, []))
           : entry.families;
       return {
         id: entry.id,
         name: entry.name,
+        status: connected ? "connected" : "disconnected",
         connected,
         mode: "local",
         statusLabel: connected
@@ -159,23 +174,52 @@ export function resolveModelProviders(
       };
     }
 
-    const cli = doctor?.clis.find((c) => c.id === entry.id);
     const hasKey = Boolean(modelStatus?.savedApiKeys[entry.id]);
+    if (entry.id === "openrouter") {
+      const status: ProviderStatus = !modelStatus
+        ? "unknown"
+        : hasKey
+          ? "connected"
+          : "disconnected";
+      return {
+        id: entry.id,
+        name: entry.name,
+        status,
+        connected: status === "connected",
+        mode: "api_key",
+        statusLabel:
+          status === "connected"
+            ? "API key connected"
+            : status === "disconnected"
+              ? "Not connected"
+              : "",
+        families: entry.families,
+      };
+    }
+
+    const cli = doctor?.clis.find((c) => c.id === entry.id);
     const cliReady = Boolean(cli?.installed && cli.authenticated);
     const connected = cliReady || hasKey;
+    const status: ProviderStatus = connected
+      ? "connected"
+      : doctor && modelStatus
+        ? "disconnected"
+        : "unknown";
     const mode: ModelMode = hasKey ? "api_key" : cliReady ? "cli" : entry.defaultMode;
     const statusLabel = hasKey
       ? "API key connected"
       : cliReady
         ? `${cli?.binary === "agy" ? "Antigravity (agy)" : (cli?.binary ?? entry.id)} CLI signed in`
-        : cli?.installed
-          ? `Run ${cli.loginCommand} to sign in`
-          : "Not connected";
+        : status === "unknown"
+          ? ""
+          : cli?.installed
+            ? `Run ${cli.loginCommand} to sign in`
+            : "Not connected";
     const families =
       mode === "cli" && cli?.models?.length
         ? cli.models.map((m) => toFamily(entry.id, m))
         : entry.families;
-    return { id: entry.id, name: entry.name, connected, mode, statusLabel, families };
+    return { id: entry.id, name: entry.name, status, connected, mode, statusLabel, families };
   });
 }
 
@@ -261,8 +305,9 @@ export function ModelPickerPopover({
   onClose,
   onOpenSettings,
 }: ModelPickerPopoverProps) {
-  const connectedProviders = providers.filter((p) => p.connected);
-  const disconnectedProviders = providers.filter((p) => !p.connected);
+  const connectedProviders = providers.filter((p) => p.status === "connected");
+  const railActiveProviders = providers.filter((p) => p.status !== "disconnected");
+  const disconnectedProviders = providers.filter((p) => p.status === "disconnected");
   const activeMatch = findFamilyMatch(providers, active);
   const sectionRef = useRef<HTMLElement>(null);
   useDismiss([sectionRef, anchorRef], true, onClose);
@@ -270,7 +315,9 @@ export function ModelPickerPopover({
   const [railTab, setRailTab] = useState<"favorites" | ModelProvider>(activeMatch.providerId);
   const [query, setQuery] = useState("");
   const [favorites, setFavorites] = useState<readonly string[]>(() => loadFavorites());
-  const [focusedKey, setFocusedKey] = useState<string | null>(activeMatch.family?.key ?? null);
+  const [focusedKey, setFocusedKey] = useState<string | null>(
+    active ? (activeMatch.family?.key ?? null) : null,
+  );
 
   function toggleFavorite(key: string) {
     setFavorites((prev) => {
@@ -374,7 +421,12 @@ export function ModelPickerPopover({
   }
 
   const showReasoningPane =
-    (railTab === "favorites" || Boolean(selectedProvider?.connected)) && Boolean(focusedFamily);
+    (railTab === "favorites" || selectedProvider?.status === "connected") && Boolean(focusedFamily);
+  const favoritesStillLoading =
+    railTab === "favorites" &&
+    favorites.length > 0 &&
+    connectedProviders.length === 0 &&
+    providers.some((p) => p.status === "unknown");
 
   return (
     <section
@@ -391,13 +443,14 @@ export function ModelPickerPopover({
         <div className="flex w-11 shrink-0 flex-col items-center gap-1 border-r border-[var(--border)] bg-[var(--sidebar)] py-2">
           <button
             type="button"
-            title="Favorite models"
+            aria-label="Favorites"
+            title="Favorites"
             aria-pressed={railTab === "favorites"}
             onClick={() => {
               setRailTab("favorites");
               setQuery("");
             }}
-            className={`relative flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors duration-150 ${
+            className={`relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
               railTab === "favorites"
                 ? "bg-[var(--accent-soft)] text-[var(--ink)]"
                 : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
@@ -417,19 +470,20 @@ export function ModelPickerPopover({
 
           <div className="my-0.5 h-px w-5 bg-[var(--border)]" />
 
-          {connectedProviders.map((prov) => {
+          {railActiveProviders.map((prov) => {
             const isTab = railTab === prov.id;
             return (
               <button
                 key={prov.id}
                 type="button"
-                title={`${prov.name} · ${prov.statusLabel}`}
+                aria-label={prov.name}
+                title={prov.statusLabel ? `${prov.name} · ${prov.statusLabel}` : prov.name}
                 aria-pressed={isTab}
                 onClick={() => {
                   setRailTab(prov.id);
                   setQuery("");
                 }}
-                className={`relative flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors duration-150 ${
+                className={`relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
                   isTab ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-hover)]"
                 }`}
               >
@@ -444,7 +498,7 @@ export function ModelPickerPopover({
             );
           })}
 
-          {connectedProviders.length > 0 && disconnectedProviders.length > 0 ? (
+          {railActiveProviders.length > 0 && disconnectedProviders.length > 0 ? (
             <div className="my-0.5 h-px w-5 bg-[var(--border)]" />
           ) : null}
 
@@ -454,13 +508,14 @@ export function ModelPickerPopover({
               <button
                 key={prov.id}
                 type="button"
+                aria-label={prov.name}
                 title={`${prov.name} · ${prov.statusLabel}`}
                 aria-pressed={isTab}
                 onClick={() => {
                   setRailTab(prov.id);
                   setQuery("");
                 }}
-                className={`relative flex h-8 w-8 items-center justify-center rounded-[8px] opacity-40 transition-opacity duration-150 hover:opacity-80 ${
+                className={`relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px] opacity-40 transition-[opacity,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${
                   isTab ? "bg-[var(--surface-active)] opacity-90" : ""
                 }`}
               >
@@ -472,12 +527,13 @@ export function ModelPickerPopover({
           {onOpenSettings ? (
             <button
               type="button"
+              aria-label="Add or manage providers"
               title="Add or manage providers"
               onClick={() => {
                 onClose();
                 onOpenSettings();
               }}
-              className="mt-auto flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+              className="mt-auto flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
@@ -498,7 +554,7 @@ export function ModelPickerPopover({
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-            {railTab !== "favorites" && selectedProvider && !selectedProvider.connected ? (
+            {railTab !== "favorites" && selectedProvider?.status === "disconnected" ? (
               <div className="space-y-2 p-3 text-[12.5px]">
                 <div className="font-medium text-[var(--ink)]">
                   {selectedProvider.name} is not connected
@@ -511,13 +567,14 @@ export function ModelPickerPopover({
                       onClose();
                       onOpenSettings();
                     }}
-                    className="font-medium text-[var(--ink)] underline-offset-2 hover:underline"
+                    className="cursor-pointer font-medium text-[var(--ink)] underline-offset-2 hover:underline"
                   >
                     Open provider settings →
                   </button>
                 ) : null}
               </div>
-            ) : visibleFamilies.length > 0 ? (
+            ) : (railTab !== "favorites" && selectedProvider?.status === "unknown") ||
+              favoritesStillLoading ? null : visibleFamilies.length > 0 ? (
               <ul className="space-y-0.5">
                 {visibleFamilies.map((fam, idx) => {
                   const isActive = activeMatch.family?.key === fam.key;
@@ -540,7 +597,7 @@ export function ModelPickerPopover({
                         disabled={saving}
                         onFocus={() => setFocusedKey(fam.key)}
                         onClick={() => pickFamily(fam)}
-                        className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left"
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left disabled:cursor-not-allowed"
                       >
                         <ProviderMark id={fam.providerId} size={15} />
                         <span className="truncate text-[13px] font-medium">{fam.label}</span>
@@ -553,7 +610,7 @@ export function ModelPickerPopover({
                         title={isFav ? "Remove favorite" : "Pin favorite"}
                         aria-label={isFav ? `Unstar ${fam.label}` : `Star ${fam.label}`}
                         onClick={() => toggleFavorite(fam.key)}
-                        className={`shrink-0 rounded p-1 transition-opacity duration-150 ${
+                        className={`shrink-0 cursor-pointer rounded p-1 transition-opacity duration-150 ${
                           isFav
                             ? "text-[var(--accent-ink)] opacity-100"
                             : "text-[var(--muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-[var(--ink)]"
@@ -598,7 +655,7 @@ export function ModelPickerPopover({
                           type="button"
                           disabled={saving || !focusedProvider?.connected}
                           onClick={() => pickFamily(focusedFamily, opt.effort)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150 ${
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150 disabled:cursor-not-allowed ${
                             isCurrent
                               ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
                               : "text-[var(--ink)] hover:bg-[var(--surface-hover)]"
@@ -632,7 +689,7 @@ export function ModelPickerPopover({
             disabled={saving}
             aria-pressed={currentSpeed === "standard"}
             onClick={() => setSpeed("standard")}
-            className={`rounded-[5px] px-2.5 py-0.5 transition-colors duration-150 ${
+            className={`cursor-pointer rounded-[5px] px-2.5 py-0.5 transition-colors duration-150 disabled:cursor-not-allowed ${
               currentSpeed === "standard"
                 ? "bg-[var(--surface-active)] font-medium text-[var(--ink)]"
                 : "text-[var(--muted)] hover:text-[var(--ink)]"
@@ -645,7 +702,7 @@ export function ModelPickerPopover({
             disabled={saving}
             aria-pressed={currentSpeed === "fast"}
             onClick={() => setSpeed("fast")}
-            className={`inline-flex items-center gap-1 rounded-[5px] px-2.5 py-0.5 transition-colors duration-150 ${
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-0.5 transition-colors duration-150 disabled:cursor-not-allowed ${
               currentSpeed === "fast"
                 ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
                 : "text-[var(--muted)] hover:text-[var(--ink)]"
@@ -657,7 +714,7 @@ export function ModelPickerPopover({
         </fieldset>
 
         <div className="flex items-center gap-3 text-[11.5px] text-[var(--muted)]">
-          {selectedProvider ? (
+          {selectedProvider?.statusLabel ? (
             <span className="hidden truncate sm:inline">{selectedProvider.statusLabel}</span>
           ) : null}
           {onOpenSettings ? (
@@ -667,7 +724,7 @@ export function ModelPickerPopover({
                 onClose();
                 onOpenSettings();
               }}
-              className="shrink-0 font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+              className="shrink-0 cursor-pointer font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)]"
             >
               Provider settings
             </button>

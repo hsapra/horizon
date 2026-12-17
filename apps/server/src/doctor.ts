@@ -275,105 +275,115 @@ export async function runHostDoctor(
   skipCliProbes = false,
 ): Promise<HostDoctorReport> {
   const major = Number(process.versions.node.split(".")[0]);
-  const driver = await detectLocalSandboxDriver();
 
-  let ollamaReachable = false;
-  let ollamaModels: string[] = [];
-  try {
-    const res = await fetchImpl("http://127.0.0.1:11434/api/tags", {
-      signal: AbortSignal.timeout(400),
-    });
-    if (res.ok) {
-      ollamaReachable = true;
-      const body = (await res.json()) as { models?: { name?: string }[] };
-      ollamaModels = (body.models ?? []).map((m) => m.name ?? "").filter((name) => name.length > 0);
+  const probeOllama = async (): Promise<{
+    readonly reachable: boolean;
+    readonly models: readonly string[];
+  }> => {
+    try {
+      const res = await fetchImpl("http://127.0.0.1:11434/api/tags", {
+        signal: AbortSignal.timeout(400),
+      });
+      if (res.ok) {
+        const body = (await res.json()) as { models?: { name?: string }[] };
+        return {
+          reachable: true,
+          models: (body.models ?? []).map((m) => m.name ?? "").filter((name) => name.length > 0),
+        };
+      }
+    } catch {
+      // Ollama is not reachable on localhost.
     }
-  } catch {
-    ollamaReachable = false;
-  }
+    return { reachable: false, models: [] };
+  };
 
-  const clis: DetectedCliStatus[] = skipCliProbes
-    ? CLI_SPECS.map((s) => ({
-        id: s.id,
-        binary: s.binary,
-        installed: false,
-        authenticated: false,
-        loginCommand: s.loginCommand,
-      }))
-    : await Promise.all(
-        CLI_SPECS.map(async (spec) => {
-          if (spec.id === "gemini") {
-            const agyVer = await probeCommand("agy", ["--version"], 3_500);
-            if (agyVer.ok) {
-              const auth = await probeCommand("agy", ["models"], 5_000);
-              const loggedOut = /not logged in|unauthenticated|login required|sign in/i.test(
-                auth.out,
-              );
-              const models = auth.ok ? parseAgyModels(auth.out) : [];
+  const [driver, ollama, clis, githubCli] = await Promise.all([
+    detectLocalSandboxDriver(),
+    probeOllama(),
+    skipCliProbes
+      ? Promise.resolve<DetectedCliStatus[]>(
+          CLI_SPECS.map((s) => ({
+            id: s.id,
+            binary: s.binary,
+            installed: false,
+            authenticated: false,
+            loginCommand: s.loginCommand,
+          })),
+        )
+      : Promise.all(
+          CLI_SPECS.map(async (spec) => {
+            if (spec.id === "gemini") {
+              const agyVer = await probeCommand("agy", ["--version"], 3_500);
+              if (agyVer.ok) {
+                const auth = await probeCommand("agy", ["models"], 5_000);
+                const loggedOut = /not logged in|unauthenticated|login required|sign in/i.test(
+                  auth.out,
+                );
+                const models = auth.ok ? parseAgyModels(auth.out) : [];
+                return {
+                  id: "gemini" as const,
+                  binary: "agy" as const,
+                  installed: true,
+                  authenticated: auth.ok && !loggedOut,
+                  loginCommand: "agy login",
+                  ...(models.length > 0 ? { models } : {}),
+                };
+              }
+              const gemVer = await probeCommand("gemini", ["--version"]);
+              if (gemVer.ok) {
+                return {
+                  id: "gemini" as const,
+                  binary: "gemini" as const,
+                  installed: true,
+                  authenticated: true,
+                  loginCommand: "gemini auth login",
+                };
+              }
               return {
                 id: "gemini" as const,
                 binary: "agy" as const,
-                installed: true,
-                authenticated: auth.ok && !loggedOut,
+                installed: false,
+                authenticated: false,
                 loginCommand: "agy login",
-                ...(models.length > 0 ? { models } : {}),
               };
             }
-            const gemVer = await probeCommand("gemini", ["--version"]);
-            if (gemVer.ok) {
+            const ver = await probeCommand(spec.binary, ["--version"]);
+            if (!ver.ok) {
               return {
-                id: "gemini" as const,
-                binary: "gemini" as const,
-                installed: true,
-                authenticated: true,
-                loginCommand: "gemini auth login",
+                id: spec.id,
+                binary: spec.binary,
+                installed: false,
+                authenticated: false,
+                loginCommand: spec.loginCommand,
               };
             }
-            return {
-              id: "gemini" as const,
-              binary: "agy" as const,
-              installed: false,
-              authenticated: false,
-              loginCommand: "agy login",
-            };
-          }
-          const ver = await probeCommand(spec.binary, ["--version"]);
-          if (!ver.ok) {
+            const auth = await probeCommand(spec.binary, spec.authArgs);
+            const loggedOut = /not logged in|unauthenticated|login required/i.test(auth.out);
+            const authenticated = auth.ok && !loggedOut;
+            // An unreadable model list leaves the picker on its static list.
+            const models =
+              authenticated && spec.listModels ? await spec.listModels().catch(() => []) : [];
             return {
               id: spec.id,
               binary: spec.binary,
-              installed: false,
-              authenticated: false,
+              installed: true,
+              authenticated,
               loginCommand: spec.loginCommand,
+              ...(models.length > 0 ? { models } : {}),
             };
-          }
-          const auth = await probeCommand(spec.binary, spec.authArgs);
-          const loggedOut = /not logged in|unauthenticated|login required/i.test(auth.out);
-          const authenticated = auth.ok && !loggedOut;
-          // An unreadable model list leaves the picker on its static list.
-          const models =
-            authenticated && spec.listModels ? await spec.listModels().catch(() => []) : [];
-          return {
-            id: spec.id,
-            binary: spec.binary,
-            installed: true,
-            authenticated,
-            loginCommand: spec.loginCommand,
-            ...(models.length > 0 ? { models } : {}),
-          };
-        }),
-      );
-
-  const githubCli: GitHubCliStatus = skipCliProbes
-    ? { installed: false, authenticated: false }
-    : await probeGitHubCli();
+          }),
+        ),
+    skipCliProbes
+      ? Promise.resolve<GitHubCliStatus>({ installed: false, authenticated: false })
+      : probeGitHubCli(),
+  ]);
 
   return {
     nodeVersion: process.versions.node,
     nodeOk: major >= 22,
     sandbox: driver ? { kind: driver.kind, binary: driver.binary } : null,
-    ollamaReachable,
-    ollamaModels,
+    ollamaReachable: ollama.reachable,
+    ollamaModels: ollama.models,
     proxyActive: true,
     clis,
     githubCli,

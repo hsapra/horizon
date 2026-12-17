@@ -1,6 +1,6 @@
 import { Wallet } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { ControlPlane, Doctor, ModelProvider } from "../../api/controlPlane";
+import type { ControlPlane, Doctor, ModelProvider, OrgModelStatus } from "../../api/controlPlane";
 import { CopyField } from "../../components/CopyField";
 import { ProviderLogo } from "../../components/ProviderLogo";
 import type { ModelRow } from "../onboarding/setupFlow";
@@ -14,10 +14,16 @@ interface ModelsConfigPanelProps {
   readonly offline: boolean;
   readonly onRecheck: () => void;
   readonly onVerified: (provider: ModelProvider) => void;
+  readonly onModelSaved?: ((orgModel: OrgModelStatus["orgModel"]) => void) | undefined;
   readonly initialMonthlyCapUsd?: number | undefined;
 }
 
-export function ModelsConfigPanel({ rows, initialMonthlyCapUsd, ...rest }: ModelsConfigPanelProps) {
+export function ModelsConfigPanel({
+  rows,
+  initialMonthlyCapUsd,
+  onModelSaved,
+  ...rest
+}: ModelsConfigPanelProps) {
   const [cap, setCap] = useState(initialMonthlyCapUsd ?? 500);
   useEffect(() => {
     if (initialMonthlyCapUsd !== undefined) {
@@ -27,7 +33,11 @@ export function ModelsConfigPanel({ rows, initialMonthlyCapUsd, ...rest }: Model
 
   function saveCap(nextCap: number) {
     if (!rest.offline && Number.isFinite(nextCap) && nextCap >= 0) {
-      void rest.api.setModelConfig({ monthlyCapUsd: nextCap });
+      void rest.api.setModelConfig({ monthlyCapUsd: nextCap }).then((res) => {
+        if (res.ok) {
+          onModelSaved?.(res.data.orgModel);
+        }
+      });
     }
   }
 

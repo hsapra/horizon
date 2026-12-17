@@ -1,6 +1,6 @@
 import type { ModelRoute } from "@horizon/core";
 import { BookOpen, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type {
   ControlPlane,
   Doctor,
@@ -24,35 +24,37 @@ interface ModelsPanelProps {
   readonly routes: readonly ModelRoute[];
   readonly rows: readonly ModelRow[];
   readonly doctor: Doctor | null;
+  readonly modelStatus: OrgModelStatus | null;
   readonly api: ControlPlane;
   readonly offline: boolean;
+  readonly onRefresh: () => void;
   readonly onRecheck: () => void;
+  readonly onModelSaved: (orgModel: OrgModelStatus["orgModel"]) => void;
   readonly onVerified: (provider: ModelProvider) => void;
 }
 
 type PickerTarget = "org" | "wiki" | null;
 
-export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
+export function ModelsPanel({
+  routes,
+  modelStatus,
+  onRefresh,
+  onModelSaved,
+  ...rest
+}: ModelsPanelProps) {
   const { api, doctor, offline, onVerified } = rest;
-  const [modelStatus, setModelStatus] = useState<OrgModelStatus | null>(null);
   const [openPicker, setOpenPicker] = useState<PickerTarget>(null);
   const [saving, setSaving] = useState(false);
   const orgTriggerRef = useRef<HTMLButtonElement>(null);
   const wikiTriggerRef = useRef<HTMLButtonElement>(null);
 
-  const loadStatus = useCallback(async () => {
-    if (offline) {
-      return;
+  function togglePicker(target: Exclude<PickerTarget, null>) {
+    const opening = openPicker !== target;
+    setOpenPicker(opening ? target : null);
+    if (opening) {
+      onRefresh();
     }
-    const res = await api.getModelStatus();
-    if (res.ok) {
-      setModelStatus(res.data);
-    }
-  }, [api, offline]);
-
-  useEffect(() => {
-    void loadStatus();
-  }, [loadStatus]);
+  }
 
   const providers = useMemo(
     () => resolveModelProviders(doctor, modelStatus),
@@ -80,14 +82,7 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
     const res = await api.setModelConfig(target === "wiki" ? { wikiModel: selection } : selection);
     setSaving(false);
     if (res.ok) {
-      setModelStatus((prev) =>
-        prev
-          ? { ...prev, orgModel: res.data.orgModel }
-          : {
-              orgModel: res.data.orgModel,
-              savedApiKeys: { anthropic: false, openai: false, gemini: false, openrouter: false },
-            },
-      );
+      onModelSaved(res.data.orgModel);
       setOpenPicker(null);
     }
   }
@@ -97,7 +92,7 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
     const res = await api.setModelConfig({ wikiModel: null });
     setSaving(false);
     if (res.ok) {
-      setModelStatus((prev) => (prev ? { ...prev, orgModel: res.data.orgModel } : prev));
+      onModelSaved(res.data.orgModel);
     }
   }
 
@@ -121,7 +116,7 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
                 ref={orgTriggerRef}
                 disabled={offline}
                 aria-expanded={openPicker === "org"}
-                onClick={() => setOpenPicker((v) => (v === "org" ? null : "org"))}
+                onClick={() => togglePicker("org")}
               >
                 Choose model
               </RowButton>
@@ -171,7 +166,7 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
                   ref={wikiTriggerRef}
                   disabled={offline}
                   aria-expanded={openPicker === "wiki"}
-                  onClick={() => setOpenPicker((v) => (v === "wiki" ? null : "wiki"))}
+                  onClick={() => togglePicker("wiki")}
                 >
                   Choose model
                 </RowButton>
@@ -196,10 +191,8 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
       <ModelsConfigPanel
         {...rest}
         initialMonthlyCapUsd={modelStatus?.orgModel.monthlyCapUsd}
-        onVerified={(provider) => {
-          onVerified(provider);
-          void loadStatus();
-        }}
+        onModelSaved={onModelSaved}
+        onVerified={onVerified}
       />
       {routes.length > 0 ? (
         <Band title="This month">

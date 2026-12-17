@@ -9,7 +9,7 @@ import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
 import { ModelsConfigPanel } from "../shared/ModelsConfigPanel";
 import { Band } from "../shared/Rows";
-import { useHostInfo } from "../shared/useHostInfo";
+import type { HostInfo } from "../shared/useHostInfo";
 import { OrgStep } from "./OrgStep";
 import { SandboxStep } from "./SandboxStep";
 import {
@@ -37,6 +37,7 @@ const TITLES: Record<SetupStep, readonly [string, string]> = {
 
 interface SetupWizardProps {
   readonly api: ControlPlane;
+  readonly host: HostInfo;
   readonly connection: Connection;
   readonly controlPlaneUrl: string;
   readonly takenNames: readonly string[];
@@ -56,7 +57,7 @@ interface SetupWizardProps {
 }
 
 export function SetupWizard(props: SetupWizardProps) {
-  const { api, connection } = props;
+  const { api, connection, host } = props;
   const [index, setIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [exists, setExists] = useState(false);
@@ -67,7 +68,6 @@ export function SetupWizard(props: SetupWizardProps) {
     loadSamples: false,
   });
   const [orgUrl, setOrgUrl] = useState(props.controlPlaneUrl);
-  const host = useHostInfo(api, connection);
   const live = connection === "live";
   const step = SETUP_STEPS[index]?.id ?? "org";
   const [title, subtitle] = TITLES[step];
@@ -180,6 +180,7 @@ export function SetupWizard(props: SetupWizardProps) {
           ]}
           api={api}
           offline={!live}
+          host={host}
           onOpenSettings={() =>
             setIndex(
               Math.max(
@@ -211,7 +212,9 @@ export function SetupWizard(props: SetupWizardProps) {
                 doctor={host.doctor}
                 api={api}
                 offline={!live}
+                initialMonthlyCapUsd={host.modelStatus?.orgModel.monthlyCapUsd}
                 onRecheck={host.recheck}
+                onModelSaved={host.setOrgModel}
                 onVerified={host.verify}
               />
             </div>

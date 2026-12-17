@@ -1018,12 +1018,16 @@ export function App() {
       label: "Workspace settings",
       onSelect: () => go({ kind: "settings" }),
     },
-    {
-      id: "go-new-crew",
-      group: "Create",
-      label: "New crew",
-      onSelect: () => go({ kind: "new-crew" }),
-    },
+    ...(authenticatedRole === "admin" || authenticatedRole === "builder"
+      ? [
+          {
+            id: "go-new-crew",
+            group: "Create",
+            label: "New crew",
+            onSelect: () => go({ kind: "new-crew" }),
+          },
+        ]
+      : []),
     ...state.crews.map((c) => ({
       id: `crew-${c.id}`,
       group: "Crew",
@@ -1269,6 +1273,7 @@ export function App() {
         collapsed={collapsed}
         inboxCount={openInbox.length}
         activeCrewId={activeCrewId}
+        activeUserRole={authenticatedRole}
         backdrop={backdrop}
         onCycleBackdrop={cycleBackdrop}
         onNavigate={go}
@@ -1290,10 +1295,11 @@ export function App() {
           onSelectUser={handleSelectUser}
         />
 
-        <main className="flex-1">
+        <main className="min-w-0 flex-1">
           {route.kind === "home" ? (
             <CrewsHome
               state={state}
+              activeUserRole={authenticatedRole}
               onOpenCrew={(crewId) => openCrew(crewId)}
               onOpenInboxItem={openInboxItem}
               onNewCrew={() => go({ kind: "new-crew" })}

@@ -10,6 +10,7 @@ import {
   Settings,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import type { InviteRole } from "../api/controlPlane";
 import { BACKDROP_OPTIONS, type BackdropPreset } from "../components/AmbientBackdrop";
 import { Count } from "../components/Count";
 import { CrewEmblem, crewStatusLabel } from "../components/CrewEmblem";
@@ -23,6 +24,7 @@ interface SidebarProps {
   readonly collapsed: boolean;
   readonly inboxCount: number;
   readonly activeCrewId: string | null;
+  readonly activeUserRole?: InviteRole;
   readonly backdrop: BackdropPreset;
   readonly onCycleBackdrop: () => void;
   readonly onNavigate: (route: Route) => void;
@@ -37,7 +39,8 @@ const idle = "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:
 const current = "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium";
 
 export function Sidebar(props: SidebarProps) {
-  const { state, route, collapsed, backdrop } = props;
+  const { state, route, collapsed, backdrop, activeUserRole = "admin" } = props;
+  const canCreateCrew = activeUserRole === "admin" || activeUserRole === "builder";
   const backdropMeta = BACKDROP_OPTIONS.find((o) => o.id === backdrop);
 
   return (
@@ -136,7 +139,7 @@ export function Sidebar(props: SidebarProps) {
               Crews
             </button>
           )}
-          {collapsed ? null : (
+          {collapsed || !canCreateCrew ? null : (
             <button
               type="button"
               onClick={() => props.onNavigate({ kind: "new-crew" })}
@@ -176,7 +179,7 @@ export function Sidebar(props: SidebarProps) {
               </li>
             );
           })}
-          {collapsed ? (
+          {collapsed && canCreateCrew ? (
             <li>
               <button
                 type="button"

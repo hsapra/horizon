@@ -146,11 +146,13 @@ export interface CliCheck {
   readonly installed: boolean;
   readonly authenticated: boolean;
   readonly loginCommand: string;
-  readonly models?: readonly {
-    readonly id: string;
-    readonly label: string;
-    readonly efforts: readonly { readonly effort: ReasoningEffort; readonly modelId: string }[];
-  }[];
+  readonly models?: readonly CliModel[];
+}
+
+export interface CliModel {
+  readonly id: string;
+  readonly label: string;
+  readonly efforts: readonly { readonly effort: ReasoningEffort; readonly modelId: string }[];
 }
 
 export interface Doctor {

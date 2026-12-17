@@ -5,11 +5,11 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { DEFAULT_CONNECTOR_REGISTRY, type OrgConnectorId } from "@horizon/proxy";
 import { detectLocalSandboxDriver } from "@horizon/sandbox";
-import type { ReasoningEffort } from "./llm-adapter.js";
+import { REASONING_EFFORTS, type ReasoningEffort } from "./llm-adapter.js";
 
 const execFileAsync = promisify(execFile);
 
-/** A model as the CLI itself reports it; `modelId` is what to pass as `--model` for that effort. */
+/** Each effort's `modelId` is the `--model` value that runs it; agy gives each effort its own id. */
 export interface DetectedCliModel {
   readonly id: string;
   readonly label: string;
@@ -42,39 +42,10 @@ export interface HostDoctorReport {
   readonly githubCli?: GitHubCliStatus;
 }
 
-const CLI_SPECS: readonly {
-  readonly id: DetectedCliStatus["id"];
-  readonly binary: DetectedCliStatus["binary"];
-  readonly authArgs: readonly string[];
-  readonly loginCommand: string;
-}[] = [
-  {
-    id: "anthropic",
-    binary: "claude",
-    authArgs: ["auth", "status"],
-    loginCommand: "claude auth login",
-  },
-  {
-    id: "openai",
-    binary: "codex",
-    authArgs: ["login", "status"],
-    loginCommand: "codex login",
-  },
-  {
-    id: "gemini",
-    binary: "agy",
-    authArgs: ["models"],
-    loginCommand: "agy login",
-  },
-];
-
-const KNOWN_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-
 function asEffort(value: string): ReasoningEffort | null {
-  return KNOWN_EFFORTS.find((e) => e === value.toLowerCase()) ?? null;
+  return REASONING_EFFORTS.find((e) => e === value.toLowerCase()) ?? null;
 }
 
-// Efforts outside the runtime's `--effort` values are dropped.
 function uniformEfforts(id: string, efforts: readonly string[]): DetectedCliModel["efforts"] {
   return efforts.flatMap((e) => {
     const effort = asEffort(e);
@@ -83,7 +54,7 @@ function uniformEfforts(id: string, efforts: readonly string[]): DetectedCliMode
 }
 
 /** `agy models` prints `<id>\t<label>`, one row per effort variant (`gemini-4-neon-high`). */
-export function parseAgyModels(output: string): readonly DetectedCliModel[] {
+function parseAgyModels(output: string): readonly DetectedCliModel[] {
   const byBase = new Map<
     string,
     { label: string; efforts: DetectedCliModel["efforts"][number][] }
@@ -111,12 +82,12 @@ export function parseAgyModels(output: string): readonly DetectedCliModel[] {
   return [...byBase].map(([id, entry]) => ({
     id,
     label: entry.label,
-    efforts: KNOWN_EFFORTS.flatMap((e) => entry.efforts.filter((v) => v.effort === e)),
+    efforts: REASONING_EFFORTS.flatMap((e) => entry.efforts.filter((v) => v.effort === e)),
   }));
 }
 
 /** Claude Code answers an `initialize` control request with every model it can run. */
-export function parseClaudeModels(output: string): readonly DetectedCliModel[] {
+function parseClaudeModels(output: string): readonly DetectedCliModel[] {
   for (const line of output.split("\n")) {
     if (!line.includes('"control_response"')) {
       continue;
@@ -145,8 +116,7 @@ export function parseClaudeModels(output: string): readonly DetectedCliModel[] {
   return [];
 }
 
-/** `codex debug models` prints the CLI's model catalog as JSON. */
-export function parseCodexModels(output: string): readonly DetectedCliModel[] {
+function parseCodexModels(output: string): readonly DetectedCliModel[] {
   const parsed = JSON.parse(output) as {
     models?: {
       slug: string;
@@ -167,41 +137,64 @@ export function parseCodexModels(output: string): readonly DetectedCliModel[] {
     }));
 }
 
-async function listCliModels(id: DetectedCliStatus["id"]): Promise<readonly DetectedCliModel[]> {
-  try {
-    if (id === "anthropic") {
-      const run = execFileAsync(
-        resolveCliExecutable("claude"),
-        [
-          "-p",
-          "--input-format",
-          "stream-json",
-          "--output-format",
-          "stream-json",
-          "--verbose",
-          "--setting-sources",
-          "",
-          "--no-session-persistence",
-        ],
-        { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 },
-      );
-      run.child.stdin?.end(
-        `${JSON.stringify({ type: "control_request", request_id: "models", request: { subtype: "initialize" } })}\n`,
-      );
-      return parseClaudeModels((await run).stdout);
-    }
-    if (id === "openai") {
-      const { stdout } = await execFileAsync(resolveCliExecutable("codex"), ["debug", "models"], {
-        timeout: 10_000,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      return parseCodexModels(stdout);
-    }
-  } catch {
-    // An unreadable model list leaves the picker on its static fallback.
-  }
-  return [];
+async function listClaudeModels(): Promise<readonly DetectedCliModel[]> {
+  const run = execFileAsync(
+    resolveCliExecutable("claude"),
+    [
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--setting-sources",
+      "",
+      "--no-session-persistence",
+    ],
+    { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  run.child.stdin?.end(
+    `${JSON.stringify({ type: "control_request", request_id: "models", request: { subtype: "initialize" } })}\n`,
+  );
+  return parseClaudeModels((await run).stdout);
 }
+
+async function listCodexModels(): Promise<readonly DetectedCliModel[]> {
+  const { stdout } = await execFileAsync(resolveCliExecutable("codex"), ["debug", "models"], {
+    timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return parseCodexModels(stdout);
+}
+
+const CLI_SPECS: readonly {
+  readonly id: DetectedCliStatus["id"];
+  readonly binary: DetectedCliStatus["binary"];
+  readonly authArgs: readonly string[];
+  readonly loginCommand: string;
+  readonly listModels?: () => Promise<readonly DetectedCliModel[]>;
+}[] = [
+  {
+    id: "anthropic",
+    binary: "claude",
+    authArgs: ["auth", "status"],
+    loginCommand: "claude auth login",
+    listModels: listClaudeModels,
+  },
+  {
+    id: "openai",
+    binary: "codex",
+    authArgs: ["login", "status"],
+    loginCommand: "codex login",
+    listModels: listCodexModels,
+  },
+  {
+    id: "gemini",
+    binary: "agy",
+    authArgs: ["models"],
+    loginCommand: "agy login",
+  },
+];
 
 export function resolveCliExecutable(binary: string): string {
   const home = homedir();
@@ -357,7 +350,9 @@ export async function runHostDoctor(
           const auth = await probeCommand(spec.binary, spec.authArgs);
           const loggedOut = /not logged in|unauthenticated|login required/i.test(auth.out);
           const authenticated = auth.ok && !loggedOut;
-          const models = authenticated ? await listCliModels(spec.id) : [];
+          // An unreadable model list leaves the picker on its static list.
+          const models =
+            authenticated && spec.listModels ? await spec.listModels().catch(() => []) : [];
           return {
             id: spec.id,
             binary: spec.binary,

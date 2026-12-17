@@ -1,6 +1,7 @@
 import { Check, Plus, Search, Star, Zap } from "lucide-react";
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  CliModel,
   Doctor,
   ModelMode,
   ModelProvider,
@@ -51,17 +52,14 @@ function makeUniformFamily(
   label: string,
   efforts: readonly ReasoningEffort[],
 ): ModelFamily {
-  return cliFamily(providerId, {
+  return toFamily(providerId, {
     id,
     label,
     efforts: efforts.map((effort) => ({ effort, modelId: id })),
   });
 }
 
-function cliFamily(
-  providerId: ModelProvider,
-  model: NonNullable<Doctor["clis"][number]["models"]>[number],
-): ModelFamily {
+function toFamily(providerId: ModelProvider, model: CliModel): ModelFamily {
   return {
     key: `${providerId}:${model.id}`,
     providerId,
@@ -173,10 +171,9 @@ export function resolveModelProviders(
         : cli?.installed
           ? `Run ${cli.loginCommand} to sign in`
           : "Not connected";
-    // CLI providers report their own models and efforts; the static list covers API keys.
     const families =
       mode === "cli" && cli?.models?.length
-        ? cli.models.map((m) => cliFamily(entry.id, m))
+        ? cli.models.map((m) => toFamily(entry.id, m))
         : entry.families;
     return { id: entry.id, name: entry.name, connected, mode, statusLabel, families };
   });

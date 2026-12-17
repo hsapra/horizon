@@ -1,6 +1,5 @@
 import { type RefObject, useEffect } from "react";
 
-/** Closes on Escape or a pointer press outside every given element. */
 export function useDismiss(
   ref: RefObject<HTMLElement | null> | readonly RefObject<HTMLElement | null>[],
   open: boolean,

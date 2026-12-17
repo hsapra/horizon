@@ -11,10 +11,12 @@ import { fetchSlackDirectory, updateSlackInboxMessage } from "../slack-bridge.js
 import {
   type InvitePayload,
   type RouteContext,
+  canMutateCrew,
   readJson,
   requireRole,
   sendJson,
 } from "./context.js";
+import { STEERING_SUGGESTION_ID_PREFIX, applyLiveSteeringNudge } from "./crews.js";
 
 function roleLabelFor(role: SessionRole): string {
   return role === "admin" ? "Org Admin" : role === "builder" ? "Crew Builder" : "Team Member";
@@ -129,6 +131,16 @@ export async function resolveInboxItemServerSide(
   let state = ctx.getState();
   const item = state.inbox.find((i) => i.id === input.itemId);
   const crew = item ? state.crews.find((c) => c.id === item.crewId) : undefined;
+  if (crew && !canMutateCrew(crew, { userId: input.actorUserId, role: "member" }, "steer")) {
+    return {
+      ok: false,
+      status: 403,
+      error: "not_crew_owner",
+      message: "Only the crew owner can approve or resolve Inbox items for this crew.",
+    };
+  }
+  const isSteeringSuggestion = Boolean(item?.id.startsWith(STEERING_SUGGESTION_ID_PREFIX));
+  const wasOpen = item?.status === "open";
 
   let executedWrite: ExecutedWriteOutcome | null = null;
   if (decision === "approve" && ctx.pendingWrites.has(input.itemId)) {
@@ -222,6 +234,20 @@ export async function resolveInboxItemServerSide(
   ctx.setState(state);
   ctx.persist();
 
+  if (item && isSteeringSuggestion && wasOpen && decision !== "reject") {
+    await applyLiveSteeringNudge(
+      ctx,
+      item.crewId,
+      item.proposedAction,
+      `Approved suggestion in ${sourceLabel}`,
+      {
+        actorUserId: input.actorUserId,
+        actorName: input.actorName,
+        source: input.source ?? "workbench",
+      },
+    );
+  }
+
   if (item) {
     const crewDir = join(ctx.dataDir, "crews", crewSlug(item.crewId));
     const targetCrew = state.crews.find((c) => c.id === item.crewId);
@@ -304,7 +330,7 @@ export async function resolveInboxItemServerSide(
         : {}),
     },
   });
-  if (item) {
+  if (item && !isSteeringSuggestion) {
     ctx.daemon.wake(item.crewId);
   }
 

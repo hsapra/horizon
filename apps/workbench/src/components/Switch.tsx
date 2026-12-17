@@ -2,10 +2,12 @@ export function Switch({
   checked,
   label,
   onChange,
+  disabled = false,
 }: {
   readonly checked: boolean;
   readonly label: string;
   readonly onChange: () => void;
+  readonly disabled?: boolean;
 }) {
   return (
     <button
@@ -13,8 +15,9 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       onClick={onChange}
-      className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors duration-150 ${
+      className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45 ${
         checked ? "bg-[var(--accent)]" : "bg-[var(--border-strong)]"
       }`}
     >

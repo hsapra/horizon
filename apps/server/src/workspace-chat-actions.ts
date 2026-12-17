@@ -1,18 +1,16 @@
-import { join } from "node:path";
 import {
   type AutonomyTier,
   type Crew,
   addGuardrail,
-  addNudge,
   crewStatus,
   removeGuardrail,
   updateCrewSettings,
 } from "@horizon/core";
 import { utcDayStartMs } from "@horizon/runtime";
-import { recordOutcomeEntry } from "./crew-backlog.js";
-import { crewSlug, rollbackMaterializedHarnessPatch } from "./daemon-helpers.js";
+import { rollbackMaterializedHarnessPatch } from "./daemon-helpers.js";
 import type { OrgModelConfig, ReasoningEffort } from "./llm-adapter.js";
-import type { RouteContext } from "./routes/context.js";
+import { type RouteContext, canMutateCrew } from "./routes/context.js";
+import { applyLiveSteeringNudge, createOwnerSteeringSuggestion } from "./routes/crews.js";
 import { resolveInboxItemServerSide } from "./routes/org.js";
 import { trimClean } from "./runner-helpers.js";
 import { type AuthenticatedSession, filterStateForCaller } from "./sessions.js";
@@ -64,9 +62,54 @@ function crewRoute(crewId: string, tab: "live" | "controls" | "runs" = "live"): 
 interface ActionEnv {
   readonly ctx: RouteContext;
   readonly caller: AuthenticatedSession;
-  readonly canBuild: boolean;
   readonly isAdmin: boolean;
+  readonly userMessage: string;
+  readonly suggestedCrews: Set<string>;
   readonly findVisibleCrew: (crewId: unknown) => Crew | null;
+}
+
+async function handleNonOwnerCrewAction(
+  env: ActionEnv,
+  type: string,
+  label: string,
+  crew: Crew,
+  suggestionText: string,
+): Promise<WorkspaceChatActionReceipt> {
+  const { ctx, caller, suggestedCrews } = env;
+  const ownerId = crew.ownerId?.trim();
+  if (!ownerId) {
+    return failReceipt(
+      type,
+      label,
+      `${crew.name} has no owner assigned. Only an admin can assign an owner, pause, or archive it.`,
+      "not_crew_owner",
+      crew.id,
+    );
+  }
+  const ownerMember = ctx.getState().orgMembers.find((m) => m.id === ownerId);
+  const ownerName = ownerMember?.name ?? crew.access.owner;
+  const cleanText = trimClean(suggestionText, 500);
+  if (suggestedCrews.has(crew.id)) {
+    return {
+      type,
+      label: `Included in suggestion to ${ownerName}`,
+      summary: cleanText,
+      ok: false,
+      error: "not_crew_owner",
+      crewId: crew.id,
+      route: "#inbox",
+    };
+  }
+  suggestedCrews.add(crew.id);
+  await createOwnerSteeringSuggestion(ctx, crew, caller, cleanText);
+  return {
+    type,
+    label: `Sent suggestion to ${ownerName}`,
+    summary: cleanText,
+    ok: true,
+    crewId: crew.id,
+    route: "#inbox",
+  };
 }
 
 async function handleOrgSettingsAction(
@@ -264,7 +307,7 @@ async function handleCrewAction(
   type: string,
   rec: Record<string, unknown>,
 ): Promise<WorkspaceChatActionReceipt> {
-  const { ctx, caller, canBuild, findVisibleCrew } = env;
+  const { ctx, caller, findVisibleCrew } = env;
 
   switch (type) {
     case "nudge_crew": {
@@ -287,33 +330,14 @@ async function handleCrewAction(
           crew.id,
         );
       }
-      ctx.setState(addNudge(ctx.getState(), crew.id, text));
-      ctx.persist();
-      const slug = crew.id.replace(/[^a-z0-9]+/gi, "-");
-      ctx.wiki.writePage(`playbooks/steering-${slug}`, {
-        title: `Live Steering — ${crew.id}`,
-        visibility: "org-shared",
-        ownerCrew: crew.id,
-        body: text,
-        reason: "Steering applied via Command Chat",
-      });
-      recordOutcomeEntry(join(ctx.dataDir, "crews", crewSlug(crew.id)), {
-        atMs: ctx.nowMs(),
-        kind: "steering_correction",
-        summary: text,
-        actor: caller.name,
-        harnessVersion: crew.harnessVersion,
-      });
-      const liveApplied = ctx.daemon.getLiveRunSnapshot(crew.id) !== null;
-      await ctx.bus.publish({
-        topic: "crew.steering.nudged",
-        sourcePrincipal: `user/${caller.userId}`,
-        targetScope: crew.id,
-        payload: { text, liveApplied, source: "workspace_chat" },
-      });
-      if (!liveApplied) {
-        ctx.daemon.wake(crew.id);
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(env, type, "Nudge crew", crew, text);
       }
+      await applyLiveSteeringNudge(ctx, crew.id, text, "Steering applied via Command Chat", {
+        actorUserId: caller.userId,
+        actorName: caller.name,
+        source: "workspace_chat",
+      });
       return {
         type,
         label: `Nudge sent to ${crew.name}`,
@@ -325,14 +349,6 @@ async function handleCrewAction(
     }
 
     case "update_crew_status": {
-      if (!canBuild) {
-        return failReceipt(
-          type,
-          "Update crew status",
-          "Admin or Crew Builder role required to change crew status.",
-          "forbidden",
-        );
-      }
       const crew = findVisibleCrew(rec.crewId);
       const nextStatus = parseCoreStatus(rec.status);
       if (!crew) {
@@ -350,6 +366,15 @@ async function handleCrewAction(
           `Invalid status "${String(rec.status ?? "")}". Must be active, dry-run, or paused.`,
           "invalid_status",
           crew.id,
+        );
+      }
+      if (!canMutateCrew(crew, caller, nextStatus === "paused" ? "pause" : "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Update crew status",
+          crew,
+          env.userMessage || `Set ${crew.name} status to ${toWireStatus(nextStatus)}`,
         );
       }
       const prevStatus = toWireStatus(crewStatus(crew));
@@ -376,14 +401,6 @@ async function handleCrewAction(
     }
 
     case "update_crew_autonomy": {
-      if (!canBuild) {
-        return failReceipt(
-          type,
-          "Update crew autonomy",
-          "Admin or Crew Builder role required to change autonomy tier.",
-          "forbidden",
-        );
-      }
       const crew = findVisibleCrew(rec.crewId);
       const autonomy =
         typeof rec.autonomy === "string" && VALID_AUTONOMY.has(rec.autonomy as AutonomyTier)
@@ -395,6 +412,15 @@ async function handleCrewAction(
           "Update crew autonomy",
           `Unknown crew "${String(rec.crewId ?? "")}".`,
           "crew_not_found",
+        );
+      }
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Update crew autonomy",
+          crew,
+          env.userMessage || `Set ${crew.name} autonomy to ${String(rec.autonomy ?? "")}`,
         );
       }
       if (!autonomy) {
@@ -426,14 +452,6 @@ async function handleCrewAction(
     }
 
     case "update_crew_budget": {
-      if (!canBuild) {
-        return failReceipt(
-          type,
-          "Update daily budget",
-          "Admin or Crew Builder role required to change daily budgets.",
-          "forbidden",
-        );
-      }
       const crew = findVisibleCrew(rec.crewId);
       const amount = rec.dailyBudgetUsd;
       if (!crew) {
@@ -442,6 +460,15 @@ async function handleCrewAction(
           "Update daily budget",
           `Unknown crew "${String(rec.crewId ?? "")}".`,
           "crew_not_found",
+        );
+      }
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Update daily budget",
+          crew,
+          env.userMessage || `Set ${crew.name} daily budget to $${String(amount ?? "")}`,
         );
       }
       if (
@@ -482,14 +509,6 @@ async function handleCrewAction(
     }
 
     case "add_crew_guardrail": {
-      if (!canBuild) {
-        return failReceipt(
-          type,
-          "Add guardrail",
-          "Admin or Crew Builder role required to edit guardrails.",
-          "forbidden",
-        );
-      }
       const crew = findVisibleCrew(rec.crewId);
       const rule = typeof rec.rule === "string" ? rec.rule.trim().slice(0, 300) : "";
       if (!crew) {
@@ -498,6 +517,15 @@ async function handleCrewAction(
           "Add guardrail",
           `Unknown crew "${String(rec.crewId ?? "")}".`,
           "crew_not_found",
+        );
+      }
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Add guardrail",
+          crew,
+          env.userMessage || (rule ? `Add guardrail: ${rule}` : `Add a guardrail to ${crew.name}`),
         );
       }
       if (!rule) {
@@ -528,14 +556,6 @@ async function handleCrewAction(
     }
 
     case "remove_crew_guardrail": {
-      if (!canBuild) {
-        return failReceipt(
-          type,
-          "Remove guardrail",
-          "Admin or Crew Builder role required to edit guardrails.",
-          "forbidden",
-        );
-      }
       const crew = findVisibleCrew(rec.crewId);
       const rule = typeof rec.rule === "string" ? rec.rule.trim() : "";
       if (!crew) {
@@ -544,6 +564,16 @@ async function handleCrewAction(
           "Remove guardrail",
           `Unknown crew "${String(rec.crewId ?? "")}".`,
           "crew_not_found",
+        );
+      }
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Remove guardrail",
+          crew,
+          env.userMessage ||
+            (rule ? `Remove guardrail: ${rule}` : `Remove a guardrail from ${crew.name}`),
         );
       }
       const allRules = [...(crew.guardrails ?? []), ...(crew.pausedGuardrails ?? [])];
@@ -587,6 +617,15 @@ async function handleCrewAction(
           "Trigger crew run",
           `Unknown crew "${String(rec.crewId ?? "")}".`,
           "crew_not_found",
+        );
+      }
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Trigger crew run",
+          crew,
+          env.userMessage || reason || `Run ${crew.name} now`,
         );
       }
       if (crewStatus(crew) === "paused") {
@@ -636,14 +675,6 @@ async function handleCrewAction(
     }
 
     case "trigger_meta_loop": {
-      if (!canBuild) {
-        return failReceipt(
-          type,
-          "Trigger Meta-Loop",
-          "Admin or Crew Builder role required to run Meta-Loop optimization.",
-          "forbidden",
-        );
-      }
       const crew = findVisibleCrew(rec.crewId);
       if (!crew) {
         return failReceipt(
@@ -651,6 +682,15 @@ async function handleCrewAction(
           "Trigger Meta-Loop",
           `Unknown crew "${String(rec.crewId ?? "")}".`,
           "crew_not_found",
+        );
+      }
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Trigger Meta-Loop",
+          crew,
+          env.userMessage || `Run optimization for ${crew.name}`,
         );
       }
       const sessions = ctx.daemon.listSessions(crew.id);
@@ -681,14 +721,6 @@ async function handleCrewAction(
     }
 
     case "rollback_proposal": {
-      if (!canBuild) {
-        return failReceipt(
-          type,
-          "Rollback proposal",
-          "Admin or Crew Builder role required to roll back harness patches.",
-          "forbidden",
-        );
-      }
       const crew = findVisibleCrew(rec.crewId);
       const proposalId = typeof rec.proposalId === "string" ? rec.proposalId.trim() : "";
       if (!crew) {
@@ -697,6 +729,15 @@ async function handleCrewAction(
           "Rollback proposal",
           `Unknown crew "${String(rec.crewId ?? "")}".`,
           "crew_not_found",
+        );
+      }
+      if (!canMutateCrew(crew, caller, "steer")) {
+        return handleNonOwnerCrewAction(
+          env,
+          type,
+          "Rollback proposal",
+          crew,
+          env.userMessage || `Roll back patch ${proposalId} on ${crew.name}`,
         );
       }
       const proposal = ctx
@@ -750,6 +791,10 @@ export async function executeValidatedAction(
   caller: AuthenticatedSession,
   mode: WorkspaceChatMode,
   raw: unknown,
+  turn?: {
+    readonly userMessage?: string;
+    readonly suggestedCrews?: Set<string>;
+  },
 ): Promise<WorkspaceChatActionReceipt> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return failReceipt(
@@ -775,8 +820,9 @@ export async function executeValidatedAction(
   const env: ActionEnv = {
     ctx,
     caller,
-    canBuild: caller.role === "admin" || caller.role === "builder",
     isAdmin: caller.role === "admin",
+    userMessage: turn?.userMessage ?? "",
+    suggestedCrews: turn?.suggestedCrews ?? new Set<string>(),
     findVisibleCrew: (crewId: unknown): Crew | null => {
       if (typeof crewId !== "string" || !crewId.trim()) {
         return null;

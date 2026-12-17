@@ -19,18 +19,43 @@ const OPTIONS: readonly { readonly id: CrewStatus; readonly label: string }[] = 
 export function StatusMenu({
   crew,
   onChange,
+  canSteer = true,
+  canPause = true,
 }: {
   readonly crew: Crew;
   readonly onChange: (status: CrewStatus) => void;
+  readonly canSteer?: boolean;
+  readonly canPause?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
   const status = crewStatus(crew);
+  const dotTone = status === "active" ? "live" : status === "dry_run" ? "attention" : "idle";
+
+  if (!canSteer) {
+    return (
+      <div className="flex shrink-0 items-center gap-2">
+        <span className="flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border)] px-3 text-[13px] font-medium text-[var(--muted)]">
+          <StatusDot tone={dotTone} />
+          {STATUS_COPY[status].label}
+        </span>
+        {canPause && status !== "paused" ? (
+          <button
+            type="button"
+            onClick={() => onChange("paused")}
+            className="glass-panel flex h-8 items-center rounded-[8px] border border-[var(--border-chrome)] px-3 text-[13px] font-medium text-[var(--danger)] transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-panel-strong)]"
+          >
+            Pause crew
+          </button>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className="relative shrink-0">
       <button
         type="button"
         aria-haspopup="true"
@@ -38,9 +63,7 @@ export function StatusMenu({
         onClick={() => setOpen((v) => !v)}
         className="glass-panel flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border-chrome)] px-3 text-[13px] font-medium text-[var(--ink)] transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-panel-strong)]"
       >
-        <StatusDot
-          tone={status === "active" ? "live" : status === "dry_run" ? "attention" : "idle"}
-        />
+        <StatusDot tone={dotTone} />
         {STATUS_COPY[status].label}
         <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 text-[var(--muted)]" />
       </button>

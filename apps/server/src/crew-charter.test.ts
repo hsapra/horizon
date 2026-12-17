@@ -144,10 +144,16 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     expect(created.crew.access.sharedTeams).toEqual(["Sales", "RevOps"]);
     expect(created.crew.access.activeUsers).toBe(2);
 
-    // Patch channels & collaborators
+    // Patch channels as the crew owner (Priya)
+    const priyaToken = cp1.sessionStore.issue({
+      userId: priya.id,
+      name: "Priya Sharma",
+      role: "builder",
+      teams: ["Sales"],
+    });
     const patchRes = await fetch(`${url1}/api/crews/${encodeURIComponent("crew/leads")}`, {
       method: "PATCH",
-      headers: authHeaders(cp1.adminToken),
+      headers: authHeaders(priyaToken),
       body: JSON.stringify({
         channels: ["#leads", "revops-alerts"],
       }),
@@ -317,11 +323,17 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
       }),
     });
 
+    const priyaToken = cp.sessionStore.issue({
+      userId: priya.id,
+      name: "Priya Sharma",
+      role: "builder",
+      teams: ["Sales"],
+    });
     const tick1 = await fetch(
       `${baseUrl}/api/crews/${encodeURIComponent("crew/owner-route")}/tick`,
       {
         method: "POST",
-        headers: authHeaders(cp.adminToken),
+        headers: authHeaders(priyaToken),
         body: "{}",
       },
     );
@@ -357,7 +369,7 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
       `${baseUrl}/api/crews/${encodeURIComponent("crew/mention-route")}/tick`,
       {
         method: "POST",
-        headers: authHeaders(cp.adminToken),
+        headers: authHeaders(priyaToken),
         body: "{}",
       },
     );
@@ -580,9 +592,15 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
       }),
     });
 
+    const priyaToken = cp.sessionStore.issue({
+      userId: priyaId,
+      name: "Priya Sharma",
+      role: "builder",
+      teams: ["Sales"],
+    });
     const tick1 = await fetch(
       `${baseUrl}/api/crews/${encodeURIComponent("crew/slack-leads")}/tick`,
-      { method: "POST", headers: authHeaders(cp.adminToken), body: "{}" },
+      { method: "POST", headers: authHeaders(priyaToken), body: "{}" },
     );
     expect(tick1.status).toBe(200);
 
@@ -672,7 +690,7 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     // 6. Tick 2 creates a known_unknown Inbox question mirrored to Slack -> threaded reply resolves it!
     const tick2 = await fetch(
       `${baseUrl}/api/crews/${encodeURIComponent("crew/slack-leads")}/tick`,
-      { method: "POST", headers: authHeaders(cp.adminToken), body: "{}" },
+      { method: "POST", headers: authHeaders(priyaToken), body: "{}" },
     );
     expect(tick2.status).toBe(200);
     const state2 = (await (
@@ -744,7 +762,7 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     const postCountBefore = slackCalls.filter((c) => c.method === "chat.postMessage").length;
     const tick3 = await fetch(
       `${baseUrl}/api/crews/${encodeURIComponent("crew/slack-leads")}/tick`,
-      { method: "POST", headers: authHeaders(cp.adminToken), body: "{}" },
+      { method: "POST", headers: authHeaders(priyaToken), body: "{}" },
     );
     expect(tick3.status).toBe(200);
     const postMessages = slackCalls.filter((c) => c.method === "chat.postMessage");

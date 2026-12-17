@@ -34,6 +34,7 @@ export type ApiError =
   | "offline"
   | "unauthorized"
   | "forbidden"
+  | "not_crew_owner"
   | "team_access_denied"
   | "not_found"
   | "conflict"
@@ -469,6 +470,7 @@ const KNOWN_ERRORS: readonly ApiError[] = [
   "llm_unavailable",
   "llm_error",
   "empty_message",
+  "not_crew_owner",
 ];
 
 export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof fetch = fetch) {
@@ -561,7 +563,14 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     listCrewSessions: (crewId: string) =>
       call<{ sessions: readonly SessionRecord[] }>(crewPath(crewId, "sessions")),
     nudge: (crewId: string, text: string) =>
-      post<{ ok: true; text: string; liveApplied?: boolean }>(crewPath(crewId, "nudge"), { text }),
+      post<{
+        readonly ok: true;
+        readonly text: string;
+        readonly liveApplied?: boolean;
+        readonly suggested?: boolean;
+        readonly inboxItemId?: string;
+        readonly assignedTo?: string;
+      }>(crewPath(crewId, "nudge"), { text }),
     clearNudge: (crewId: string, text: string) =>
       post<{ ok: true; text: string }>(crewPath(crewId, "nudge/clear"), { text }),
     createCrewThread: (

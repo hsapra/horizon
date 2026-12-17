@@ -34,6 +34,8 @@ interface LiveTabProps {
   readonly running: readonly WorkingNowItem[];
   readonly upcoming: readonly UpcomingRoutine[];
   readonly threads: readonly SessionThread[];
+  readonly canSteer: boolean;
+  readonly ownerName?: string;
   readonly onNudge: (text: string) => void;
   readonly onClearNudge: (text: string) => void;
   readonly onTarget: (metricId: string, target: string) => void;
@@ -74,53 +76,63 @@ export function LiveTab(props: LiveTabProps) {
 
   return (
     <div className="space-y-7">
-      <section aria-label="Steer this crew">
-        <form
-          className="flex items-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-panel-strong)] py-1 pr-1 pl-3 transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
-          onSubmit={(e) => {
-            e.preventDefault();
-            nudge(draft);
-          }}
-        >
-          <input
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            aria-label="Nudge this crew"
-            placeholder={
-              isLiveRunning
-                ? "Steer this crew mid-run — picked up on its very next turn"
-                : "Nudge this crew, e.g. Focus on EMEA this week, or stop mentioning Q3 pricing"
-            }
-            className="h-8 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--faint)]"
-          />
-          {isLiveRunning ? (
-            <span className="hidden shrink-0 text-[11.5px] text-[var(--muted)] sm:inline">
-              Applies on next turn
-            </span>
-          ) : null}
-          <button
-            type="submit"
-            disabled={!draft.trim()}
-            className="h-8 shrink-0 rounded-[7px] bg-[var(--primary)] px-3 text-[13px] font-medium text-[var(--on-primary)] transition-opacity duration-150 disabled:opacity-30"
+      <section aria-label={props.canSteer ? "Steer this crew" : "Suggest to crew owner"}>
+        {props.canSteer || props.ownerName ? (
+          <form
+            className="flex flex-wrap items-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-panel-strong)] py-1 pr-1 pl-3 transition-[border-color] duration-150 focus-within:border-[var(--accent)] sm:flex-nowrap"
+            onSubmit={(e) => {
+              e.preventDefault();
+              nudge(draft);
+            }}
           >
-            Nudge
-          </button>
-        </form>
+            <input
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              aria-label={props.canSteer ? "Nudge this crew" : `Suggest to ${props.ownerName}`}
+              placeholder={
+                props.canSteer
+                  ? isLiveRunning
+                    ? "Steer this crew mid-run, picked up on its next turn"
+                    : "Nudge this crew, e.g. Focus on EMEA this week, or stop mentioning Q3 pricing"
+                  : `Suggest a change to ${props.ownerName} (sent to their Inbox for approval)`
+              }
+              className="h-8 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--faint)]"
+            />
+            {props.canSteer && isLiveRunning ? (
+              <span className="hidden shrink-0 text-[11.5px] text-[var(--muted)] sm:inline">
+                Applies on next turn
+              </span>
+            ) : null}
+            <button
+              type="submit"
+              disabled={!draft.trim()}
+              className="h-8 shrink-0 rounded-[7px] bg-[var(--primary)] px-3 text-[13px] font-medium text-[var(--on-primary)] transition-opacity duration-150 disabled:opacity-30"
+            >
+              {props.canSteer ? "Nudge" : `Suggest to ${props.ownerName}`}
+            </button>
+          </form>
+        ) : (
+          <p className="border-y border-[var(--border)] py-2 text-[13px] text-[var(--muted)]">
+            No owner assigned. Ask an admin to assign an owner before steering this crew.
+          </p>
+        )}
         <div className="mt-2 flex flex-wrap items-start gap-2">
           {nudges.map((n) => (
             <span
               key={n}
-              className="inline-flex max-w-full items-start gap-1.5 rounded-[12px] border border-[var(--border)] py-1 pr-1 pl-2.5 text-[12.5px] leading-snug text-[var(--ink)]"
+              className="inline-flex max-w-full items-start gap-1.5 rounded-[8px] border border-[var(--border)] py-1 pr-1.5 pl-2.5 text-[12.5px] leading-snug text-[var(--ink)]"
             >
               <span className="min-w-0 break-words">Steering: {n}</span>
-              <button
-                type="button"
-                aria-label={`Stop steering: ${n}`}
-                onClick={() => props.onClearNudge(n)}
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--surface-hover)]"
-              >
-                <X className="h-3 w-3" />
-              </button>
+              {props.canSteer ? (
+                <button
+                  type="button"
+                  aria-label={`Stop steering: ${n}`}
+                  onClick={() => props.onClearNudge(n)}
+                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition-colors duration-150 hover:bg-[var(--surface-hover)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              ) : null}
             </span>
           ))}
         </div>
@@ -167,13 +179,19 @@ export function LiveTab(props: LiveTabProps) {
           ) : null}
           <GoalsPanel
             crew={crew}
+            readOnly={!props.canSteer}
             onTarget={props.onTarget}
             onInspectSession={props.onInspectSession}
           />
         </div>
 
         <aside aria-label="Activity" className="space-y-7">
-          <WorkingOnNow crew={crew} items={props.running} onRunNow={props.onRunNow} />
+          <WorkingOnNow
+            crew={crew}
+            items={props.running}
+            canSteer={props.canSteer}
+            onRunNow={props.onRunNow}
+          />
           <section aria-labelledby="next-heading">
             <h2 id="next-heading" className="text-[13px] font-semibold">
               Up next
@@ -344,10 +362,12 @@ function GoalProgressSummary({
 function WorkingOnNow({
   crew,
   items,
+  canSteer,
   onRunNow,
 }: {
   readonly crew: Crew;
   readonly items: readonly WorkingNowItem[];
+  readonly canSteer: boolean;
   readonly onRunNow: () => void | Promise<void>;
 }) {
   const { elapsed, nowMs } = useClockTick();
@@ -360,18 +380,20 @@ function WorkingOnNow({
         <h2 id="now-heading" className="text-[13px] font-semibold">
           Working on now
         </h2>
-        <button
-          type="button"
-          disabled={paused || runningNow}
-          onClick={() => {
-            setRunningNow(true);
-            void Promise.resolve(onRunNow()).finally(() => setRunningNow(false));
-          }}
-          className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <Play aria-hidden="true" className="h-3 w-3" />
-          {runningNow ? "Running…" : "Run now"}
-        </button>
+        {canSteer ? (
+          <button
+            type="button"
+            disabled={paused || runningNow}
+            onClick={() => {
+              setRunningNow(true);
+              void Promise.resolve(onRunNow()).finally(() => setRunningNow(false));
+            }}
+            className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Play aria-hidden="true" className="h-3 w-3" />
+            {runningNow ? "Running…" : "Run now"}
+          </button>
+        ) : null}
       </div>
       <ul className={`mt-2 space-y-2 ${paused ? "opacity-45" : ""}`}>
         {items.map((item) => (

@@ -490,7 +490,9 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       dataDir,
       fetchImpl: async () => {
         const poolId = cp.getState().sandboxPools[0]?.id ?? "";
-        const openItemId = cp.getState().inbox.find((i) => i.status === "open")?.id ?? "";
+        const openItemId =
+          cp.getState().inbox.find((i) => i.status === "open" && i.crewId === "crew/revenue")?.id ??
+          "";
         return openAiJsonResponse(
           JSON.stringify({
             reply: "Applied org settings and approved the open inbox item.",
@@ -521,7 +523,9 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     });
     cp.secretVault.setNamed("llm:openai", "sk-test");
     const baseUrl = await cp.listen(0);
-    const openItemId = cp.getState().inbox.find((i) => i.status === "open")?.id;
+    const openItemId = cp
+      .getState()
+      .inbox.find((i) => i.status === "open" && i.crewId === "crew/revenue")?.id;
     expect(openItemId).toBeDefined();
 
     try {
@@ -766,10 +770,16 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       expect(memberData.ok).toBe(true);
       expect(memberData.executedActions.map((a) => a.error)).toEqual([
         "forbidden",
-        "forbidden",
-        "forbidden",
-        "forbidden",
+        undefined,
+        "not_crew_owner",
+        "not_crew_owner",
       ]);
+      expect(cp.getState().crews.find((c) => c.id === crewId)?.dailyBudgetUsd).not.toBe(500);
+      expect(
+        cp
+          .getState()
+          .inbox.filter((i) => i.crewId === crewId && i.title.startsWith("Sam Member suggests:")),
+      ).toHaveLength(1);
 
       // Now as admin: meta_loop rejects cleanly when 0 sessions exist, rollback rejects unknown proposal
       const adminRes = await fetch(`${baseUrl}/api/chat`, {

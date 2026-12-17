@@ -4,19 +4,24 @@ export function Choice({
   onChange,
   title,
   detail,
+  disabled = false,
 }: {
   readonly name: string;
   readonly checked: boolean;
   readonly onChange: () => void;
   readonly title: string;
   readonly detail: string;
+  readonly disabled?: boolean;
 }) {
   return (
-    <label className="flex cursor-pointer items-start gap-3 py-3">
+    <label
+      className={`flex items-start gap-3 py-3 ${disabled ? "cursor-default opacity-60" : "cursor-pointer"}`}
+    >
       <input
         type="radio"
         name={name}
         checked={checked}
+        disabled={disabled}
         onChange={onChange}
         className="mt-1 accent-[var(--accent)]"
       />

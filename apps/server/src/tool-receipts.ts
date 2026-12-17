@@ -7,27 +7,40 @@ import type {
 
 export type { ToolBlockerClaim, ToolBlockerClassification, ToolBlockerVerdict };
 
-export type ToolCallTraceEvent = Extract<TraceEvent, { kind: "tool_call" }>;
-export type ToolReceiptOutcome = "absent" | "denied" | "failed" | "succeeded";
+type ToolCallTraceEvent = Extract<TraceEvent, { kind: "tool_call" }>;
+type ToolReceiptOutcome = "absent" | "denied" | "failed" | "succeeded";
 
-export interface ToolBlockerValidationInput {
+export type ToolBlockerExecutionContext =
+  | { readonly kind: "lead" }
+  | { readonly kind: "worker"; readonly workerId: string };
+
+interface ToolBlockerValidationInput {
   readonly claims: readonly ToolBlockerClaim[] | undefined;
   readonly events: readonly TraceEvent[];
   readonly catalog: ReadonlySet<string> | readonly string[];
-  /**
-   * Optional worker execution context ID.
-   * When set, only tool_call events with args._workerId === workerId are considered.
-   * When omitted, only non-worker (lead) tool_call events are considered.
-   */
-  readonly workerId?: string;
+  readonly executionContext?: ToolBlockerExecutionContext;
 }
 
 export interface ToolBlockerValidationResult {
   readonly verdicts: readonly ToolBlockerVerdict[];
   readonly unsupported: boolean;
-  readonly supportedCount: number;
-  readonly unsupportedCount: number;
 }
+
+export type ToolBlockerGateDecision =
+  | {
+      readonly action: "correct";
+      readonly validation: ToolBlockerValidationResult;
+      readonly prompt: string;
+    }
+  | {
+      readonly action: "accept";
+      readonly validation: ToolBlockerValidationResult | null;
+    }
+  | {
+      readonly action: "reject";
+      readonly validation: ToolBlockerValidationResult;
+      readonly summary: string;
+    };
 
 const ABSENT_ERROR_CODES: ReadonlySet<string> = new Set([
   "tool_unavailable",
@@ -52,7 +65,6 @@ const DENIED_STATUS_CODES: ReadonlySet<string> = new Set(["queued_for_inbox", "d
 
 const DENIED_MARKER_CODES: ReadonlySet<string> = new Set(["policy_denied", "missing_credential"]);
 
-/** Every host-executed built-in tool id. Single source for lead/worker catalogs and task tool references. */
 export const BUILTIN_TOOL_IDS: readonly string[] = [
   "sandbox.status",
   "sandbox.repoSync",
@@ -91,7 +103,6 @@ export const BUILTIN_TOOL_IDS: readonly string[] = [
   "web.fetch",
 ];
 
-/** Built-ins available in this context: sandbox tools need a sandbox, live web tools never run in replay. */
 export function isBuiltinAvailable(
   tool: string,
   params: { readonly isReplay: boolean; readonly hasSandbox: boolean },
@@ -121,11 +132,6 @@ export function buildLeadToolCatalog(params: {
   return catalog;
 }
 
-/**
- * Parses an untrusted JSON field into a normalized array of structured toolBlocker claims.
- * Keeps integer receiptSeq values (including invalid or out-of-range integers) so validation
- * rejects fabricated receipt references instead of silently dropping them.
- */
 export function parseToolBlockerClaims(raw: unknown): readonly ToolBlockerClaim[] | undefined {
   if (!Array.isArray(raw)) {
     return undefined;
@@ -156,10 +162,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-/**
- * Classifies a host-recorded tool_call TraceEvent strictly from typed host observation fields
- * (never from free-form prose strings).
- */
 export function classifyToolCallOutcome(evt: ToolCallTraceEvent): ToolReceiptOutcome {
   const rec = asRecord(evt.result);
   if (!rec) {
@@ -199,16 +201,15 @@ export function classifyToolCallOutcome(evt: ToolCallTraceEvent): ToolReceiptOut
 
 function filterContextToolCalls(
   events: readonly TraceEvent[],
-  workerId: string | undefined,
+  context: ToolBlockerExecutionContext,
 ): readonly ToolCallTraceEvent[] {
   return events.filter((evt): evt is ToolCallTraceEvent => {
     if (evt.kind !== "tool_call") {
       return false;
     }
-    if (workerId !== undefined) {
-      return evt.args._workerId === workerId;
-    }
-    return typeof evt.args._workerId !== "string";
+    return context.kind === "worker"
+      ? evt.args._workerId === context.workerId
+      : typeof evt.args._workerId !== "string";
   });
 }
 
@@ -251,149 +252,136 @@ function verdictFromReceipt(
   };
 }
 
-/**
- * Verifies structured toolBlocker claims strictly against the effective per-agent tool catalog
- * and host-recorded tool_call TraceEvents in the same execution context.
- * Pure, deterministic, zero I/O, never reads model prose.
- */
+function evaluateSingleClaim(
+  rawClaim: ToolBlockerClaim,
+  catalogSet: ReadonlySet<string>,
+  contextCalls: readonly ToolCallTraceEvent[],
+  bySeq: ReadonlyMap<number, ToolCallTraceEvent>,
+): ToolBlockerVerdict {
+  const toolName = rawClaim.tool.trim();
+  const claim: ToolBlockerClaim =
+    rawClaim.receiptSeq !== undefined
+      ? { tool: toolName, receiptSeq: rawClaim.receiptSeq }
+      : { tool: toolName };
+
+  if (!toolName) {
+    return {
+      tool: "",
+      ...(claim.receiptSeq !== undefined ? { receiptSeq: claim.receiptSeq } : {}),
+      classification: "absent",
+      supported: false,
+      reason: "Empty tool name is not in this agent's catalog.",
+    };
+  }
+
+  const inCatalog = catalogSet.has(toolName);
+
+  if (claim.receiptSeq !== undefined) {
+    const cited = bySeq.get(claim.receiptSeq);
+    if (cited && cited.tool === toolName) {
+      return verdictFromReceipt(claim, cited, classifyToolCallOutcome(cited));
+    }
+    if (!inCatalog) {
+      return {
+        tool: toolName,
+        receiptSeq: claim.receiptSeq,
+        classification: "absent",
+        supported: false,
+        reason: cited
+          ? `Tool ${toolName} is not in this agent's catalog, and receipt #${claim.receiptSeq} belongs to ${cited.tool}.`
+          : `Tool ${toolName} is not in this agent's catalog, and receipt #${claim.receiptSeq} does not exist in this context.`,
+      };
+    }
+    return {
+      tool: toolName,
+      receiptSeq: claim.receiptSeq,
+      classification: "never_dispatched",
+      supported: false,
+      reason: cited
+        ? `Receipt #${claim.receiptSeq} belongs to ${cited.tool}, not ${toolName}.`
+        : `No tool_call receipt #${claim.receiptSeq} for ${toolName} exists in this execution context.`,
+    };
+  }
+
+  const matching = contextCalls.filter((evt) => evt.tool === toolName);
+  if (matching.length === 0) {
+    return {
+      tool: toolName,
+      classification: inCatalog ? "never_dispatched" : "absent",
+      supported: false,
+      reason: inCatalog
+        ? `Tool ${toolName} is in this agent's catalog but was never dispatched in this execution context.`
+        : `Tool ${toolName} is not in this agent's effective tool catalog.`,
+    };
+  }
+
+  const classified = matching.map((evt) => ({
+    evt,
+    outcome: classifyToolCallOutcome(evt),
+  }));
+  const supporting = classified.filter(
+    (entry) => entry.outcome === "denied" || entry.outcome === "failed",
+  );
+
+  if (supporting.length === 1) {
+    const unique = supporting[0];
+    if (unique) {
+      return verdictFromReceipt(claim, unique.evt, unique.outcome);
+    }
+  }
+
+  if (supporting.length > 1) {
+    const latestSupport = supporting[supporting.length - 1];
+    const seqList = supporting.map((entry) => `#${entry.evt.seq}`).join(", ");
+    return {
+      tool: toolName,
+      classification: latestSupport?.outcome ?? "failed",
+      supported: false,
+      reason: `Multiple failed/denied receipts exist for ${toolName} (${seqList}); cite the exact receiptSeq.`,
+    };
+  }
+
+  const latest = classified[classified.length - 1];
+  if (latest) {
+    return verdictFromReceipt(claim, latest.evt, latest.outcome);
+  }
+  return {
+    tool: toolName,
+    classification: inCatalog ? "never_dispatched" : "absent",
+    supported: false,
+    reason: `Tool ${toolName} has no supporting receipt in this execution context.`,
+  };
+}
+
 export function validateToolBlockerClaims(
   params: ToolBlockerValidationInput,
 ): ToolBlockerValidationResult {
   const claims = params.claims ?? [];
   if (claims.length === 0) {
-    return {
-      verdicts: [],
-      unsupported: false,
-      supportedCount: 0,
-      unsupportedCount: 0,
-    };
+    return { verdicts: [], unsupported: false };
   }
 
   const catalogSet: ReadonlySet<string> =
     params.catalog instanceof Set ? params.catalog : new Set(params.catalog);
-  const contextCalls = filterContextToolCalls(params.events, params.workerId);
+  const contextCalls = filterContextToolCalls(
+    params.events,
+    params.executionContext ?? { kind: "lead" },
+  );
   const bySeq = new Map<number, ToolCallTraceEvent>();
   for (const evt of contextCalls) {
     bySeq.set(evt.seq, evt);
   }
 
-  const verdicts: ToolBlockerVerdict[] = [];
-
-  for (const rawClaim of claims) {
-    const toolName = rawClaim.tool.trim();
-    const claim: ToolBlockerClaim =
-      rawClaim.receiptSeq !== undefined
-        ? { tool: toolName, receiptSeq: rawClaim.receiptSeq }
-        : { tool: toolName };
-
-    if (!toolName) {
-      verdicts.push({
-        tool: "",
-        ...(claim.receiptSeq !== undefined ? { receiptSeq: claim.receiptSeq } : {}),
-        classification: "absent",
-        supported: false,
-        reason: "Empty tool name is not in this agent's catalog.",
-      });
-      continue;
-    }
-
-    const inCatalog = catalogSet.has(toolName);
-
-    if (claim.receiptSeq !== undefined) {
-      const cited = bySeq.get(claim.receiptSeq);
-      if (cited && cited.tool === toolName) {
-        const outcome = classifyToolCallOutcome(cited);
-        verdicts.push(verdictFromReceipt(claim, cited, outcome));
-      } else if (!inCatalog) {
-        verdicts.push({
-          tool: toolName,
-          receiptSeq: claim.receiptSeq,
-          classification: "absent",
-          supported: false,
-          reason: cited
-            ? `Tool ${toolName} is not in this agent's catalog, and receipt #${claim.receiptSeq} belongs to ${cited.tool}.`
-            : `Tool ${toolName} is not in this agent's catalog, and receipt #${claim.receiptSeq} does not exist in this context.`,
-        });
-      } else {
-        verdicts.push({
-          tool: toolName,
-          receiptSeq: claim.receiptSeq,
-          classification: "never_dispatched",
-          supported: false,
-          reason: cited
-            ? `Receipt #${claim.receiptSeq} belongs to ${cited.tool}, not ${toolName}.`
-            : `No tool_call receipt #${claim.receiptSeq} for ${toolName} exists in this execution context.`,
-        });
-      }
-      continue;
-    }
-
-    const matching = contextCalls.filter((evt) => evt.tool === toolName);
-    if (matching.length === 0) {
-      verdicts.push({
-        tool: toolName,
-        classification: inCatalog ? "never_dispatched" : "absent",
-        supported: false,
-        reason: inCatalog
-          ? `Tool ${toolName} is in this agent's catalog but was never dispatched in this execution context.`
-          : `Tool ${toolName} is not in this agent's effective tool catalog.`,
-      });
-      continue;
-    }
-
-    if (matching.length === 1) {
-      const only = matching[0];
-      if (only) {
-        verdicts.push(verdictFromReceipt(claim, only, classifyToolCallOutcome(only)));
-      }
-      continue;
-    }
-
-    const classified = matching.map((evt) => ({
-      evt,
-      outcome: classifyToolCallOutcome(evt),
-    }));
-    const supporting = classified.filter(
-      (entry) => entry.outcome === "denied" || entry.outcome === "failed",
-    );
-
-    if (supporting.length === 1) {
-      const unique = supporting[0];
-      if (unique) {
-        verdicts.push(verdictFromReceipt(claim, unique.evt, unique.outcome));
-      }
-      continue;
-    }
-
-    if (supporting.length > 1) {
-      const latestSupport = supporting[supporting.length - 1];
-      const seqList = supporting.map((entry) => `#${entry.evt.seq}`).join(", ");
-      verdicts.push({
-        tool: toolName,
-        classification: latestSupport?.outcome ?? "failed",
-        supported: false,
-        reason: `Multiple failed/denied receipts exist for ${toolName} (${seqList}); cite the exact receiptSeq.`,
-      });
-      continue;
-    }
-
-    const latest = classified[classified.length - 1];
-    if (latest) {
-      verdicts.push(verdictFromReceipt(claim, latest.evt, latest.outcome));
-    }
-  }
-
-  const supportedCount = verdicts.filter((v) => v.supported).length;
-  const unsupportedCount = verdicts.length - supportedCount;
+  const verdicts = claims.map((rawClaim) =>
+    evaluateSingleClaim(rawClaim, catalogSet, contextCalls, bySeq),
+  );
   return {
     verdicts,
-    unsupported: unsupportedCount > 0,
-    supportedCount,
-    unsupportedCount,
+    unsupported: verdicts.some((v) => !v.supported),
   };
 }
 
-export function summarizeUnsupportedToolBlockers(validation: ToolBlockerValidationResult): string {
+function summarizeUnsupportedToolBlockers(validation: ToolBlockerValidationResult): string {
   const rejected = validation.verdicts.filter((v) => !v.supported);
   if (rejected.length === 0) {
     return "";
@@ -406,18 +394,14 @@ export function summarizeUnsupportedToolBlockers(validation: ToolBlockerValidati
     .join(", ")}.`;
 }
 
-/**
- * Formats the single budgeted correction turn message showing the host's authoritative
- * tool catalog and recorded tool_call receipts for this execution context.
- */
-export function formatToolBlockerCorrectionPrompt(params: {
+function formatToolBlockerCorrectionPrompt(params: {
   readonly validation: ToolBlockerValidationResult;
   readonly catalog: ReadonlySet<string> | readonly string[];
   readonly events: readonly TraceEvent[];
-  readonly workerId?: string;
+  readonly executionContext: ToolBlockerExecutionContext;
 }): string {
   const catalogList = [...(params.catalog instanceof Set ? params.catalog : params.catalog)].sort();
-  const contextCalls = filterContextToolCalls(params.events, params.workerId);
+  const contextCalls = filterContextToolCalls(params.events, params.executionContext);
   const verdictLines = params.validation.verdicts.map(
     (v) =>
       `- ${v.tool || "(empty)"}${v.receiptSeq !== undefined ? ` (cited receipt #${v.receiptSeq})` : ""}: ${v.classification} [${v.supported ? "supported" : "UNSUPPORTED"}] - ${v.reason}`,
@@ -440,4 +424,54 @@ export function formatToolBlockerCorrectionPrompt(params: {
     "",
     "You have ONE correction turn. Either call a real tool from your catalog with a JSON tool_call, or return an honest final JSON whose toolBlockers only cite receipts that were actually denied or failed. Do NOT fabricate tool failures or repeat already-executed writes.",
   ].join("\n");
+}
+
+export function createToolBlockerGate(params: {
+  readonly catalog: ReadonlySet<string> | readonly string[];
+  readonly getEvents: () => readonly TraceEvent[];
+  readonly executionContext: ToolBlockerExecutionContext;
+}): {
+  evaluateFinal(input: {
+    readonly claims: readonly ToolBlockerClaim[] | undefined;
+    readonly parseFailed?: boolean | undefined;
+    readonly canRetry: boolean;
+  }): ToolBlockerGateDecision;
+} {
+  let correctionUsed = false;
+
+  return {
+    evaluateFinal(input) {
+      if (input.parseFailed || !input.claims || input.claims.length === 0) {
+        return { action: "accept", validation: null };
+      }
+      const events = params.getEvents();
+      const validation = validateToolBlockerClaims({
+        claims: input.claims,
+        events,
+        catalog: params.catalog,
+        executionContext: params.executionContext,
+      });
+      if (!validation.unsupported) {
+        return { action: "accept", validation };
+      }
+      if (!correctionUsed && input.canRetry) {
+        correctionUsed = true;
+        return {
+          action: "correct",
+          validation,
+          prompt: formatToolBlockerCorrectionPrompt({
+            validation,
+            catalog: params.catalog,
+            events,
+            executionContext: params.executionContext,
+          }),
+        };
+      }
+      return {
+        action: "reject",
+        validation,
+        summary: summarizeUnsupportedToolBlockers(validation),
+      };
+    },
+  };
 }

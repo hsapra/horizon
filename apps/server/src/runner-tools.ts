@@ -194,7 +194,7 @@ export interface BuiltInToolContext {
   readonly sandboxManager?: SandboxManager;
   readonly replayTransport?: ToolTransport;
   readonly readOnlyConnectors?: {
-    readonly names?: readonly string[];
+    readonly names: readonly string[];
     readonly toolLines: readonly string[];
     readonly has: (tool: string) => boolean;
     readonly invoke: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -890,11 +890,7 @@ export async function executeBuiltInTool(
     // Pre-dispatch capability validation: fail fast BEFORE spawning any worker whose assignment
     // requires tools unavailable or disallowed for its requested mode.
     const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
-    const readOnlyNames = new Set(
-      (ctx.readOnlyConnectors?.toolLines ?? [])
-        .map((line) => /^-\s+([a-zA-Z0-9_.-]+)/.exec(line.trim())?.[1] ?? "")
-        .filter(Boolean),
-    );
+    const readOnlyNames = new Set(ctx.readOnlyConnectors?.names ?? []);
     const capabilityErrors = specs
       .map((spec) => ({
         role: spec.role,

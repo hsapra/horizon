@@ -8,18 +8,7 @@ import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
 import { type CrewRunInput, type CrewRunOutput, executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
-import {
-  type DelegatedWorkerResult,
-  type DelegatedWorkerSpec,
-  runDelegatedWorker,
-} from "./fleet-worker.js";
-import { DEFAULT_ORG_MODEL, boundJsonValue } from "./llm-adapter.js";
-import { buildLiveConnectorTools, invokeLiveTool } from "./runner-connectors.js";
-import {
-  type BuiltInToolContext,
-  createDeliveryTelemetry,
-  executeBuiltInTool,
-} from "./runner-tools.js";
+import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
 import type { SandboxExecInput, SandboxExecOutput, SandboxManager } from "./sandbox-manager.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -40,7 +29,6 @@ interface ChatMessage {
 }
 
 interface RecordedLlmRequest {
-  readonly model?: string;
   readonly messages: readonly ChatMessage[];
   readonly response_format?: { readonly type?: string };
 }
@@ -48,7 +36,6 @@ interface RecordedLlmRequest {
 interface ScriptedTurnContext {
   readonly turn: number;
   readonly messages: readonly ChatMessage[];
-  readonly lastUser: string;
 }
 
 type ScriptedTurnReply =
@@ -64,18 +51,12 @@ interface FakeSandboxCounters {
   status: number;
   exec: number;
   repoSync: number;
-  fs: number;
-  worktree: number;
-  browser: number;
-  devEnv: number;
-  runCode: number;
 }
 
 interface FakeConnectorCounters {
   githubGetPrStatus: number;
   githubGetFile: number;
   githubCommentIssue: number;
-  slackListChannels: number;
   slackReadChannel: number;
   slackPostMessage: number;
   mcpCalls: number;
@@ -88,12 +69,6 @@ interface HarnessOptions {
     input: SandboxExecInput,
   ) => Promise<SandboxExecOutput> | SandboxExecOutput;
   readonly slackReadChannelResponse?: () => Response;
-  readonly githubGetFileResponse?: (path: string) => Response;
-  readonly guardrailDecision?: {
-    readonly decision: "allow" | "require_approval";
-    readonly trippedGuardrail?: string;
-    readonly reason: string;
-  };
   readonly leadScript?: TurnScript;
   readonly workerScript?: TurnScript;
 }
@@ -192,11 +167,6 @@ function createFakeSandboxManager(
     status: 0,
     exec: 0,
     repoSync: 0,
-    fs: 0,
-    worktree: 0,
-    browser: 0,
-    devEnv: 0,
-    runCode: 0,
   };
   const manager: SandboxManager = {
     workspaceDirFor: () => workspaceDir,
@@ -229,15 +199,12 @@ function createFakeSandboxManager(
       return { synced: true, dir: "repos/app", branch: "main" };
     },
     async fs() {
-      calls.fs += 1;
       return { ok: true, entries: ["README.md"] };
     },
     async worktree() {
-      calls.worktree += 1;
       return { ok: true, worktrees: [] };
     },
     async browser() {
-      calls.browser += 1;
       return {
         ok: true,
         url: "about:blank",
@@ -250,11 +217,9 @@ function createFakeSandboxManager(
       };
     },
     async devEnv() {
-      calls.devEnv += 1;
       return { ok: true, status: "idle" };
     },
     async runCode() {
-      calls.runCode += 1;
       return { exitCode: 0, stdout: "{}", stderr: "" };
     },
     async pauseIdle() {},
@@ -284,7 +249,6 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
     githubGetPrStatus: 0,
     githubGetFile: 0,
     githubCommentIssue: 0,
-    slackListChannels: 0,
     slackReadChannel: 0,
     slackPostMessage: 0,
     mcpCalls: 0,
@@ -337,9 +301,6 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
       if (target.includes("/contents/")) {
         connectorCalls.githubGetFile += 1;
         const path = target.split("/contents/")[1]?.split("?")[0] ?? "README.md";
-        if (options.githubGetFileResponse) {
-          return options.githubGetFileResponse(path);
-        }
         return Response.json({
           path,
           sha: "sha_readme_1",
@@ -352,13 +313,6 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
     }
 
     if (target.includes("slack.com/api")) {
-      if (target.includes("/conversations.list")) {
-        connectorCalls.slackListChannels += 1;
-        return Response.json({
-          ok: true,
-          channels: [{ id: "C_OPS", name: "ops", is_private: false }],
-        });
-      }
       if (target.includes("/conversations.history")) {
         connectorCalls.slackReadChannel += 1;
         if (options.slackReadChannelResponse) {
@@ -384,15 +338,6 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
     const parsed = JSON.parse(String(init?.body ?? "{}")) as RecordedLlmRequest;
     const messages = parsed.messages ?? [];
     const sys = messages[0]?.content ?? "";
-    const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
-
-    if (sys.includes("Action Firewall evaluator")) {
-      const gate = options.guardrailDecision ?? {
-        decision: "allow",
-        reason: "Action complies with guardrails.",
-      };
-      return openAiResponse(JSON.stringify(gate));
-    }
 
     if (sys.includes("crystal-clear Inbox messages")) {
       return openAiResponse(
@@ -410,7 +355,7 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
       if (!options.workerScript) {
         throw new Error(`Unexpected worker LLM turn ${turn}`);
       }
-      const normalized = normalizeReply(options.workerScript({ turn, messages, lastUser }));
+      const normalized = normalizeReply(options.workerScript({ turn, messages }));
       return openAiResponse(normalized.content, normalized.usage);
     }
 
@@ -419,7 +364,7 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
     if (!options.leadScript) {
       throw new Error(`Unexpected lead LLM turn ${turn}`);
     }
-    const normalized = normalizeReply(options.leadScript({ turn, messages, lastUser }));
+    const normalized = normalizeReply(options.leadScript({ turn, messages }));
     return openAiResponse(normalized.content, normalized.usage);
   };
 
@@ -444,104 +389,34 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
     });
   }
 
-  async function runWorker(
-    spec: DelegatedWorkerSpec,
-    overrides: Partial<BuiltInToolContext> = {},
-  ): Promise<{ readonly result: DelegatedWorkerResult; readonly events: readonly TraceEvent[] }> {
-    const events: TraceEvent[] = [];
-    let seq = 0;
-    const liveTools = buildLiveConnectorTools({
-      secretVault: vault,
-      mcpServers,
-      fetchImpl,
-      allowAskInbox: true,
-      teamIds: crew.access.sharedTeams,
-    });
-    const readOnlyEntries = new Map(
-      [...liveTools.entries()].filter(([, entry]) => entry.def.effect === "read"),
-    );
-    const ctx: BuiltInToolContext = {
-      runId: "run_worker_receipts_test",
-      crew,
-      slug: crewSlug(crew.id),
-      crewDir,
-      dataDir: dir,
-      goalHeadline: crew.goal?.headline ?? crew.summary,
-      isReplay: false,
-      currentPlan: "",
-      currentMemory: "",
-      harnessFiles: [],
-      specialistSpecs: [],
-      fleetModels: { lead: "gpt-4.1", specialist: "gpt-4o", fast: "gpt-4o-mini" },
-      wiki,
-      wikiCaller: { teamIds: [] },
-      sandboxManager: sandbox.manager,
-      readOnlyConnectors: {
-        toolLines: [...readOnlyEntries.values()].map(
-          ({ def }) => `- ${def.name} (read) - ${def.description ?? ""}`,
-        ),
-        has: (tool) => readOnlyEntries.has(tool),
-        invoke: async (tool, args) => {
-          const entry = readOnlyEntries.get(tool);
-          if (!entry) {
-            return { error: "tool_unavailable", tool };
-          }
-          const invoked = await invokeLiveTool({
-            def: entry.def,
-            runId: "run_worker_receipts_test",
-            crew,
-            crewId: crew.id,
-            args,
-            secretVault: vault,
-            nowSec: 1_765_000_000,
-            teamIds: crew.access.sharedTeams,
-          });
-          return invoked.ok ? boundJsonValue(invoked.result, 30, 3_500) : { error: invoked.error };
-        },
-      },
-      orgModel,
-      apiKey: "sk-test-receipts",
-      fetchImpl,
-      allowLiveCli: false,
-      nowMs: () => 1_765_000_000_000,
-      nextSeq: () => {
-        seq += 1;
-        return seq;
-      },
-      addCostUsd: () => {},
-      deliveryTelemetry: createDeliveryTelemetry(),
-      recordEvent: (evt) => {
-        events.push(evt);
-      },
-      recordArtifact: () => {},
-      recordSpecialist: () => {},
-      ...overrides,
-    };
-    const result = await runDelegatedWorker(ctx, spec, 1, executeBuiltInTool);
-    return { result, events };
-  }
+  const readCrewFile = (name: string): string | null => {
+    const file = join(crewDir, name);
+    return existsSync(file) ? readFileSync(file, "utf8") : null;
+  };
 
   return {
-    dir,
-    crew,
-    crewDir,
-    store,
-    wiki,
     sandbox,
     connectors: { calls: connectorCalls },
     leadRequests,
     workerRequests,
     runLead,
-    runWorker,
-    readMemory: () => {
-      const file = join(crewDir, "MEMORY.md");
-      return existsSync(file) ? readFileSync(file, "utf8") : null;
-    },
-    readPlan: () => {
-      const file = join(crewDir, "PLAN.md");
-      return existsSync(file) ? readFileSync(file, "utf8") : null;
-    },
+    hasEntityMemory: (entityKey: string) =>
+      existsSync(join(crewDir, "entities", `${entityKey}.md`)),
+    readMemory: () => readCrewFile("MEMORY.md"),
+    readPlan: () => readCrewFile("PLAN.md"),
   };
+}
+
+function toolCall(
+  tool: string,
+  args: Record<string, unknown>,
+  reason: string,
+): Record<string, unknown> {
+  return { type: "tool_call", tool, args, reason };
+}
+
+function blockerClaim(tool: string, receiptSeq?: number): Record<string, unknown> {
+  return receiptSeq ? { tool, receiptSeq } : { tool };
 }
 
 function toolCallEvents(out: CrewRunOutput): readonly Extract<TraceEvent, { kind: "tool_call" }>[] {
@@ -554,6 +429,21 @@ function decisionEvents(out: CrewRunOutput): readonly Extract<TraceEvent, { kind
   return out.session.events.filter(
     (e): e is Extract<TraceEvent, { kind: "decision" }> => e.kind === "decision",
   );
+}
+
+function assertSuppressedUnsupportedRun(
+  harness: ReturnType<typeof createToolReceiptsHarness>,
+  out: CrewRunOutput,
+): string {
+  expect(out.session.outcome?.passed).toBe(false);
+  expect(out.status).not.toBe("progressed");
+  expect(out.createdInboxItems).toHaveLength(0);
+  expect(harness.readMemory()).toBeNull();
+  expect(harness.readPlan()).toBeNull();
+  expect(out.session.outcome?.kpiReadings).toBeUndefined();
+  const decisionJson = JSON.stringify(decisionEvents(out));
+  expect(decisionJson).toContain("never_dispatched");
+  return decisionJson;
 }
 
 describe("Tool receipts and blocker claim validation E2E", () => {
@@ -586,13 +476,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
     expect(toolCallEvents(out)).toHaveLength(0);
     expect(harness.leadRequests).toHaveLength(2);
     expect(out.session.events.filter((e) => e.kind === "llm_turn")).toHaveLength(2);
-    expect(out.session.outcome?.passed).toBe(false);
-    expect(out.status).not.toBe("progressed");
-    expect(out.createdInboxItems).toHaveLength(0);
-    expect(harness.readMemory()).toBeNull();
-    expect(harness.readPlan()).toBeNull();
-    expect(out.session.outcome?.kpiReadings).toBeUndefined();
-    expect(JSON.stringify(decisionEvents(out))).toContain("never_dispatched");
+    assertSuppressedUnsupportedRun(harness, out);
   });
 
   it("session 122: preserves real sandbox blocker, rejects later unsupported claims for repoSync/getFile/exec, and does not repeat writes", async () => {
@@ -608,41 +492,33 @@ describe("Tool receipts and blocker claim validation E2E", () => {
       }),
       leadScript: ({ turn, messages }) => {
         if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "sandbox.status",
-            args: {},
-            reason: "Inspect sandbox environment",
-          };
+          return toolCall("sandbox.status", {}, "Inspect sandbox environment");
         }
         if (turn === 2) {
-          return {
-            type: "tool_call",
-            tool: "sandbox.exec",
-            args: { command: "git diff origin/main..HEAD", cwd: "repos/app" },
-            reason: "Compare branch against base commit",
-          };
+          return toolCall(
+            "sandbox.exec",
+            { command: "git diff origin/main..HEAD", cwd: "repos/app" },
+            "Compare branch against base commit",
+          );
         }
         if (turn === 3) {
           observedExecReceipt = extractReceiptSeq(messages, "sandbox.exec");
-          return {
-            type: "tool_call",
-            tool: "github.getPullRequestStatus",
-            args: { repo: "acme/app", pullNumber: 42 },
-            reason: "Inspect PR #42 merge status",
-          };
+          return toolCall(
+            "github.getPullRequestStatus",
+            { repo: "acme/app", pullNumber: 42 },
+            "Inspect PR #42 merge status",
+          );
         }
         if (turn === 4) {
-          return {
-            type: "tool_call",
-            tool: "github.commentIssue",
-            args: {
+          return toolCall(
+            "github.commentIssue",
+            {
               repo: "acme/app",
               issueNumber: 42,
               body: "Initial audit: shallow checkout lacks base commit.",
             },
-            reason: "Post initial audit note on PR #42",
-          };
+            "Post initial audit note on PR #42",
+          );
         }
         if (turn === 5) {
           return {
@@ -653,13 +529,10 @@ describe("Tool receipts and blocker claim validation E2E", () => {
               "Shallow checkout lacks base commit; sandbox.repoSync, github.getFile, and another sandbox.exec also failed.",
             memoryUpdate: "sandbox.repoSync and github.getFile are broken.",
             toolBlockers: [
-              {
-                tool: "sandbox.exec",
-                ...(observedExecReceipt ? { receiptSeq: observedExecReceipt } : {}),
-              },
-              { tool: "sandbox.repoSync" },
-              { tool: "github.getFile" },
-              { tool: "sandbox.exec", receiptSeq: 999 },
+              blockerClaim("sandbox.exec", observedExecReceipt),
+              blockerClaim("sandbox.repoSync"),
+              blockerClaim("github.getFile"),
+              blockerClaim("sandbox.exec", (observedExecReceipt ?? 1) + 100),
             ],
             nextCheckSeconds: 180,
           };
@@ -670,12 +543,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
           action: "Blocked on shallow checkout missing base commit",
           summary:
             "git diff failed in shallow checkout (exit 128); other tools were not dispatched.",
-          toolBlockers: [
-            {
-              tool: "sandbox.exec",
-              ...(observedExecReceipt ? { receiptSeq: observedExecReceipt } : {}),
-            },
-          ],
+          toolBlockers: [blockerClaim("sandbox.exec", observedExecReceipt)],
           nextCheckSeconds: 180,
         };
       },
@@ -705,12 +573,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
     const harness = createToolReceiptsHarness({
       leadScript: ({ turn, messages }) => {
         if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "sandbox.status",
-            args: {},
-            reason: "Check sandbox status on scheduled tick",
-          };
+          return toolCall("sandbox.status", {}, "Check sandbox status on scheduled tick");
         }
         if (turn === 2) {
           statusReceipt = extractReceiptSeq(messages, "sandbox.status");
@@ -727,13 +590,10 @@ describe("Tool receipts and blocker claim validation E2E", () => {
             { label: "Completed deliverables", value: 1, evidence: "Claimed during blocked tick" },
           ],
           toolBlockers: [
-            {
-              tool: "sandbox.status",
-              ...(statusReceipt ? { receiptSeq: statusReceipt } : {}),
-            },
-            { tool: "sandbox.exec" },
-            { tool: "github.getFile" },
-            { tool: "slack.readChannel" },
+            blockerClaim("sandbox.status", statusReceipt),
+            blockerClaim("sandbox.exec"),
+            blockerClaim("github.getFile"),
+            blockerClaim("slack.readChannel"),
           ],
           nextCheckSeconds: 180,
         };
@@ -755,67 +615,12 @@ describe("Tool receipts and blocker claim validation E2E", () => {
     expect(toolCallEvents(out)).toHaveLength(1);
     expect(harness.leadRequests).toHaveLength(3);
     expect(out.status).toBe("blocked");
-    expect(out.session.outcome?.passed).toBe(false);
-    expect(out.createdInboxItems).toHaveLength(0);
-    expect(harness.readMemory()).toBeNull();
-    expect(harness.readPlan()).toBeNull();
-    expect(out.session.outcome?.kpiReadings).toBeUndefined();
-    const decisionJson = JSON.stringify(decisionEvents(out));
+    const decisionJson = assertSuppressedUnsupportedRun(harness, out);
     expect(decisionJson).toContain("succeeded");
-    expect(decisionJson).toContain("never_dispatched");
   });
 
-  it("real permission denial (worker mode): read_only worker claiming denied sandbox.repoSync is supported with no correction turn", async () => {
+  it("real permission denial: worker-mode denial via fleet.delegate and Ask Inbox MCP write denial are both supported with no correction turn", async () => {
     let deniedReceipt: number | undefined;
-    const harness = createToolReceiptsHarness({
-      workerScript: ({ turn, messages }) => {
-        if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "sandbox.repoSync",
-            args: { owner: "acme", repo: "app" },
-            reason: "Attempt repo sync from read_only worker",
-          };
-        }
-        deniedReceipt = extractReceiptSeq(messages, "sandbox.repoSync");
-        return {
-          type: "final",
-          verdict: "fail",
-          summary: "Blocked because sandbox.repoSync is denied in read_only worker mode.",
-          findings: ["sandbox.repoSync returned tool_disallowed_for_worker_mode"],
-          toolBlockers: [
-            {
-              tool: "sandbox.repoSync",
-              ...(deniedReceipt ? { receiptSeq: deniedReceipt } : {}),
-            },
-          ],
-        };
-      },
-    });
-
-    const { result, events } = await harness.runWorker({
-      role: "Code Analyst",
-      mode: "read_only",
-      tier: "specialist",
-      task: "Check repository files without write access",
-      maxSteps: 4,
-    });
-
-    expect(deniedReceipt).toBeDefined();
-    expect(harness.workerRequests).toHaveLength(2);
-    expect(result.toolCalls).toBe(1);
-    const denialEvent = events.find(
-      (e): e is Extract<TraceEvent, { kind: "tool_call" }> =>
-        e.kind === "tool_call" && e.tool === "sandbox.repoSync",
-    );
-    expect(denialEvent).toBeDefined();
-    expect((denialEvent?.result as Record<string, unknown> | undefined)?.error).toBe(
-      "tool_disallowed_for_worker_mode",
-    );
-    expect(JSON.stringify(result)).not.toContain("never_dispatched");
-  });
-
-  it("real permission denial (policy-blocked write): Ask Inbox MCP write queued_for_inbox supports waiting status without correction", async () => {
     let blockedWriteReceipt: number | undefined;
     const trackerMcp: ConnectedMcpServer = {
       id: "srv_tracker",
@@ -835,14 +640,46 @@ describe("Tool receipts and blocker claim validation E2E", () => {
 
     const harness = createToolReceiptsHarness({
       mcpServers: [trackerMcp],
+      workerScript: ({ turn, messages }) => {
+        if (turn === 1) {
+          return toolCall(
+            "sandbox.repoSync",
+            { owner: "acme", repo: "app" },
+            "Attempt repo sync from read_only worker",
+          );
+        }
+        deniedReceipt = extractReceiptSeq(messages, "sandbox.repoSync");
+        return {
+          type: "final",
+          verdict: "fail",
+          summary: "Blocked because sandbox.repoSync is denied in read_only worker mode.",
+          findings: ["sandbox.repoSync returned tool_disallowed_for_worker_mode"],
+          toolBlockers: [blockerClaim("sandbox.repoSync", deniedReceipt)],
+        };
+      },
       leadScript: ({ turn, messages }) => {
         if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "mcp.srv_tracker.update_ticket",
-            args: { id: "T-104", status: "ready" },
-            reason: "Move ticket T-104 to ready",
-          };
+          return toolCall(
+            "fleet.delegate",
+            {
+              specialists: [
+                {
+                  role: "Code Analyst",
+                  mode: "read_only",
+                  task: "Check repository files without write access",
+                  maxSteps: 4,
+                },
+              ],
+            },
+            "Delegate read-only check",
+          );
+        }
+        if (turn === 2) {
+          return toolCall(
+            "mcp.srv_tracker.update_ticket",
+            { id: "T-104", status: "ready" },
+            "Move ticket T-104 to ready",
+          );
         }
         blockedWriteReceipt = extractReceiptSeq(messages, "mcp.srv_tracker.update_ticket");
         return {
@@ -850,22 +687,26 @@ describe("Tool receipts and blocker claim validation E2E", () => {
           status: "waiting",
           action: "Waiting for Ask Inbox approval on T-104",
           summary: "mcp.srv_tracker.update_ticket was queued for human approval by policy.",
-          toolBlockers: [
-            {
-              tool: "mcp.srv_tracker.update_ticket",
-              ...(blockedWriteReceipt ? { receiptSeq: blockedWriteReceipt } : {}),
-            },
-          ],
+          toolBlockers: [blockerClaim("mcp.srv_tracker.update_ticket", blockedWriteReceipt)],
           nextCheckSeconds: 180,
         };
       },
     });
 
-    const out = await harness.runLead({ runId: "run_policy_denied_write" });
+    const out = await harness.runLead({ runId: "run_permission_denials" });
+
+    expect(deniedReceipt).toBeDefined();
+    expect(harness.workerRequests).toHaveLength(2);
+    const workerDenialEvt = toolCallEvents(out).find((e) => e.tool === "sandbox.repoSync");
+    expect((workerDenialEvt?.result as Record<string, unknown> | undefined)?.error).toBe(
+      "tool_disallowed_for_worker_mode",
+    );
+    const delegateEvt = toolCallEvents(out).find((e) => e.tool === "fleet.delegate");
+    expect(JSON.stringify(delegateEvt?.result ?? {})).not.toContain("never_dispatched");
 
     expect(blockedWriteReceipt).toBeDefined();
     expect(harness.connectors.calls.mcpCalls).toBe(0);
-    expect(harness.leadRequests).toHaveLength(2);
+    expect(harness.leadRequests).toHaveLength(3);
     expect(out.status).toBe("waiting");
     expect(out.session.outcome?.passed).toBe(false);
     expect(out.createdInboxItems).toHaveLength(1);
@@ -879,12 +720,11 @@ describe("Tool receipts and blocker claim validation E2E", () => {
         Response.json({ ok: false, error: "channel_not_found" }, { status: 200 }),
       leadScript: ({ turn, messages }) => {
         if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "slack.readChannel",
-            args: { channel: "C_RESTRICTED" },
-            reason: "Read incident updates from #restricted-ops",
-          };
+          return toolCall(
+            "slack.readChannel",
+            { channel: "C_RESTRICTED" },
+            "Read incident updates from #restricted-ops",
+          );
         }
         slackErrorReceipt = extractReceiptSeq(messages, "slack.readChannel");
         return {
@@ -894,12 +734,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
           summary: "slack.readChannel returned channel_not_found for C_RESTRICTED.",
           inboxQuestion:
             "Please invite the bot to #restricted-ops (C_RESTRICTED) so this crew can read updates.",
-          toolBlockers: [
-            {
-              tool: "slack.readChannel",
-              ...(slackErrorReceipt ? { receiptSeq: slackErrorReceipt } : {}),
-            },
-          ],
+          toolBlockers: [blockerClaim("slack.readChannel", slackErrorReceipt)],
           nextCheckSeconds: 300,
         };
       },
@@ -931,12 +766,11 @@ describe("Tool receipts and blocker claim validation E2E", () => {
           };
         }
         if (turn === 2) {
-          return {
-            type: "tool_call",
-            tool: "github.getFile",
-            args: { repo: "acme/app", path: "README.md" },
-            reason: "Read repository README via host proxy",
-          };
+          return toolCall(
+            "github.getFile",
+            { repo: "acme/app", path: "README.md" },
+            "Read repository README via host proxy",
+          );
         }
         return {
           type: "final",
@@ -988,7 +822,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
     expect(out.createdInboxItems[0]?.category).toBe("known_unknown");
   });
 
-  it("worker path: delegated worker unsupported claim verdicts are returned to lead and cannot borrow lead tool events", async () => {
+  it("worker path: delegated worker unsupported claim verdicts are returned to lead without borrowing lead events or polluting entity memory", async () => {
     const harness = createToolReceiptsHarness({
       execHandler: () => ({
         exitCode: 1,
@@ -1006,29 +840,24 @@ describe("Tool receipts and blocker claim validation E2E", () => {
       }),
       leadScript: ({ turn }) => {
         if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "sandbox.exec",
-            args: { command: "git status" },
-            reason: "Run initial lead git status check",
-          };
+          return toolCall("sandbox.exec", { command: "git status" }, "Run initial lead git check");
         }
         if (turn === 2) {
-          return {
-            type: "tool_call",
-            tool: "fleet.delegate",
-            args: {
+          return toolCall(
+            "fleet.delegate",
+            {
               specialists: [
                 {
                   role: "Code Analyst",
                   mode: "read_only",
+                  entityKey: "wi_worker_1",
                   task: "Inspect workspace files and report findings",
                   maxSteps: 4,
                 },
               ],
             },
-            reason: "Delegate read-only workspace inspection",
-          };
+            "Delegate read-only workspace inspection",
+          );
         }
         return {
           type: "final",
@@ -1048,6 +877,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
     const serializedDelegate = JSON.stringify(delegateEvt?.result ?? {});
     expect(serializedDelegate).toContain("never_dispatched");
     expect(serializedDelegate).toContain("sandbox.exec");
+    expect(harness.hasEntityMemory("wi_worker_1")).toBe(false);
 
     const leadTurn3 = harness.leadRequests[2];
     const leadTurn3LastUser =
@@ -1055,41 +885,11 @@ describe("Tool receipts and blocker claim validation E2E", () => {
     expect(leadTurn3LastUser).toContain("never_dispatched");
   });
 
-  it("worker path (direct runDelegatedWorker): unsupported claim triggers one correction turn and surfaces verdict", async () => {
-    const harness = createToolReceiptsHarness({
-      workerScript: () => ({
-        type: "final",
-        summary: "Cannot inspect channel because slack.readChannel is unavailable.",
-        findings: ["Claimed slack.readChannel unavailable"],
-        toolBlockers: [{ tool: "slack.readChannel" }],
-      }),
-    });
-
-    const { result } = await harness.runWorker({
-      role: "Channel Researcher",
-      mode: "read_only",
-      tier: "specialist",
-      task: "Inspect recent channel updates",
-      maxSteps: 4,
-    });
-
-    expect(harness.workerRequests).toHaveLength(2);
-    expect(result.toolCalls).toBe(0);
-    const serialized = JSON.stringify(result);
-    expect(serialized).toContain("never_dispatched");
-    expect(serialized).toContain("slack.readChannel");
-  });
-
   it("checkpoint wrap-up path: wrap-up uses JSON format and validates unsupported toolBlockers against lead events", async () => {
     const harness = createToolReceiptsHarness({
       leadScript: ({ turn }) => {
         if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "sandbox.status",
-            args: {},
-            reason: "Check sandbox before checkpoint",
-          };
+          return toolCall("sandbox.status", {}, "Check sandbox before checkpoint");
         }
         return {
           type: "final",
@@ -1112,72 +912,40 @@ describe("Tool receipts and blocker claim validation E2E", () => {
 
     expect(harness.leadRequests).toHaveLength(2);
     expect(harness.leadRequests[1]?.response_format?.type).toBe("json_object");
-    expect(out.session.outcome?.passed).toBe(false);
-    expect(out.status).not.toBe("progressed");
-    expect(out.createdInboxItems).toHaveLength(0);
-    expect(harness.readMemory()).toBeNull();
-    expect(harness.readPlan()).toBeNull();
-    expect(out.session.outcome?.kpiReadings).toBeUndefined();
-    expect(JSON.stringify(decisionEvents(out))).toContain("never_dispatched");
+    assertSuppressedUnsupportedRun(harness, out);
   });
 
-  it("exhausted step budget: no correction turn when maxSteps is gone and honest unresolved result suppresses side effects", async () => {
-    const harness = createToolReceiptsHarness({
+  it("exhausted budget: skips correction turn when step or daily dollar budget is gone and suppresses side effects", async () => {
+    const unsupportedFinal = {
+      type: "final",
+      status: "needs_human_input",
+      action: "Request sandbox access",
+      summary: "sandbox.exec unavailable.",
+      inboxQuestion: "Please restore sandbox.exec.",
+      memoryUpdate: "sandbox.exec broken.",
+      planUpdate: "# Plan\n- [ ] Wait for sandbox.exec",
+      toolBlockers: [{ tool: "sandbox.exec" }],
+      nextCheckSeconds: 300,
+    };
+
+    const stepHarness = createToolReceiptsHarness({ leadScript: () => unsupportedFinal });
+    const stepOut = await stepHarness.runLead({ runId: "run_exhausted_steps", maxSteps: 1 });
+    expect(stepHarness.leadRequests).toHaveLength(1);
+    assertSuppressedUnsupportedRun(stepHarness, stepOut);
+
+    const dollarHarness = createToolReceiptsHarness({
+      crewOverrides: { dailyBudgetUsd: 0.01, spentTodayUsd: 0.005 },
       leadScript: () => ({
-        type: "final",
-        status: "needs_human_input",
-        action: "Request sandbox access",
-        summary: "sandbox.exec unavailable.",
-        inboxQuestion: "Please restore sandbox.exec.",
-        memoryUpdate: "sandbox.exec broken.",
-        planUpdate: "# Plan\n- [ ] Wait for sandbox.exec",
-        toolBlockers: [{ tool: "sandbox.exec" }],
-        nextCheckSeconds: 300,
-      }),
-    });
-
-    const out = await harness.runLead({ runId: "run_exhausted_steps", maxSteps: 1 });
-
-    expect(harness.leadRequests).toHaveLength(1);
-    expect(out.session.outcome?.passed).toBe(false);
-    expect(out.status).not.toBe("progressed");
-    expect(out.createdInboxItems).toHaveLength(0);
-    expect(harness.readMemory()).toBeNull();
-    expect(harness.readPlan()).toBeNull();
-    expect(JSON.stringify(decisionEvents(out))).toContain("never_dispatched");
-  });
-
-  it("exhausted daily dollar budget: no correction turn when daily spend cap is reached", async () => {
-    const harness = createToolReceiptsHarness({
-      crewOverrides: {
-        dailyBudgetUsd: 0.01,
-        spentTodayUsd: 0.005,
-      },
-      leadScript: () => ({
-        payload: {
-          type: "final",
-          status: "needs_human_input",
-          action: "Request sandbox access",
-          summary: "sandbox.exec unavailable.",
-          inboxQuestion: "Please restore sandbox.exec.",
-          memoryUpdate: "sandbox.exec broken.",
-          planUpdate: "# Plan\n- [ ] Wait for sandbox.exec",
-          toolBlockers: [{ tool: "sandbox.exec" }],
-          nextCheckSeconds: 300,
-        },
+        payload: unsupportedFinal,
         usage: { prompt_tokens: 2000, completion_tokens: 2000 },
       }),
     });
-
-    const out = await harness.runLead({ runId: "run_exhausted_dollar_budget", maxSteps: 4 });
-
-    expect(harness.leadRequests).toHaveLength(1);
-    expect(out.session.outcome?.passed).toBe(false);
-    expect(out.status).not.toBe("progressed");
-    expect(out.createdInboxItems).toHaveLength(0);
-    expect(harness.readMemory()).toBeNull();
-    expect(harness.readPlan()).toBeNull();
-    expect(JSON.stringify(decisionEvents(out))).toContain("never_dispatched");
+    const dollarOut = await dollarHarness.runLead({
+      runId: "run_exhausted_dollar_budget",
+      maxSteps: 4,
+    });
+    expect(dollarHarness.leadRequests).toHaveLength(1);
+    assertSuppressedUnsupportedRun(dollarHarness, dollarOut);
   });
 
   it("write safety: correction turn never repeats an external write and outbox idempotency deduplicates retries", async () => {
@@ -1185,12 +953,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
     const harness = createToolReceiptsHarness({
       leadScript: ({ turn }) => {
         if (turn === 1) {
-          return {
-            type: "tool_call",
-            tool: "slack.postMessage",
-            args: postArgs,
-            reason: "Notify #ops that verification started",
-          };
+          return toolCall("slack.postMessage", postArgs, "Notify #ops that verification started");
         }
         if (turn === 2) {
           return {
@@ -1203,12 +966,7 @@ describe("Tool receipts and blocker claim validation E2E", () => {
           };
         }
         if (turn === 3) {
-          return {
-            type: "tool_call",
-            tool: "slack.postMessage",
-            args: postArgs,
-            reason: "Retry Slack post during correction turn",
-          };
+          return toolCall("slack.postMessage", postArgs, "Retry Slack post during correction turn");
         }
         return {
           type: "final",

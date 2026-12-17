@@ -222,6 +222,18 @@ interface ClaudeCliJson {
   readonly usage?: { readonly input_tokens?: number; readonly output_tokens?: number };
 }
 
+const TOOL_BLOCKERS_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "array",
+  items: {
+    type: "object",
+    required: ["tool"],
+    properties: {
+      tool: { type: "string" },
+      receiptSeq: { type: "integer" },
+    },
+  },
+};
+
 /**
  * JSON Schema for Horizon Lead Orchestrator turns (`tool_call` or `final`).
  * Passed to providers supporting native schema enforcement (e.g. Claude CLI `--json-schema`).
@@ -242,17 +254,7 @@ export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
     nextCheckSeconds: { type: "number" },
     inboxQuestion: { type: "string" },
     kpiReadings: { type: "object" },
-    toolBlockers: {
-      type: "array",
-      items: {
-        type: "object",
-        required: ["tool"],
-        properties: {
-          tool: { type: "string" },
-          receiptSeq: { type: "integer" },
-        },
-      },
-    },
+    toolBlockers: TOOL_BLOCKERS_SCHEMA,
   },
 };
 
@@ -271,17 +273,7 @@ export const WORKER_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
     output: { type: "string" },
     verdict: { type: "string", enum: ["pass", "fail"] },
     findings: { type: "array", items: { type: "string" } },
-    toolBlockers: {
-      type: "array",
-      items: {
-        type: "object",
-        required: ["tool"],
-        properties: {
-          tool: { type: "string" },
-          receiptSeq: { type: "integer" },
-        },
-      },
-    },
+    toolBlockers: TOOL_BLOCKERS_SCHEMA,
   },
 };
 

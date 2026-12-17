@@ -32,11 +32,9 @@ import {
   type ToolBlockerClaim,
   type ToolBlockerValidationResult,
   type ToolBlockerVerdict,
-  formatToolBlockerCorrectionPrompt,
+  createToolBlockerGate,
   isBuiltinAvailable,
   parseToolBlockerClaims,
-  summarizeUnsupportedToolBlockers,
-  validateToolBlockerClaims,
 } from "./tool-receipts.js";
 
 export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
@@ -331,6 +329,22 @@ export interface WorkerAssignmentValidation {
   readonly message?: string;
 }
 
+function probeArgsFor(tool: string, mode: WorkerMode): Record<string, unknown> {
+  if (tool === "sandbox.fs") {
+    return { op: mode === "coder" ? "write" : "read" };
+  }
+  if (tool === "sandbox.devEnv") {
+    return { op: "inspect" };
+  }
+  if (tool === "sandbox.worktree") {
+    return { op: mode === "read_only" ? "list" : "create" };
+  }
+  if (tool === "workspace.writeFile") {
+    return { path: "agents/probe.md" };
+  }
+  return {};
+}
+
 /**
  * Deterministic pre-dispatch capability validation: verifies BEFORE spawning a worker that
  * every required/referenced Horizon tool ID is actually permitted for `spec.mode` and available
@@ -354,19 +368,6 @@ export function validateWorkerAssignment(input: {
     return { ok: true, disallowedTools: [] };
   }
 
-  const probeArgsFor = (tool: string): Record<string, unknown> => {
-    if (tool === "sandbox.fs") {
-      return { op: spec.mode === "coder" ? "write" : "read" };
-    }
-    if (tool === "sandbox.devEnv") {
-      return { op: "inspect" };
-    }
-    if (tool === "sandbox.worktree") {
-      return { op: spec.mode === "read_only" ? "list" : "create" };
-    }
-    return {};
-  };
-
   const disallowed: string[] = [];
   for (const tool of requested) {
     if (tool.startsWith("sandbox.") && !hasSandbox) {
@@ -374,7 +375,7 @@ export function validateWorkerAssignment(input: {
       continue;
     }
     const allowed =
-      isToolAllowedForWorker(tool, probeArgsFor(tool), spec.mode, depth) ||
+      isToolAllowedForWorker(tool, probeArgsFor(tool, spec.mode), spec.mode, depth) ||
       Boolean(readOnlyConnectorNames?.has(tool));
     if (!allowed) {
       disallowed.push(tool);
@@ -388,7 +389,7 @@ export function validateWorkerAssignment(input: {
   const allAllowedInCoder = disallowed.every(
     (t) =>
       (!t.startsWith("sandbox.") || hasSandbox) &&
-      (isToolAllowedForWorker(t, probeArgsFor(t), "coder", depth) ||
+      (isToolAllowedForWorker(t, probeArgsFor(t, "coder"), "coder", depth) ||
         Boolean(readOnlyConnectorNames?.has(t))),
   );
   const suggestedMode: WorkerMode | "lead" = allAllowedInCoder ? "coder" : "lead";
@@ -487,28 +488,12 @@ export function buildWorkerToolCatalog(params: {
   const allowlist = params.explicitAllowlist ?? [];
   const passesAllowlist = (tool: string): boolean =>
     allowlist.length === 0 || WORKER_CORE_ALWAYS_ALLOWED.has(tool) || allowlist.includes(tool);
-  const probeArgsFor = (tool: string): Record<string, unknown> => {
-    if (tool === "sandbox.fs") {
-      return { op: "read" };
-    }
-    if (tool === "sandbox.devEnv") {
-      return { op: "inspect" };
-    }
-    if (tool === "sandbox.worktree") {
-      return { op: "list" };
-    }
-    if (tool === "workspace.writeFile") {
-      return { path: "agents/probe.md" };
-    }
-    return {};
-  };
-
   const catalog = new Set<string>();
   for (const tool of BUILTIN_TOOL_IDS) {
     if (
       isBuiltinAvailable(tool, params) &&
       passesAllowlist(tool) &&
-      isToolAllowedForWorker(tool, probeArgsFor(tool), params.mode, params.depth)
+      isToolAllowedForWorker(tool, probeArgsFor(tool, params.mode), params.mode, params.depth)
     ) {
       catalog.add(tool);
     }
@@ -791,15 +776,11 @@ export async function runDelegatedWorker(
   let extensionsUsed = 0;
   let completedWithFinal = false;
   let exitedMalformed = false;
-  let blockerCorrectionUsed = false;
   let workerBlockerValidation: ToolBlockerValidationResult | null = null;
+  let workerBlockerSummary: string | null = null;
   let finalToolBlockers: readonly ToolBlockerClaim[] | undefined;
   const workerEvents: TraceEvent[] = [];
-  const readOnlyConnectorNames =
-    ctx.readOnlyConnectors?.names ??
-    (ctx.readOnlyConnectors?.toolLines ?? [])
-      .map((line) => /^-\s+([a-zA-Z0-9_.-]+)/.exec(line.trim())?.[1] ?? "")
-      .filter(Boolean);
+  const readOnlyConnectorNames = ctx.readOnlyConnectors?.names ?? [];
   const workerCatalog = buildWorkerToolCatalog({
     mode: spec.mode,
     depth,
@@ -809,6 +790,11 @@ export async function runDelegatedWorker(
     ...(spec.persistentAgent?.allowedTools
       ? { explicitAllowlist: spec.persistentAgent.allowedTools }
       : {}),
+  });
+  const blockerGate = createToolBlockerGate({
+    catalog: workerCatalog,
+    getEvents: () => workerEvents,
+    executionContext: { kind: "worker", workerId },
   });
   const workerSeenNudges = new Set<string>(initialNudges);
   let lastWorkerDailyCap = ctx.getLiveBudgetStatus?.().dailyCapUsd;
@@ -911,46 +897,30 @@ export async function runDelegatedWorker(
         });
         continue;
       }
-      if (!action.parseFailed && action.toolBlockers && action.toolBlockers.length > 0) {
-        const validation = validateToolBlockerClaims({
-          claims: action.toolBlockers,
-          events: workerEvents,
-          catalog: workerCatalog,
-          workerId,
-        });
-        if (validation.unsupported) {
-          const canCorrect =
-            !blockerCorrectionUsed &&
-            stepIdx + 1 < currentMaxSteps &&
-            !ctx.isBudgetExhausted?.() &&
-            (ctx.isReplay || !ctx.isCrewPaused?.());
-          if (canCorrect) {
-            blockerCorrectionUsed = true;
-            messages.push({ role: "assistant", content: res.content.slice(0, 500) });
-            messages.push({
-              role: "user",
-              content: formatToolBlockerCorrectionPrompt({
-                validation,
-                catalog: workerCatalog,
-                events: workerEvents,
-                workerId,
-              }),
-            });
-            continue;
-          }
-          workerBlockerValidation = validation;
-          finalToolBlockers = action.toolBlockers;
-          completedWithFinal = false;
-          finalVerdict = spec.mode === "verify" ? "fail" : action.verdict;
-          finalOutput = `${summarizeUnsupportedToolBlockers(validation)}\n${action.output}`;
-          break;
-        }
-        workerBlockerValidation = validation;
-        finalToolBlockers = action.toolBlockers;
-      } else {
-        workerBlockerValidation = null;
-        finalToolBlockers = undefined;
+      const decision = blockerGate.evaluateFinal({
+        claims: action.toolBlockers,
+        parseFailed: action.parseFailed,
+        canRetry:
+          stepIdx + 1 < currentMaxSteps &&
+          !ctx.isBudgetExhausted?.() &&
+          (ctx.isReplay || !ctx.isCrewPaused?.()),
+      });
+      if (decision.action === "correct") {
+        messages.push({ role: "assistant", content: res.content.slice(0, 600) });
+        messages.push({ role: "user", content: decision.prompt });
+        continue;
       }
+      workerBlockerValidation = decision.validation;
+      if (decision.action === "reject") {
+        workerBlockerSummary = decision.summary;
+        finalToolBlockers = action.toolBlockers;
+        completedWithFinal = false;
+        finalVerdict = spec.mode === "verify" ? "fail" : action.verdict;
+        finalOutput = `${decision.summary}\n${action.output}`;
+        break;
+      }
+      workerBlockerSummary = null;
+      finalToolBlockers = decision.validation ? action.toolBlockers : undefined;
       completedWithFinal = !action.parseFailed;
       exitedMalformed = Boolean(action.parseFailed);
       finalVerdict = action.parseFailed && spec.mode === "verify" ? "fail" : action.verdict;
@@ -1022,14 +992,9 @@ export async function runDelegatedWorker(
       }
     } else {
       const explicitAllowlist = spec.persistentAgent?.allowedTools ?? [];
-      const coreAlwaysAllowed =
-        action.tool === "work.list" ||
-        action.tool === "work.getEvidence" ||
-        action.tool === "agent.updateMemory" ||
-        action.tool === "fleet.extendTurns";
       const passesExplicitAllowlist =
         explicitAllowlist.length === 0 ||
-        coreAlwaysAllowed ||
+        WORKER_CORE_ALWAYS_ALLOWED.has(action.tool) ||
         explicitAllowlist.includes(action.tool);
       const isAllowed =
         passesExplicitAllowlist &&
@@ -1139,7 +1104,7 @@ export async function runDelegatedWorker(
       atMs: ctx.nowMs(),
       kind: "decision",
       plane: "agent",
-      summary: `Worker "${spec.role}" (${workerId}): ${summarizeUnsupportedToolBlockers(workerBlockerValidation)}`,
+      summary: `Worker "${spec.role}" (${workerId}): ${workerBlockerSummary ?? ""}`,
       outcome: "Rejected unsupported tool blocker claims",
       toolBlockerVerdicts: workerBlockerValidation.verdicts,
     });

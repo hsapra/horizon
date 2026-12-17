@@ -85,9 +85,7 @@ import type { SandboxManager } from "./sandbox-manager.js";
 import {
   type ToolBlockerValidationResult,
   buildLeadToolCatalog,
-  formatToolBlockerCorrectionPrompt,
-  summarizeUnsupportedToolBlockers,
-  validateToolBlockerClaims,
+  createToolBlockerGate,
 } from "./tool-receipts.js";
 import type { EncryptedHostVault } from "./vault.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
@@ -701,7 +699,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   let totalCostUsd = 0;
   let finalStep: Extract<RunnerStep, { type: "final" }> | null = null;
   let finalBlockerValidation: ToolBlockerValidationResult | null = null;
-  let blockerCorrectionUsed = false;
+  let finalBlockerSummary: string | null = null;
+  const blockerGate = createToolBlockerGate({
+    catalog: leadToolCatalog,
+    getEvents: () => events,
+    executionContext: { kind: "lead" },
+  });
   let consecutiveParseFailures = 0;
   let hitDailyBudgetMidRun = false;
   let pausedMidRun = false;
@@ -856,20 +859,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       break;
     }
     pollAndInjectLiveBudget();
-    const activeDailyCap = getCurrentDailyCap();
-    if (!isReplay && activeDailyCap > 0 && spentBeforeRun + totalCostUsd >= activeDailyCap) {
+    if (!hasBudgetRemaining()) {
       hitDailyBudgetMidRun = true;
       break;
-    }
-    if (!isReplay && input.getOrgMonthlyBudgetStatus) {
-      const orgBudget = input.getOrgMonthlyBudgetStatus();
-      if (
-        orgBudget.monthlyCapUsd > 0 &&
-        orgBudget.spentThisMonthUsd + totalCostUsd >= orgBudget.monthlyCapUsd
-      ) {
-        hitDailyBudgetMidRun = true;
-        break;
-      }
     }
     pollAndInjectLiveNudges();
     if (!isReplay && currentMaxSteps >= 3 && stepIdx === currentMaxSteps - 2) {
@@ -923,40 +915,21 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         });
         continue;
       }
-      if (!step.parseFailed && step.toolBlockers && step.toolBlockers.length > 0) {
-        const validation = validateToolBlockerClaims({
-          claims: step.toolBlockers,
-          events,
-          catalog: leadToolCatalog,
-        });
-        if (validation.unsupported) {
-          const canCorrect =
-            !blockerCorrectionUsed &&
-            stepIdx + 1 < currentMaxSteps &&
-            hasBudgetRemaining() &&
-            (isReplay || input.getCrewStatus?.() !== "paused");
-          if (canCorrect) {
-            blockerCorrectionUsed = true;
-            messages.push({ role: "assistant", content: llmRes.content.slice(0, 600) });
-            messages.push({
-              role: "user",
-              content: formatToolBlockerCorrectionPrompt({
-                validation,
-                catalog: leadToolCatalog,
-                events,
-              }),
-            });
-            continue;
-          }
-          finalBlockerValidation = validation;
-          finalStep = step;
-          break;
-        }
-        finalBlockerValidation = validation;
-        finalStep = step;
-        break;
+      const decision = blockerGate.evaluateFinal({
+        claims: step.toolBlockers,
+        parseFailed: step.parseFailed,
+        canRetry:
+          stepIdx + 1 < currentMaxSteps &&
+          hasBudgetRemaining() &&
+          (isReplay || input.getCrewStatus?.() !== "paused"),
+      });
+      if (decision.action === "correct") {
+        messages.push({ role: "assistant", content: llmRes.content.slice(0, 600) });
+        messages.push({ role: "user", content: decision.prompt });
+        continue;
       }
-      finalBlockerValidation = null;
+      finalBlockerValidation = decision.validation;
+      finalBlockerSummary = decision.action === "reject" ? decision.summary : null;
       finalStep = step;
       break;
     }
@@ -1083,10 +1056,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         delegationDepth: 0,
         workerPool,
         deliveryTelemetry,
-        isBudgetExhausted: () => {
-          const cap = getCurrentDailyCap();
-          return !isReplay && cap > 0 && spentBeforeRun + totalCostUsd >= cap;
-        },
+        isBudgetExhausted: () => !hasBudgetRemaining(),
         getLiveBudgetStatus,
         ...(input.getCrewStatus
           ? { isCrewPaused: () => !isReplay && input.getCrewStatus?.() === "paused" }
@@ -1451,31 +1421,27 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     });
     const parsedWrap = parseRunnerStep(wrapRes.content);
     if (parsedWrap.type === "final") {
-      if (
-        !parsedWrap.parseFailed &&
-        parsedWrap.toolBlockers &&
-        parsedWrap.toolBlockers.length > 0
-      ) {
-        finalBlockerValidation = validateToolBlockerClaims({
-          claims: parsedWrap.toolBlockers,
-          events,
-          catalog: leadToolCatalog,
-        });
-      } else {
-        finalBlockerValidation = null;
-      }
+      const decision = blockerGate.evaluateFinal({
+        claims: parsedWrap.toolBlockers,
+        parseFailed: parsedWrap.parseFailed,
+        canRetry: false,
+      });
+      finalBlockerValidation = decision.validation;
+      finalBlockerSummary = decision.action === "reject" ? decision.summary : null;
       finalStep = parsedWrap;
     }
   }
 
   const hasUnsupportedToolBlockers = Boolean(finalBlockerValidation?.unsupported);
+  const parsedFinal = finalStep && !finalStep.parseFailed ? finalStep : null;
+  const validFinal = parsedFinal && !hasUnsupportedToolBlockers ? parsedFinal : null;
 
-  if (canUseWorkspaceDisk && finalStep?.planUpdate && !hasUnsupportedToolBlockers) {
+  if (canUseWorkspaceDisk && validFinal?.planUpdate) {
     mkdirSync(crewDir, { recursive: true });
-    writeFileSync(join(crewDir, "PLAN.md"), finalStep.planUpdate, "utf8");
+    writeFileSync(join(crewDir, "PLAN.md"), validFinal.planUpdate, "utf8");
   }
-  if (canUseWorkspaceDisk && finalStep?.memoryUpdate && !hasUnsupportedToolBlockers) {
-    writeCrewMemory(crewDir, finalStep.memoryUpdate, "replace");
+  if (canUseWorkspaceDisk && validFinal?.memoryUpdate) {
+    writeCrewMemory(crewDir, validFinal.memoryUpdate, "replace");
     memorySavedThisRun = true;
   } else if (
     !isReplay &&
@@ -1497,8 +1463,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }
 
   const finishedAt = input.nowMs();
-  const parsedFinal = finalStep && !finalStep.parseFailed ? finalStep : null;
-  const validFinal = parsedFinal && !hasUnsupportedToolBlockers ? parsedFinal : null;
   const action = hasUnsupportedToolBlockers
     ? "rejected_unsupported_tool_blockers"
     : (validFinal?.action ??
@@ -1508,8 +1472,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           ? "checkpoint_daily_budget"
           : "complete_tool_steps"));
   const summary =
-    hasUnsupportedToolBlockers && finalBlockerValidation
-      ? summarizeUnsupportedToolBlockers(finalBlockerValidation)
+    hasUnsupportedToolBlockers && finalBlockerSummary
+      ? finalBlockerSummary
       : (validFinal?.summary ??
         (finalStep?.parseFailed
           ? "Cycle paused after malformed model output; retrying on next tick."
@@ -1530,13 +1494,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const llmTurns = events.filter((e) => e.kind === "llm_turn").length;
   const plane: "script" | "agent" = llmTurns === 0 ? "script" : "agent";
 
-  if (!isReplay && status === "needs_human_input" && !hasUnsupportedToolBlockers) {
+  if (!isReplay && validFinal?.status === "needs_human_input") {
     const brief = await composeInboxBrief({
       category: "known_unknown",
       crewName: input.crew.name,
       crewGoal: goalHeadline,
       rawTitle: action,
-      rawContext: finalStep?.inboxQuestion || summary,
+      rawContext: validFinal.inboxQuestion || summary,
       orgModel: input.orgModel,
       ...(apiKey ? { apiKey } : {}),
       fetchImpl: input.fetchImpl,
@@ -1596,14 +1560,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
   const hadToolCall = events.some((e) => e.kind === "tool_call");
   const groundedReadings =
-    !hasUnsupportedToolBlockers &&
-    hadToolCall &&
-    finalStep?.kpiReadings &&
-    Object.keys(finalStep.kpiReadings).length > 0
-      ? finalStep.kpiReadings
+    hadToolCall && validFinal?.kpiReadings && Object.keys(validFinal.kpiReadings).length > 0
+      ? validFinal.kpiReadings
       : undefined;
 
-  const passed = Boolean(validFinal) && status === "progressed" && !hadToolError;
+  const passed = validFinal?.status === "progressed" && !hadToolError;
 
   const recentOutcomes = isReplay
     ? []

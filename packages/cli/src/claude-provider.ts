@@ -13,11 +13,7 @@ interface ClaudeJsonOutput {
   };
 }
 
-/**
- * Builds isolated CLI argv for host-managed `claude` completion turns:
- * `--tools ""` disables built-in tools and `--strict-mcp-config` (with no `--mcp-config`)
- * blocks host/plugin MCP servers so execution stays inside Horizon's host boundary.
- */
+// Claude CLI: `--tools ""` disables built-in tools; `--strict-mcp-config` without `--mcp-config` ignores all user/plugin MCP servers.
 export function buildLocalClaudeCliArgs(request: LlmChatRequest): string[] {
   const prompt = request.messages
     .map((m) => `[${m.role.toUpperCase()}]\n${m.content}`)
@@ -43,10 +39,6 @@ export function buildLocalClaudeCliArgs(request: LlmChatRequest): string[] {
   return args;
 }
 
-/**
- * Isolated host-side adapter invoking the local authenticated `claude` CLI in pure
- * completion mode (`--tools ""` and `--strict-mcp-config` keep execution inside Horizon's boundary).
- */
 export async function callLocalClaudeCli(request: LlmChatRequest): Promise<LlmChatResponse> {
   const args = buildLocalClaudeCliArgs(request);
 

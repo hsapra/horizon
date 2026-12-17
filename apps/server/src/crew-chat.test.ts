@@ -9,6 +9,7 @@ import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { DEFAULT_WORKER_STEPS, MAX_WORKER_STEPS } from "./fleet-worker.js";
 import { DEFAULT_CHECKPOINT_STEPS } from "./runner-helpers.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -34,14 +35,8 @@ function createDeferred(): { readonly promise: Promise<void>; readonly resolve: 
   return { promise, resolve: resolveFn };
 }
 
-function openAiJsonResponse(content: string): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage: { prompt_tokens: 120, completion_tokens: 60 },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+function openAiJsonResponse(init: RequestInit | undefined, content: string): Response {
+  return scriptedOpenAiReply(init, content, { prompt_tokens: 120, completion_tokens: 60 });
 }
 
 describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
@@ -81,6 +76,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
         // Inject a live human nudge right as Step 1 executes
         liveNudges.push("Prioritize auth bugfix before touching docs");
         return openAiJsonResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "workspace.listFiles",
@@ -91,6 +87,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
       }
 
       return openAiJsonResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -173,6 +170,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
           // Inject live nudge while worker is between step 1 and step 2
           liveNudges.push("Skip legacy v1 modules during audit");
           return openAiJsonResponse(
+            init,
             JSON.stringify({
               type: "tool_call",
               tool: "workspace.listFiles",
@@ -182,6 +180,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
           );
         }
         return openAiJsonResponse(
+          init,
           JSON.stringify({
             type: "final",
             summary: "Completed audit skipping legacy v1 modules per live nudge.",
@@ -193,6 +192,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
       leadCalls += 1;
       if (leadCalls === 1) {
         return openAiJsonResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -211,6 +211,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
         );
       }
       return openAiJsonResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -279,6 +280,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
 
       if (callCount < 3) {
         return openAiJsonResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "workspace.listFiles",
@@ -289,6 +291,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
       }
 
       return openAiJsonResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -336,11 +339,12 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
     let status: CrewStatus = "active";
     let llmCalls = 0;
 
-    const fetchImpl: typeof fetch = async () => {
+    const fetchImpl: typeof fetch = async (_url, init) => {
       llmCalls += 1;
       // Pause right after step 1 returns a tool call
       status = "paused";
       return openAiJsonResponse(
+        init,
         JSON.stringify({
           type: "tool_call",
           tool: "workspace.listFiles",
@@ -406,6 +410,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
           expect(sys).toContain("LIVE IN-FLIGHT RUN (ACTIVE RIGHT NOW)");
           expect(sys).toContain("Draft EMEA outbound sequence");
           return openAiJsonResponse(
+            init,
             JSON.stringify({
               reply:
                 "Currently mid-run on Step 1/15 inspecting the enterprise pipeline. Next up in PLAN.md is drafting the EMEA outbound sequence.",
@@ -417,6 +422,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
         // Post-cycle semantic compaction call triggered by new qualitative DACH steering
         if (sys.includes("You compact and semantically reconcile")) {
           return openAiJsonResponse(
+            init,
             [
               "## Settled State & Reconciled Decisions",
               "- Focus strictly on DACH enterprise leads first.",
@@ -438,6 +444,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
           leadStep1Entered.resolve();
           await leadStep1Gate.promise;
           return openAiJsonResponse(
+            init,
             JSON.stringify({
               type: "tool_call",
               tool: "workspace.listFiles",
@@ -447,6 +454,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
           );
         }
         return openAiJsonResponse(
+          init,
           JSON.stringify({
             type: "final",
             status: "progressed",

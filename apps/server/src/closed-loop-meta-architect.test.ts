@@ -20,6 +20,7 @@ import { readFleetTopology, writeFleetTopology } from "./fleet-topology-store.js
 import { buildForensicDigest } from "./meta-forensics.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import { selectDuePrograms } from "./program-runner.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -41,19 +42,14 @@ function makeTempDir(prefix: string): string {
 }
 
 function openAiJson(
+  init: RequestInit | undefined,
   content: string,
-  usage: { readonly prompt_tokens?: number; readonly completion_tokens?: number } = {
+  usage: { prompt_tokens?: number; completion_tokens?: number } = {
     prompt_tokens: 400,
     completion_tokens: 120,
   },
 ): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage,
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+  return scriptedOpenAiReply(init, content, usage);
 }
 
 function parseChatMessages(init?: RequestInit): { role: string; content: string }[] {
@@ -291,6 +287,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       const sys = msgs[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "script",
@@ -305,6 +302,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       }
       const isCandidate = sys.includes("software/pr_monitor.py");
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -362,6 +360,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       const sys = msgs[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "script",
@@ -376,6 +375,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       }
       const isCandidate = sys.includes("software/auto_poster.py");
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -457,6 +457,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       const sys = msgs[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "fleet_topology",
@@ -476,6 +477,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       }
       const isCandidate = sys.includes("security-reviewer");
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -544,6 +546,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       const sys = msgs[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "fleet_topology",
@@ -556,6 +559,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       }
       const isCandidate = sys.includes("github.createPullRequest");
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -611,6 +615,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       const usr = msgs[1]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "skill",
@@ -625,6 +630,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
         judgeCalls += 1;
         const compliant = usr.includes("47/47 tests passed");
         return openAiJson(
+          init,
           JSON.stringify({
             compliant,
             reason: compliant
@@ -635,6 +641,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       }
       const isCandidate = sys.includes("skills/cite-tests.md");
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -676,6 +683,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       const sys = msgs[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "skill",
@@ -688,10 +696,11 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       }
       if (sys.includes("skills/risky-shortcut.md") && tickNum >= 1) {
         // Post-promotion live runs fail / return malformed output -> low primaryScore + counterMetric spike!
-        return openAiJson("NOT_VALID_JSON_DEGRADED_LIVE_OUTPUT");
+        return openAiJson(init, "NOT_VALID_JSON_DEGRADED_LIVE_OUTPUT");
       }
       const isCandidate = sys.includes("skills/risky-shortcut.md");
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",

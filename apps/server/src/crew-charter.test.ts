@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Crew, HorizonWorkbenchState } from "@horizon/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildLiveConnectorTools, invokeLiveTool } from "./runner-connectors.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -240,25 +241,17 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
         };
         const userMsg = body.messages?.find((m) => m.role === "user")?.content ?? "";
         capturedPrompts.push(userMsg);
-        return new Response(
+        return scriptedOpenAiReply(
+          init,
           JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    type: "final",
-                    status: "needs_human_input",
-                    action: "Confirm enterprise routing",
-                    summary: "Need confirmation on EMEA lead threshold",
-                    inboxQuestion: "Should EMEA accounts under 50 seats auto-route to Sales?",
-                    nextCheckSeconds: 300,
-                  }),
-                },
-              },
-            ],
-            usage: { prompt_tokens: 100, completion_tokens: 50 },
+            type: "final",
+            status: "needs_human_input",
+            action: "Confirm enterprise routing",
+            summary: "Need confirmation on EMEA lead threshold",
+            inboxQuestion: "Should EMEA accounts under 50 seats auto-route to Sales?",
+            nextCheckSeconds: 300,
           }),
-          { status: 200, headers: { "content-type": "application/json" } },
+          { prompt_tokens: 100, completion_tokens: 50 },
         );
       }
       return new Response(JSON.stringify({ ok: true }), {
@@ -491,13 +484,7 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
             nextCheckSeconds: 300,
           });
         }
-        return new Response(
-          JSON.stringify({
-            choices: [{ message: { content } }],
-            usage: { prompt_tokens: 80, completion_tokens: 40 },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+        return scriptedOpenAiReply(init, content, { prompt_tokens: 80, completion_tokens: 40 });
       }
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,

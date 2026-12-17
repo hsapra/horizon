@@ -14,6 +14,7 @@ import {
   readFleetTopology,
   writeFleetTopology,
 } from "./fleet-topology-store.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -28,14 +29,8 @@ afterEach(async () => {
   }
 });
 
-function openAiJson(content: string): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage: { prompt_tokens: 180, completion_tokens: 60 },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+function openAiJson(init: RequestInit | undefined, content: string): Response {
+  return scriptedOpenAiReply(init, content, { prompt_tokens: 180, completion_tokens: 60 });
 }
 
 describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Craft Memory", () => {
@@ -49,6 +44,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
       };
       capturedSystemPrompts.push(body.messages?.[0]?.content ?? "");
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -218,6 +214,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
         specialistStep += 1;
         if (specialistStep === 1) {
           return openAiJson(
+            init,
             JSON.stringify({
               type: "tool_call",
               tool: "agent.updateMemory",
@@ -232,6 +229,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
         }
         if (specialistStep === 2) {
           return openAiJson(
+            init,
             JSON.stringify({
               type: "final",
               summary: "Saved durable SQL craft memory.",
@@ -240,6 +238,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
         }
         secondRunSpecialistUserPrompt = userPrompt;
         return openAiJson(
+          init,
           JSON.stringify({
             type: "final",
             summary: "Resumed with persisted SQL craft memory.",
@@ -251,6 +250,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
       if (coordStep === 1) {
         // Attempt unregistered ad-hoc throwaway role -> MUST be rejected cleanly!
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -266,6 +266,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
       if (coordStep === 2) {
         // Hand off to registered persistent agent `sql-analyst` -> succeeds!
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -277,6 +278,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
         );
       }
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",

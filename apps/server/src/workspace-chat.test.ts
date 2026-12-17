@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { HorizonWorkbenchState, SessionRecord } from "@horizon/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { crewSlug } from "./daemon-helpers.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import {
   MAX_CHAT_ATTACHMENTS,
@@ -197,7 +198,8 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       // Live crew run turn
       leadStep1Entered.resolve();
       await leadStep1Gate.promise;
-      return openAiJsonResponse(
+      return scriptedOpenAiReply(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -205,6 +207,7 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
           summary: "Finished check.",
           nextCheckSeconds: 60,
         }),
+        { prompt_tokens: 180, completion_tokens: 90 },
       );
     };
 

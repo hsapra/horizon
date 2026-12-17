@@ -39,7 +39,7 @@ export type RunnerStep =
     }
   | {
       readonly type: "final";
-      readonly status: "progressed" | "needs_human_input";
+      readonly status: "progressed" | "needs_human_input" | "waiting" | "blocked";
       readonly action: string;
       readonly summary: string;
       readonly overallProgress?: string;
@@ -517,7 +517,12 @@ export function parseRunnerStep(raw: string): RunnerStep {
           parseFailed: true,
         };
       }
-      const status = parsed.status === "needs_human_input" ? "needs_human_input" : "progressed";
+      const status =
+        parsed.status === "needs_human_input" ||
+        parsed.status === "blocked" ||
+        parsed.status === "waiting"
+          ? parsed.status
+          : "progressed";
       const rawNext =
         typeof parsed.nextCheckSeconds === "number" && Number.isFinite(parsed.nextCheckSeconds)
           ? parsed.nextCheckSeconds

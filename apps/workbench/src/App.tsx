@@ -112,7 +112,22 @@ export function App() {
   const [authenticatedRole, setAuthenticatedRole] = useState<InviteRole>("admin");
   const [authenticatedTeams, setAuthenticatedTeams] = useState<readonly string[]>([]);
   const [reviewId, setReviewId] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 767px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setCollapsed(true);
+      }
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const [toast, setToast] = useState<string | null>(null);
   const [connection, setConnection] = useState<Connection>("probing");
   const [wikiRevision, setWikiRevision] = useState(0);

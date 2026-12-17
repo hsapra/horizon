@@ -321,6 +321,7 @@ export function ConnectorsAndMcpPanel({
               api={api}
               offline={offline}
               doctor={doctor}
+              isAdmin={isAdmin}
               controlPlaneUrl={controlPlaneUrl}
               entry={status[s.id]}
               onDisconnect={() => void handleDisconnect(s.id)}
@@ -344,6 +345,7 @@ export function ConnectorsAndMcpPanel({
               api={api}
               offline={offline}
               doctor={doctor}
+              isAdmin={isAdmin}
               controlPlaneUrl={controlPlaneUrl}
               entry={status[s.id]}
               onDisconnect={() => void handleDisconnect(s.id)}
@@ -360,6 +362,7 @@ export function ConnectorsAndMcpPanel({
               api={api}
               offline={offline}
               doctor={doctor}
+              isAdmin={isAdmin}
               controlPlaneUrl={controlPlaneUrl}
               entry={status[s.id]}
               onDisconnect={() => void handleDisconnect(s.id)}
@@ -388,6 +391,7 @@ export function ConnectorsAndMcpPanel({
               api={api}
               offline={workspaceOffline}
               doctor={doctor}
+              isAdmin={isAdmin}
               controlPlaneUrl={controlPlaneUrl}
               entry={status.slack}
               onDisconnect={() => void handleDisconnect("slack")}
@@ -406,6 +410,7 @@ function SurfaceRow({
   api,
   offline,
   doctor,
+  isAdmin,
   controlPlaneUrl,
   entry,
   onConnected,
@@ -415,6 +420,7 @@ function SurfaceRow({
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly doctor?: Doctor | null | undefined;
+  readonly isAdmin: boolean;
   readonly controlPlaneUrl?: string | undefined;
   readonly entry?: ConnectorStatusEntry | undefined;
   readonly onConnected: (account?: string) => void;
@@ -427,7 +433,9 @@ function SurfaceRow({
   const connected = Boolean(entry?.connected) || check.kind === "ok";
   const account = entry?.account;
   const ghCli =
-    surface.id === "github" && doctor?.githubCli?.authenticated ? doctor.githubCli : null;
+    surface.id === "github" && isAdmin && doctor?.githubCli?.authenticated
+      ? doctor.githubCli
+      : null;
   const ghLogin = ghCli?.login ? `@${ghCli.login.replace(/^@/, "")}` : undefined;
   const manifest = surface.id === "slack" ? slackAppManifest(controlPlaneUrl) : null;
 
@@ -439,7 +447,7 @@ function SurfaceRow({
         detail={surface.detail}
         trailing={
           connected ? (
-            <span className="inline-flex shrink-0 items-center gap-2 text-[12.5px] text-[var(--ink-secondary)]">
+            <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-2 text-[12.5px] text-[var(--ink-secondary)]">
               {account ? <span>{account}</span> : null}
               <Ready />
               {!offline ? (
@@ -453,7 +461,7 @@ function SurfaceRow({
               ) : null}
             </span>
           ) : (
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <div className="flex shrink-0 flex-col items-end gap-1.5 sm:flex-row sm:items-center">
               {ghCli ? (
                 <RowButton
                   disabled={offline || check.kind === "running"}

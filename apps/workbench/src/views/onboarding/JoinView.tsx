@@ -69,7 +69,7 @@ export function JoinView({ token, orgName, api, onTokenReady, onJoined }: JoinVi
             />
           </div>
 
-          <div className="mt-8 flex items-center justify-end gap-2 border-t border-[var(--border)] pt-5">
+          <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
             <Button variant="ghost" disabled={finishing} onClick={() => void finish()}>
               Skip for now
             </Button>

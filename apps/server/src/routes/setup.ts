@@ -684,6 +684,10 @@ export async function handleMutatingSetupRoutes(
     const mode = body.mode === "cli" ? "cli" : "token";
     let token = typeof body.token === "string" ? body.token.trim() : "";
     if (connector === "github" && mode === "cli") {
+      // The host's gh login belongs to the admin who runs this machine, never to a teammate.
+      if (!requireRole(ctx, req, res, ["admin"])) {
+        return true;
+      }
       const cliToken = await ctx.readGitHubCliToken();
       if (!cliToken) {
         sendJson(res, 200, {

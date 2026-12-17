@@ -30,6 +30,7 @@ import {
 } from "./persistence.js";
 import { handleChatRoutes } from "./routes/chat.js";
 import {
+  InvalidJsonError,
   PayloadTooLargeError,
   type RouteContext,
   applyCorsHeaders,
@@ -608,6 +609,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
         sendJson(res, 413, { error: "payload_too_large" });
+        return;
+      }
+      if (err instanceof InvalidJsonError) {
+        sendJson(res, 400, { error: "invalid_json" });
         return;
       }
       sendJson(res, 500, {

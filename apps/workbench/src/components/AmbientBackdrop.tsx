@@ -124,7 +124,7 @@ export function AmbientBackdrop({ preset }: { readonly preset: BackdropPreset })
         src={src}
         alt=""
         decoding="async"
-        className="h-full w-full object-cover object-bottom opacity-100 transition-opacity duration-200"
+        className="h-full w-full object-cover object-right-bottom opacity-100 transition-opacity duration-200"
       />
       <div className="backdrop-mist absolute inset-0" />
     </div>

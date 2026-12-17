@@ -120,16 +120,16 @@
 @layer components {
   .backdrop-mist {
     background: radial-gradient(
-        ellipse 58% 52% at 58% 40%,
-        oklch(1 0 0 / 0.46) 0%,
-        oklch(1 0 0 / 0.22) 55%,
-        oklch(1 0 0 / 0.03) 100%
+        ellipse 54% 52% at 46% 42%,
+        oklch(1 0 0 / 0.42) 0%,
+        oklch(1 0 0 / 0.16) 56%,
+        oklch(1 0 0 / 0.02) 100%
       ),
       linear-gradient(
-        to bottom,
-        oklch(1 0 0 / 0.14) 0%,
-        oklch(1 0 0 / 0.03) 62%,
-        oklch(1 0 0 / 0.06) 100%
+        to right,
+        oklch(1 0 0 / 0.22) 0%,
+        oklch(1 0 0 / 0.06) 36%,
+        oklch(1 0 0 / 0.01) 100%
       );
   }
 

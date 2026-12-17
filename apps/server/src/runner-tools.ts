@@ -938,6 +938,62 @@ export async function executeBuiltInTool(
         recordWorkerSpawnTelemetry(ctx.deliveryTelemetry, spec.mode);
       }
     }
+    const runWorkerBounded = (
+      spec: (typeof specs)[number],
+      opts?: { readonly workerId: string; readonly spawnSeq: number },
+    ) => {
+      const execOne = async () => {
+        const entityKey = spec.entityKey?.trim();
+        const needsOwnerClaim = Boolean(
+          entityKey && ctx.store && (spec.mode === "coder" || spec.mode === "manager"),
+        );
+        const ownerId = opts?.workerId ?? `${ctx.runId}_${spec.role}_${ctx.nowMs()}`;
+        if (needsOwnerClaim && entityKey && ctx.store) {
+          const nowClaim = ctx.nowMs();
+          const currentItem = canUseWorkspaceDisk
+            ? readBacklog(ctx.crewDir).find((w) => w.id === entityKey || w.entityKey === entityKey)
+            : undefined;
+          const claim = ctx.store.tryClaimWorkItem(
+            {
+              crewId: ctx.crew.id,
+              itemKey: entityKey,
+              ownerId,
+              ownerRole: spec.role,
+              claimedAtMs: nowClaim,
+              leaseExpiresAtMs: nowClaim + 5 * 60_000,
+              expectedRevision: currentItem?.revision ?? 0,
+            },
+            nowClaim,
+          );
+          if (!claim.ok) {
+            return {
+              workerId: ownerId,
+              role: spec.role,
+              mode: spec.mode,
+              depth: childDepth,
+              tier: "specialist" as const,
+              model: ctx.fleetModels.specialist,
+              stepsUsed: 0,
+              completionStatus: "failed" as const,
+              toolCalls: 0,
+              costUsd: 0,
+              entityKey,
+              verdict: "fail" as const,
+              output: `Work item "${entityKey}" is already owned by active worker "${claim.holder.ownerRole}" (${claim.holder.ownerId}). Wait or resume the existing owner instead of racing.`,
+            };
+          }
+        }
+        try {
+          return await runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool, opts);
+        } finally {
+          if (needsOwnerClaim && entityKey && ctx.store) {
+            ctx.store.releaseWorkItemClaim(ctx.crew.id, entityKey, ownerId);
+          }
+        }
+      };
+      return ctx.workerPool ? ctx.workerPool.runInSlot(execOne) : execOne();
+    };
+
     const isAsync = args.async === true && !ctx.isReplay && Boolean(ctx.workerPool);
     if (isAsync && ctx.workerPool) {
       const launched = specs.map((spec) => {
@@ -950,10 +1006,7 @@ export async function executeBuiltInTool(
           depth: childDepth,
           ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
         };
-        const promise = runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool, {
-          workerId,
-          spawnSeq,
-        });
+        const promise = runWorkerBounded(spec, { workerId, spawnSeq });
         ctx.workerPool?.register(handle, promise);
         return handle;
       });
@@ -971,9 +1024,7 @@ export async function executeBuiltInTool(
         }),
       };
     }
-    const results = await Promise.all(
-      specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
-    );
+    const results = await Promise.all(specs.map((spec) => runWorkerBounded(spec)));
     const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
     return {
       handled: true,

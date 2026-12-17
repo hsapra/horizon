@@ -10,7 +10,8 @@ import type {
   WorkItem,
 } from "@horizon/core";
 import { normalizeWorkItemStatus } from "@horizon/core";
-import { upsertBacklogItem } from "./crew-backlog.js";
+import { canonicalIdempotencyKey } from "@horizon/runtime";
+import { readBacklog, upsertBacklogItem } from "./crew-backlog.js";
 import type { InboundCrewTrigger } from "./crew-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 
@@ -86,6 +87,40 @@ export function selectDuePrograms(input: {
   return due;
 }
 
+/**
+ * Deterministic deduplication key scoped per organization, source event or schedule period,
+ * entity, and program operation so duplicate deliveries execute once.
+ */
+export function buildProgramDedupeKey(input: {
+  readonly orgId?: string;
+  readonly crewId: string;
+  readonly program: FleetProgram;
+  readonly trigger?: InboundCrewTrigger;
+  readonly nowMs: number;
+}): string {
+  const org = (input.orgId ?? "default").trim() || "default";
+  if (input.trigger) {
+    const sourceKey =
+      input.trigger.eventId?.trim() ||
+      canonicalIdempotencyKey({
+        crewId: input.crewId,
+        actionType: `prog_evt:${input.program.id}:${input.trigger.topic}`,
+        args: {
+          org,
+          actor: input.trigger.actor,
+          entityKey: input.trigger.entityKey ?? "",
+          payload: input.trigger.payload,
+        },
+      });
+    return `prog:${org}:${input.crewId}:${input.program.id}:evt:${sourceKey}:${input.trigger.entityKey ?? ""}`;
+  }
+  const schedTrig = (input.program.triggers ?? []).find((t) => t.kind === "schedule");
+  const intervalMs =
+    Math.max(10, schedTrig?.kind === "schedule" ? schedTrig.intervalSec : 60) * 1000;
+  const periodBucket = Math.floor(input.nowMs / intervalMs);
+  return `prog:${org}:${input.crewId}:${input.program.id}:period:${periodBucket}`;
+}
+
 export interface ProgramExecutionOutcome {
   readonly programId: string;
   readonly path: string;
@@ -94,6 +129,11 @@ export interface ProgramExecutionOutcome {
   readonly durationMs: number;
   readonly escalateToAgent: boolean;
   readonly escalatedWorkItemId?: string;
+  readonly targetOwnerRole?: string;
+  readonly entityKey?: string;
+  readonly decisionRequired?: string;
+  readonly evidence?: readonly string[];
+  readonly programOutput?: Record<string, unknown>;
   readonly updatedProgram: FleetProgram;
   readonly traceEvent: TraceEvent;
 }
@@ -258,6 +298,75 @@ export async function executeFleetProgram(input: {
       ? (runRes.json as Record<string, unknown>)
       : {};
   const rawStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "ok";
+  const explicitErrorMsg =
+    typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : undefined;
+  const isExplicitProgramError =
+    rawStatus === "error" ||
+    rawStatus === "failed" ||
+    rawStatus === "failure" ||
+    parsed.ok === false ||
+    Boolean(explicitErrorMsg);
+
+  // Explicit error payload MUST fail even when the subprocess exited with code 0.
+  if (isExplicitProgramError) {
+    const errMsg =
+      explicitErrorMsg ??
+      (typeof parsed.message === "string" && parsed.message.trim()
+        ? parsed.message.trim().slice(0, 260)
+        : typeof parsed.summary === "string" && parsed.summary.trim()
+          ? parsed.summary.trim().slice(0, 260)
+          : `Program ${program.path} reported status=${rawStatus}`);
+    const health = nextHealth(program.health, {
+      nowMs: finishedAt,
+      status: "error",
+      durationMs,
+      error: errMsg,
+    });
+    const updatedProgram: FleetProgram = { ...program, health };
+    let escalatedWorkItemId: string | undefined;
+    const shouldEscalateRepair = health.consecutiveFailures >= 2;
+    if (shouldEscalateRepair) {
+      const repair = upsertBacklogItem(
+        input.crewDir,
+        {
+          title: `Repair failing autonomous program ${program.path}`,
+          objective: `Restore reliable $0 autonomous execution of ${program.path}`,
+          status: "ready",
+          priority: 4,
+          evidence: [`${health.consecutiveFailures} consecutive failures: ${errMsg}`],
+          nextAction: `Inspect ${program.path}, fix root cause, test via sandbox.runCode, and re-pin via program.register`,
+        },
+        finishedAt,
+      );
+      if (repair.ok) {
+        escalatedWorkItemId = repair.item.id;
+      }
+    }
+    return {
+      programId: program.id,
+      path: program.path,
+      status: "error",
+      summary: errMsg,
+      durationMs,
+      escalateToAgent: shouldEscalateRepair,
+      ...(escalatedWorkItemId ? { escalatedWorkItemId } : {}),
+      programOutput: parsed,
+      updatedProgram,
+      traceEvent: {
+        seq: input.seq,
+        atMs: startedAt,
+        kind: "tool_call",
+        tool: `program:${program.path}`,
+        effect: "read",
+        scope: "service",
+        args: { programId: program.id, trigger: input.trigger?.topic ?? "schedule" },
+        result: { status: "error", exitCode, error: errMsg, output: parsed },
+        durationMs,
+        provenance: [{ path: "/", kind: "recorded" }],
+      },
+    };
+  }
+
   const needsJudgment = rawStatus === "needs_judgment" || rawStatus === "escalate";
   const summary =
     typeof parsed.summary === "string" && parsed.summary.trim()
@@ -267,17 +376,42 @@ export async function executeFleetProgram(input: {
         : `Program ${program.path} completed cleanly`;
 
   let escalatedWorkItemId: string | undefined;
+  let targetOwnerRole: string | undefined;
+  let resolvedEntityKey: string | undefined = input.trigger?.entityKey;
+  let resolvedEvidence: readonly string[] | undefined;
   const workItemPayload =
     parsed.workItem && typeof parsed.workItem === "object" && !Array.isArray(parsed.workItem)
       ? (parsed.workItem as Record<string, unknown>)
       : undefined;
+  const decisionRequired =
+    typeof parsed.decisionRequired === "string" && parsed.decisionRequired.trim()
+      ? parsed.decisionRequired.trim().slice(0, 400)
+      : typeof parsed.decision === "string" && parsed.decision.trim()
+        ? parsed.decision.trim().slice(0, 400)
+        : typeof workItemPayload?.nextAction === "string" && workItemPayload.nextAction.trim()
+          ? workItemPayload.nextAction.trim().slice(0, 400)
+          : needsJudgment
+            ? summary
+            : undefined;
 
   if (needsJudgment) {
+    const requestedId =
+      typeof workItemPayload?.id === "string" && workItemPayload.id.trim()
+        ? workItemPayload.id.trim()
+        : undefined;
+    const existingItems = readBacklog(input.crewDir);
+    const existingItem = existingItems.find(
+      (i) =>
+        (requestedId && i.id === requestedId) ||
+        (input.trigger?.entityKey &&
+          (i.id === input.trigger.entityKey || i.entityKey === input.trigger.entityKey)),
+    );
     const title =
       typeof workItemPayload?.title === "string" && workItemPayload.title.trim()
         ? workItemPayload.title.trim()
-        : `Program ${program.path}: ${summary.slice(0, 80)}`;
-    const nextStatus = normalizeWorkItemStatus(workItemPayload?.status) ?? "ready";
+        : (existingItem?.title ?? `Program ${program.path}: ${summary.slice(0, 80)}`);
+    const nextStatus =
+      normalizeWorkItemStatus(workItemPayload?.status) ?? existingItem?.status ?? "ready";
     const evidence = Array.isArray(workItemPayload?.evidence)
       ? workItemPayload.evidence.filter(
           (e): e is string => typeof e === "string" && e.trim().length > 0,
@@ -288,12 +422,16 @@ export async function executeFleetProgram(input: {
           (e): e is string => typeof e === "string" && e.trim().length > 0,
         )
       : undefined;
+    const payloadOwnerRole =
+      typeof parsed.ownerRole === "string" && parsed.ownerRole.trim()
+        ? parsed.ownerRole.trim()
+        : typeof workItemPayload?.ownerRole === "string" && workItemPayload.ownerRole.trim()
+          ? workItemPayload.ownerRole.trim()
+          : undefined;
     const upserted = upsertBacklogItem(
       input.crewDir,
       {
-        ...(typeof workItemPayload?.id === "string" && workItemPayload.id.trim()
-          ? { id: workItemPayload.id.trim() }
-          : {}),
+        ...(requestedId ? { id: requestedId } : existingItem ? { id: existingItem.id } : {}),
         title,
         status: nextStatus,
         ...(typeof workItemPayload?.objective === "string"
@@ -304,18 +442,21 @@ export async function executeFleetProgram(input: {
           : {}),
         evidence,
         ...(criteria && criteria.length > 0 ? { successCriteria: criteria } : {}),
-        ...(typeof workItemPayload?.nextAction === "string"
-          ? { nextAction: workItemPayload.nextAction }
-          : { nextAction: summary }),
+        ...(decisionRequired ? { nextAction: decisionRequired } : { nextAction: summary }),
+        ...(resolvedEntityKey ? { entityKey: resolvedEntityKey } : {}),
+        ...(payloadOwnerRole ? { ownerRole: payloadOwnerRole } : {}),
         priority:
           typeof workItemPayload?.priority === "number" && Number.isFinite(workItemPayload.priority)
             ? workItemPayload.priority
-            : 4,
+            : (existingItem?.priority ?? 4),
       },
       finishedAt,
     );
     if (upserted.ok) {
       escalatedWorkItemId = upserted.item.id;
+      targetOwnerRole = upserted.item.ownerRole ?? existingItem?.ownerRole ?? payloadOwnerRole;
+      resolvedEntityKey = upserted.item.entityKey ?? upserted.item.id;
+      resolvedEvidence = upserted.item.evidence;
     }
   }
 
@@ -339,6 +480,11 @@ export async function executeFleetProgram(input: {
     durationMs,
     escalateToAgent: needsJudgment,
     ...(escalatedWorkItemId ? { escalatedWorkItemId } : {}),
+    ...(targetOwnerRole ? { targetOwnerRole } : {}),
+    ...(resolvedEntityKey ? { entityKey: resolvedEntityKey } : {}),
+    ...(decisionRequired ? { decisionRequired } : {}),
+    ...(resolvedEvidence ? { evidence: resolvedEvidence } : {}),
+    programOutput: parsed,
     updatedProgram,
     traceEvent: {
       seq: input.seq,
@@ -352,6 +498,9 @@ export async function executeFleetProgram(input: {
         status: finalStatus,
         summary,
         ...(escalatedWorkItemId ? { escalatedWorkItemId } : {}),
+        ...(targetOwnerRole ? { targetOwnerRole } : {}),
+        ...(decisionRequired ? { decisionRequired } : {}),
+        output: parsed,
       },
       durationMs,
       provenance: [{ path: "/", kind: "recorded" }],

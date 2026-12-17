@@ -35,6 +35,7 @@ export const MAX_DELEGATION_DEPTH = 3;
 export const DEFAULT_WORKER_STEPS = 8;
 export const MAX_WORKER_STEPS = 16;
 export const MAX_WORKER_ADAPTIVE_STEPS = 28;
+const DEFAULT_MAX_CONCURRENT_WORKERS = 4;
 const MAX_WORKER_TURN_EXTENSIONS = 2;
 const MAX_WORKER_STEPS_PER_EXTENSION = 6;
 
@@ -82,6 +83,8 @@ export interface BackgroundWorkerHandle {
 
 export interface BackgroundWorkerPool {
   register(handle: BackgroundWorkerHandle, promise: Promise<DelegatedWorkerResult>): void;
+  /** Executes `fn` under the pool's 4-slot concurrency semaphore (5th+ tasks wait). */
+  runInSlot<T>(fn: () => Promise<T>): Promise<T>;
   drainCompleted(): readonly DelegatedWorkerResult[];
   activeHandles(): readonly BackgroundWorkerHandle[];
   awaitWorkers(options?: {
@@ -93,12 +96,33 @@ export interface BackgroundWorkerPool {
   }>;
 }
 
-export function createBackgroundWorkerPool(): BackgroundWorkerPool {
+export function createBackgroundWorkerPool(
+  maxConcurrent = DEFAULT_MAX_CONCURRENT_WORKERS,
+): BackgroundWorkerPool {
   const active = new Map<
     string,
     { readonly handle: BackgroundWorkerHandle; readonly promise: Promise<DelegatedWorkerResult> }
   >();
   const completedQueue: DelegatedWorkerResult[] = [];
+  let runningSlots = 0;
+  const slotWaiters: (() => void)[] = [];
+  const slotCap = Math.max(1, maxConcurrent);
+
+  async function runInSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (runningSlots >= slotCap) {
+      await new Promise<void>((resolve) => slotWaiters.push(resolve));
+    }
+    runningSlots += 1;
+    try {
+      return await fn();
+    } finally {
+      runningSlots -= 1;
+      const next = slotWaiters.shift();
+      if (next) {
+        next();
+      }
+    }
+  }
 
   const drainCompleted = (): readonly DelegatedWorkerResult[] => {
     if (completedQueue.length === 0) {
@@ -141,6 +165,7 @@ export function createBackgroundWorkerPool(): BackgroundWorkerPool {
         });
       active.set(handle.workerId, { handle, promise: tracked });
     },
+    runInSlot,
     drainCompleted,
     activeHandles,
     async awaitWorkers(options) {

@@ -83,6 +83,16 @@ export interface CrewWakeState {
   readonly updatedAtMs: number;
 }
 
+export interface WorkItemClaim {
+  readonly crewId: string;
+  readonly itemKey: string;
+  readonly ownerId: string;
+  readonly ownerRole: string;
+  readonly claimedAtMs: number;
+  readonly leaseExpiresAtMs: number;
+  readonly expectedRevision: number;
+}
+
 export interface RuntimeStore {
   getStep(runId: string, stepKey: string): { readonly found: boolean; readonly value?: unknown };
   saveStep(runId: string, stepKey: string, value: unknown): void;
@@ -114,6 +124,14 @@ export interface RuntimeStore {
   clearCrewWakeState(crewId: string): void;
   hasConsumedWake(dedupeKey: string): boolean;
   markWakeConsumed(dedupeKey: string, atMs: number): void;
+  tryClaimWorkItem(
+    claim: WorkItemClaim,
+    nowMs: number,
+  ):
+    | { readonly ok: true; readonly claim: WorkItemClaim; readonly recoveredAbandoned: boolean }
+    | { readonly ok: false; readonly holder: WorkItemClaim };
+  releaseWorkItemClaim(crewId: string, itemKey: string, ownerId: string): boolean;
+  getWorkItemClaim(crewId: string, itemKey: string): WorkItemClaim | undefined;
 }
 
 export function utcDayStartMs(nowMs: number): number {
@@ -133,6 +151,7 @@ interface PersistedState {
   wakeStates: Record<string, CrewWakeState>;
   consumedWakes: Record<string, number>;
   approvals: Record<string, PendingApprovalRecord>;
+  claims: Record<string, WorkItemClaim>;
 }
 
 /**
@@ -274,6 +293,32 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
       }
       flush();
     },
+    tryClaimWorkItem(claim, nowMs) {
+      const key = `${claim.crewId}::${claim.itemKey}`;
+      const existing = state.claims[key];
+      if (existing && existing.ownerId !== claim.ownerId && existing.leaseExpiresAtMs > nowMs) {
+        return { ok: false, holder: existing };
+      }
+      const recoveredAbandoned = Boolean(
+        existing && existing.ownerId !== claim.ownerId && existing.leaseExpiresAtMs <= nowMs,
+      );
+      state.claims[key] = claim;
+      flush();
+      return { ok: true, claim, recoveredAbandoned };
+    },
+    releaseWorkItemClaim(crewId, itemKey, ownerId) {
+      const key = `${crewId}::${itemKey}`;
+      const existing = state.claims[key];
+      if (!existing || existing.ownerId !== ownerId) {
+        return false;
+      }
+      delete state.claims[key];
+      flush();
+      return true;
+    },
+    getWorkItemClaim(crewId, itemKey) {
+      return state.claims[`${crewId}::${itemKey}`];
+    },
   };
 }
 
@@ -287,7 +332,16 @@ function loadInitial(filePath?: string): PersistedState {
       wakeStates: raw.wakeStates ?? {},
       consumedWakes: raw.consumedWakes ?? {},
       approvals: raw.approvals ?? {},
+      claims: raw.claims ?? {},
     };
   }
-  return { steps: {}, outbox: {}, spend: [], wakeStates: {}, consumedWakes: {}, approvals: {} };
+  return {
+    steps: {},
+    outbox: {},
+    spend: [],
+    wakeStates: {},
+    consumedWakes: {},
+    approvals: {},
+    claims: {},
+  };
 }

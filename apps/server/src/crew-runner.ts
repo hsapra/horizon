@@ -47,6 +47,7 @@ import {
   invokeOrgModel,
   resolveFleetModels,
 } from "./llm-adapter.js";
+import { formatPersistentOwnerResumeBrief, readPersistentOwnerState } from "./owner-continuity.js";
 import {
   type ExecutedWriteOutcome,
   type PendingToolWrite,
@@ -671,18 +672,51 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             ]
           : []),
         ...(input.trigger?.entityKey && canUseWorkspaceDisk
-          ? [
-              `Active trigger entityKey: ${input.trigger.entityKey} (pass this entityKey when delegating work on this entity).`,
-              ...(readEntityMemory(crewDir, input.trigger.entityKey)
-                ? [
-                    `Persistent entity state (${input.trigger.entityKey}):\n${readEntityMemory(crewDir, input.trigger.entityKey)}`,
-                  ]
-                : []),
-            ]
+          ? (() => {
+              const targetKey = input.trigger.entityKey;
+              const matchedItem = readBacklog(crewDir).find(
+                (i) => i.id === targetKey || i.entityKey === targetKey,
+              );
+              const ownerState = readPersistentOwnerState(crewDir, targetKey);
+              const entMem = readEntityMemory(crewDir, targetKey);
+              return [
+                `Active trigger entityKey: ${targetKey} (pass this entityKey when delegating work on this entity).`,
+                ...(matchedItem
+                  ? [
+                      `Target WorkItem in context (${matchedItem.id}, rev ${matchedItem.revision}, status=${matchedItem.status}${matchedItem.ownerRole ? `, owner=${matchedItem.ownerRole}` : ""}):\n${JSON.stringify(
+                        boundJsonValue(
+                          {
+                            id: matchedItem.id,
+                            title: matchedItem.title,
+                            status: matchedItem.status,
+                            revision: matchedItem.revision,
+                            ...(matchedItem.ownerRole ? { ownerRole: matchedItem.ownerRole } : {}),
+                            ...(matchedItem.objective ? { objective: matchedItem.objective } : {}),
+                            evidence: matchedItem.evidence,
+                            successCriteria: matchedItem.successCriteria,
+                            ...(matchedItem.nextAction
+                              ? { nextAction: matchedItem.nextAction }
+                              : {}),
+                          },
+                          20,
+                          2_000,
+                        ),
+                      )}`,
+                    ]
+                  : []),
+                ...(ownerState ? [formatPersistentOwnerResumeBrief(ownerState)] : []),
+                ...(entMem ? [`Persistent entity state (${targetKey}):\n${entMem}`] : []),
+              ];
+            })()
           : []),
         ...(input.trigger?.feedbackText
           ? [
               `External feedback (${input.trigger.topic} from ${input.trigger.actor}): ${input.trigger.feedbackText}`,
+            ]
+          : []),
+        ...(input.trigger?.payload && Object.keys(input.trigger.payload).length > 0
+          ? [
+              `Structured trigger payload (${input.trigger.topic}):\n${JSON.stringify(boundJsonValue(input.trigger.payload, 20, 3_000))}`,
             ]
           : []),
         "Decide your next tool_call or finish with a final JSON response.",

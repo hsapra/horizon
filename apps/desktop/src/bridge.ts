@@ -25,6 +25,7 @@ export interface DesktopBridge {
   stopDaemon(): Promise<DaemonStatus>;
   openExternalUrl(url: string): Promise<void>;
   getMenuBarSummary(): Promise<MenuBarSummary>;
+  getSessionToken(): Promise<string | null>;
 }
 
 declare global {

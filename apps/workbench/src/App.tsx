@@ -31,6 +31,7 @@ import {
   updateMetricTarget,
   visibleThreads,
 } from "@horizon/core";
+import { getDesktopBridge } from "@horizon/desktop";
 import { useEffect, useMemo, useState } from "react";
 import {
   API_BASE,
@@ -66,6 +67,7 @@ import { CrewsHome } from "./views/home/CrewsHome";
 import { NewCrewChat } from "./views/new-crew/NewCrewChat";
 import { JoinView } from "./views/onboarding/JoinView";
 import { SetupWizard } from "./views/onboarding/SetupWizard";
+import { SignedOutView } from "./views/onboarding/SignedOutView";
 import {
   type Connection,
   type OrgDraft,
@@ -89,6 +91,8 @@ function saveSession(token: string | null) {
   try {
     if (token) {
       localStorage.setItem(SESSION_KEY, token);
+    } else {
+      localStorage.removeItem(SESSION_KEY);
     }
   } catch {
     // Storage can be unavailable in private windows; the session then lasts for this tab.
@@ -100,6 +104,11 @@ export function App() {
   const [route, setRoute] = useState<Route>(() => routeFromHash(location.hash) ?? { kind: "home" });
   const [userId, setUserId] = useState("usr-1");
   const [orgTeams, setOrgTeams] = useState<readonly string[]>([]);
+  const [orgInitialized, setOrgInitialized] = useState<boolean | null>(null);
+  const [serverOrgName, setServerOrgName] = useState<string | null>(null);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
+  const [sessionAttempt, setSessionAttempt] = useState(0);
   const [authenticatedRole, setAuthenticatedRole] = useState<InviteRole>("admin");
   const [authenticatedTeams, setAuthenticatedTeams] = useState<readonly string[]>([]);
   const [reviewId, setReviewId] = useState<string | null>(null);
@@ -127,54 +136,168 @@ export function App() {
   }, [state.orgMembers]);
 
   useEffect(() => {
-    let stop = () => {};
+    if (!authenticated) {
+      api.setOnUnauthorized(null);
+      return;
+    }
+    api.setOnUnauthorized(() => {
+      saveSession(null);
+      setAuthenticated(false);
+      setSignedOut(true);
+    });
+    return () => api.setOnUnauthorized(null);
+  }, [api, authenticated]);
+
+  useEffect(() => {
+    if (!live || !authenticated) {
+      return;
+    }
+    return api.subscribe((evt) => {
+      setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
+      if (evt.topic === "wiki.page.updated") {
+        setWikiRevision((n) => n + 1);
+      } else if (
+        evt.topic === "crew.run.progress" ||
+        evt.topic === "crew.kpi.updated" ||
+        evt.topic === "meta.loop.completed"
+      ) {
+        setTraceRevision((n) => n + 1);
+      }
+      void api.getState().then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
+    });
+  }, [api, live, authenticated]);
+
+  useEffect(() => {
     let cancelled = false;
+    if (sessionAttempt > 0) {
+      setConnection("probing");
+    }
     void (async () => {
-      const found = await api.probe();
-      const [hydrated, org, me] = found
-        ? await Promise.all([api.getState(), api.getOrg(), api.getMe()])
-        : [null, null, null];
+      const desktop = getDesktopBridge();
+      const [found, desktopToken] = await Promise.all([
+        api.probe(),
+        desktop ? desktop.getSessionToken().catch(() => null) : Promise.resolve(null),
+      ]);
       if (cancelled) {
         return;
       }
-      setConnection(found ? "live" : "offline");
-      if (org?.ok) {
-        setOrgTeams(org.data.teams);
+      if (!found) {
+        setConnection("offline");
+        setAuthenticated(false);
+        setSignedOut(false);
+        return;
+      }
+      setConnection("live");
+
+      const storedToken = readSession();
+      if (storedToken) {
+        api.setToken(storedToken);
+      } else if (desktopToken) {
+        api.setToken(desktopToken);
+        saveSession(desktopToken);
+      } else {
+        api.setToken(null);
+      }
+
+      const orgToken = api.getToken();
+      let org = await api.getOrg();
+      if (!org.ok && org.error === "unauthorized" && desktopToken && orgToken !== desktopToken) {
+        api.setToken(desktopToken);
+        saveSession(desktopToken);
+        org = await api.getOrg();
+      }
+      if (cancelled) {
+        return;
+      }
+      if (!org.ok && org.error === "unauthorized") {
+        saveSession(null);
+        api.setToken(null);
+        setAuthenticated(false);
+        setSignedOut(true);
+        return;
+      }
+
+      async function loadSession() {
+        const sentToken = api.getToken();
+        let [hydrated, me] = await Promise.all([api.getState(), api.getMe()]);
+        const isUnauthorized = () =>
+          (!hydrated.ok && hydrated.error === "unauthorized") ||
+          (!me.ok && me.error === "unauthorized");
+        if (isUnauthorized() && desktopToken && sentToken !== desktopToken) {
+          api.setToken(desktopToken);
+          saveSession(desktopToken);
+          [hydrated, me] = await Promise.all([api.getState(), api.getMe()]);
+        }
+        return { hydrated, me, unauthorized: isUnauthorized() };
+      }
+
+      if (org.ok) {
+        setOrgTeams(org.data.teams ?? []);
+        setOrgInitialized(org.data.initialized);
+        if (org.data.orgName.trim()) {
+          setServerOrgName(org.data.orgName.trim());
+        }
         if (!org.data.initialized) {
+          setSignedOut(false);
           setRoute((prev) => (prev.kind === "join" ? prev : { kind: "setup" }));
+          if (!api.getToken()) {
+            setAuthenticated(false);
+            return;
+          }
+          const { hydrated, me, unauthorized } = await loadSession();
+          if (cancelled) {
+            return;
+          }
+          if (unauthorized) {
+            saveSession(null);
+            api.setToken(null);
+            setAuthenticated(false);
+            return;
+          }
+          if (me.ok) {
+            setAuthenticatedRole(me.data.session.role);
+            setAuthenticatedTeams(me.data.session.teams);
+          }
+          if (hydrated.ok) {
+            setState(hydrated.data);
+            setAuthenticated(true);
+            if (me.ok && me.data.session.userId) {
+              setUserId(me.data.session.userId);
+            }
+          }
+          return;
         }
       }
-      if (me?.ok) {
+
+      const { hydrated, me, unauthorized } = await loadSession();
+      if (cancelled) {
+        return;
+      }
+      if (unauthorized) {
+        saveSession(null);
+        api.setToken(null);
+        setAuthenticated(false);
+        setSignedOut(true);
+        return;
+      }
+
+      setSignedOut(false);
+      if (me.ok) {
         setAuthenticatedRole(me.data.session.role);
         setAuthenticatedTeams(me.data.session.teams);
       }
-      if (hydrated?.ok) {
+      if (hydrated.ok) {
         setState(hydrated.data);
-        if (me?.ok && me.data.session.userId) {
+        setAuthenticated(true);
+        if (me.ok && me.data.session.userId) {
           setUserId(me.data.session.userId);
         }
-        stop = api.subscribe((evt) => {
-          setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
-          if (evt.topic === "wiki.page.updated") {
-            setWikiRevision((n) => n + 1);
-          } else if (
-            evt.topic === "crew.run.progress" ||
-            evt.topic === "crew.kpi.updated" ||
-            evt.topic === "meta.loop.completed"
-          ) {
-            setTraceRevision((n) => n + 1);
-          }
-          void api
-            .getState()
-            .then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
-        });
       }
     })();
     return () => {
       cancelled = true;
-      stop();
     };
-  }, [api]);
+  }, [api, sessionAttempt]);
 
   useEffect(() => {
     const onHash = () => {
@@ -197,7 +320,7 @@ export function App() {
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "j") {
-        if (route.kind === "setup" || route.kind === "join") {
+        if (signedOut || route.kind === "setup" || route.kind === "join") {
           return;
         }
         event.preventDefault();
@@ -208,12 +331,14 @@ export function App() {
     }
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
-  }, [route.kind]);
+  }, [route.kind, signedOut]);
 
-  function sync(request: Promise<{ readonly ok: boolean; readonly message?: string }>) {
+  function sync(
+    request: Promise<{ readonly ok: boolean; readonly error?: string; readonly message?: string }>,
+  ) {
     if (live) {
       void request.then((r) => {
-        if (!r.ok) {
+        if (!r.ok && r.error !== "unauthorized") {
           notify(r.message ?? "Couldn't save to the control plane.");
         }
       });
@@ -891,17 +1016,43 @@ export function App() {
     }
   }
 
+  function handleTokenReady(token: string | null) {
+    if (token) {
+      saveSession(token);
+      setSignedOut(false);
+    }
+  }
+
   async function handleCreateOrg(org: OrgDraft) {
     const created = live ? await api.setupOrg(org) : null;
     if (created && (created.ok || (created.error !== "offline" && created.error !== "not_found"))) {
       if (created.ok) {
-        saveSession(api.getToken());
+        if (api.getToken()) {
+          saveSession(api.getToken());
+        }
+        setOrgInitialized(true);
+        setSignedOut(false);
+        setServerOrgName(created.data.orgName);
       } else {
         notify("Couldn't save the organization. Showing what the control plane has.");
       }
       const [server, orgRes, me] = await Promise.all([api.getState(), api.getOrg(), api.getMe()]);
       if (orgRes.ok) {
-        setOrgTeams(orgRes.data.teams);
+        setOrgTeams(orgRes.data.teams ?? []);
+        setOrgInitialized(orgRes.data.initialized);
+        if (orgRes.data.orgName.trim()) {
+          setServerOrgName(orgRes.data.orgName.trim());
+        }
+      }
+      if (
+        (!server.ok && server.error === "unauthorized") ||
+        (!me.ok && me.error === "unauthorized")
+      ) {
+        saveSession(null);
+        api.setToken(null);
+        setAuthenticated(false);
+        setSignedOut(true);
+        return;
       }
       if (me.ok) {
         setAuthenticatedRole(me.data.session.role);
@@ -909,6 +1060,7 @@ export function App() {
       }
       if (server.ok) {
         setState(server.data);
+        setAuthenticated(true);
         if (me.ok && me.data.session.userId) {
           setUserId(me.data.session.userId);
         }
@@ -921,13 +1073,32 @@ export function App() {
   }
 
   async function handleJoined(session: JoinSession) {
-    saveSession(api.getToken());
+    if (api.getToken()) {
+      saveSession(api.getToken());
+    }
     const [server, me, orgRes] = live
       ? await Promise.all([api.getState(), api.getMe(), api.getOrg()])
       : [null, null, null];
     if (orgRes?.ok) {
-      setOrgTeams(orgRes.data.teams);
+      setOrgTeams(orgRes.data.teams ?? []);
+      setOrgInitialized(orgRes.data.initialized);
+      if (orgRes.data.orgName.trim()) {
+        setServerOrgName(orgRes.data.orgName.trim());
+      }
     }
+    if (
+      live &&
+      ((server && !server.ok && server.error === "unauthorized") ||
+        (me && !me.ok && me.error === "unauthorized"))
+    ) {
+      saveSession(null);
+      api.setToken(null);
+      setAuthenticated(false);
+      setSignedOut(true);
+      go({ kind: "home" });
+      return;
+    }
+    setSignedOut(false);
     if (me?.ok) {
       setAuthenticatedRole(me.data.session.role);
       setAuthenticatedTeams(me.data.session.teams);
@@ -937,6 +1108,7 @@ export function App() {
     }
     if (server?.ok) {
       setState(server.data);
+      setAuthenticated(true);
     } else {
       setState((prev) => joinMember(prev, session, []));
     }
@@ -990,7 +1162,19 @@ export function App() {
     return planned.ok ? planned.data.plan : null;
   }
 
-  if (route.kind === "setup") {
+  if (route.kind === "join") {
+    return (
+      <JoinView
+        token={route.token}
+        orgName={serverOrgName ?? state.orgName}
+        api={api}
+        onTokenReady={handleTokenReady}
+        onJoined={handleJoined}
+      />
+    );
+  }
+
+  if (route.kind === "setup" && (!signedOut || orgInitialized === false)) {
     return (
       <SetupWizard
         api={api}
@@ -1008,14 +1192,11 @@ export function App() {
     );
   }
 
-  if (route.kind === "join") {
+  if (signedOut) {
     return (
-      <JoinView
-        token={route.token}
-        orgName={state.orgName}
-        api={api}
-        onTokenReady={saveSession}
-        onJoined={handleJoined}
+      <SignedOutView
+        {...(serverOrgName ? { orgName: serverOrgName } : {})}
+        onRetry={() => setSessionAttempt((n) => n + 1)}
       />
     );
   }

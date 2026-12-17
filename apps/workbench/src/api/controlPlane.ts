@@ -473,15 +473,17 @@ const KNOWN_ERRORS: readonly ApiError[] = [
 
 export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof fetch = fetch) {
   let token: string | null = null;
+  let onUnauthorized: (() => void) | null = null;
 
   async function call<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
+    const sentToken = token;
     let res: Response;
     try {
       res = await fetchImpl(`${baseUrl}${path}`, {
         ...init,
         headers: {
           "content-type": "application/json",
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(sentToken ? { authorization: `Bearer ${sentToken}` } : {}),
           ...init?.headers,
         },
       });
@@ -506,9 +508,14 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       ({ 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict" } as const)[
         res.status as 401 | 403 | 404 | 409
       ] ?? null;
+    const error = known ?? byStatus ?? (res.status < 500 ? "bad_request" : "server_error");
+    if (error === "unauthorized" && token === sentToken) {
+      token = null;
+      onUnauthorized?.();
+    }
     return {
       ok: false,
-      error: known ?? byStatus ?? (res.status < 500 ? "bad_request" : "server_error"),
+      error,
       ...(message ? { message } : {}),
     };
   }
@@ -534,6 +541,9 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       token = next;
     },
     getToken: () => token,
+    setOnUnauthorized(handler: (() => void) | null) {
+      onUnauthorized = handler;
+    },
     async probe(timeoutMs = 1200): Promise<Health | null> {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);

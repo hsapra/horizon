@@ -52,15 +52,17 @@ const DENIED_STATUS_CODES: ReadonlySet<string> = new Set(["queued_for_inbox", "d
 
 const DENIED_MARKER_CODES: ReadonlySet<string> = new Set(["policy_denied", "missing_credential"]);
 
-const ALWAYS_AVAILABLE_LEAD_BUILTINS: readonly string[] = [
-  "fleet.delegate",
-  "fleet.await",
-  "fleet.extendTurns",
-  "wiki.list",
-  "wiki.search",
-  "wiki.read",
-  "wiki.write",
-  "wiki.ingest",
+/** Every host-executed built-in tool id. Single source for lead/worker catalogs and task tool references. */
+export const BUILTIN_TOOL_IDS: readonly string[] = [
+  "sandbox.status",
+  "sandbox.repoSync",
+  "sandbox.fs",
+  "sandbox.exec",
+  "sandbox.browser",
+  "sandbox.devEnv",
+  "sandbox.runCode",
+  "sandbox.worktree",
+  "program.register",
   "work.list",
   "work.upsert",
   "work.recordAttempt",
@@ -73,25 +75,35 @@ const ALWAYS_AVAILABLE_LEAD_BUILTINS: readonly string[] = [
   "crew.updatePlan",
   "crew.updateMemory",
   "crew.writeScript",
-  "agent.updateMemory",
+  "fleet.delegate",
+  "fleet.await",
+  "fleet.extendTurns",
   "workspace.listFiles",
   "workspace.readFile",
   "workspace.writeFile",
-  "program.register",
+  "agent.updateMemory",
+  "wiki.list",
+  "wiki.search",
+  "wiki.read",
+  "wiki.write",
+  "wiki.ingest",
+  "web.search",
+  "web.fetch",
 ];
 
-const LIVE_WEB_BUILTINS: readonly string[] = ["web.search", "web.fetch"];
-
-const SANDBOX_BUILTINS: readonly string[] = [
-  "sandbox.status",
-  "sandbox.fs",
-  "sandbox.exec",
-  "sandbox.browser",
-  "sandbox.runCode",
-  "sandbox.repoSync",
-  "sandbox.devEnv",
-  "sandbox.worktree",
-];
+/** Built-ins available in this context: sandbox tools need a sandbox, live web tools never run in replay. */
+export function isBuiltinAvailable(
+  tool: string,
+  params: { readonly isReplay: boolean; readonly hasSandbox: boolean },
+): boolean {
+  if (tool.startsWith("sandbox.")) {
+    return params.hasSandbox;
+  }
+  if (tool === "web.search" || tool === "web.fetch") {
+    return !params.isReplay;
+  }
+  return true;
+}
 
 export function buildLeadToolCatalog(params: {
   readonly isReplay: boolean;
@@ -99,28 +111,11 @@ export function buildLeadToolCatalog(params: {
   readonly liveToolNames?: Iterable<string>;
   readonly replayToolNames?: Iterable<string>;
 }): ReadonlySet<string> {
-  const catalog = new Set<string>(ALWAYS_AVAILABLE_LEAD_BUILTINS);
-  if (!params.isReplay) {
-    for (const tool of LIVE_WEB_BUILTINS) {
-      catalog.add(tool);
-    }
-  }
-  if (params.hasSandbox) {
-    for (const tool of SANDBOX_BUILTINS) {
-      catalog.add(tool);
-    }
-  }
-  if (params.isReplay && params.replayToolNames) {
-    for (const tool of params.replayToolNames) {
-      if (tool.trim()) {
-        catalog.add(tool.trim());
-      }
-    }
-  } else if (!params.isReplay && params.liveToolNames) {
-    for (const tool of params.liveToolNames) {
-      if (tool.trim()) {
-        catalog.add(tool.trim());
-      }
+  const catalog = new Set(BUILTIN_TOOL_IDS.filter((tool) => isBuiltinAvailable(tool, params)));
+  const external = params.isReplay ? params.replayToolNames : params.liveToolNames;
+  for (const tool of external ?? []) {
+    if (tool.trim()) {
+      catalog.add(tool.trim());
     }
   }
   return catalog;

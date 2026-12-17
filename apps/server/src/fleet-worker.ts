@@ -28,10 +28,12 @@ import {
 } from "./runner-helpers.js";
 import type { BuiltInToolContext, BuiltInToolOutcome } from "./runner-tools.js";
 import {
+  BUILTIN_TOOL_IDS,
   type ToolBlockerClaim,
   type ToolBlockerValidationResult,
   type ToolBlockerVerdict,
   formatToolBlockerCorrectionPrompt,
+  isBuiltinAvailable,
   parseToolBlockerClaims,
   summarizeUnsupportedToolBlockers,
   validateToolBlockerClaims,
@@ -292,38 +294,6 @@ export function isToolAllowedForWorker(
   return false;
 }
 
-const BUILTIN_TOOL_IDS = [
-  "sandbox.status",
-  "sandbox.repoSync",
-  "sandbox.fs",
-  "sandbox.exec",
-  "sandbox.browser",
-  "sandbox.devEnv",
-  "sandbox.runCode",
-  "sandbox.worktree",
-  "program.register",
-  "work.list",
-  "work.upsert",
-  "work.recordAttempt",
-  "work.recordDelivery",
-  "work.recordOutcome",
-  "work.getEvidence",
-  "fleet.delegate",
-  "fleet.await",
-  "fleet.extendTurns",
-  "workspace.listFiles",
-  "workspace.readFile",
-  "workspace.writeFile",
-  "agent.updateMemory",
-  "wiki.list",
-  "wiki.search",
-  "wiki.read",
-  "wiki.write",
-  "wiki.ingest",
-  "web.search",
-  "web.fetch",
-] as const;
-
 let cachedCanonicalToolIds: ReadonlySet<string> | null = null;
 function getCanonicalToolIds(): ReadonlySet<string> {
   if (!cachedCanonicalToolIds) {
@@ -499,39 +469,6 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
   return lines;
 }
 
-const WORKER_CATALOG_BUILTINS: readonly string[] = [
-  "sandbox.status",
-  "sandbox.repoSync",
-  "sandbox.fs",
-  "sandbox.exec",
-  "sandbox.browser",
-  "sandbox.devEnv",
-  "sandbox.runCode",
-  "sandbox.worktree",
-  "program.register",
-  "work.list",
-  "work.upsert",
-  "work.recordAttempt",
-  "work.recordDelivery",
-  "work.recordOutcome",
-  "work.getEvidence",
-  "backlog.list",
-  "backlog.upsert",
-  "backlog.recordOutcome",
-  "fleet.delegate",
-  "fleet.await",
-  "fleet.extendTurns",
-  "workspace.listFiles",
-  "workspace.readFile",
-  "workspace.writeFile",
-  "agent.updateMemory",
-  "wiki.list",
-  "wiki.search",
-  "wiki.read",
-  "web.search",
-  "web.fetch",
-];
-
 const WORKER_CORE_ALWAYS_ALLOWED = new Set([
   "work.list",
   "work.getEvidence",
@@ -567,14 +504,9 @@ export function buildWorkerToolCatalog(params: {
   };
 
   const catalog = new Set<string>();
-  for (const tool of WORKER_CATALOG_BUILTINS) {
-    if (tool.startsWith("sandbox.") && !params.hasSandbox) {
-      continue;
-    }
-    if ((tool === "web.search" || tool === "web.fetch") && params.isReplay) {
-      continue;
-    }
+  for (const tool of BUILTIN_TOOL_IDS) {
     if (
+      isBuiltinAvailable(tool, params) &&
       passesAllowlist(tool) &&
       isToolAllowedForWorker(tool, probeArgsFor(tool), params.mode, params.depth)
     ) {

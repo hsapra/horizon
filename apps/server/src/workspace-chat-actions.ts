@@ -363,7 +363,7 @@ async function handleCrewAction(
         payload: { status: nextStatus, revokedRuns, source: "workspace_chat" },
       });
       if (nextStatus !== "paused") {
-        ctx.daemon.wake(crew.id);
+        ctx.daemon.wake(crew.id, { force: nextStatus === "active" });
       }
       return {
         type,
@@ -463,7 +463,7 @@ async function handleCrewAction(
       ctx.setState(updateCrewSettings(ctx.getState(), crew.id, { dailyBudgetUsd: nextBudget }));
       ctx.persist();
       if (nextBudget > (crew.spentTodayUsd ?? 0) && crewStatus(crew) !== "paused") {
-        ctx.daemon.wake(crew.id);
+        ctx.daemon.wake(crew.id, { force: nextBudget > prev });
       }
       await ctx.bus.publish({
         topic: "crew.settings.updated",
@@ -610,14 +610,18 @@ async function handleCrewAction(
         );
       }
       if (ctx.daemon.status().running) {
-        ctx.daemon.wake(crew.id);
+        ctx.daemon.wake(crew.id, { force: true });
       } else if (ctx.autoStartDaemon && ctx.getOrgMeta().initialized) {
-        void ctx.daemon.tickCrew(crew.id, {
-          triggerKind: "event",
-          actor: `user/${caller.userId}`,
-          topic: "crew.run.triggered",
-          payload: { source: "workspace_chat", ...(reason ? { reason } : {}) },
-        });
+        void ctx.daemon.tickCrew(
+          crew.id,
+          {
+            triggerKind: "event",
+            actor: `user/${caller.userId}`,
+            topic: "crew.run.triggered",
+            payload: { source: "workspace_chat", ...(reason ? { reason } : {}) },
+          },
+          { force: true },
+        );
       }
       await ctx.bus.publish({
         topic: "crew.run.triggered",

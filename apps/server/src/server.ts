@@ -114,7 +114,14 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     orgName: state.orgName,
     teams: ["Engineering", "Product", "Sales", "Operations"],
   };
-  let mcpServers: readonly ConnectedMcpServer[] = [...(persisted?.mcpServers ?? [])];
+  let mcpServersByUser: Record<string, readonly ConnectedMcpServer[]> =
+    persisted?.mcpServers && !Array.isArray(persisted.mcpServers)
+      ? { ...persisted.mcpServers }
+      : {};
+  const getMcpServersForUser = (userId?: string): readonly ConnectedMcpServer[] => {
+    const clean = userId?.trim();
+    return clean ? (mcpServersByUser[clean] ?? []) : [];
+  };
   let orgModel: OrgModelConfig = persisted?.orgModel ?? DEFAULT_ORG_MODEL;
   let connectorAccounts: Partial<Record<OrgConnectorId, string>> = {
     ...(persisted?.connectorAccounts ?? {}),
@@ -144,7 +151,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       savePersistedData(options.dataDir, {
         org: orgMeta,
         state,
-        mcpServers,
+        mcpServers: mcpServersByUser,
         orgModel,
         connectorAccounts,
         teamConnectorAccounts,
@@ -196,7 +203,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const codeModeBridge = createCodeModeBridge({
     secretVault,
     getState: () => state,
-    getMcpServers: () => mcpServers,
+    getMcpServers: getMcpServersForUser,
     getOrgModel: () => orgModel,
     fetchImpl,
     allowLiveCli: options.allowLiveCli ?? false,
@@ -235,7 +242,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     secretVault,
     sandboxManager,
     pendingWrites,
-    getMcpServers: () => mcpServers,
+    getMcpServers: getMcpServersForUser,
     nowMs,
     getState: () => state,
     setState(next) {
@@ -400,9 +407,13 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     setOrgMeta: (next) => {
       orgMeta = next;
     },
-    getMcpServers: () => mcpServers,
-    setMcpServers: (next) => {
-      mcpServers = next;
+    getMcpServers: getMcpServersForUser,
+    setMcpServers: (userId, next) => {
+      const clean = userId.trim();
+      if (!clean) {
+        return;
+      }
+      mcpServersByUser = { ...mcpServersByUser, [clean]: [...next] };
     },
     getOrgModel: () => orgModel,
     setOrgModel: (next) => {

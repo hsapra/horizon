@@ -397,7 +397,7 @@ export function buildWorkspaceChatSnapshot(
       ...(relevantPersonalMap[id] ? { account: relevantPersonalMap[id] } : {}),
     }));
 
-  const mcpServers = ctx.getMcpServers().map((s) => ({
+  const mcpServers = ctx.getMcpServers(opts.caller.userId).map((s) => ({
     id: s.id,
     name: s.name,
     status: s.status,

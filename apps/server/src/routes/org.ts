@@ -140,7 +140,7 @@ export async function resolveInboxItemServerSide(
         pendingWrites: ctx.pendingWrites,
         store: ctx.store,
         secretVault: ctx.secretVault,
-        mcpServers: ctx.getMcpServers(),
+        mcpServers: ctx.getMcpServers(crew?.ownerId),
         fetchImpl: ctx.fetchImpl,
         nowMs: ctx.nowMs,
       });

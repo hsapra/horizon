@@ -223,8 +223,8 @@ function slackCreateAppUrl(manifestYaml: string): string {
 }
 
 /**
- * Renders the signed-in user's own account connectors (crews you own act as you),
- * plus workspace-level Slack bot and MCP tools when not hidden.
+ * Renders the signed-in user's own account connectors and MCP tools (crews you own act as you),
+ * plus the workspace-level Slack bot when not hidden.
  */
 export function ConnectorsAndMcpPanel({
   api,
@@ -370,6 +370,8 @@ export function ConnectorsAndMcpPanel({
             />
           ))}
         </Band>
+
+        <McpPanel key={activeUserId ?? "anon"} api={api} offline={offline} />
       </section>
 
       {!hideWorkspace ? (
@@ -382,7 +384,7 @@ export function ConnectorsAndMcpPanel({
               Workspace
             </h2>
             <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-              {isAdmin ? "Shared Slack bot and MCP tools." : "Managed by workspace admins."}
+              {isAdmin ? "Shared Slack bot." : "Managed by workspace admins."}
             </p>
           </div>
           <Band title="Slack">
@@ -398,7 +400,6 @@ export function ConnectorsAndMcpPanel({
               onConnected={(account) => handleConnected("slack", account)}
             />
           </Band>
-          <McpPanel api={api} offline={workspaceOffline} />
         </section>
       ) : null}
     </div>

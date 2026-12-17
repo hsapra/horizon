@@ -124,7 +124,7 @@ export function McpPanel({
         it.
       </p>
       {servers.map((server) => (
-        <ServerRow key={server.id} server={server} api={api} />
+        <ServerRow key={server.id} server={server} api={api} offline={offline} />
       ))}
       <div className="flex flex-wrap gap-1.5 py-2">
         {available.map((p) => (
@@ -254,7 +254,7 @@ function ConnectForm({
             placeholder="https://example.com/mcp"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
-            className={`${INPUT} flex-1 basis-56`}
+            className={`${INPUT} min-w-0 flex-1 basis-48`}
           />
         )}
         <input
@@ -264,7 +264,7 @@ function ConnectForm({
           placeholder={preset ? preset.authPlaceholder : "Token (optional)"}
           value={token}
           onChange={(e) => setToken(e.target.value)}
-          className={`${INPUT} flex-1 basis-56`}
+          className={`${INPUT} min-w-0 flex-1 basis-48`}
         />
         <RowButton type="submit" disabled={offline || !ready || busy}>
           {busy ? "Connecting…" : `Connect${preset ? ` ${preset.name}` : ""}`}
@@ -278,12 +278,18 @@ function ConnectForm({
 function ServerRow({
   server,
   api,
+  offline,
 }: {
   readonly server: ConnectedMcpServer;
   readonly api: ControlPlane;
+  readonly offline: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [tools, setTools] = useState(server.tools);
+
+  useEffect(() => {
+    setTools(server.tools);
+  }, [server.tools]);
 
   function setPermission(toolName: string, permission: McpToolPermission) {
     setTools((prev) => prev.map((t) => (t.name === toolName ? { ...t, permission } : t)));
@@ -310,9 +316,12 @@ function ServerRow({
         <Panel>
           <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
             {tools.map((tool) => (
-              <li key={tool.name} className="flex min-h-10 items-center gap-3 py-1.5">
+              <li
+                key={tool.name}
+                className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 py-1.5"
+              >
                 <span className="min-w-0 flex-1 text-[13px]">
-                  <span className="font-mono-code text-[12.5px] text-[var(--ink)]">
+                  <span className="font-mono-code break-all text-[12.5px] text-[var(--ink)]">
                     {tool.name}
                   </span>
                   <span className="text-[var(--muted)]">
@@ -323,6 +332,7 @@ function ServerRow({
                 <select
                   aria-label={`Permission for ${tool.name}`}
                   value={tool.permission}
+                  disabled={offline}
                   onChange={(e) => setPermission(tool.name, e.target.value as McpToolPermission)}
                   className={`${INPUT} pr-1`}
                 >

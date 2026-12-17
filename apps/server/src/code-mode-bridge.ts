@@ -39,7 +39,7 @@ export interface CodeModeBridge {
 export interface CodeModeBridgeOptions {
   readonly secretVault: EncryptedHostVault;
   readonly getState: () => HorizonWorkbenchState;
-  readonly getMcpServers: () => readonly ConnectedMcpServer[];
+  readonly getMcpServers: (userId?: string) => readonly ConnectedMcpServer[];
   readonly getOrgModel: () => OrgModelConfig;
   readonly fetchImpl: typeof fetch;
   readonly allowLiveCli: boolean;
@@ -229,7 +229,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
       const ownerId = crew.ownerId?.trim() || undefined;
       const resolvedTools = buildLiveConnectorTools({
         secretVault: options.secretVault,
-        mcpServers: options.getMcpServers(),
+        mcpServers: options.getMcpServers(ownerId),
         fetchImpl: options.fetchImpl,
         allowAskInbox: true,
         ...(ownerId ? { userId: ownerId } : {}),

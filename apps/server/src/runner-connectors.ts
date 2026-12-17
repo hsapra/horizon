@@ -75,6 +75,12 @@ export function buildLiveConnectorTools(params: {
     if (server.status !== "connected") {
       continue;
     }
+    if (
+      server.secretId &&
+      !resolveScopedConnectorSecret(params.secretVault, server.secretId, params.userId)
+    ) {
+      continue;
+    }
     const effectiveServer: ConnectedMcpServer = params.allowAskInbox
       ? {
           ...server,

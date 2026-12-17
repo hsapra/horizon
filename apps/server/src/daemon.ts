@@ -111,7 +111,7 @@ export interface CrewDaemonOptions {
   readonly secretVault: EncryptedHostVault;
   readonly sandboxManager?: SandboxManager;
   readonly pendingWrites: Map<string, PendingToolWrite>;
-  readonly getMcpServers: () => readonly ConnectedMcpServer[];
+  readonly getMcpServers: (userId?: string) => readonly ConnectedMcpServer[];
   readonly nowMs: () => number;
   readonly getState: () => HorizonWorkbenchState;
   readonly setState: (next: HorizonWorkbenchState) => void;
@@ -371,7 +371,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           wiki: options.wiki,
           secretVault: options.secretVault,
           ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
-          mcpServers: options.getMcpServers(),
+          mcpServers: options.getMcpServers(crew.ownerId),
           orgModel: options.getOrgModel(),
           nowMs: options.nowMs(),
           fetchImpl,
@@ -914,7 +914,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                 ...(options.wikiLibrarian ? { wikiLibrarian: options.wikiLibrarian } : {}),
                 secretVault: options.secretVault,
                 ...(options.sandboxManager ? { sandboxManager: options.sandboxManager } : {}),
-                mcpServers: options.getMcpServers(),
+                mcpServers: options.getMcpServers(activeCrew.ownerId),
                 orgModel: modelConfig,
                 fetchImpl,
                 allowLiveCli: options.allowLiveCli ?? false,

@@ -26,7 +26,7 @@ export interface PersistedOrgMeta {
 export interface PersistedControlPlaneData {
   readonly org: PersistedOrgMeta;
   readonly state: HorizonWorkbenchState;
-  readonly mcpServers?: readonly ConnectedMcpServer[];
+  readonly mcpServers?: Record<string, readonly ConnectedMcpServer[]>;
   readonly orgModel?: OrgModelConfig;
   readonly connectorAccounts?: Partial<Record<OrgConnectorId, string>>;
   readonly teamConnectorAccounts?: Record<string, Partial<Record<OrgConnectorId, string>>>;

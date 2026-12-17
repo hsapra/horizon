@@ -272,7 +272,11 @@ export async function handlePublicSetupRoutes(
   }
 
   if (method === "GET" && path === "/api/mcp/servers") {
-    sendJson(res, 200, { presets: MCP_PRESETS, servers: ctx.getMcpServers() });
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
+      return true;
+    }
+    sendJson(res, 200, { presets: MCP_PRESETS, servers: ctx.getMcpServers(caller.userId) });
     return true;
   }
 
@@ -803,7 +807,8 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/mcp/servers") {
-    if (!requireRole(ctx, req, res, ["admin"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
       return true;
     }
     const body = await readJson(req);
@@ -823,18 +828,28 @@ export async function handleMutatingSetupRoutes(
     }
     try {
       const tools = await discoverMcpTools(urlStr, token, ctx.fetchImpl);
-      const secretId = token ? ctx.secretVault.setNamed(`mcp:${name}`, token) : undefined;
       const id = preset?.id ?? `mcp_${randomBytes(4).toString("hex")}`;
+      const serverSlug = id.replace(/[^a-zA-Z0-9_-]/g, "");
+      const connectorKey = `mcp:${serverSlug}`;
+      const vaultKey = `personal:${caller.userId}:${connectorKey}`;
+      if (token) {
+        ctx.secretVault.setNamed(vaultKey, token);
+      } else {
+        ctx.secretVault.deleteNamed(vaultKey);
+      }
       const serverEntry: ConnectedMcpServer = {
         id,
         name,
         logoId: preset?.logoId ?? "mcp",
         url: urlStr,
-        ...(secretId ? { secretId } : {}),
+        ...(token ? { secretId: connectorKey } : {}),
         status: "connected",
         tools,
       };
-      ctx.setMcpServers([...ctx.getMcpServers().filter((s) => s.id !== id), serverEntry]);
+      ctx.setMcpServers(caller.userId, [
+        ...ctx.getMcpServers(caller.userId).filter((s) => s.id !== id),
+        serverEntry,
+      ]);
       ctx.persist();
       sendJson(res, 201, { ok: true, server: serverEntry });
     } catch (err) {
@@ -848,7 +863,8 @@ export async function handleMutatingSetupRoutes(
 
   const mcpPermMatch = /^\/api\/mcp\/servers\/([^/]+)\/permissions$/.exec(path);
   if (method === "POST" && mcpPermMatch?.[1]) {
-    if (!requireRole(ctx, req, res, ["admin"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
       return true;
     }
     const serverId = decodeURIComponent(mcpPermMatch[1]);
@@ -864,12 +880,13 @@ export async function handleMutatingSetupRoutes(
       sendJson(res, 400, { error: "invalid_permission" });
       return true;
     }
-    const servers = ctx.getMcpServers();
+    const servers = ctx.getMcpServers(caller.userId);
     if (!servers.some((s) => s.id === serverId)) {
       sendJson(res, 404, { error: "mcp_server_not_found" });
       return true;
     }
     ctx.setMcpServers(
+      caller.userId,
       servers.map((s) =>
         s.id === serverId
           ? {

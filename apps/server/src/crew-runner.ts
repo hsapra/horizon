@@ -23,7 +23,7 @@ import {
   parseFleetTopologyJson,
   resolveFleetRoute,
 } from "@horizon/core";
-import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
+import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY, MCP_PRESETS } from "@horizon/proxy";
 import { type RuntimeStore, canonicalIdempotencyKey } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { buildCrewCapabilityRegistry } from "./capability-registry.js";
@@ -683,6 +683,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     if (dot <= 0) {
       return undefined;
     }
+    if (toolName.startsWith("mcp.")) {
+      const serverId = toolName.split(".")[1]?.trim();
+      return serverId ? `mcp:${serverId}` : undefined;
+    }
     const plugin = DEFAULT_CONNECTOR_REGISTRY.get(toolName.slice(0, dot));
     if (!plugin) {
       return undefined;
@@ -710,7 +714,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
     surfacedMissingConnectors.add(cleanConnector);
     const plugin = DEFAULT_CONNECTOR_REGISTRY.get(cleanConnector);
-    const displayName = plugin?.displayName ?? cleanConnector;
+    const mcpPreset = cleanConnector.startsWith("mcp:")
+      ? MCP_PRESETS.find((p) => p.id === cleanConnector.slice("mcp:".length))
+      : undefined;
+    const displayName =
+      plugin?.displayName ?? (mcpPreset ? `${mcpPreset.name} MCP` : undefined) ?? cleanConnector;
     const ownerAssignee = input.crewTeamContext?.owner ?? input.assignee;
     const rawContext = ownerId
       ? `${input.crew.name} needed ${displayName} (${toolName}), but you do not have a personal ${displayName} connection yet. Connect your personal ${displayName} account in Workspace settings -> Connectors so this crew can run under your account.`

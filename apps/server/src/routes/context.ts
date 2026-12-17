@@ -64,8 +64,8 @@ export interface RouteContext {
   setState(next: HorizonWorkbenchState): void;
   getOrgMeta(): PersistedOrgMeta;
   setOrgMeta(next: PersistedOrgMeta): void;
-  getMcpServers(): readonly ConnectedMcpServer[];
-  setMcpServers(next: readonly ConnectedMcpServer[]): void;
+  getMcpServers(userId?: string): readonly ConnectedMcpServer[];
+  setMcpServers(userId: string, next: readonly ConnectedMcpServer[]): void;
   getOrgModel(): OrgModelConfig;
   setOrgModel(next: OrgModelConfig): void;
   getConnectorAccounts(): Partial<Record<OrgConnectorId, string>>;

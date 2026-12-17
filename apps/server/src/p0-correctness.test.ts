@@ -24,6 +24,7 @@ import {
   collectRecentVerificationEvidence,
   hydratePrFilesFromRemoteSandbox,
 } from "./runner-connectors.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -111,43 +112,33 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
     // 2. Live autonomous crew calling an ask_inbox MCP tool MUST queue into Inbox instead of executing
     let mcpExecuted = 0;
     let turn = 0;
-    const mockFetch: typeof fetch = async (url) => {
+    const mockFetch: typeof fetch = async (url, init) => {
       if (String(url).includes("mcp.example.test")) {
         mcpExecuted += 1;
         return Response.json({ jsonrpc: "2.0", id: 1, result: { deleted: true } });
       }
       turn += 1;
       if (turn === 1) {
-        return Response.json({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  type: "tool_call",
-                  tool: "mcp.srv_crm.delete_record",
-                  reason: "Remove stale record",
-                  args: { id: "rec_99" },
-                }),
-              },
-            },
-          ],
-        });
+        return scriptedOpenAiReply(
+          init,
+          JSON.stringify({
+            type: "tool_call",
+            tool: "mcp.srv_crm.delete_record",
+            reason: "Remove stale record",
+            args: { id: "rec_99" },
+          }),
+        );
       }
-      return Response.json({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: "final",
-                status: "progressed",
-                action: "Queued CRM deletion for Inbox approval",
-                summary: "MCP ask_inbox write paused for approval.",
-                nextCheckSeconds: 60,
-              }),
-            },
-          },
-        ],
-      });
+      return scriptedOpenAiReply(
+        init,
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Queued CRM deletion for Inbox approval",
+          summary: "MCP ask_inbox write paused for approval.",
+          nextCheckSeconds: 60,
+        }),
+      );
     };
 
     const runOut = await executeCrewRun({
@@ -238,27 +229,22 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
       deferred.allowFinish = resolve;
     });
 
-    const mockFetch: typeof fetch = async () => {
+    const mockFetch: typeof fetch = async (_url, init) => {
       runsStarted += 1;
       if (runsStarted === 1) {
         deferred.releaseFirst();
         await firstRunGate;
       }
-      return Response.json({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: "final",
-                status: "progressed",
-                action: "Completed cycle",
-                summary: "Done",
-                nextCheckSeconds: 300,
-              }),
-            },
-          },
-        ],
-      });
+      return scriptedOpenAiReply(
+        init,
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Completed cycle",
+          summary: "Done",
+          nextCheckSeconds: 300,
+        }),
+      );
     };
 
     const daemon = createCrewDaemon({
@@ -325,24 +311,19 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
     vault.setNamed("llm:openai", "sk-test-budget");
 
     let llmCalls = 0;
-    const mockFetch: typeof fetch = async () => {
+    const mockFetch: typeof fetch = async (_url, init) => {
       llmCalls += 1;
-      return Response.json({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: "final",
-                status: "progressed",
-                action: "Ran cleanly under today's budget",
-                summary: "Done",
-                nextCheckSeconds: 60,
-              }),
-            },
-          },
-        ],
-        usage: { prompt_tokens: 100, completion_tokens: 50 },
-      });
+      return scriptedOpenAiReply(
+        init,
+        JSON.stringify({
+          type: "final",
+          status: "progressed",
+          action: "Ran cleanly under today's budget",
+          summary: "Done",
+          nextCheckSeconds: 60,
+        }),
+        { prompt_tokens: 100, completion_tokens: 50 },
+      );
     };
 
     const bus = createGlobalEventBus();

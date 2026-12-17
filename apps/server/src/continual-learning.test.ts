@@ -16,6 +16,7 @@ import { crewSlug } from "./daemon-helpers.js";
 import { buildForensicDigest } from "./meta-forensics.js";
 import { discoverRepoSkills, readCrewMemory, readCrewPlan } from "./runner-helpers.js";
 import { createSandboxManager } from "./sandbox-manager.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -30,14 +31,8 @@ afterEach(async () => {
   }
 });
 
-function openAiResponse(content: string): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage: { prompt_tokens: 300, completion_tokens: 120 },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+function openAiResponse(init: RequestInit | undefined, content: string): Response {
+  return scriptedOpenAiReply(init, content, { prompt_tokens: 300, completion_tokens: 120 });
 }
 
 function parseChatMessages(init?: RequestInit): { role: string; content: string }[] {
@@ -123,6 +118,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
       compactPrompts.push(userPrompt);
       if (userPrompt.includes("Current PLAN.md")) {
         return openAiResponse(
+          init,
           [
             "## Settled State & Reconciled Decisions",
             "- Focus on enterprise accounts; stopped targeting SMB onboarding flows.",
@@ -133,6 +129,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
         );
       }
       return openAiResponse(
+        init,
         [
           "## Settled State & Reconciled Decisions",
           "- Reconciled historical memory under enterprise focus.",
@@ -242,6 +239,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
       if (sys.includes("specialized worker in a Horizon crew fleet")) {
         capturedWorkerPrompts.push(user0);
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "final",
             summary: longWorkerReport,
@@ -254,6 +252,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
       leadTurn += 1;
       if (leadTurn === 1) {
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -272,6 +271,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
         );
       }
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",

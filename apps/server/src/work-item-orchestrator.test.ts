@@ -15,6 +15,7 @@ import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
 import { type BuiltInToolContext, executeBuiltInTool } from "./runner-tools.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => void)[] = [];
@@ -32,11 +33,8 @@ function parseMessages(init?: RequestInit): { role: string; content: string }[] 
   return body.messages ?? [];
 }
 
-function openAiJson(content: string): Response {
-  return Response.json({
-    choices: [{ message: { content } }],
-    usage: { prompt_tokens: 120, completion_tokens: 80 },
-  });
+function openAiJson(init: RequestInit | undefined, content: string): Response {
+  return scriptedOpenAiReply(init, content, { prompt_tokens: 120, completion_tokens: 80 });
 }
 
 function makeNonEngineeringCrew(): Crew {
@@ -156,6 +154,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
         verifierTurn += 1;
         if (verifierTurn === 1) {
           return openAiJson(
+            init,
             JSON.stringify({
               type: "tool_call",
               tool: "work.getEvidence",
@@ -165,6 +164,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
           );
         }
         return openAiJson(
+          init,
           JSON.stringify({
             type: "final",
             verdict: "pass",
@@ -183,6 +183,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
 
       if (leadTurn === 1) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "work.upsert",
@@ -208,6 +209,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
       if (leadTurn === 2) {
         // Attempt premature delivery BEFORE verification & live delivery receipt -> MUST be rejected by runtime!
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "work.upsert",
@@ -224,6 +226,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
       if (leadTurn === 3) {
         // Log execution attempt and spawn independent verifier bound via entityKey = workItemId
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "work.recordAttempt",
@@ -240,6 +243,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
 
       if (leadTurn === 4) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -260,6 +264,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
 
       if (leadTurn === 5) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "work.recordDelivery",
@@ -276,6 +281,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
       }
 
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -398,6 +404,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
         capturedSys = msgs[0]?.content ?? "";
       }
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",

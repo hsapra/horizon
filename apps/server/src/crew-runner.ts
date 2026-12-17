@@ -42,6 +42,12 @@ import {
   resolveFleetModels,
 } from "./llm-adapter.js";
 import {
+  type ToolDescription,
+  buildNativeTools,
+  nativeToolInstructions,
+  supportsNativeTools,
+} from "./native-tools.js";
+import {
   type ExecutedWriteOutcome,
   type PendingToolWrite,
   type ResolvedToolEntry,
@@ -52,6 +58,7 @@ import {
   hydratePrFilesFromSandbox,
   invokeLiveTool,
 } from "./runner-connectors.js";
+import { builtInToolCatalog, formatToolLine, passesRosterAllowlist } from "./tool-descriptions.js";
 
 export {
   buildLiveConnectorTools,
@@ -174,7 +181,7 @@ export interface CrewRunOutput {
   readonly action: string;
   readonly summary: string;
   readonly overallProgress?: string;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: Extract<RunnerStep, { type: "final" }>["status"];
   readonly costUsd: number;
   readonly nextCheckSeconds: number;
   readonly authoredArtifacts: readonly HarnessArtifact[];
@@ -202,57 +209,11 @@ function buildSystemPrompt(params: {
   readonly specialistSpecs: readonly AgentHarnessSpec[];
   readonly fleetTopology?: FleetTopology;
   readonly activeAgentNode?: PersistentAgentNode;
-  readonly hasSandbox: boolean;
-  readonly hasRepoTools: boolean;
   readonly capabilitySummary: string;
-  readonly externalToolLines: readonly string[];
+  readonly legacyCatalog?: readonly ToolDescription[];
   readonly harnessContext: string;
   readonly maxSteps: number;
 }): string {
-  const sandboxToolLines = params.hasSandbox
-    ? [
-        "- sandbox.status (read) — Inspect sandbox isolation, installed runtimes, and workspace assets | args: {}",
-        '- sandbox.fs (read/write workspace) — list, read (startLine/endLine), write, patch, search, or delete files inside /workspace | args: { op: "list"|"read"|"write"|"patch"|"search"|"delete", path?: string, startLine?: number, endLine?: number, content?: string, find?: string, replace?: string, replaceAll?: boolean, query?: string }',
-        "- sandbox.exec (read) — Run terminal commands inside /workspace with scrubbed env | args: { command: string, cwd?: string, timeoutSec?: number }",
-        "- sandbox.browser (read) — Multi-runtime headless Chromium automation & verification: load URLs, persist auth sessions via `storageStateName`, inspect API/XHR `networkRequests` & `consoleErrors`, run interactive steps, capture PNG | args: { url: string, startCommand?: string, cwd?: string, port?: number, waitMs?: number, screenshotName?: string, captureNetwork?: boolean, storageStateName?: string, headers?: object, viewport?: { width: number, height: number }, steps?: [...] }",
-        "- sandbox.runCode (read) — Execute a crew-authored .py/.mjs/.js/.sh program inside /workspace. Python programs can `import horizon_rpc; horizon_rpc.call(...)` and `horizon_rpc.list_tools()` to query connected read-only systems, aggregate data, and emit compact JSON | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
-        ...(params.hasRepoTools
-          ? [
-              "- sandbox.repoSync (read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth | args: { owner: string, repo: string, branch?: string, dir?: string }",
-              '- sandbox.devEnv (read/write workspace) — Persistent dev environment & PR preview lifecycle (`inspect`, `bootstrap`, `start`, `status`, `logs`, `stop`, `preview`) | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [...], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
-              '- sandbox.worktree (write workspace) — Create/list/remove isolated git worktrees under worktrees/<name> so parallel branches edit, build, and test concurrently | args: { op: "create"|"remove"|"list", repoDir: string, name?: string, branch?: string, base?: string, linkDirs?: string[] }',
-            ]
-          : []),
-      ]
-    : [];
-
-  const builtInToolLines = [
-    ...sandboxToolLines,
-    "- web.search (read) — Search the public internet for docs, API references, and error fixes | args: { query: string, maxResults?: number }",
-    "- web.fetch (read) — Fetch clean text from any public http(s) doc or reference URL | args: { url: string, maxChars?: number }",
-    '- fleet.delegate (read) — OPTIONAL DELEGATION ENGINE: assign ONE persistent owner (`mode: "coder"`) per deliverable/WorkItem (with `entityKey` + `resumeOwner: true` to resume the SAME owner on follow-ups or verification failures instead of spawning step-by-step micro-agents), or spawn parallel workers ONLY for genuinely independent deliverables or a fresh-context independent `mode: "verify"` review. Pre-dispatch validation rejects assignments requiring tools unavailable for the chosen mode. Modes: "coder" (persistent end-to-end deliverable owner with full workspace/repoSync/program tools), "verify" (independent incremental verifier returning pass/fail), "read_only" (targeted parallel research), "manager" (OPTIONAL coordinator ONLY for multiple independent parallel deliverables) | args: { specialists: [{ role?: string, mode?: "coder"|"verify"|"read_only"|"manager", tier?: "lead"|"specialist"|"fast", entityKey?: string, resumeOwner?: boolean, requiredTools?: string[], changedScopes?: string[], task: string, maxSteps?: number }], async?: boolean }',
-    '- fleet.await (read) — Collect background workers launched with `async: true`. `mode: "any"` (default) returns immediately as soon as the next worker finishes so you can act on it while others keep running; `mode: "all"` waits for all active workers | args: { mode?: "any"|"all", workerIds?: string[] }',
-    "- fleet.extendTurns (read) — Adaptively extend this cycle's turn budget (up to +8 steps per extension, max 2 extensions, ceiling 30 steps) when actively closing out unmet goal work or waiting on finishing workers (gated by live daily budget & real tool progress) | args: { extraSteps: number, reason: string }",
-    "- wiki.list (read) — List readable Org LLM Wiki playbooks and memory files | args: {}",
-    "- wiki.search (read) — Hybrid BM25 + semantic search across the Company LLM Wiki | args: { query: string }",
-    "- wiki.read (read) — Read a Markdown page plus its [[wikilinks]] and backlinks | args: { path: string }",
-    '- wiki.write (write) — Create/update a dense Markdown page directly in the Company LLM Wiki (include ## Summary, ## Key Facts, ## Invariants & Gotchas, ## Sources, and [[wikilinks]]) | args: { path: string, title: string, body: string, scope?: "org"|"team", reason?: string }',
-    '- wiki.ingest (write) — Archive a raw discovery and have the Wiki Librarian hybrid-match and merge it into the right namespace/pages | args: { title: string, content: string, source?: string, namespaceHint?: "company"|"repos"|"systems"|"customers"|"decisions"|"playbooks" }',
-    '- work.list (read) — Read the authoritative durable Work Queue (`BACKLOG.json`). Work items survive across sessions; each session advances the highest-value item | args: { status?: "discovered"|"investigating"|"ready"|"executing"|"verifying"|"delivered"|"measuring"|"completed"|"blocked"|"waiting"|"rejected"|"already_covered" }',
-    "- work.upsert (write workspace) — Create/update an authoritative durable WorkItem (runtime enforces anti-reopen on closed items unless `newEvidence` or `newHypothesis` is provided, and enforces live verification + live delivery receipts before `delivered`/`completed`) | args: { id?, title, objective?, status, priority?, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, successCriteria?, blocker?, waitingOn?, nextAction?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, entityKey?, newEvidence?, newHypothesis? }",
-    '- work.recordAttempt (write workspace) — Log what this session tried on a WorkItem so future sessions never repeat failed approaches | args: { id, summary, outcome: "succeeded"|"failed"|"inconclusive", actor? }',
-    "- work.recordDelivery (write workspace) — Record an external live delivery receipt on a WorkItem (rejected during replay/simulation; live execution only; marks item `delivered` when verification gate is satisfied unless `markDelivered: false`) | args: { id, kind, target?, summary, url?, confirmedBy?, markDelivered? }",
-    "- work.recordOutcome (write workspace) — Record measured real-world outcome, delivery URL, or human feedback on a WorkItem | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
-    "- work.getEvidence (read) — Inspect recorded execution/check receipts, persistent owner state, and incremental verification freshness for an entity/WorkItem (REUSE passing receipts at unchanged revisions instead of re-running commands) | args: { entityKey?: string, workItemId?: string, changedScopes?: string[] }",
-    "- crew.updatePlan (write workspace) — Update persistent PLAN.md | args: { plan: string }",
-    '- crew.updateMemory (write workspace) — Save/append persistent MEMORY.md scratchpad | args: { content: string, mode?: "replace" | "append" }',
-    '- agent.updateMemory (write workspace) — Save/append durable craft lessons into YOUR persistent agent memory (`memory/agents/<id>.md`) so you retain patterns, pitfalls, and working methods across runs | args: { content: string, mode?: "replace" | "append" }',
-    "- workspace.listFiles (read) — List files in your persistent crew workspace | args: {}",
-    "- workspace.readFile (read) — Read a file from your crew workspace | args: { path: string }",
-    "- workspace.writeFile (write workspace) — Write workspace notes/drafts/reports to their requested relative path (e.g. notes/, drafts/, reports/), OR explicitly promote reusable harness files under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
-    '- program.register (write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; inside Python, `res = horizon_rpc.call(tool, args)` returns `{"ok": True, "result": <tool output>}` (read `data = res.get("result", res)`) and programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
-  ];
-
   const persistentRosterBlock = params.fleetTopology?.agents.some((a) => a.status === "active")
     ? [
         params.fleetTopology.strictRoster
@@ -281,7 +242,11 @@ function buildSystemPrompt(params: {
         ]
       : []),
     ...(persistentRosterBlock.length > 0 ? ["", ...persistentRosterBlock] : []),
-    "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
+    ...(params.legacyCatalog
+      ? [
+          "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Output strictly ONE raw JSON object per message — NEVER emit XML <invoke> tags or tool-call markup. Horizon executes the JSON tool_call and returns the JSON result on the next turn.",
+        ]
+      : []),
     `Model routing (${params.crew.modelTier ?? "balanced"} tier): lead=${params.leadModel}, specialist=${params.fleetModels.specialist}, fast=${params.fleetModels.fast}.`,
     "PERSISTENT OWNERSHIP & OPTIONAL DELEGATION (eliminate redundant coordination & cold restarts):",
     "- ONE PERSISTENT OWNER PER DELIVERABLE: Keep a single deliverable/WorkItem with ONE persistent owner (`entityKey` matching the WorkItem ID or deliverable key) from inspection through implementation, automated checks, fixups, and delivery prep. NEVER spawn a chain of step-scoped agents (no separate author -> editor -> blocker -> rebaser agents for one feature).",
@@ -319,13 +284,16 @@ function buildSystemPrompt(params: {
     'AUTONOMY: Solve technical and research questions yourself using your ready capabilities (`web.search`, `web.fetch`, `sandbox.*`, connected tools). Reserve status="needs_human_input" strictly as a last resort when a human product/business decision or missing external credential blocks ALL remaining work. If one external write queues for Inbox approval, skip it and keep advancing other unblocked work.',
     "SANDBOX CREDENTIAL BOUNDARY: The sandbox intentionally holds zero raw credentials or API tokens. Always route authenticated external reads and writes through host proxy tools (or `import horizon_rpc` inside Python programs) — never attempt credentialed network pushes directly from shell commands.",
     "",
-    "Available tools:",
-    ...builtInToolLines,
-    ...params.externalToolLines,
-    "",
-    `Reply with strictly ONE valid JSON object (up to ${params.maxSteps} tool steps before automatic checkpoint & 5s resume):`,
-    '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
-    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional updated PLAN.md","memoryUpdate":"optional updated MEMORY.md scratchpad","nextCheckSeconds":60,"inboxQuestion":"ONLY as a last resort when ALL remaining work is blocked on a human product/business decision","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+    ...(params.legacyCatalog
+      ? [
+          "Available tools:",
+          ...params.legacyCatalog.map(formatToolLine),
+          "",
+          `Reply with strictly ONE valid JSON object (up to ${params.maxSteps} tool steps before automatic checkpoint & 5s resume):`,
+          '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
+          '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional updated PLAN.md","memoryUpdate":"optional updated MEMORY.md scratchpad","nextCheckSeconds":60,"inboxQuestion":"ONLY as a last resort when ALL remaining work is blocked on a human product/business decision","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+        ]
+      : [`Up to ${params.maxSteps} steps before automatic checkpoint.`]),
     "Only include a kpiReadings entry when you directly observed or measured that KPI using your tools in this run; never guess or invent counts.",
     ...(params.harnessContext ? ["", "Active harness files:", params.harnessContext] : []),
   ].join("\n");
@@ -360,15 +328,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         teamIds: input.crew.access.sharedTeams,
       });
 
-  const externalToolLines = isReplay
-    ? (input.replayTools ?? []).map(
-        (t) =>
-          `- ${t.name} (${t.effect})${t.description ? ` — ${t.description}` : ""}${t.inputSchema ? ` | args: ${t.inputSchema}` : ""}`,
-      )
-    : [...liveTools.values()].map(
-        ({ def }) =>
-          `- ${def.name} (${def.effect})${def.description ? ` — ${def.description}` : ""}${def.inputSchema ? ` | args: ${def.inputSchema}` : ""}`,
-      );
+  const externalTools = isReplay
+    ? (input.replayTools ?? [])
+    : [...liveTools.values()].map(({ def }) => def);
+  const connectorCatalog = externalTools.map(({ name, effect, description, inputSchema }) => ({
+    name,
+    description: `(${effect})${description ? ` — ${description}` : ""}${inputSchema ? ` | args: ${inputSchema}` : ""}`,
+  }));
 
   const fleetModels = resolveFleetModels(input.orgModel, input.crew.modelTier ?? "balanced");
   const harnessTopologyEntry = (input.harnessFiles ?? []).find((f) => f.path === "fleet.json");
@@ -510,25 +476,32 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const harnessContext = harnessSections.join("\n\n");
 
   const hasSandbox = !isReplay && Boolean(input.sandboxManager);
-  const externalCapabilityTools = isReplay
-    ? (input.replayTools ?? []).map((t) => ({
-        name: t.name,
-        effect: t.effect,
-        description: t.description,
-      }))
-    : [...liveTools.values()].map((entry) => ({
-        name: entry.def.name,
-        effect: entry.def.effect,
-        description: entry.def.description,
-      }));
   const capabilitySnapshot = buildCrewCapabilityRegistry({
     crew: input.crew,
     hasSandbox,
     workspaceFiles,
-    externalTools: externalCapabilityTools,
+    externalTools,
   });
-  const capabilitySummary = formatCapabilityRegistryPrompt(capabilitySnapshot.capabilities);
-
+  const catalog = [
+    ...builtInToolCatalog(hasSandbox, capabilitySnapshot.hasRepoTools),
+    ...connectorCatalog,
+  ];
+  const nativeTools =
+    !isReplay && supportsNativeTools(input.orgModel)
+      ? buildNativeTools(
+          catalog.filter(({ name }) => passesRosterAllowlist(name, activeAgentNode)),
+          LEAD_STEP_JSON_SCHEMA,
+        )
+      : undefined;
+  // The provider supplies the actual actions. Keep readiness and verification guidance
+  // without listing actions a second time or advertising another agent's connectors.
+  const capabilitySummary = formatCapabilityRegistryPrompt(
+    nativeTools
+      ? capabilitySnapshot.capabilities
+          .filter((cap) => cap.tools.some((name) => passesRosterAllowlist(name, activeAgentNode)))
+          .map((cap) => ({ ...cap, tools: [] }))
+      : capabilitySnapshot.capabilities,
+  );
   const systemPrompt = buildSystemPrompt({
     crew: input.crew,
     leadModel,
@@ -538,10 +511,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     specialistSpecs,
     ...(fleetTopology ? { fleetTopology } : {}),
     ...(activeAgentNode ? { activeAgentNode } : {}),
-    hasSandbox,
-    hasRepoTools: capabilitySnapshot.hasRepoTools,
     capabilitySummary,
-    externalToolLines,
+    ...(!nativeTools ? { legacyCatalog: catalog } : {}),
     harnessContext,
     maxSteps,
   });
@@ -618,7 +589,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   });
 
   const messages: { role: string; content: string }[] = [
-    { role: "system", content: systemPrompt },
+    {
+      role: "system",
+      content: nativeTools ? `${systemPrompt}\n${nativeToolInstructions}` : systemPrompt,
+    },
     {
       role: "user",
       content: [
@@ -664,7 +638,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               `External feedback (${input.trigger.topic} from ${input.trigger.actor}): ${input.trigger.feedbackText}`,
             ]
           : []),
-        "Decide your next tool_call or finish with a final JSON response.",
+        nativeTools
+          ? "Choose your next action or finish."
+          : "Decide your next tool_call or finish with a final JSON response.",
       ].join("\n\n"),
     },
   ];
@@ -776,10 +752,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const readOnlyConnectors =
     !isReplay && readOnlyEntries.size > 0
       ? {
-          toolLines: [...readOnlyEntries.values()].map(
-            ({ def }) =>
-              `- ${def.name} (read)${def.description ? ` — ${def.description}` : ""}${def.inputSchema ? ` | args: ${def.inputSchema}` : ""}`,
-          ),
+          tools: connectorCatalog.filter(({ name }) => readOnlyEntries.has(name)),
           has: (toolName: string) => readOnlyEntries.has(toolName),
           invoke: async (toolName: string, toolArgs: Record<string, unknown>): Promise<unknown> => {
             const entry = readOnlyEntries.get(toolName);
@@ -838,7 +811,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         leadExtensionsUsed < MAX_LEAD_EXTENSIONS && currentMaxSteps < MAX_LEAD_ADAPTIVE_STEPS;
       appendUserNotice(
         messages,
-        `Checkpoint approaching: wrap up any in-flight workers (${stepIdx + 1}/${currentMaxSteps}) and emit a clean final JSON summary with updated overallProgress, nextMilestone, and PLAN.md so the next cycle resumes seamlessly.${canExtendLead ? " If you are actively finishing an unmet goal step and have budget headroom, you may call fleet.extendTurns first." : ""}`,
+        `Checkpoint approaching: wrap up any in-flight workers (${stepIdx + 1}/${currentMaxSteps}) and ${nativeTools ? "finish" : "emit a clean final JSON summary"} with updated overallProgress, nextMilestone, and PLAN.md so the next cycle resumes seamlessly.${canExtendLead ? " If you are actively finishing an unmet goal step and have budget headroom, you may call fleet.extendTurns first." : ""}`,
       );
     }
     const llmStartedAt = input.nowMs();
@@ -854,7 +827,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         ...(apiKey ? { apiKey } : {}),
         modelOverride: leadModel,
         expectJson: true,
-        jsonSchema: LEAD_STEP_JSON_SCHEMA,
+        ...(nativeTools ? { nativeTools } : { jsonSchema: LEAD_STEP_JSON_SCHEMA }),
       },
     );
     const llmFinishedAt = input.nowMs();
@@ -879,8 +852,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         messages.push({ role: "assistant", content: llmRes.content.slice(0, 600) });
         messages.push({
           role: "user",
-          content:
-            'FORMAT ERROR: Do NOT emit XML <invoke> tags or prose. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","status":"progressed","action":"...","summary":"...","nextCheckSeconds":60}.',
+          content: nativeTools
+            ? nativeToolInstructions
+            : 'FORMAT ERROR: Do NOT emit XML <invoke> tags or prose. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","status":"progressed","action":"...","summary":"...","nextCheckSeconds":60}.',
         });
         continue;
       }
@@ -889,7 +863,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
     consecutiveParseFailures = 0;
 
-    messages.push({ role: "assistant", content: llmRes.content });
+    messages.push({
+      role: "assistant",
+      content: nativeTools
+        ? `Requested ${step.tool} with ${JSON.stringify(step.args)}. ${step.reason}`
+        : llmRes.content,
+    });
     input.onProgress?.(
       `Step ${stepIdx + 1}/${currentMaxSteps} · ${step.tool} — ${trimClean(step.reason, 64)}`,
     );
@@ -997,7 +976,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         wiki: input.wiki,
         wikiCaller,
         ...(input.wikiLibrarian ? { wikiLibrarian: input.wikiLibrarian } : {}),
-        ...(input.sandboxManager ? { sandboxManager: input.sandboxManager } : {}),
+        ...(input.sandboxManager
+          ? { sandboxManager: input.sandboxManager, hasRepoTools: capabilitySnapshot.hasRepoTools }
+          : {}),
         ...(input.replayTransport ? { replayTransport: input.replayTransport } : {}),
         ...(readOnlyConnectors ? { readOnlyConnectors } : {}),
         orgModel: input.orgModel,
@@ -1315,7 +1296,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       remainingSteps === 0
         ? " [Checkpoint segment reached — wrap up next; work resumes automatically in 5s if daily budget remains.]"
         : remainingSteps <= 2
-          ? ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write, call fleet.extendTurns if actively finishing an unmet goal, or return final JSON.]`
+          ? ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag} — checkpoint approaching; save key notes via crew.updateMemory / crew.updatePlan / wiki.write, call fleet.extendTurns if actively finishing an unmet goal, or ${nativeTools ? "finish" : "return final JSON"}.]`
           : ` [Step ${stepIdx + 1}/${currentMaxSteps}${budgetTag}]${deliveryCheckpointHint}`;
     const drainedBg = workerPool.drainCompleted();
     const activeBg = workerPool.activeHandles();
@@ -1329,7 +1310,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         : "";
     messages.push({
       role: "user",
-      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}${activeBgTag}${bgNotice}\nRespond with strictly ONE tool_call JSON or final JSON.`,
+      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}${activeBgTag}${bgNotice}${nativeTools ? "" : "\nRespond with strictly ONE tool_call JSON or final JSON."}`,
     });
   }
 
@@ -1347,6 +1328,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         ? 'Replay step budget reached. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing your decision and outcome.'
         : 'Checkpoint segment complete — you will automatically resume in 5 seconds if work remains. Do NOT call another tool. Reply with strictly ONE valid "final" JSON object summarizing what you accomplished in this segment, overallProgress, nextMilestone, any kpiReadings you directly measured, planUpdate (updated PLAN.md), and memoryUpdate (updated MEMORY.md scratchpad so you pick up immediately without re-investigating).',
     });
+    // The checkpoint is a text-only summary, with no native tools registered.
+    if (nativeTools) messages[0] = { role: "system", content: systemPrompt };
     const wrapStart = input.nowMs();
     const wrapRes = await invokeOrgModel(
       input.orgModel,
@@ -1490,7 +1473,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           ? "Waiting on human in Inbox"
           : hadToolError
             ? "Completed with tool error"
-            : "Completed run",
+            : status === "blocked"
+              ? "Blocked"
+              : status === "waiting"
+                ? "Waiting"
+                : "Completed run",
   });
 
   const hadToolCall = events.some((e) => e.kind === "tool_call");

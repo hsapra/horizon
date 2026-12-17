@@ -15,6 +15,7 @@ import {
   recordWorkerSpawnTelemetry,
 } from "./runner-tools.js";
 import { createSandboxManager } from "./sandbox-manager.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -84,20 +85,15 @@ describe("Discovery-to-Delivery Loop & sandbox.devEnv permissions", () => {
     const sharedTelemetry = createDeliveryTelemetry();
     let seq = 0;
 
-    const mockFetch: typeof fetch = async () =>
-      Response.json({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: "final",
-                summary: "Inspected module cleanly",
-                findings: ["src/index.ts:1 verified"],
-              }),
-            },
-          },
-        ],
-      });
+    const mockFetch: typeof fetch = async (_url, init) =>
+      scriptedOpenAiReply(
+        init,
+        JSON.stringify({
+          type: "final",
+          summary: "Inspected module cleanly",
+          findings: ["src/index.ts:1 verified"],
+        }),
+      );
 
     const ctx: BuiltInToolContext = {
       runId: "run_delivery_test",

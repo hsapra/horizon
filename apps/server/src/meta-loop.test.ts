@@ -10,6 +10,7 @@ import { crewSlug } from "./daemon-helpers.js";
 import { buildForensicDigest } from "./meta-forensics.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createHorizonControlPlane } from "./server.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -25,19 +26,14 @@ afterEach(async () => {
 });
 
 function openAiResponse(
+  init: RequestInit | undefined,
   content: string,
-  usage: { readonly prompt_tokens?: number; readonly completion_tokens?: number } = {
+  usage: { prompt_tokens?: number; completion_tokens?: number } = {
     prompt_tokens: 400,
     completion_tokens: 120,
   },
 ): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage,
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+  return scriptedOpenAiReply(init, content, usage);
 }
 
 function parseChatMessages(init?: RequestInit): { role: string; content: string }[] {
@@ -72,6 +68,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
         synthesisStarted.resolve();
         await synthesisGate.promise;
         return openAiResponse(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "skill",
@@ -88,6 +85,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       if (sys.includes("Autonomous Horizon crew") || sys.includes("autonomous Horizon crew lead")) {
         tickCalls += 1;
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "final",
             status: "progressed",
@@ -104,7 +102,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
         );
       }
 
-      return openAiResponse(JSON.stringify({ ok: true }));
+      return openAiResponse(init, JSON.stringify({ ok: true }));
     };
 
     const cp = createHorizonControlPlane({
@@ -256,6 +254,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       if (sys.includes("INDEPENDENT VERIFIER")) {
         capturedSystemPrompts.push({ label: "verifier", prompt: sys });
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "final",
             verdict: "pass",
@@ -267,6 +266,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       if (sys.includes('You are "SQL Migration Reviewer"')) {
         capturedSystemPrompts.push({ label: "specialist", prompt: sys });
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "final",
             summary: "Migration is zero-downtime safe.",
@@ -277,6 +277,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       capturedSystemPrompts.push({ label: `lead_${callIdx}`, prompt: sys });
       if (callIdx === 1) {
         return openAiResponse(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -295,6 +296,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
         );
       }
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -438,6 +440,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       const sys = msgs[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiResponse(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "eval",
@@ -451,6 +454,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       const hasCandidateEval = sys.includes("CANDIDATE_EVAL_MARKER");
       armPrompts.push({ hasCandidateEval });
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -540,6 +544,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       const sys = msgs[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiResponse(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "agent",
@@ -553,6 +558,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       }
       const isCandidate = sys.includes("Strict diff verifier");
       return openAiResponse(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",

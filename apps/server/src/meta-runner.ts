@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -10,16 +18,22 @@ import {
   type HorizonWorkbenchState,
   type MetaAgentKind,
   type MetaProposal,
+  type OrgMember,
   type SessionRecord,
   type ToolTransport,
   type TraceEvent,
   evaluatePromotionGate,
+  memberTeams,
   promoteMetaPatch,
   recordReplayVerdict,
 } from "@horizon/core";
 import {
+  type PersonaSpec,
+  type ScheduledWorldEvent,
   type SimTask,
+  type WorldScheduler,
   createLlmPerToolMock,
+  createLlmWorldScheduler,
   evaluateWithControlArm,
   mineReplayCases,
   runMockHoldoutTest,
@@ -34,6 +48,7 @@ import { writePythonSdk } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 
 const execFileAsync = promisify(execFile);
+import { readBacklog, writeBacklog } from "./crew-backlog.js";
 import { buildLiveConnectorTools, executeCrewRun } from "./crew-runner.js";
 import {
   applyMaterializedHarnessPatch,
@@ -42,11 +57,12 @@ import {
   loadCrewHarnessFiles,
   persistHarnessPatchToDisk,
 } from "./daemon-helpers.js";
+import { readFleetTopology, writeFleetTopology } from "./fleet-topology-store.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 import { collectSignals, verifyScriptSyntax } from "./meta-forensics.js";
 import { AGENT_LABELS, hasLiveModel, synthesizePatch } from "./meta-synthesis.js";
-import { extractFirstJsonObject } from "./runner-helpers.js";
+import { extractFirstJsonObject, readCrewMemory, readCrewPlan } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -65,6 +81,14 @@ export interface MetaLoopRunInput {
   readonly nowMs: number;
   readonly fetchImpl: typeof fetch;
   readonly allowLiveCli: boolean;
+  /** Optional Director Agent (`WorldScheduler`) override for multi-day trajectory simulation. */
+  readonly worldScheduler?: WorldScheduler;
+  /** Simulated multi-day horizon in days (default: 3). */
+  readonly horizonDays?: number;
+  /** Maximum sequential fast-forward rollout cycles per target trial (default: 3). */
+  readonly maxTrajectoryCycles?: number;
+  /** When true, guard cases also run multi-day rollouts; defaults to false (1 cycle on guard cases for cost/latency control). */
+  readonly multiDayGuards?: boolean;
 }
 
 export interface MetaLoopRunOutput {
@@ -146,6 +170,168 @@ async function evaluateReplayRuleCompliance(params: {
   }
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const INTERNAL_ACTOR_IDS = new Set([
+  "goal-reconciler",
+  "replay-harness",
+  "system",
+  "daemon",
+  "scheduler",
+  "world-scheduler",
+]);
+
+/**
+ * Extracts stakeholder personas strictly from typed org members and service-scope
+ * recorded `inbound_trigger` actors (respecting the ADR 0004 personal-scope privacy floor).
+ */
+export function extractReplayPersonas(
+  orgMembers: readonly OrgMember[],
+  sessions: readonly SessionRecord[],
+): readonly PersonaSpec[] {
+  const personas: PersonaSpec[] = [];
+  const seenNames = new Set<string>();
+
+  for (const member of orgMembers) {
+    const cleanName = member.name.trim();
+    if (!cleanName) {
+      continue;
+    }
+    const key = cleanName.toLowerCase();
+    if (seenNames.has(key)) {
+      continue;
+    }
+    seenNames.add(key);
+    const teams = memberTeams(member);
+    personas.push({
+      id: member.id,
+      name: cleanName,
+      role: member.role.trim() || "Org member",
+      traits: teams.length > 0 ? `Teams: ${teams.join(", ")}` : "Org stakeholder",
+    });
+    if (personas.length >= 12) {
+      return personas;
+    }
+  }
+
+  const actorMeta = new Map<
+    string,
+    { readonly name: string; readonly triggerKind: string; readonly topics: Set<string> }
+  >();
+  for (const session of sessions) {
+    if (session.scope === "personal") {
+      continue;
+    }
+    for (const evt of session.events) {
+      if (evt.kind !== "inbound_trigger" || evt.scope === "personal") {
+        continue;
+      }
+      const actor = evt.actor.trim();
+      const key = actor.toLowerCase();
+      if (!actor || INTERNAL_ACTOR_IDS.has(key) || seenNames.has(key)) {
+        continue;
+      }
+      const existing = actorMeta.get(key);
+      if (existing) {
+        existing.topics.add(evt.topic);
+      } else {
+        actorMeta.set(key, {
+          name: actor,
+          triggerKind: evt.triggerKind,
+          topics: new Set([evt.topic]),
+        });
+      }
+    }
+  }
+
+  for (const [key, info] of actorMeta.entries()) {
+    const slug = key.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "actor";
+    const role =
+      info.triggerKind === "webhook"
+        ? "External webhook actor"
+        : info.triggerKind === "slack"
+          ? "Slack collaborator"
+          : "Recorded stakeholder";
+    personas.push({
+      id: `actor_${slug}`,
+      name: info.name,
+      role,
+      traits: `Topics: ${[...info.topics].slice(0, 3).join(", ")}`,
+    });
+    if (personas.length >= 12) {
+      break;
+    }
+  }
+
+  return personas;
+}
+
+/**
+ * Seeds a clean, isolated per-trial virtual workspace (`mkdtempSync`) with arm-specific
+ * `fleet.json`, sanitized `BACKLOG.json`, `PLAN.md`, `MEMORY.md`, and `memory/agents/*.md`
+ * so Day 1 starts with realistic production memory and Day 2+ persists evolved state without
+ * ever mutating live `dataDir`.
+ */
+function createIsolatedReplayWorkspace(params: {
+  readonly liveCrewDir: string;
+  readonly armFiles: readonly { readonly path: string; readonly content: string }[];
+}): string {
+  const wsDir = mkdtempSync(join(tmpdir(), "horizon-replay-ws-"));
+  const armTopologyFile = params.armFiles.find((f) => f.path === "fleet.json");
+  if (armTopologyFile) {
+    writeFileSync(join(wsDir, "fleet.json"), armTopologyFile.content, "utf8");
+  } else {
+    const liveTopo = readFleetTopology(params.liveCrewDir);
+    if (liveTopo) {
+      writeFleetTopology(wsDir, liveTopo);
+    }
+  }
+  const sanitizedBacklog = readBacklog(params.liveCrewDir).slice(0, 40);
+  if (sanitizedBacklog.length > 0) {
+    writeBacklog(wsDir, sanitizedBacklog);
+  }
+  const existingPlan = readCrewPlan(params.liveCrewDir, 8_000);
+  if (existingPlan.trim()) {
+    writeFileSync(join(wsDir, "PLAN.md"), existingPlan, "utf8");
+  }
+  const existingMemory = readCrewMemory(params.liveCrewDir, 8_000);
+  if (existingMemory.trim()) {
+    writeFileSync(join(wsDir, "MEMORY.md"), existingMemory, "utf8");
+  }
+  const liveAgentMemDir = join(params.liveCrewDir, "memory", "agents");
+  if (existsSync(liveAgentMemDir)) {
+    const wsAgentMemDir = join(wsDir, "memory", "agents");
+    try {
+      for (const entry of readdirSync(liveAgentMemDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".md")) {
+          continue;
+        }
+        const raw = readFileSync(join(liveAgentMemDir, entry.name), "utf8");
+        if (raw.trim()) {
+          mkdirSync(wsAgentMemDir, { recursive: true });
+          writeFileSync(join(wsAgentMemDir, entry.name), raw.slice(0, 8_000), "utf8");
+        }
+      }
+    } catch {
+      // Ignore unreadable agent memory directory in replay seed.
+    }
+  }
+  return wsDir;
+}
+
+function formatWorldEventsFeedback(
+  events: readonly ScheduledWorldEvent[],
+  startMs: number,
+): string {
+  return events
+    .map((evt) => {
+      const elapsedDays = Math.max(0, (evt.atMs - startMs) / DAY_MS);
+      const dayNum = Number((elapsedDays + 1).toFixed(1));
+      const payloadJson = JSON.stringify(evt.payload).slice(0, 500);
+      return `[Day ${dayNum}] World event (${evt.topic}) from ${evt.actor}: ${payloadJson}`;
+    })
+    .join("\n");
+}
+
 function buildReplayTask(
   id: string,
   role: "target" | "guard",
@@ -153,6 +339,7 @@ function buildReplayTask(
   s: SessionRecord,
   expectedRule?: string,
   forkEventSeq?: number,
+  personas?: readonly PersonaSpec[],
 ): SimTask {
   const cassettes: Record<string, unknown> = {};
   let baselineToolCalls = 0;
@@ -177,6 +364,7 @@ function buildReplayTask(
     ...(forkEventSeq !== undefined ? { forkEventSeq } : {}),
     startMs: s.startedAtMs,
     cassettes,
+    ...(personas && personas.length > 0 ? { personas } : {}),
     initialState: {
       baselinePassed: s.outcome?.passed ?? true,
       baselineScore: s.outcome?.primaryScore ?? 0.85,
@@ -194,12 +382,25 @@ function buildReplayTask(
   };
 }
 
+interface ReplayProgramRunOutput {
+  readonly status: "complete" | "needs_judgment" | "error";
+  readonly summary: string;
+  readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
+}
+
+interface ReplayProgramHarness {
+  run(triggerPayload: Record<string, unknown>): Promise<ReplayProgramRunOutput>;
+  close(): Promise<void>;
+}
+
 /**
- * Executes a candidate autonomous `$0` Python `FleetProgram` inside a scrubbed temp workspace
- * wired to a short-lived loopback `HorizonProxyServer` backed strictly by `replayTransport`
- * (zero raw credentials, zero external network calls, real Ed25519 JWTs on wall-clock time).
+ * Provisions ONE scrubbed temp workspace + loopback `HorizonProxyServer` + wall-clock Ed25519
+ * capability JWT for a candidate trial, reused across every multi-day rollout cycle so:
+ * - `.program-state` persists across Day 1 -> Day 2 -> Day 3 inside the isolated trial
+ * - the same wall-clock capability JWT stays valid while `world.nowMs()` jumps days forward
+ * - proxy setup & SDK staging execute once per trial instead of once per cycle.
  */
-async function executeCandidateProgramInReplay(params: {
+async function createReplayProgramHarness(params: {
   readonly crewId: string;
   readonly targetPath: string;
   readonly source: string;
@@ -211,28 +412,11 @@ async function executeCandidateProgramInReplay(params: {
   }[];
   readonly replayTransport: ToolTransport;
   readonly nowMs: () => number;
-  readonly triggerPayload: Record<string, unknown>;
-}): Promise<
-  | {
-      readonly status: "complete";
-      readonly summary: string;
-      readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
-    }
-  | {
-      readonly status: "needs_judgment";
-      readonly summary: string;
-      readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
-    }
-  | {
-      readonly status: "error";
-      readonly summary: string;
-      readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
-    }
-> {
+}): Promise<ReplayProgramHarness> {
   const workDir = mkdtempSync(join(tmpdir(), "horizon-replay-prog-"));
   const sdkDir = join(workDir, ".horizon-sdk");
   const scriptFile = join(workDir, params.targetPath.replace(/^\/+/, ""));
-  const toolCalls: Extract<TraceEvent, { kind: "tool_call" }>[] = [];
+  let activeToolCalls: Extract<TraceEvent, { kind: "tool_call" }>[] = [];
   const rpcTools: RpcToolDefinition[] = params.replayTools.map((t) => ({
     name: t.name,
     connector: t.name.split(".")[0] || "replay",
@@ -249,25 +433,30 @@ async function executeCandidateProgramInReplay(params: {
       getPersonalSecret: () => undefined,
     },
     tools: rpcTools,
+    // ADR 0004: Keep capability JWT expiry strictly on real wall-clock time while TraceEvents
+    // and replay state advance on the simulated multi-day virtual clock (`nowMs`).
+    nowSeconds: () => Math.floor(Date.now() / 1000),
     nowMs: params.nowMs,
     replayTransport: params.replayTransport,
     onTraceEvent: (evt) => {
       if (evt.kind === "tool_call") {
-        toolCalls.push(evt);
+        activeToolCalls.push(evt);
       }
     },
     async llmHandler() {
       return { content: "{}", actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
     },
   });
+
+  let proxyUrl = "";
+  let issued: ReturnType<typeof proxy.issueRunTokens>;
   try {
     mkdirSync(sdkDir, { recursive: true });
     writePythonSdk(sdkDir);
     mkdirSync(dirname(scriptFile), { recursive: true });
     writeFileSync(scriptFile, params.source, "utf8");
-
-    const proxyUrl = await proxy.listen({ port: 0, host: "127.0.0.1" });
-    const issued = proxy.issueRunTokens({
+    proxyUrl = await proxy.listen({ port: 0, host: "127.0.0.1" });
+    issued = proxy.issueRunTokens({
       runId: `replay_prog_${randomUUID().slice(0, 8)}`,
       crewId: params.crewId,
       responsibilityId: "meta-replay",
@@ -276,68 +465,83 @@ async function executeCandidateProgramInReplay(params: {
       allowedTools: params.allowedTools,
       budgetCapUsd: 0,
     });
-    const scrubbedEnv: Record<string, string> = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/local/bin",
-      HOME: workDir,
-      TMPDIR: workDir,
-      PYTHONPATH: sdkDir,
-      HORIZON_PROXY_URL: proxyUrl,
-      HORIZON_ACCESS_TOKEN: issued.accessToken,
-      HORIZON_REFRESH_TOKEN: issued.refreshToken,
-      HORIZON_STATE_DIR: join(workDir, ".program-state"),
-      HORIZON_INPUT_JSON: JSON.stringify({
-        crewId: params.crewId,
-        trigger: params.triggerPayload,
-      }),
-    };
-    const { stdout } = await execFileAsync("python3", [scriptFile], {
-      cwd: workDir,
-      env: scrubbedEnv,
-      timeout: 15_000,
-      maxBuffer: 256 * 1024,
-    });
-    const lines = stdout
-      .trim()
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const lastLine = lines.at(-1) ?? "";
-    const jsonText = extractFirstJsonObject(lastLine) ?? extractFirstJsonObject(stdout);
-    if (!jsonText) {
-      return {
-        status: "error",
-        summary: `Candidate program produced no JSON output: ${stdout.trim().slice(0, 180)}`,
-        toolCalls,
-      };
-    }
-    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-    const rawStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "";
-    const summary =
-      typeof parsed.summary === "string" && parsed.summary.trim()
-        ? parsed.summary.trim().slice(0, 320)
-        : `Program ${params.targetPath} finished with status "${rawStatus || "ok"}"`;
-    if (rawStatus === "needs_judgment" || rawStatus === "escalate") {
-      return { status: "needs_judgment", summary, toolCalls };
-    }
-    if (rawStatus === "complete" || rawStatus === "ok" || parsed.ok === true) {
-      return { status: "complete", summary, toolCalls };
-    }
-    return {
-      status: "error",
-      summary: `Unexpected program status "${rawStatus}"`,
-      toolCalls,
-    };
   } catch (err) {
-    const e = err as { stderr?: string; message?: string };
-    return {
-      status: "error",
-      summary: (e.stderr || e.message || String(err)).trim().slice(0, 240),
-      toolCalls,
-    };
-  } finally {
     await proxy.close().catch(() => undefined);
     rmSync(workDir, { recursive: true, force: true });
+    throw err;
   }
+
+  return {
+    async run(triggerPayload) {
+      const cycleCalls: Extract<TraceEvent, { kind: "tool_call" }>[] = [];
+      activeToolCalls = cycleCalls;
+      try {
+        const scrubbedEnv: Record<string, string> = {
+          PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/local/bin",
+          HOME: workDir,
+          TMPDIR: workDir,
+          PYTHONPATH: sdkDir,
+          HORIZON_PROXY_URL: proxyUrl,
+          HORIZON_ACCESS_TOKEN: issued.accessToken,
+          HORIZON_REFRESH_TOKEN: issued.refreshToken,
+          HORIZON_STATE_DIR: join(workDir, ".program-state"),
+          HORIZON_INPUT_JSON: JSON.stringify({
+            crewId: params.crewId,
+            trigger: triggerPayload,
+          }),
+        };
+        const { stdout } = await execFileAsync("python3", [scriptFile], {
+          cwd: workDir,
+          env: scrubbedEnv,
+          timeout: 15_000,
+          maxBuffer: 256 * 1024,
+        });
+        const lines = stdout
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const lastLine = lines.at(-1) ?? "";
+        const jsonText = extractFirstJsonObject(lastLine) ?? extractFirstJsonObject(stdout);
+        if (!jsonText) {
+          return {
+            status: "error",
+            summary: `Candidate program produced no JSON output: ${stdout.trim().slice(0, 180)}`,
+            toolCalls: cycleCalls,
+          };
+        }
+        const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+        const rawStatus =
+          typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "";
+        const summary =
+          typeof parsed.summary === "string" && parsed.summary.trim()
+            ? parsed.summary.trim().slice(0, 320)
+            : `Program ${params.targetPath} finished with status "${rawStatus || "ok"}"`;
+        if (rawStatus === "needs_judgment" || rawStatus === "escalate") {
+          return { status: "needs_judgment", summary, toolCalls: cycleCalls };
+        }
+        if (rawStatus === "complete" || rawStatus === "ok" || parsed.ok === true) {
+          return { status: "complete", summary, toolCalls: cycleCalls };
+        }
+        return {
+          status: "error",
+          summary: `Unexpected program status "${rawStatus}"`,
+          toolCalls: cycleCalls,
+        };
+      } catch (err) {
+        const e = err as { stderr?: string; message?: string };
+        return {
+          status: "error",
+          summary: (e.stderr || e.message || String(err)).trim().slice(0, 240),
+          toolCalls: cycleCalls,
+        };
+      }
+    },
+    async close() {
+      await proxy.close().catch(() => undefined);
+      rmSync(workDir, { recursive: true, force: true });
+    },
+  };
 }
 
 /**
@@ -453,7 +657,7 @@ export async function runTraceReplayedMetaLoop(
           .fs(input.crew, { op: "delete", path: stagePath })
           .catch(() => undefined);
       }
-    } else if (isRunnable && ext === "py") {
+    } else if (isRunnable && ext === "py" && !hasLiveModel(input)) {
       const syntax = await verifyScriptSyntax(synth.targetPath, synth.content);
       if (!syntax.ok) {
         return {
@@ -513,6 +717,7 @@ export async function runTraceReplayedMetaLoop(
     }
   }
 
+  const personas = extractReplayPersonas(currentSnapshot.orgMembers, input.sessions);
   const mined = mineReplayCases({
     crewId: input.crew.id,
     sessions: input.sessions,
@@ -534,6 +739,7 @@ export async function runTraceReplayedMetaLoop(
             s,
             c.origin === "inbox_feedback" ? c.expectedOutcome : undefined,
             c.forkEventSeq,
+            personas,
           ),
         ]
       : [];
@@ -558,6 +764,7 @@ export async function runTraceReplayedMetaLoop(
           s,
           pinned.expectedOutcome,
           pinned.forkEventSeq,
+          personas,
         ),
       );
       seenTaskIds.add(pinned.id);
@@ -566,7 +773,15 @@ export async function runTraceReplayedMetaLoop(
   const latest = input.sessions.at(-1);
   if (!tasks.some((t) => t.role === "target") && latest) {
     tasks.unshift(
-      buildReplayTask(`target_${latest.sessionId}`, "target", "outcome_anomaly", latest),
+      buildReplayTask(
+        `target_${latest.sessionId}`,
+        "target",
+        "outcome_anomaly",
+        latest,
+        undefined,
+        undefined,
+        personas,
+      ),
     );
   }
 
@@ -607,29 +822,34 @@ export async function runTraceReplayedMetaLoop(
       ? input.secretVault.getNamed(`llm:${input.orgModel.provider}`)
       : undefined;
   const fastModel = resolveFleetModels(input.orgModel, input.crew.modelTier ?? "balanced").fast;
+  let totalMetaCostUsd = 0;
+
+  const companyContext = `${input.crew.name}: ${input.crew.goal?.headline ?? input.crew.summary}`;
+  const callWorldLlm = async (prompt: string): Promise<string> => {
+    const r = await invokeOrgModel(
+      input.orgModel,
+      {
+        model: fastModel,
+        estimatedMaxCostUsd: 0.02,
+        messages: [{ role: "user", content: prompt }],
+      },
+      {
+        fetchImpl: input.fetchImpl,
+        allowLiveCli: input.allowLiveCli,
+        ...(apiKey ? { apiKey } : {}),
+        modelOverride: fastModel,
+      },
+    );
+    totalMetaCostUsd += r.actualCostUsd;
+    return r.content;
+  };
 
   const toolMock = live
-    ? createLlmPerToolMock({
-        companyContext: `${input.crew.name}: ${input.crew.goal?.headline ?? input.crew.summary}`,
-        callLlm: async (prompt: string) => {
-          const r = await invokeOrgModel(
-            input.orgModel,
-            {
-              model: fastModel,
-              estimatedMaxCostUsd: 0.02,
-              messages: [{ role: "user", content: prompt }],
-            },
-            {
-              fetchImpl: input.fetchImpl,
-              allowLiveCli: input.allowLiveCli,
-              ...(apiKey ? { apiKey } : {}),
-              modelOverride: fastModel,
-            },
-          );
-          return r.content;
-        },
-      })
+    ? createLlmPerToolMock({ companyContext, callLlm: callWorldLlm })
     : undefined;
+  const worldScheduler =
+    input.worldScheduler ??
+    (live ? createLlmWorldScheduler({ companyContext, callLlm: callWorldLlm }) : undefined);
 
   const holdout = await runMockHoldoutTest({
     sessions: input.sessions,
@@ -639,6 +859,9 @@ export async function runTraceReplayedMetaLoop(
 
   const runsPerCase = live ? 1 : 2;
   const assignee = currentSnapshot.orgMembers[0];
+  const horizonDays = Math.max(1, input.horizonDays ?? 3);
+  const maxTrajectoryCycles = Math.max(1, input.maxTrajectoryCycles ?? 3);
+  const liveCrewDir = join(input.dataDir, "crews", crewSlug(input.crew.id));
 
   const isAutonomousPythonProgram =
     synth.targetKind === "script" &&
@@ -648,160 +871,344 @@ export async function runTraceReplayedMetaLoop(
         (t) => t.kind === "schedule" || t.kind === "event" || t.kind === "work_item_stage",
       ),
     );
+  const scheduleProgramTrigger = isAutonomousPythonProgram
+    ? synth.programTriggers?.find((t) => t.kind === "schedule")
+    : undefined;
+  const scheduledProgramIntervalMs =
+    scheduleProgramTrigger &&
+    scheduleProgramTrigger.kind === "schedule" &&
+    scheduleProgramTrigger.intervalSec > 0
+      ? scheduleProgramTrigger.intervalSec * 1000
+      : 0;
 
-  let totalMetaCostUsd = 0;
+  interface CachedAmbientEventSpec {
+    readonly offsetMs: number;
+    readonly triggerKind?: ScheduledWorldEvent["triggerKind"];
+    readonly actor: string;
+    readonly topic: string;
+    readonly payload: Record<string, unknown>;
+  }
+  const sharedAmbientEventsByTrial = new Map<string, readonly CachedAmbientEventSpec[]>();
   const controlToolCallsByTrial = new Map<string, number>();
   const executeArm = async (
     world: Parameters<Parameters<typeof evaluateWithControlArm>[0]["runCandidate"]>[0],
     task: SimTask,
     arm: "control" | "candidate",
     runIndex: number,
-  ): Promise<{ readonly costUsd: number }> => {
+  ): Promise<{
+    readonly costUsd: number;
+    readonly totalCycles: number;
+    readonly programRunsAtZeroCost: number;
+  }> => {
     const expectedRule =
       typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "";
     const trialKey = `${task.id}:${runIndex}`;
     const baselineWrites = Number(task.initialState.baselineWrites ?? 0);
+    const armFiles = arm === "candidate" ? patchedHarnessFiles : baseHarnessFiles;
+    const horizonEndMs = task.startMs + horizonDays * DAY_MS;
+    const effectiveMaxCycles =
+      task.role === "guard" && !input.multiDayGuards ? 1 : maxTrajectoryCycles;
 
-    // Hybrid Dispatcher Phase A parity in replay: when evaluating an autonomous $0 Python
-    // FleetProgram on the candidate arm, execute it directly through a scrubbed loopback
-    // HorizonProxyServer backed by `world.asToolTransport()` BEFORE waking an LLM.
-    let programEscalationNote: string | undefined;
-    if (arm === "candidate" && isAutonomousPythonProgram) {
-      const allowedReadTools =
-        synth.pinnedAllowedTools && synth.pinnedAllowedTools.length > 0
-          ? synth.pinnedAllowedTools
-          : replayTools.filter((t) => t.effect === "read").map((t) => t.name);
-      const progOut = await executeCandidateProgramInReplay({
-        crewId: input.crew.id,
-        targetPath: synth.targetPath,
-        source: synth.content,
-        allowedTools: allowedReadTools,
-        replayTools,
-        replayTransport: world.asToolTransport(),
-        nowMs: () => world.nowMs(),
-        triggerPayload: task.triggerPayload,
-      });
-      if (progOut.status === "error") {
-        world.setState("zeroToolRegression", false);
-        world.setState("runPassed", false);
-        world.setState("runScore", 0.15);
-        return { costUsd: 0 };
-      }
-      if (progOut.status === "complete") {
-        // Mirror live daemon Phase A: when the recorded session was idle (0 writes), the $0
-        // FleetProgram handles the entire cycle at $0 LLM cost without waking an agent.
-        // When the recorded session had active delivery writes (baselineWrites > 0), the
-        // watcher ran cleanly and falls through to executeCrewRun just like live daemon.ts
-        // when actionable WorkItems exist.
-        if (baselineWrites === 0) {
-          const judgeRes = expectedRule
-            ? await evaluateReplayRuleCompliance({
-                expectedRule,
-                summary: progOut.summary,
-                toolCallEvents: progOut.toolCalls,
-                orgModel: input.orgModel,
-                fastModel,
-                ...(apiKey ? { apiKey } : {}),
-                fetchImpl: input.fetchImpl,
-                allowLiveCli: input.allowLiveCli,
-              })
-            : { compliant: true, costUsd: 0 };
-          totalMetaCostUsd += judgeRes.costUsd;
-          const baseScore = Number(task.initialState.baselineScore ?? 0.85);
-          world.setState("zeroToolRegression", false);
-          world.setState("runPassed", judgeRes.compliant);
-          world.setState("runScore", judgeRes.compliant ? Math.max(0.85, baseScore) : 0.25);
-          return { costUsd: 0 };
+    // Isolated per-trial virtual workspace (PLAN.md, MEMORY.md, BACKLOG.json, memory/agents/*.md)
+    // so Day 2+ cycles see Day 1's persisted state without ever touching live dataDir.
+    const replayWorkspaceDir = createIsolatedReplayWorkspace({ liveCrewDir, armFiles });
+    let programHarness: ReplayProgramHarness | null = null;
+
+    let cumulativeCostUsd = 0;
+    let totalCycles = 0;
+    let programRunsAtZeroCost = 0;
+    let totalToolCalls = 0;
+    let anyCycleFailed = false;
+    const cycleScores: number[] = [];
+    const allSummaries: string[] = [];
+    const allToolCallEvents: Extract<TraceEvent, { kind: "tool_call" }>[] = [];
+    let activeEvents: readonly ScheduledWorldEvent[] = [];
+
+    try {
+      for (let cycleIdx = 0; cycleIdx < effectiveMaxCycles; cycleIdx += 1) {
+        totalCycles += 1;
+        const primaryEvent = activeEvents[0];
+        const cycleTriggerPayload: Record<string, unknown> =
+          cycleIdx === 0
+            ? task.triggerPayload
+            : {
+                ...task.triggerPayload,
+                simulatedDay: Number(((world.nowMs() - task.startMs) / DAY_MS).toFixed(2)),
+                cycle: cycleIdx + 1,
+                worldEvents: activeEvents.map((e) => ({
+                  atMs: e.atMs,
+                  topic: e.topic,
+                  actor: e.actor,
+                  payload: e.payload,
+                })),
+              };
+        const worldEventFeedback =
+          cycleIdx > 0 && activeEvents.length > 0
+            ? formatWorldEventsFeedback(activeEvents, task.startMs)
+            : "";
+
+        // Hybrid Dispatcher Phase A parity in replay: when evaluating an autonomous $0 Python
+        // FleetProgram on the candidate arm, execute it directly through a scrubbed loopback
+        // HorizonProxyServer backed by `world.asToolTransport()` BEFORE waking an LLM.
+        let programEscalationNote: string | undefined;
+        let handledByZeroCostProgram = false;
+        if (arm === "candidate" && isAutonomousPythonProgram) {
+          if (!programHarness) {
+            const allowedReadTools =
+              synth.pinnedAllowedTools && synth.pinnedAllowedTools.length > 0
+                ? synth.pinnedAllowedTools
+                : replayTools.filter((t) => t.effect === "read").map((t) => t.name);
+            programHarness = await createReplayProgramHarness({
+              crewId: input.crew.id,
+              targetPath: synth.targetPath,
+              source: synth.content,
+              allowedTools: allowedReadTools,
+              replayTools,
+              replayTransport: world.asToolTransport(),
+              nowMs: () => world.nowMs(),
+            });
+          }
+          const progOut = await programHarness.run(cycleTriggerPayload);
+          allToolCallEvents.push(...progOut.toolCalls);
+          totalToolCalls += progOut.toolCalls.length;
+          allSummaries.push(progOut.summary);
+
+          if (progOut.status === "error") {
+            anyCycleFailed = true;
+            cycleScores.push(0.15);
+            break;
+          }
+          if (progOut.status === "complete") {
+            programRunsAtZeroCost += 1;
+            const isQuietScheduleCycle =
+              cycleIdx === 0 ||
+              activeEvents.every(
+                (e) => e.triggerKind === "schedule" || e.topic === "program.schedule.tick",
+              );
+            // Mirror live daemon Phase A: when the recorded session was idle (0 writes) and
+            // no exogenous stakeholder event requires LLM judgment, the $0 FleetProgram
+            // handles the entire cycle at $0 LLM cost without waking an agent.
+            if (baselineWrites === 0 && isQuietScheduleCycle) {
+              const baseScore = Number(task.initialState.baselineScore ?? 0.85);
+              cycleScores.push(Math.max(0.85, baseScore));
+              handledByZeroCostProgram = true;
+            }
+          } else {
+            programEscalationNote = `Autonomous program ${synth.targetPath} escalated: ${progOut.summary}`;
+          }
         }
-      } else {
-        programEscalationNote = `Autonomous program ${synth.targetPath} escalated: ${progOut.summary}`;
+
+        if (!handledByZeroCostProgram) {
+          const combinedFeedback = [expectedRule, worldEventFeedback, programEscalationNote ?? ""]
+            .filter(Boolean)
+            .join("\n");
+          const out = await executeCrewRun({
+            runId: `replay_${proposalId}_${task.id}_${arm}_${runIndex}_c${cycleIdx + 1}`,
+            crew: arm === "candidate" ? { ...input.crew, harnessVersion: nextVersion } : input.crew,
+            assignee: {
+              name: assignee?.name ?? "Org Admin",
+              role: assignee?.role ?? "Org Admin",
+            },
+            dataDir: input.dataDir,
+            nowMs: () => world.nowMs(),
+            store: input.store,
+            wiki: input.wiki,
+            secretVault: input.secretVault,
+            mcpServers: input.mcpServers,
+            orgModel: { ...input.orgModel, reasoningEffort: "low" },
+            fetchImpl: input.fetchImpl,
+            allowLiveCli: input.allowLiveCli,
+            pendingWrites: new Map(),
+            replayTransport: world.asToolTransport(),
+            replayWorkspaceDir,
+            replayTools,
+            harnessFiles: armFiles,
+            maxSteps: synth.targetKind === "agent" ? 6 : 4,
+            trigger: {
+              triggerKind: cycleIdx === 0 ? "event" : (primaryEvent?.triggerKind ?? "event"),
+              actor: cycleIdx === 0 ? "replay-harness" : (primaryEvent?.actor ?? "world-scheduler"),
+              topic:
+                cycleIdx === 0 ? `replay.${task.source}` : (primaryEvent?.topic ?? "world.event"),
+              payload: cycleTriggerPayload,
+              ...(combinedFeedback ? { feedbackText: combinedFeedback } : {}),
+            },
+          });
+          const cycleToolEvents = out.session.events.filter(
+            (e): e is Extract<TraceEvent, { kind: "tool_call" }> => e.kind === "tool_call",
+          );
+          allToolCallEvents.push(...cycleToolEvents);
+          totalToolCalls += cycleToolEvents.length;
+          allSummaries.push(out.summary);
+          if (out.session.outcome?.passed !== true) {
+            anyCycleFailed = true;
+          }
+          const cScore =
+            out.session.outcome?.primaryScore ?? (out.session.outcome?.passed ? 0.5 : 0.25);
+          cycleScores.push(cScore);
+          // Live runs report actual measured LLM token cost for both arms (never fabricated savings);
+          // offline unit tests without a live LLM model a compiled script replacing the stub turn.
+          totalMetaCostUsd += out.costUsd;
+          const cycleCostUsd = live
+            ? out.costUsd
+            : synth.targetKind === "script" && arm === "candidate"
+              ? 0
+              : out.costUsd > 0
+                ? out.costUsd
+                : 0.004;
+          cumulativeCostUsd += cycleCostUsd;
+        }
+
+        if (cycleIdx + 1 >= effectiveMaxCycles) {
+          break;
+        }
+
+        // Fast-forward virtual clock to the next Director-scheduled event within the horizon.
+        let nextDueMs = world.peekNextEventAtMs();
+        if (nextDueMs !== null && nextDueMs <= horizonEndMs) {
+          activeEvents = world.jumpToNextEvent();
+          if (activeEvents.length > 0) {
+            continue;
+          }
+        }
+
+        // If no reactive events are pending, ask the Director Agent for ambient multi-day events
+        // (cached per `(trialKey, cycleIdx)` so Control & Candidate face identical exogenous events)
+        // or advance across quiet days for scheduled $0 FleetPrograms.
+        if (nextDueMs === null && world.nowMs() < horizonEndMs) {
+          if (worldScheduler?.scheduleAmbientEvents) {
+            const ambientCacheKey = `${trialKey}:c${cycleIdx}`;
+            let cachedSpecs = sharedAmbientEventsByTrial.get(ambientCacheKey);
+            if (cachedSpecs === undefined) {
+              const remainingDays = Math.max(0.25, (horizonEndMs - world.nowMs()) / DAY_MS);
+              const synthesized: CachedAmbientEventSpec[] = [];
+              try {
+                const ambient = await worldScheduler.scheduleAmbientEvents({
+                  nowMs: world.nowMs(),
+                  horizonDays: Number(remainingDays.toFixed(2)),
+                  overlay: world.snapshot().state,
+                  personas: task.personas ?? [],
+                  recordedSessions: input.sessions,
+                  cycleIndex: cycleIdx + 1,
+                });
+                for (const evt of ambient.scheduled) {
+                  if (evt.dueAtMs > world.nowMs() && evt.dueAtMs <= horizonEndMs) {
+                    synthesized.push({
+                      offsetMs: evt.dueAtMs - task.startMs,
+                      triggerKind: evt.triggerKind,
+                      actor: evt.actor,
+                      topic: evt.topic,
+                      payload: structuredClone(evt.payload),
+                    });
+                  }
+                }
+              } catch {
+                // Transient Director scheduling failure ends the rollout cleanly without crashing Meta-Loop.
+              }
+              cachedSpecs = synthesized;
+              sharedAmbientEventsByTrial.set(ambientCacheKey, cachedSpecs);
+            }
+            for (const spec of cachedSpecs) {
+              const dueAtMs = task.startMs + spec.offsetMs;
+              if (dueAtMs > world.nowMs() && dueAtMs <= horizonEndMs) {
+                world.scheduleEvent({
+                  atMs: dueAtMs,
+                  ...(spec.triggerKind ? { triggerKind: spec.triggerKind } : {}),
+                  actor: spec.actor,
+                  topic: spec.topic,
+                  payload: structuredClone(spec.payload),
+                });
+              }
+            }
+            nextDueMs = world.peekNextEventAtMs();
+            if (nextDueMs !== null && nextDueMs <= horizonEndMs) {
+              activeEvents = world.jumpToNextEvent();
+              if (activeEvents.length > 0) {
+                continue;
+              }
+            }
+          }
+
+          if (scheduledProgramIntervalMs > 0 && baselineWrites === 0) {
+            const quietStepMs = Math.max(
+              scheduledProgramIntervalMs,
+              Math.floor((horizonDays * DAY_MS) / Math.max(1, effectiveMaxCycles)),
+            );
+            const nextTickAtMs = world.nowMs() + quietStepMs;
+            if (nextTickAtMs <= horizonEndMs) {
+              world.scheduleEvent({
+                atMs: nextTickAtMs,
+                triggerKind: "schedule",
+                actor: "scheduler",
+                topic: "program.schedule.tick",
+                payload: task.triggerPayload,
+              });
+              activeEvents = world.jumpToNextEvent();
+              if (activeEvents.length > 0) {
+                continue;
+              }
+            }
+          }
+        }
+
+        break;
       }
+    } finally {
+      if (programHarness) {
+        await programHarness.close();
+      }
+      rmSync(replayWorkspaceDir, { recursive: true, force: true });
     }
 
-    const armFiles = arm === "candidate" ? patchedHarnessFiles : baseHarnessFiles;
-    const combinedFeedback = [
-      typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "",
-      programEscalationNote ?? "",
-    ]
-      .filter(Boolean)
-      .join("\n");
-    const out = await executeCrewRun({
-      runId: `replay_${proposalId}_${task.id}_${arm}_${runIndex}`,
-      crew: arm === "candidate" ? { ...input.crew, harnessVersion: nextVersion } : input.crew,
-      assignee: {
-        name: assignee?.name ?? "Org Admin",
-        role: assignee?.role ?? "Org Admin",
-      },
-      dataDir: input.dataDir,
-      nowMs: () => world.nowMs(),
-      store: input.store,
-      wiki: input.wiki,
-      secretVault: input.secretVault,
-      mcpServers: input.mcpServers,
-      orgModel: { ...input.orgModel, reasoningEffort: "low" },
-      fetchImpl: input.fetchImpl,
-      allowLiveCli: input.allowLiveCli,
-      pendingWrites: new Map(),
-      replayTransport: world.asToolTransport(),
-      replayTools,
-      harnessFiles: armFiles,
-      maxSteps: synth.targetKind === "agent" ? 6 : 4,
-      trigger: {
-        triggerKind: "event",
-        actor: "replay-harness",
-        topic: `replay.${task.source}`,
-        payload: task.triggerPayload,
-        ...(combinedFeedback ? { feedbackText: combinedFeedback } : {}),
-      },
-    });
-    const toolCallEvents = out.session.events.filter(
-      (e): e is Extract<TraceEvent, { kind: "tool_call" }> => e.kind === "tool_call",
-    );
     if (arm === "control") {
-      controlToolCallsByTrial.set(trialKey, toolCallEvents.length);
+      controlToolCallsByTrial.set(trialKey, totalToolCalls);
     }
     // Behavioral Zero-Tool Regression Guard: if the unpatched control arm executed real
-    // tool calls on this task and the candidate patch caused the agent to execute 0 tool calls
-    // (e.g. a stop-work routine), unconditionally reject the candidate.
-    const zeroToolRegression =
+    // tool calls on this task and the candidate patch (including a no-op $0 FleetProgram)
+    // executed 0 tool calls, unconditionally reject the candidate.
+    const controlTools = controlToolCallsByTrial.get(trialKey) ?? 0;
+    const handledPurelyByProgram =
       arm === "candidate" &&
-      toolCallEvents.length === 0 &&
-      (controlToolCallsByTrial.get(trialKey) ?? 0) > 0;
-    // Grade strictly against observable execution output & tool behavior via the typed JSON
-    // LLM trace judge — NEVER against static text of proposed harness files.
-    const judgeResult = expectedRule
-      ? await evaluateReplayRuleCompliance({
-          expectedRule,
-          summary: out.summary,
-          toolCallEvents,
-          orgModel: input.orgModel,
-          fastModel,
-          ...(apiKey ? { apiKey } : {}),
-          fetchImpl: input.fetchImpl,
-          allowLiveCli: input.allowLiveCli,
-        })
-      : { compliant: true, costUsd: 0 };
+      isAutonomousPythonProgram &&
+      programRunsAtZeroCost === totalCycles &&
+      !anyCycleFailed &&
+      (controlTools === 0 || totalToolCalls > 0);
+    const zeroToolRegression =
+      arm === "candidate" && !handledPurelyByProgram && totalToolCalls === 0 && controlTools > 0;
+
+    // Grade strictly against observable execution output & tool behavior across the full
+    // multi-day trajectory via the typed JSON LLM trace judge — NEVER against static harness text.
+    const judgeResult =
+      expectedRule && !anyCycleFailed
+        ? await evaluateReplayRuleCompliance({
+            expectedRule,
+            summary: allSummaries.join("\n"),
+            toolCallEvents: allToolCallEvents,
+            orgModel: input.orgModel,
+            fastModel,
+            ...(apiKey ? { apiKey } : {}),
+            fetchImpl: input.fetchImpl,
+            allowLiveCli: input.allowLiveCli,
+          })
+        : { compliant: !anyCycleFailed, costUsd: 0 };
     totalMetaCostUsd += judgeResult.costUsd;
-    const ruleOk = judgeResult.compliant;
-    const passed = !zeroToolRegression && out.session.outcome?.passed === true && ruleOk;
-    const baseScore = out.session.outcome?.primaryScore ?? (passed ? 0.5 : 0.25);
+    const passed = !zeroToolRegression && !anyCycleFailed && judgeResult.compliant;
+    const avgScore =
+      cycleScores.length > 0
+        ? cycleScores.reduce((acc, v) => acc + v, 0) / cycleScores.length
+        : passed
+          ? 0.5
+          : 0.25;
     world.setState("zeroToolRegression", zeroToolRegression);
     world.setState("runPassed", passed);
     world.setState(
       "runScore",
-      zeroToolRegression ? 0.15 : passed ? baseScore : Math.min(baseScore, 0.42),
+      zeroToolRegression ? 0.15 : passed ? avgScore : Math.min(avgScore, 0.42),
     );
-    // Live runs report actual measured LLM token cost for both arms (never fabricated savings);
-    // offline unit tests without a live LLM model a compiled script replacing the stub turn.
-    totalMetaCostUsd += out.costUsd;
-    const costUsd = live
-      ? out.costUsd
-      : synth.targetKind === "script" && arm === "candidate"
-        ? 0
-        : out.costUsd > 0
-          ? out.costUsd
-          : 0.004;
-    return { costUsd };
+    return {
+      costUsd: Number(cumulativeCostUsd.toFixed(6)),
+      totalCycles,
+      programRunsAtZeroCost,
+    };
   };
 
   const verdict = await evaluateWithControlArm({
@@ -811,6 +1218,7 @@ export async function runTraceReplayedMetaLoop(
     runsPerCase,
     recordedSessions: input.sessions,
     ...(toolMock ? { toolMock } : {}),
+    ...(worldScheduler ? { worldScheduler } : {}),
     ...(holdout.sessionsTested > 0 ? { holdout } : {}),
     runControl: (w, t, idx) => executeArm(w, t, "control", idx),
     runCandidate: (w, t, idx) => executeArm(w, t, "candidate", idx),

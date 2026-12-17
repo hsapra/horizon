@@ -16,12 +16,13 @@ export function createLlmPerToolMock(options: {
   return {
     async inferRead({ nowMs, tool, args, overlay, evidence }) {
       const prompt = [
-        "You are Horizon's Per-Tool Inference Mock. Fill missing read tool data consistently with the observable overlay and recorded evidence.",
+        "You are Horizon's Per-Tool Inference Mock. Return realistic read tool data consistent with the observable overlay, recorded baseline, and any subsequent world evolution.",
+        "If evidence includes a `recorded_baseline` along with `world_evolution` (`virtualWrites` and/or `firedWorldEvents` such as new PRs, review comments, CI updates, or customer replies), return the UPDATED tool output reflecting those changes rather than repeating stale baseline state.",
         `Company context: ${options.companyContext}`,
         `Simulated time (ms): ${nowMs}`,
         `Read tool "${tool}" args: ${JSON.stringify(args)}`,
         `Current overlay JSON: ${JSON.stringify(overlay)}`,
-        `Related recorded evidence: ${JSON.stringify(evidence.slice(0, 5))}`,
+        `Related evidence & world evolution: ${JSON.stringify(evidence.slice(0, 8))}`,
         'Return ONLY valid JSON: {"value":<tool return value>,"confidence":0.0-1.0}',
       ].join("\n\n");
 
@@ -56,10 +57,43 @@ export function createLlmPerToolMock(options: {
   };
 }
 
+function parseScheduledWorldEvents(rawList: unknown, nowMs: number, prefix: string): WorldEvent[] {
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+  return rawList
+    .map((item, idx) => {
+      const rec = asRecord(item);
+      const topic = typeof rec.topic === "string" ? rec.topic.trim() : "";
+      const actor = typeof rec.actor === "string" ? rec.actor.trim() : "";
+      if (!topic || !actor) {
+        return null;
+      }
+      const rawDelay = Number(rec.delayHours ?? 24);
+      const delayHours = Number.isFinite(rawDelay) ? Math.max(1, rawDelay) : 24;
+      const triggerKind =
+        rec.triggerKind === "webhook" ||
+        rec.triggerKind === "slack" ||
+        rec.triggerKind === "schedule"
+          ? rec.triggerKind
+          : "event";
+      return {
+        id: `${prefix}_${nowMs}_${idx}`,
+        dueAtMs: Math.round(nowMs + delayHours * HOUR_MS),
+        triggerKind,
+        actor,
+        topic,
+        payload: asRecord(rec.payload),
+      } satisfies WorldEvent;
+    })
+    .filter((e): e is WorldEvent => e !== null);
+}
+
 /**
- * Separate LLM-backed World-Scheduler (ADR 0004).
- * Decides what inbound events (human replies, webhooks, peer systems) occur next and when,
- * grounded in historical recordings — completely decoupled from outbound tool mocking.
+ * Separate LLM-backed World-Scheduler / Director Agent (ADR 0004).
+ * Decides what inbound events (human replies, webhooks, peer systems, exogenous multi-day
+ * developments) occur next and when, grounded in historical recordings — completely decoupled
+ * from outbound tool mocking.
  */
 export function createLlmWorldScheduler(options: {
   readonly callLlm: WorldLlmFn;
@@ -84,31 +118,62 @@ export function createLlmWorldScheduler(options: {
       ].join("\n\n");
 
       const parsed = parseJson(await options.callLlm(prompt));
-      const rawList = Array.isArray(parsed.scheduled) ? parsed.scheduled : [];
-      const scheduled: WorldEvent[] = rawList
-        .map((item, idx) => {
-          const rec = asRecord(item);
-          if (typeof rec.topic !== "string" || typeof rec.actor !== "string") {
-            return null;
-          }
-          const delayHours = Math.max(1, Number(rec.delayHours ?? 24));
-          const triggerKind =
-            rec.triggerKind === "webhook" ||
-            rec.triggerKind === "slack" ||
-            rec.triggerKind === "schedule"
-              ? rec.triggerKind
-              : "event";
-          return {
-            id: `wevt_${nowMs}_${idx}`,
-            dueAtMs: nowMs + delayHours * HOUR_MS,
-            triggerKind,
-            actor: rec.actor,
-            topic: rec.topic,
-            payload: asRecord(rec.payload),
-          } satisfies WorldEvent;
-        })
-        .filter((e): e is WorldEvent => e !== null);
+      const scheduled = parseScheduledWorldEvents(parsed.scheduled, nowMs, "wevt");
+      const nextIdleJumpMs =
+        scheduled.length > 0 ? Math.min(...scheduled.map((e) => e.dueAtMs)) : null;
 
+      return {
+        scheduled,
+        nextIdleJumpMs,
+        ...(typeof parsed.rationale === "string" ? { rationale: parsed.rationale } : {}),
+      } satisfies WorldSchedulerDecision;
+    },
+
+    async scheduleAmbientEvents({
+      nowMs,
+      horizonDays,
+      overlay,
+      personas,
+      recordedSessions,
+      cycleIndex,
+    }) {
+      const personaLines = personas.map((p) => `- ${p.name} (${p.role}): ${p.traits}`).join("\n");
+      // Enforce ADR 0004 privacy floor: exclude personal-scope sessions and events.
+      const sessionGrounding = recordedSessions
+        .filter((s) => s.scope !== "personal")
+        .slice(-6)
+        .map((s) => ({
+          sessionId: s.sessionId,
+          summary: s.outcome?.summary ?? "",
+          triggers: s.events
+            .filter(
+              (e): e is Extract<typeof e, { kind: "inbound_trigger" }> =>
+                e.kind === "inbound_trigger" && e.scope !== "personal",
+            )
+            .slice(-3)
+            .map((e) => ({ triggerKind: e.triggerKind, actor: e.actor, topic: e.topic })),
+          writes: s.events
+            .filter(
+              (e): e is Extract<typeof e, { kind: "tool_call" }> =>
+                e.kind === "tool_call" && e.effect === "write" && e.scope !== "personal",
+            )
+            .slice(-3)
+            .map((e) => e.tool),
+        }));
+
+      const prompt = [
+        "You are Horizon's Director Agent (World-Scheduler). Synthesize realistic exogenous multi-day world events that arrive within the remaining simulation horizon (such as CI runs finishing, PR review comments, customer replies or follow-ups, teammate questions, or scheduled milestones), grounded in the recorded sessions, personas, and current world overlay. Return an empty scheduled array if no exogenous event is realistic.",
+        `Company context: ${options.companyContext}`,
+        `Simulated time (ms): ${nowMs} (${new Date(nowMs).toISOString()})`,
+        `Remaining horizon (days): ${horizonDays}${cycleIndex !== undefined ? ` | Completed cycles: ${cycleIndex}` : ""}`,
+        `Personas:\n${personaLines || "- General team member"}`,
+        `Recorded session grounding:\n${JSON.stringify(sessionGrounding)}`,
+        `Current overlay JSON: ${JSON.stringify(overlay)}`,
+        'Return ONLY valid JSON: {"scheduled":[{"delayHours":24,"triggerKind":"event"|"webhook"|"slack"|"schedule","actor":"...","topic":"...","payload":{}}],"rationale":"1 sentence"}',
+      ].join("\n\n");
+
+      const parsed = parseJson(await options.callLlm(prompt));
+      const scheduled = parseScheduledWorldEvents(parsed.scheduled, nowMs, "wamb");
       const nextIdleJumpMs =
         scheduled.length > 0 ? Math.min(...scheduled.map((e) => e.dueAtMs)) : null;
 

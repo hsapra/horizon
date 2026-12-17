@@ -128,6 +128,8 @@ export interface CrewRunInput {
   readonly trigger?: InboundCrewTrigger;
   /** When set, runs the exact same harness against a counterfactual replay transport (zero real I/O). */
   readonly replayTransport?: ToolTransport;
+  /** Isolated per-trial temp workspace for multi-day replay persistence (PLAN.md, MEMORY.md, BACKLOG.json, memory/agents/*.md). Never mutates live dataDir. */
+  readonly replayWorkspaceDir?: string;
   /** Optional replay tool metadata so the model knows which tools exist in replay. */
   readonly replayTools?: readonly {
     readonly name: string;
@@ -336,11 +338,16 @@ function buildSystemPrompt(params: {
 export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput> {
   const startedAt = input.nowMs();
   const isReplay = input.replayTransport !== undefined;
+  const hasReplayWorkspace = isReplay && Boolean(input.replayWorkspaceDir);
+  const canUseWorkspaceDisk = !isReplay || hasReplayWorkspace;
   const mode = crewMode(input.crew);
   const isDryRun = mode === "dry_run";
   const maxSteps = input.maxSteps ?? (isReplay ? 4 : DEFAULT_CHECKPOINT_STEPS);
   const slug = crewSlug(input.crew.id);
-  const crewDir = join(input.dataDir, "crews", slug);
+  const crewDir =
+    hasReplayWorkspace && input.replayWorkspaceDir
+      ? input.replayWorkspaceDir
+      : join(input.dataDir, "crews", slug);
   const goalHeadline = input.crew.goal?.headline ?? input.crew.summary;
 
   const liveTools = isReplay
@@ -371,9 +378,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const fleetTopology: FleetTopology | undefined =
     input.fleetTopology ??
     (parsedHarnessTopology?.ok ? parsedHarnessTopology.topology : undefined) ??
-    (!isReplay ? (readFleetTopology(crewDir) ?? undefined) : undefined);
+    (canUseWorkspaceDisk ? (readFleetTopology(crewDir) ?? undefined) : undefined);
 
-  const backlogItems = isReplay ? [] : readBacklog(crewDir);
+  const backlogItems = canUseWorkspaceDisk ? readBacklog(crewDir) : [];
   const routeResolution =
     !input.routedAgent && fleetTopology
       ? resolveFleetRoute(fleetTopology, {
@@ -420,12 +427,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       ? fleetModels[leadAgentSpec.tier]
       : fleetModels.lead;
   const activeAgentCraftMemory =
-    !isReplay && activeAgentNode ? readAgentCraftMemory(crewDir, activeAgentNode) : "";
+    canUseWorkspaceDisk && activeAgentNode ? readAgentCraftMemory(crewDir, activeAgentNode) : "";
 
-  const workspaceFiles = isReplay ? [] : listWorkspaceFiles(crewDir);
-  const currentPlan = isReplay ? "" : readCrewPlan(crewDir);
-  const currentMemory = isReplay ? "" : readCrewMemory(crewDir);
-  const backlogSummary = isReplay ? "" : formatBacklogDigest(backlogItems);
+  const workspaceFiles = canUseWorkspaceDisk ? listWorkspaceFiles(crewDir) : [];
+  const currentPlan = canUseWorkspaceDisk ? readCrewPlan(crewDir) : "";
+  const currentMemory = canUseWorkspaceDisk ? readCrewMemory(crewDir) : "";
+  const backlogSummary = canUseWorkspaceDisk ? formatBacklogDigest(backlogItems) : "";
   const repoSkills = isReplay ? [] : discoverRepoSkills(crewDir);
   const initialNudges = (input.getLiveNudges?.() ?? input.crew.nudges ?? [])
     .map((n) => n.trim())
@@ -642,7 +649,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               ...relevantWikiExcerpts,
             ]
           : []),
-        ...(input.trigger?.entityKey && !isReplay
+        ...(input.trigger?.entityKey && canUseWorkspaceDisk
           ? [
               `Active trigger entityKey: ${input.trigger.entityKey} (pass this entityKey when delegating work on this entity).`,
               ...(readEntityMemory(crewDir, input.trigger.entityKey)
@@ -975,6 +982,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         dataDir: input.dataDir,
         goalHeadline,
         isReplay,
+        hasReplayWorkspace,
         currentPlan,
         currentMemory,
         ...(input.learnedRules ? { learnedRules: input.learnedRules } : {}),
@@ -1370,11 +1378,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     }
   }
 
-  if (!isReplay && finalStep?.planUpdate) {
+  if (canUseWorkspaceDisk && finalStep?.planUpdate) {
     mkdirSync(crewDir, { recursive: true });
     writeFileSync(join(crewDir, "PLAN.md"), finalStep.planUpdate, "utf8");
   }
-  if (!isReplay && finalStep?.memoryUpdate) {
+  if (canUseWorkspaceDisk && finalStep?.memoryUpdate) {
     writeCrewMemory(crewDir, finalStep.memoryUpdate, "replace");
     memorySavedThisRun = true;
   } else if (
@@ -1458,7 +1466,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
   const nextStep =
     finalStep?.nextMilestone ??
-    (isReplay ? undefined : extractNextStepFromPlan(readCrewPlan(crewDir)));
+    (canUseWorkspaceDisk ? extractNextStepFromPlan(readCrewPlan(crewDir)) : undefined);
 
   const hadToolError = events.some(
     (e) =>

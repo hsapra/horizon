@@ -411,7 +411,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     expect(existsSync(join(dir, "crews", crewSlug(crew.id), "software/auto_poster.py"))).toBe(
       false,
     );
-  });
+  }, 15_000);
 
   it("Fleet Architect: evolves fleet.json + companion agents/<id>.md, gates write expansions to Inbox, and cleanly rolls back both on disk", async () => {
     const dir = makeTempDir("horizon-meta-topology-");

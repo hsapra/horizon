@@ -708,6 +708,7 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const crewId = decodeURIComponent(tickMatch[1]);
+    ctx.store.clearCrewWakeState(crewId);
     const session = await ctx.daemon.tickCrew(crewId);
     if (!session) {
       const current = ctx.getState().crews.find((c) => c.id === crewId);

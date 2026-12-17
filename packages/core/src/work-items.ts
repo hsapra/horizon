@@ -111,6 +111,18 @@ export interface WorkItem {
   /** What is preventing progress? */
   readonly blocker?: string;
   readonly waitingOn?: string;
+  /** Structured dependency (topic, entity, upstream job, or approval ID) awaited while waiting/blocked. */
+  readonly waitingDependency?: string;
+  /** Epoch ms when a waiting/blocked item is due for retry. */
+  readonly wakeAtMs?: number;
+  /** Persisted missing evidence items requested from a human or external source. */
+  readonly missingEvidence?: readonly string[];
+  /** ISO timestamp when the current missingEvidence set was requested (prevents duplicate asks). */
+  readonly missingEvidenceRequestedAt?: string;
+  /** Consecutive inconclusive research attempts under the current hypothesis/input. */
+  readonly researchAttempts?: number;
+  /** True once research is exhausted; requires changed hypothesis, input, or new evidence to repeat. */
+  readonly researchExhausted?: boolean;
   /** What should happen next? */
   readonly nextAction?: string;
   /** Independent verification state (runtime-enforced, live receipts only). */
@@ -148,8 +160,10 @@ export interface WorkCompletionPolicy {
 export interface WorkTransitionValidationInput {
   readonly existing?: WorkItem;
   readonly nextStatus: WorkItemStatus;
+  readonly expectedRevision?: number;
   readonly newEvidence?: readonly string[];
   readonly newHypothesis?: string;
+  readonly newInput?: string;
   readonly incomingDeliveries?: readonly WorkDeliveryReceipt[];
   readonly incomingVerifications?: readonly WorkVerificationReceipt[];
   readonly nextSuccessCriteria?: readonly string[];
@@ -159,7 +173,9 @@ export interface WorkTransitionValidationInput {
 }
 
 export type WorkTransitionErrorCode =
+  | "revision_conflict"
   | "reopen_requires_new_evidence"
+  | "research_exhausted_requires_new_evidence"
   | "simulated_delivery_rejected"
   | "delivery_receipt_required"
   | "verification_required"
@@ -239,29 +255,64 @@ export function validateWorkItemTransition(
 ): WorkTransitionResult {
   const { existing, nextStatus } = input;
 
-  // 1. Anti-Reopen Gate: closed rejected/already_covered items require genuinely new evidence or hypothesis.
+  // 0. Optimistic concurrency check when caller specifies expectedRevision.
+  if (
+    existing &&
+    input.expectedRevision !== undefined &&
+    existing.revision !== input.expectedRevision
+  ) {
+    return {
+      ok: false,
+      error: "revision_conflict",
+      message: `Work item "${existing.id}" revision conflict: expected rev ${input.expectedRevision}, current is rev ${existing.revision}.`,
+    };
+  }
+
+  const hasChangedStudyInputs = (item: WorkItem): boolean => {
+    const existingEvidenceNorm = new Set(item.evidence.map(normalizeForCompare));
+    const hasFreshEvidence = (input.newEvidence ?? []).some(
+      (ev) => ev.trim().length > 0 && !existingEvidenceNorm.has(normalizeForCompare(ev)),
+    );
+    const candidateHyp = (input.newHypothesis ?? "").trim();
+    const existingHypNorm = normalizeForCompare(item.hypothesis ?? "");
+    const hasDifferentHypothesis =
+      candidateHyp.length > 0 && normalizeForCompare(candidateHyp) !== existingHypNorm;
+    const candidateInput = (input.newInput ?? "").trim();
+    const hasFreshInput =
+      candidateInput.length > 0 &&
+      !existingEvidenceNorm.has(normalizeForCompare(candidateInput)) &&
+      normalizeForCompare(candidateInput) !== existingHypNorm;
+    return hasFreshEvidence || hasDifferentHypothesis || hasFreshInput;
+  };
+
+  // 1. Anti-Reopen Gate: closed rejected/already_covered items require genuinely new evidence, hypothesis, or input.
   if (
     existing &&
     REOPEN_GATED_STATUSES.has(existing.status) &&
     ACTIVE_WORK_ITEM_STATUSES.has(nextStatus)
   ) {
-    const existingEvidenceNorm = new Set(existing.evidence.map(normalizeForCompare));
-    const hasFreshEvidence = (input.newEvidence ?? []).some(
-      (ev) => ev.trim().length > 0 && !existingEvidenceNorm.has(normalizeForCompare(ev)),
-    );
-    const candidateHyp = (input.newHypothesis ?? "").trim();
-    const existingHypNorm = normalizeForCompare(existing.hypothesis ?? "");
-    const hasDifferentHypothesis =
-      candidateHyp.length > 0 && normalizeForCompare(candidateHyp) !== existingHypNorm;
-
-    if (!hasFreshEvidence && !hasDifferentHypothesis) {
+    if (!hasChangedStudyInputs(existing)) {
       const requirementNote = existing.reopenRequires
         ? ` Reopen condition: ${existing.reopenRequires}.`
         : "";
       return {
         ok: false,
         error: "reopen_requires_new_evidence",
-        message: `Cannot reopen "${existing.title}" (${existing.id}) from "${existing.status}" to "${nextStatus}" without non-empty newEvidence or a substantively different newHypothesis.${requirementNote}`,
+        message: `Cannot reopen "${existing.title}" (${existing.id}) from "${existing.status}" to "${nextStatus}" without non-empty newEvidence, newInput, or a substantively different newHypothesis.${requirementNote}`,
+      };
+    }
+  }
+
+  // 1b. Exhausted Research Gate: repeating an exhausted study requires changed hypothesis, input, or evidence.
+  if (
+    existing?.researchExhausted &&
+    (nextStatus === "investigating" || nextStatus === "discovered")
+  ) {
+    if (!hasChangedStudyInputs(existing)) {
+      return {
+        ok: false,
+        error: "research_exhausted_requires_new_evidence",
+        message: `Cannot repeat exhausted research study "${existing.title}" (${existing.id}) without a changed hypothesis, new input, or new evidence.`,
       };
     }
   }
@@ -428,11 +479,15 @@ export function evaluateVerificationFreshness(
 export function selectActionableWorkItems(
   items: readonly WorkItem[],
   limit = 5,
+  nowMs?: number,
 ): readonly WorkItem[] {
   return [...items]
-    .filter(
-      (item) => !NON_ACTIONABLE_WORK_ITEM_STATUSES.has(item.status) && item.status !== "delivered",
-    )
+    .filter((item) => {
+      if (item.status === "waiting") {
+        return nowMs !== undefined && item.wakeAtMs !== undefined && item.wakeAtMs <= nowMs;
+      }
+      return !NON_ACTIONABLE_WORK_ITEM_STATUSES.has(item.status) && item.status !== "delivered";
+    })
     .sort((a, b) => {
       const stageDiff = (STAGE_RANK[b.status] ?? 0) - (STAGE_RANK[a.status] ?? 0);
       if (stageDiff !== 0) {

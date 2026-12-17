@@ -10,6 +10,7 @@ import type {
   HarnessArtifact,
   InboxItem,
   PersistentAgentNode,
+  RunStepStatus,
   SessionRecord,
   ToolTransport,
   TraceEvent,
@@ -27,7 +28,12 @@ import type { ConnectedMcpServer } from "@horizon/proxy";
 import { type RuntimeStore, canonicalIdempotencyKey } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { buildCrewCapabilityRegistry } from "./capability-registry.js";
-import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
+import {
+  formatBacklogDigest,
+  readBacklog,
+  readOutcomeLog,
+  upsertBacklogItem,
+} from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { readAgentCraftMemory, readFleetTopology } from "./fleet-topology-store.js";
@@ -90,6 +96,10 @@ export interface InboundCrewTrigger {
   readonly payload: Record<string, unknown>;
   readonly feedbackText?: string;
   readonly entityKey?: string;
+  /** Optional stable external event ID for cross-restart deduplication. */
+  readonly eventId?: string;
+  /** True for explicit human/system interventions (manual run, Inbox resolution, nudge). */
+  readonly explicitIntervention?: boolean;
 }
 
 export interface CrewTeamContext {
@@ -174,7 +184,16 @@ export interface CrewRunOutput {
   readonly action: string;
   readonly summary: string;
   readonly overallProgress?: string;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: RunStepStatus;
+  readonly blocker?: string;
+  readonly waitingOn?: string;
+  readonly waitingDependency?: string;
+  readonly dueAtMs?: number;
+  readonly ownerRole?: string;
+  readonly workItemId?: string;
+  readonly workItemRevision?: number;
+  readonly missingEvidence?: readonly string[];
+  readonly evidence?: readonly string[];
   readonly costUsd: number;
   readonly nextCheckSeconds: number;
   readonly authoredArtifacts: readonly HarnessArtifact[];
@@ -1424,28 +1443,132 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           : createdInboxItems.length > 0
             ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
             : "Completed continuous crew cycle.");
-  const status = validFinal?.status ?? "progressed";
+  const status: RunStepStatus = validFinal?.status ?? "progressed";
+  const blocker = validFinal?.blocker ?? (status === "blocked" ? summary : undefined);
+  const waitingOn = validFinal?.waitingOn;
+  const waitingDependency = validFinal?.waitingDependency ?? waitingOn;
+  const ownerRole = validFinal?.ownerRole;
+  const missingEvidence = validFinal?.missingEvidence;
+  const finalEvidence = validFinal?.evidence;
   const nextCheckSeconds =
     hitDailyBudgetMidRun || pausedMidRun
       ? 300
-      : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
-        ? 5
-        : (finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90));
+      : status === "waiting" || status === "blocked" || status === "needs_human_input"
+        ? (validFinal?.nextCheckSeconds ?? 300)
+        : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
+          ? 5
+          : (finalStep?.nextCheckSeconds ?? 90);
+  const dueAtMs =
+    validFinal?.dueAtMs ??
+    (status === "waiting" ? finishedAt + nextCheckSeconds * 1000 : undefined);
   const llmTurns = events.filter((e) => e.kind === "llm_turn").length;
   const plane: "script" | "agent" = llmTurns === 0 ? "script" : "agent";
 
-  if (!isReplay && status === "needs_human_input") {
+  // Persist structured blocked/waiting/missing-evidence state onto the matching WorkItem
+  // without displacing an existing owner.
+  let resolvedWorkItemId = validFinal?.workItemId;
+  let resolvedWorkItemRevision = validFinal?.workItemRevision;
+  let resolvedOwnerRole = ownerRole;
+  let alreadyRequestedMissingEvidence = false;
+  if (!isReplay && canUseWorkspaceDisk) {
+    const currentItems = readBacklog(crewDir);
+    const targetKey = resolvedWorkItemId ?? input.trigger?.entityKey;
+    const matchedItem = targetKey
+      ? currentItems.find((i) => i.id === targetKey || i.entityKey === targetKey)
+      : undefined;
+    if (matchedItem) {
+      resolvedWorkItemId = matchedItem.id;
+      resolvedWorkItemRevision = matchedItem.revision;
+      if (matchedItem.ownerRole && !resolvedOwnerRole) {
+        resolvedOwnerRole = matchedItem.ownerRole;
+      }
+      if (missingEvidence && missingEvidence.length > 0 && matchedItem.missingEvidenceRequestedAt) {
+        const existingSet = new Set(
+          (matchedItem.missingEvidence ?? []).map((m) => m.trim().toLowerCase()),
+        );
+        alreadyRequestedMissingEvidence = missingEvidence.every((m) =>
+          existingSet.has(m.trim().toLowerCase()),
+        );
+      }
+      if (
+        status === "blocked" ||
+        status === "waiting" ||
+        (missingEvidence && missingEvidence.length > 0)
+      ) {
+        const shouldStampMissing =
+          Boolean(missingEvidence && missingEvidence.length > 0) &&
+          !alreadyRequestedMissingEvidence;
+        const up = upsertBacklogItem(
+          crewDir,
+          {
+            id: matchedItem.id,
+            title: matchedItem.title,
+            status:
+              status === "blocked"
+                ? "blocked"
+                : status === "waiting"
+                  ? "waiting"
+                  : matchedItem.status,
+            ...(blocker ? { blocker } : {}),
+            ...(waitingOn ? { waitingOn } : {}),
+            ...(waitingDependency ? { waitingDependency } : {}),
+            ...(dueAtMs !== undefined ? { wakeAtMs: dueAtMs } : {}),
+            ...(missingEvidence ? { missingEvidence } : {}),
+            ...(shouldStampMissing
+              ? { missingEvidenceRequestedAt: new Date(finishedAt).toISOString() }
+              : {}),
+            ...(finalEvidence ? { evidence: finalEvidence } : {}),
+            ...(ownerRole ? { ownerRole } : {}),
+          },
+          finishedAt,
+        );
+        if (up.ok) {
+          resolvedWorkItemRevision = up.item.revision;
+          if (up.item.ownerRole) {
+            resolvedOwnerRole = up.item.ownerRole;
+          }
+        }
+      }
+    }
+  }
+
+  // Request missing evidence once and persist what is missing (deduped via RuntimeStore + WorkItem).
+  const missingEvidenceKey =
+    missingEvidence && missingEvidence.length > 0
+      ? `missing_ev:${canonicalIdempotencyKey({
+          crewId: input.crew.id,
+          actionType: "missing_evidence_request",
+          args: {
+            workItemId: resolvedWorkItemId ?? "crew",
+            missingEvidence: [...missingEvidence].map((m) => m.trim().toLowerCase()).sort(),
+          },
+        })}`
+      : null;
+  const shouldAskMissingEvidence =
+    !isReplay &&
+    missingEvidenceKey !== null &&
+    !alreadyRequestedMissingEvidence &&
+    !input.store.hasConsumedWake(missingEvidenceKey);
+
+  if (!isReplay && (status === "needs_human_input" || shouldAskMissingEvidence)) {
+    const rawContext =
+      shouldAskMissingEvidence && missingEvidence
+        ? `${finalStep?.inboxQuestion ?? summary}\nMissing evidence required: ${missingEvidence.join("; ")}`
+        : finalStep?.inboxQuestion || summary;
     const brief = await composeInboxBrief({
       category: "known_unknown",
       crewName: input.crew.name,
       crewGoal: goalHeadline,
-      rawTitle: action,
-      rawContext: finalStep?.inboxQuestion || summary,
+      rawTitle: shouldAskMissingEvidence ? `Missing evidence: ${action}` : action,
+      rawContext,
       orgModel: input.orgModel,
       ...(apiKey ? { apiKey } : {}),
       fetchImpl: input.fetchImpl,
       allowLiveCli: input.allowLiveCli,
     });
+    if (missingEvidenceKey && shouldAskMissingEvidence) {
+      input.store.markWakeConsumed(missingEvidenceKey, finishedAt);
+    }
     createdInboxItems.push({
       id: `inb_${slug}_${finishedAt}`,
       crewId: input.crew.id,
@@ -1455,7 +1578,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       assignedRole: input.assignee.role,
       title: brief.title,
       summary: brief.summary,
-      contextEntity: input.crew.goal?.kpiLabel ?? input.crew.name,
+      contextEntity: resolvedWorkItemId ?? input.crew.goal?.kpiLabel ?? input.crew.name,
       proposedAction: brief.proposedAction,
       confidence: 0.55,
       createdAt: "just now",
@@ -1486,11 +1609,15 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       ? "Drafted in dry run"
       : pausedMidRun
         ? "Paused by user"
-        : createdInboxItems.length > 0
-          ? "Waiting on human in Inbox"
-          : hadToolError
-            ? "Completed with tool error"
-            : "Completed run",
+        : status === "blocked"
+          ? `Blocked: ${blocker ?? summary}`
+          : status === "waiting"
+            ? `Waiting on ${waitingDependency ?? waitingOn ?? "retry"}`
+            : createdInboxItems.length > 0
+              ? "Waiting on human in Inbox"
+              : hadToolError
+                ? "Completed with tool error"
+                : "Completed run",
   });
 
   const hadToolCall = events.some((e) => e.kind === "tool_call");
@@ -1499,6 +1626,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       ? finalStep.kpiReadings
       : undefined;
 
+  // A blocked, waiting, or needs_human_input attempt MUST NEVER be marked passed=true.
   const passed =
     Boolean(finalStep) && !finalStep?.parseFailed && status === "progressed" && !hadToolError;
 
@@ -1539,9 +1667,21 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       events,
       outcome: {
         passed,
+        status,
         primaryScore: scoreResult.score,
         counterMetric: 0,
         summary,
+        ...(blocker ? { blockedReason: blocker } : {}),
+        ...(waitingOn ? { waitingOn } : {}),
+        ...(waitingDependency ? { waitingDependency } : {}),
+        ...(dueAtMs !== undefined ? { dueAtMs } : {}),
+        ...(resolvedOwnerRole ? { ownerRole: resolvedOwnerRole } : {}),
+        ...(resolvedWorkItemId ? { workItemId: resolvedWorkItemId } : {}),
+        ...(resolvedWorkItemRevision !== undefined
+          ? { workItemRevision: resolvedWorkItemRevision }
+          : {}),
+        ...(missingEvidence ? { missingEvidence } : {}),
+        ...(finalEvidence ? { evidence: finalEvidence } : {}),
         scoreBreakdown: scoreResult.breakdown,
         outcomeAxes: scoreResult.axes,
         scoreLabel: scoreResult.label,
@@ -1552,6 +1692,17 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     summary,
     ...(validFinal?.overallProgress ? { overallProgress: validFinal.overallProgress } : {}),
     status,
+    ...(blocker ? { blocker } : {}),
+    ...(waitingOn ? { waitingOn } : {}),
+    ...(waitingDependency ? { waitingDependency } : {}),
+    ...(dueAtMs !== undefined ? { dueAtMs } : {}),
+    ...(resolvedOwnerRole ? { ownerRole: resolvedOwnerRole } : {}),
+    ...(resolvedWorkItemId ? { workItemId: resolvedWorkItemId } : {}),
+    ...(resolvedWorkItemRevision !== undefined
+      ? { workItemRevision: resolvedWorkItemRevision }
+      : {}),
+    ...(missingEvidence ? { missingEvidence } : {}),
+    ...(finalEvidence ? { evidence: finalEvidence } : {}),
     costUsd: Number(totalCostUsd.toFixed(6)),
     nextCheckSeconds,
     authoredArtifacts,

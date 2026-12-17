@@ -135,11 +135,23 @@ export interface ReplayForkMetadata {
   readonly arm: "control" | "candidate";
 }
 
+export type RunStepStatus = "progressed" | "waiting" | "blocked" | "needs_human_input";
+
 export interface SessionOutcome {
   readonly passed: boolean;
+  readonly status?: RunStepStatus;
   readonly primaryScore: number;
   readonly counterMetric: number;
   readonly summary?: string;
+  readonly blockedReason?: string;
+  readonly waitingOn?: string;
+  readonly waitingDependency?: string;
+  readonly dueAtMs?: number;
+  readonly ownerRole?: string;
+  readonly workItemId?: string;
+  readonly workItemRevision?: number;
+  readonly missingEvidence?: readonly string[];
+  readonly evidence?: readonly string[];
   readonly scoreBreakdown?: RunScoreBreakdown;
   readonly outcomeAxes?: RunOutcomeAxes;
   readonly scoreLabel?: string;

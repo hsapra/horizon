@@ -13,6 +13,7 @@ import { WORKER_STEP_JSON_SCHEMA, boundJsonValue, invokeOrgModel } from "./llm-a
 import {
   formatPersistentOwnerResumeBrief,
   readPersistentOwnerState,
+  recordOwnerReviewNote,
   recordOwnerVerificationFeedback,
   savePersistentOwnerCheckpoint,
 } from "./owner-continuity.js";
@@ -214,12 +215,9 @@ export function isToolAllowedForWorker(
     tool === "work.list" ||
     tool === "work.upsert" ||
     tool === "work.recordAttempt" ||
-    tool === "work.recordDelivery" ||
-    tool === "work.recordOutcome" ||
     tool === "work.getEvidence" ||
     tool === "backlog.list" ||
     tool === "backlog.upsert" ||
-    tool === "backlog.recordOutcome" ||
     tool === "wiki.list" ||
     tool === "wiki.search" ||
     tool === "wiki.read" ||
@@ -230,6 +228,13 @@ export function isToolAllowedForWorker(
     tool === "agent.updateMemory"
   ) {
     return true;
+  }
+  if (
+    tool === "work.recordDelivery" ||
+    tool === "work.recordOutcome" ||
+    tool === "backlog.recordOutcome"
+  ) {
+    return mode === "coder" || mode === "manager";
   }
   if (tool === "sandbox.repoSync") {
     return mode === "coder" || mode === "manager";
@@ -1056,7 +1061,8 @@ export async function runDelegatedWorker(
     );
     // Persist owner continuity for end-to-end deliverable owners so future follow-ups or
     // verification failures resume this SAME owner with full working context.
-    if (spec.mode === "coder" || spec.mode === "manager" || spec.mode === "read_only") {
+    // A read_only reviewer NEVER displaces or becomes the deliverable owner.
+    if (spec.mode === "coder" || spec.mode === "manager") {
       savePersistentOwnerCheckpoint(ctx.crewDir, {
         entityKey: spec.entityKey,
         ownerRole: spec.role,
@@ -1065,6 +1071,14 @@ export async function runDelegatedWorker(
         revisionFingerprint: endRevisionFingerprint,
         summary: finalOutput,
         clearVerificationFindings: spec.mode === "coder",
+        nowMs: finishNow,
+      });
+    } else if (spec.mode === "read_only") {
+      recordOwnerReviewNote(ctx.crewDir, {
+        entityKey: spec.entityKey,
+        reviewerRole: spec.role,
+        summary: finalOutput,
+        revisionFingerprint: endRevisionFingerprint,
         nowMs: finishNow,
       });
     }

@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
+import type { RunStepStatus } from "@horizon/core";
 
 export const DEFAULT_CHECKPOINT_STEPS = 15;
 const COMPACT_RECENT_MESSAGES = 14;
@@ -39,9 +40,18 @@ export type RunnerStep =
     }
   | {
       readonly type: "final";
-      readonly status: "progressed" | "needs_human_input";
+      readonly status: RunStepStatus;
       readonly action: string;
       readonly summary: string;
+      readonly blocker?: string;
+      readonly waitingOn?: string;
+      readonly waitingDependency?: string;
+      readonly dueAtMs?: number;
+      readonly ownerRole?: string;
+      readonly workItemId?: string;
+      readonly workItemRevision?: number;
+      readonly missingEvidence?: readonly string[];
+      readonly evidence?: readonly string[];
       readonly overallProgress?: string;
       readonly nextMilestone?: string;
       readonly planUpdate?: string;
@@ -517,13 +527,72 @@ export function parseRunnerStep(raw: string): RunnerStep {
           parseFailed: true,
         };
       }
-      const status = parsed.status === "needs_human_input" ? "needs_human_input" : "progressed";
+      const status: RunStepStatus =
+        parsed.status === "needs_human_input" ||
+        parsed.status === "blocked" ||
+        parsed.status === "waiting" ||
+        parsed.status === "progressed"
+          ? parsed.status
+          : "progressed";
       const rawNext =
         typeof parsed.nextCheckSeconds === "number" && Number.isFinite(parsed.nextCheckSeconds)
           ? parsed.nextCheckSeconds
-          : status === "needs_human_input"
+          : status === "needs_human_input" || status === "blocked" || status === "waiting"
             ? 300
             : 90;
+      const blocker =
+        typeof parsed.blocker === "string" && parsed.blocker.trim()
+          ? parsed.blocker.trim().slice(0, 400)
+          : typeof parsed.blockedReason === "string" && parsed.blockedReason.trim()
+            ? parsed.blockedReason.trim().slice(0, 400)
+            : undefined;
+      const waitingOn =
+        typeof parsed.waitingOn === "string" && parsed.waitingOn.trim()
+          ? parsed.waitingOn.trim().slice(0, 300)
+          : undefined;
+      const waitingDependency =
+        typeof parsed.waitingDependency === "string" && parsed.waitingDependency.trim()
+          ? parsed.waitingDependency.trim().slice(0, 300)
+          : typeof parsed.dependency === "string" && parsed.dependency.trim()
+            ? parsed.dependency.trim().slice(0, 300)
+            : waitingOn;
+      const dueAtMs =
+        typeof parsed.dueAtMs === "number" && Number.isFinite(parsed.dueAtMs) && parsed.dueAtMs > 0
+          ? Math.round(parsed.dueAtMs)
+          : undefined;
+      const ownerRole =
+        typeof parsed.ownerRole === "string" && parsed.ownerRole.trim()
+          ? parsed.ownerRole.trim().slice(0, 80)
+          : undefined;
+      const workItemId =
+        typeof parsed.workItemId === "string" && parsed.workItemId.trim()
+          ? parsed.workItemId.trim().slice(0, 120)
+          : undefined;
+      const workItemRevision =
+        typeof parsed.workItemRevision === "number" &&
+        Number.isFinite(parsed.workItemRevision) &&
+        parsed.workItemRevision >= 1
+          ? Math.round(parsed.workItemRevision)
+          : typeof parsed.revision === "number" &&
+              Number.isFinite(parsed.revision) &&
+              parsed.revision >= 1
+            ? Math.round(parsed.revision)
+            : undefined;
+      const parseStrList = (rawList: unknown): readonly string[] | undefined => {
+        if (typeof rawList === "string" && rawList.trim()) {
+          return [rawList.trim().slice(0, 400)];
+        }
+        if (Array.isArray(rawList)) {
+          const items = rawList
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map((x) => x.trim().slice(0, 400))
+            .slice(0, 20);
+          return items.length > 0 ? items : undefined;
+        }
+        return undefined;
+      };
+      const missingEvidence = parseStrList(parsed.missingEvidence);
+      const evidence = parseStrList(parsed.evidence);
       const inboxQuestion =
         typeof parsed.inboxQuestion === "string" && parsed.inboxQuestion.trim()
           ? parsed.inboxQuestion.trim()
@@ -535,16 +604,49 @@ export function parseRunnerStep(raw: string): RunnerStep {
             continue;
           }
           const rec = item as Record<string, unknown>;
-          const label = typeof rec.label === "string" ? rec.label.trim() : "";
+          const key =
+            typeof rec.metricId === "string" && rec.metricId.trim()
+              ? rec.metricId.trim()
+              : typeof rec.id === "string" && rec.id.trim()
+                ? rec.id.trim()
+                : typeof rec.label === "string"
+                  ? rec.label.trim()
+                  : "";
           const value =
             typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
-          const evidence = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
+          const ev = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
           const display =
             typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
-          if (label && Number.isFinite(value) && evidence) {
-            kpiReadings[label] = {
+          if (key && Number.isFinite(value) && ev) {
+            kpiReadings[key] = {
               value,
-              evidence: evidence.slice(0, 260),
+              evidence: ev.slice(0, 260),
+              ...(display ? { display: display.slice(0, 40) } : {}),
+            };
+          }
+        }
+      } else if (
+        parsed.kpiReadings &&
+        typeof parsed.kpiReadings === "object" &&
+        !Array.isArray(parsed.kpiReadings)
+      ) {
+        for (const [rawKey, rawVal] of Object.entries(
+          parsed.kpiReadings as Record<string, unknown>,
+        )) {
+          const key = rawKey.trim();
+          if (!key || !rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) {
+            continue;
+          }
+          const rec = rawVal as Record<string, unknown>;
+          const value =
+            typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
+          const ev = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
+          const display =
+            typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
+          if (Number.isFinite(value) && ev) {
+            kpiReadings[key] = {
+              value,
+              evidence: ev.slice(0, 260),
               ...(display ? { display: display.slice(0, 40) } : {}),
             };
           }
@@ -577,11 +679,20 @@ export function parseRunnerStep(raw: string): RunnerStep {
           typeof parsed.summary === "string" && parsed.summary.trim()
             ? parsed.summary.trim()
             : "Completed crew cycle.",
+        ...(blocker ? { blocker } : {}),
+        ...(waitingOn ? { waitingOn } : {}),
+        ...(waitingDependency ? { waitingDependency } : {}),
+        ...(dueAtMs !== undefined ? { dueAtMs } : {}),
+        ...(ownerRole ? { ownerRole } : {}),
+        ...(workItemId ? { workItemId } : {}),
+        ...(workItemRevision !== undefined ? { workItemRevision } : {}),
+        ...(missingEvidence ? { missingEvidence } : {}),
+        ...(evidence ? { evidence } : {}),
         ...(overallProgress ? { overallProgress } : {}),
         ...(nextMilestone ? { nextMilestone } : {}),
         ...(planUpdate ? { planUpdate } : {}),
         ...(memoryUpdate ? { memoryUpdate } : {}),
-        nextCheckSeconds: Math.max(5, Math.min(600, Math.round(rawNext))),
+        nextCheckSeconds: Math.max(5, Math.min(86_400, Math.round(rawNext))),
         ...(inboxQuestion ? { inboxQuestion } : {}),
         ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
       };

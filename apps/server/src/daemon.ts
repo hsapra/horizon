@@ -16,8 +16,10 @@ import {
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import {
+  type CrewWakeState,
   EntityMailbox,
   type RuntimeStore,
+  canonicalIdempotencyKey,
   createGoalReconciler,
   runDurable,
   utcDayStartMs,
@@ -125,6 +127,66 @@ export interface CrewDaemonOptions {
   readonly metaLoopEveryNSessions?: number;
 }
 
+function normalizeDepToken(raw: string | undefined): string {
+  return (raw ?? "").trim().toLowerCase();
+}
+
+function triggerMatchesWakeState(wakeState: CrewWakeState, trigger: InboundCrewTrigger): boolean {
+  const deps = [wakeState.waitingDependency, wakeState.waitingOn]
+    .map(normalizeDepToken)
+    .filter(Boolean);
+  const topic = normalizeDepToken(trigger.topic);
+  const entity = normalizeDepToken(trigger.entityKey);
+  const actor = normalizeDepToken(trigger.actor);
+  const payloadDep =
+    typeof trigger.payload?.dependency === "string"
+      ? normalizeDepToken(trigger.payload.dependency)
+      : "";
+  const payloadWorkItemId =
+    typeof trigger.payload?.workItemId === "string"
+      ? normalizeDepToken(trigger.payload.workItemId)
+      : "";
+  const workItemId = normalizeDepToken(wakeState.workItemId);
+
+  if (workItemId && (entity === workItemId || payloadWorkItemId === workItemId)) {
+    return true;
+  }
+  for (const dep of deps) {
+    if (topic === dep || entity === dep || actor === dep || payloadDep === dep) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isExplicitInterventionTrigger(trigger: InboundCrewTrigger | undefined): boolean {
+  if (!trigger) {
+    return false;
+  }
+  return Boolean(
+    trigger.explicitIntervention ||
+      trigger.topic === "crew.manual_run" ||
+      trigger.topic === "inbox.resolved" ||
+      trigger.topic === "crew.nudge",
+  );
+}
+
+function computeTriggerDedupeKey(crewId: string, trigger: InboundCrewTrigger): string {
+  if (trigger.eventId?.trim()) {
+    return `trig_id:${crewId}:${trigger.eventId.trim()}`;
+  }
+  const digest = canonicalIdempotencyKey({
+    crewId,
+    actionType: `trigger:${trigger.triggerKind}:${trigger.topic}`,
+    args: {
+      actor: trigger.actor,
+      ...(trigger.entityKey ? { entityKey: trigger.entityKey } : {}),
+      payload: trigger.payload,
+    },
+  });
+  return `trig_hash:${crewId}:${digest}`;
+}
+
 /**
  * Always-on Goal/KPI & Replay Meta-Loop Daemon (ADR 0001 + ADR 0004).
  * Runs bounded multi-step tool-calling sessions inside per-crew mailboxes,
@@ -213,11 +275,29 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     if (!running || (options.isOrgInitialized && !options.isOrgInitialized())) {
       return;
     }
+    const now = options.nowMs();
     const active = options.getState().crews.filter((c) => crewStatus(c) !== "paused");
     for (const c of active) {
-      if (!crewTimers.has(c.id) && !activeRunningCrews.has(c.id)) {
-        scheduleCrewNext(c.id, tickIntervalMs);
+      if (crewTimers.has(c.id) || activeRunningCrews.has(c.id)) {
+        continue;
       }
+      const wakeState = options.store.getCrewWakeState(c.id);
+      if (wakeState) {
+        if (wakeState.dueAtMs !== undefined) {
+          const remaining = wakeState.dueAtMs - now;
+          if (remaining > 0) {
+            scheduleCrewNext(c.id, remaining);
+          } else {
+            const dueKey = `due:${c.id}:${wakeState.updatedAtMs}:${wakeState.dueAtMs}`;
+            if (!options.store.hasConsumedWake(dueKey)) {
+              scheduleCrewNext(c.id, 50);
+            }
+          }
+        }
+        // Hard-blocked or human-waiting crew with no dueAtMs stays parked until matching event/intervention.
+        continue;
+      }
+      scheduleCrewNext(c.id, tickIntervalMs);
     }
   }
 
@@ -561,8 +641,87 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
 
           const crewDir = join(options.dataDir, "crews", crewSlug(crewId));
           const isDryRun = crewStatus(activeCrew) === "dry_run";
+          const hasPendingNudges = (activeCrew.nudges ?? []).some((n) => n.trim().length > 0);
+          const wakeState = options.store.getCrewWakeState(crewId);
+          const explicitIntervention = isExplicitInterventionTrigger(trigger);
+
+          // Deduplicate repeated delivery of the exact same non-intervention trigger (even across restarts).
+          const nonInterventionTriggerKey =
+            trigger && !explicitIntervention ? computeTriggerDedupeKey(crewId, trigger) : null;
+          if (
+            nonInterventionTriggerKey &&
+            options.store.hasConsumedWake(nonInterventionTriggerKey)
+          ) {
+            await options.bus.publish({
+              topic: "crew.dispatch.skipped_duplicate_event",
+              sourcePrincipal: crewId,
+              targetScope: crewId,
+              payload: { topic: trigger?.topic, dedupeKey: nonInterventionTriggerKey },
+            });
+            return null;
+          }
+
+          // Durable wait/block wake guard: only wake on matching dependency, due retry, or explicit intervention.
+          if (wakeState) {
+            const matchesDependency = Boolean(
+              trigger && triggerMatchesWakeState(wakeState, trigger),
+            );
+            const isDueRetry =
+              !trigger && wakeState.dueAtMs !== undefined && now >= wakeState.dueAtMs;
+            const allowedToWake =
+              explicitIntervention || hasPendingNudges || matchesDependency || isDueRetry;
+
+            if (!allowedToWake) {
+              await options.bus.publish({
+                topic: "crew.dispatch.skipped_waiting",
+                sourcePrincipal: crewId,
+                targetScope: crewId,
+                payload: {
+                  status: wakeState.status,
+                  reason: wakeState.reason,
+                  waitingDependency: wakeState.waitingDependency,
+                  dueAtMs: wakeState.dueAtMs,
+                  ...(trigger ? { ignoredTopic: trigger.topic } : {}),
+                },
+              });
+              if (
+                !trigger &&
+                wakeState.dueAtMs !== undefined &&
+                running &&
+                crewStatus(activeCrew) !== "paused"
+              ) {
+                scheduleAfterDelayMs = Math.max(25, wakeState.dueAtMs - now);
+              }
+              return null;
+            }
+
+            if (isDueRetry && wakeState.dueAtMs !== undefined) {
+              const dueKey = `due:${crewId}:${wakeState.updatedAtMs}:${wakeState.dueAtMs}`;
+              if (options.store.hasConsumedWake(dueKey)) {
+                return null;
+              }
+              options.store.markWakeConsumed(dueKey, now);
+              options.store.markWakeConsumed(`due_at:${crewId}:${now}`, now);
+            } else if (matchesDependency && nonInterventionTriggerKey) {
+              options.store.markWakeConsumed(nonInterventionTriggerKey, now);
+            }
+            options.store.clearCrewWakeState(crewId);
+          } else {
+            // Guard against duplicate due-time wake delivery at the exact same timestamp.
+            if (
+              !trigger &&
+              !hasPendingNudges &&
+              options.store.hasConsumedWake(`due_at:${crewId}:${now}`)
+            ) {
+              return null;
+            }
+            if (nonInterventionTriggerKey && trigger?.eventId) {
+              options.store.markWakeConsumed(nonInterventionTriggerKey, now);
+            }
+          }
+
           const backlogItems = readBacklog(crewDir);
-          const actionableItems = selectActionableWorkItems(backlogItems, 8);
+          const actionableItems = selectActionableWorkItems(backlogItems, 8, now);
 
           // --- Hybrid Dispatcher Phase A: Run due $0-LLM autonomous FleetPrograms FIRST ---
           let effectiveTrigger = trigger;
@@ -723,8 +882,10 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
 
           // --- Hybrid Dispatcher Phase B: Durable GoalReconciler idle-skip gate ($0 LLM when idle) ---
           if (!effectiveTrigger) {
-            const refreshedActionable = selectActionableWorkItems(readBacklog(crewDir), 8);
-            const hasPendingNudges = (activeCrew.nudges ?? []).some((n) => n.trim().length > 0);
+            const refreshedBacklog = readBacklog(crewDir);
+            const refreshedActionable = selectActionableWorkItems(refreshedBacklog, 8, now);
+            const allWorkItemsParked =
+              refreshedBacklog.length > 0 && refreshedActionable.length === 0;
             const reconciler = createGoalReconciler({
               crewId,
               dailyBudgetUsd: dailyCap > 0 ? dailyCap : Number.MAX_SAFE_INTEGER,
@@ -732,15 +893,19 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
               nowMs: options.nowMs,
               async observeGoals() {
                 const goalProgress = activeCrew.goal?.progress ?? 0;
-                return [
+                const goals: { goalId: string; current: number; target: number }[] = [
                   {
                     goalId: "actionable-work-items",
                     current: 0,
                     target: refreshedActionable.length,
                   },
                   { goalId: "pending-nudges", current: 0, target: hasPendingNudges ? 1 : 0 },
-                  { goalId: "primary-goal", current: goalProgress, target: 1 },
                 ];
+                // Only request fresh discovery via primary-goal when no parked backlog already covers work.
+                if (!allWorkItemsParked) {
+                  goals.push({ goalId: "primary-goal", current: goalProgress, target: 1 });
+                }
+                return goals;
               },
               async dispatchWork() {
                 // Execution dispatched durably below
@@ -1481,8 +1646,40 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             }).catch(() => undefined);
           }
           const latestStatus = crewStatus(latestCrew);
-          const blockedOnAllWork = runOut.status === "needs_human_input";
-          if (blockedOnAllWork || latestStatus === "paused" || runOut.nextCheckSeconds > 15) {
+          const parkedStatus =
+            runOut.status === "needs_human_input" ||
+            runOut.status === "blocked" ||
+            runOut.status === "waiting"
+              ? runOut.status
+              : null;
+          const isParkedRun = parkedStatus !== null;
+          if (parkedStatus !== null) {
+            const persistedDueAtMs =
+              parkedStatus === "waiting"
+                ? (runOut.dueAtMs ?? finishedAt + runOut.nextCheckSeconds * 1000)
+                : runOut.dueAtMs;
+            options.store.saveCrewWakeState({
+              crewId,
+              status: parkedStatus,
+              reason: runOut.blocker ?? runOut.summary,
+              ...(runOut.waitingOn ? { waitingOn: runOut.waitingOn } : {}),
+              ...((runOut.waitingDependency ?? runOut.waitingOn)
+                ? { waitingDependency: runOut.waitingDependency ?? runOut.waitingOn }
+                : {}),
+              ...(persistedDueAtMs !== undefined ? { dueAtMs: persistedDueAtMs } : {}),
+              ...(runOut.workItemId ? { workItemId: runOut.workItemId } : {}),
+              ...(runOut.workItemRevision !== undefined
+                ? { workItemRevision: runOut.workItemRevision }
+                : {}),
+              ...(runOut.ownerRole ? { ownerRole: runOut.ownerRole } : {}),
+              ...(runOut.missingEvidence ? { missingEvidence: runOut.missingEvidence } : {}),
+              updatedAtMs: finishedAt,
+            });
+          } else {
+            options.store.clearCrewWakeState(crewId);
+          }
+
+          if (isParkedRun || latestStatus === "paused" || runOut.nextCheckSeconds > 15) {
             await options.sandboxManager?.pauseIdle(crewId);
           }
 
@@ -1495,11 +1692,18 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             void launchMetaLoop(crewId).catch(() => undefined);
           }
 
-          if (running && latestStatus !== "paused" && !blockedOnAllWork) {
-            scheduleAfterDelayMs =
-              tickIntervalMs < 5_000
-                ? tickIntervalMs
-                : Math.min(tickIntervalMs, Math.max(5_000, runOut.nextCheckSeconds * 1000));
+          if (running && latestStatus !== "paused") {
+            if (isParkedRun) {
+              const wakeDue = options.store.getCrewWakeState(crewId)?.dueAtMs;
+              if (wakeDue !== undefined) {
+                scheduleAfterDelayMs = Math.max(25, wakeDue - finishedAt);
+              }
+            } else {
+              scheduleAfterDelayMs =
+                tickIntervalMs < 5_000
+                  ? tickIntervalMs
+                  : Math.min(tickIntervalMs, Math.max(5_000, runOut.nextCheckSeconds * 1000));
+            }
           }
 
           return runOut.session;
@@ -1546,6 +1750,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         return;
       }
       const wakeOne = (id: string): void => {
+        options.store.clearCrewWakeState(id);
         if (activeRunningCrews.has(id)) {
           pendingWakeRequested.add(id);
         } else {

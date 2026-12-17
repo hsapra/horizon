@@ -22,6 +22,20 @@ export interface SpendRecord {
   readonly source?: string;
 }
 
+export interface CrewWakeState {
+  readonly crewId: string;
+  readonly status: "waiting" | "blocked" | "needs_human_input";
+  readonly reason?: string;
+  readonly waitingOn?: string;
+  readonly waitingDependency?: string;
+  readonly dueAtMs?: number;
+  readonly workItemId?: string;
+  readonly workItemRevision?: number;
+  readonly ownerRole?: string;
+  readonly missingEvidence?: readonly string[];
+  readonly updatedAtMs: number;
+}
+
 export interface RuntimeStore {
   getStep(runId: string, stepKey: string): { readonly found: boolean; readonly value?: unknown };
   saveStep(runId: string, stepKey: string, value: unknown): void;
@@ -31,6 +45,11 @@ export interface RuntimeStore {
   spentSince(crewId: string, sinceMs: number): number;
   /** Authoritative total spend across ALL crews and background work since `sinceMs`. */
   spentTotalSince(sinceMs: number): number;
+  getCrewWakeState(crewId: string): CrewWakeState | undefined;
+  saveCrewWakeState(wakeState: CrewWakeState): void;
+  clearCrewWakeState(crewId: string): void;
+  hasConsumedWake(dedupeKey: string): boolean;
+  markWakeConsumed(dedupeKey: string, atMs: number): void;
 }
 
 export function utcDayStartMs(nowMs: number): number {
@@ -47,6 +66,8 @@ interface PersistedState {
   steps: Record<string, unknown>;
   outbox: Record<string, OutboxRecord>;
   spend: SpendRecord[];
+  wakeStates: Record<string, CrewWakeState>;
+  consumedWakes: Record<string, number>;
 }
 
 /**
@@ -115,12 +136,49 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
       }
       return Number(total.toFixed(6));
     },
+    getCrewWakeState(crewId) {
+      return state.wakeStates[crewId];
+    },
+    saveCrewWakeState(wakeState) {
+      state.wakeStates[wakeState.crewId] = wakeState;
+      flush();
+    },
+    clearCrewWakeState(crewId) {
+      if (Object.prototype.hasOwnProperty.call(state.wakeStates, crewId)) {
+        delete state.wakeStates[crewId];
+        flush();
+      }
+    },
+    hasConsumedWake(dedupeKey) {
+      return Object.prototype.hasOwnProperty.call(state.consumedWakes, dedupeKey);
+    },
+    markWakeConsumed(dedupeKey, atMs) {
+      state.consumedWakes[dedupeKey] = atMs;
+      // Keep bounded while retaining recent wake deduplication records across restarts.
+      const keys = Object.keys(state.consumedWakes);
+      if (keys.length > 2_000) {
+        const sorted = keys.sort(
+          (a, b) => (state.consumedWakes[a] ?? 0) - (state.consumedWakes[b] ?? 0),
+        );
+        for (const oldKey of sorted.slice(0, keys.length - 1_500)) {
+          delete state.consumedWakes[oldKey];
+        }
+      }
+      flush();
+    },
   };
 }
 
 function loadInitial(filePath?: string): PersistedState {
   if (filePath && existsSync(filePath)) {
-    return JSON.parse(readFileSync(filePath, "utf8")) as PersistedState;
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Partial<PersistedState>;
+    return {
+      steps: raw.steps ?? {},
+      outbox: raw.outbox ?? {},
+      spend: raw.spend ?? [],
+      wakeStates: raw.wakeStates ?? {},
+      consumedWakes: raw.consumedWakes ?? {},
+    };
   }
-  return { steps: {}, outbox: {}, spend: [] };
+  return { steps: {}, outbox: {}, spend: [], wakeStates: {}, consumedWakes: {} };
 }

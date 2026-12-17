@@ -28,6 +28,11 @@ export interface UpsertBacklogItemInput {
   readonly successCriteria?: readonly string[];
   readonly blocker?: string;
   readonly waitingOn?: string;
+  readonly waitingDependency?: string;
+  readonly wakeAtMs?: number;
+  readonly missingEvidence?: readonly string[];
+  readonly missingEvidenceRequestedAt?: string;
+  readonly researchExhausted?: boolean;
   readonly nextAction?: string;
   readonly decision?: string;
   readonly decisionReason?: string;
@@ -38,9 +43,12 @@ export interface UpsertBacklogItemInput {
   readonly humanFeedback?: readonly string[];
   readonly entityKey?: string;
   readonly ownerRole?: string;
+  readonly allowOwnerTransfer?: boolean;
+  readonly expectedRevision?: number;
   readonly priority?: number;
   readonly newEvidence?: string | readonly string[];
   readonly newHypothesis?: string;
+  readonly newInput?: string;
   /** Optional runtime-verified delivery receipt attached atomically during upsert. */
   readonly deliveryReceipt?: WorkDeliveryReceipt;
   /** Optional runtime-verified verification receipt attached atomically during upsert. */
@@ -276,6 +284,17 @@ function parseVerificationReceipts(raw: unknown): readonly WorkVerificationRecei
         typeof r.recordedAt === "string" && r.recordedAt.trim()
           ? r.recordedAt.trim()
           : new Date(0).toISOString(),
+      ...(typeof r.revisionFingerprint === "string" && r.revisionFingerprint.trim()
+        ? { revisionFingerprint: r.revisionFingerprint.trim().slice(0, 120) }
+        : {}),
+      ...(Array.isArray(r.verifiedScopes) && r.verifiedScopes.length > 0
+        ? {
+            verifiedScopes: r.verifiedScopes
+              .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+              .map((x) => x.trim())
+              .slice(0, 20),
+          }
+        : {}),
     });
   }
   return out.slice(-20);
@@ -360,6 +379,28 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
         ...(typeof r.waitingOn === "string" && r.waitingOn.trim()
           ? { waitingOn: r.waitingOn.trim() }
           : {}),
+        ...(typeof r.waitingDependency === "string" && r.waitingDependency.trim()
+          ? { waitingDependency: r.waitingDependency.trim() }
+          : {}),
+        ...(typeof r.wakeAtMs === "number" && Number.isFinite(r.wakeAtMs) && r.wakeAtMs > 0
+          ? { wakeAtMs: Math.round(r.wakeAtMs) }
+          : {}),
+        ...(Array.isArray(r.missingEvidence) && r.missingEvidence.length > 0
+          ? {
+              missingEvidence: r.missingEvidence.filter(
+                (x): x is string => typeof x === "string" && x.trim().length > 0,
+              ),
+            }
+          : {}),
+        ...(typeof r.missingEvidenceRequestedAt === "string" && r.missingEvidenceRequestedAt.trim()
+          ? { missingEvidenceRequestedAt: r.missingEvidenceRequestedAt.trim() }
+          : {}),
+        ...(typeof r.researchAttempts === "number" &&
+        Number.isFinite(r.researchAttempts) &&
+        r.researchAttempts >= 0
+          ? { researchAttempts: Math.round(r.researchAttempts) }
+          : {}),
+        ...(r.researchExhausted === true ? { researchExhausted: true } : {}),
         ...(typeof r.nextAction === "string" && r.nextAction.trim()
           ? { nextAction: r.nextAction.trim() }
           : {}),
@@ -391,6 +432,9 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
           : {}),
         ...(typeof r.entityKey === "string" && r.entityKey.trim()
           ? { entityKey: r.entityKey.trim() }
+          : {}),
+        ...(typeof r.ownerRole === "string" && r.ownerRole.trim()
+          ? { ownerRole: r.ownerRole.trim() }
           : {}),
         ...(priority !== undefined ? { priority } : {}),
         updatedAt:
@@ -431,11 +475,28 @@ export function renderBacklogMarkdown(items: readonly WorkItem[]): string {
     if (item.successCriteria.length > 0) {
       lines.push(`- **Success criteria:** ${item.successCriteria.join(" | ")}`);
     }
+    if (item.ownerRole) {
+      lines.push(`- **Owner:** ${item.ownerRole}`);
+    }
     if (item.blocker) {
       lines.push(`- **Blocker:** ${item.blocker}`);
     }
     if (item.waitingOn) {
       lines.push(`- **Waiting on:** ${item.waitingOn}`);
+    }
+    if (item.waitingDependency) {
+      lines.push(`- **Waiting dependency:** ${item.waitingDependency}`);
+    }
+    if (item.wakeAtMs !== undefined) {
+      lines.push(`- **Due retry:** ${new Date(item.wakeAtMs).toISOString()}`);
+    }
+    if (item.missingEvidence && item.missingEvidence.length > 0) {
+      lines.push(`- **Missing evidence:** ${item.missingEvidence.join(" | ")}`);
+    }
+    if (item.researchExhausted) {
+      lines.push(
+        "- **Research status:** Exhausted (requires changed hypothesis, input, or new evidence)",
+      );
     }
     if (item.nextAction) {
       lines.push(`- **Next action:** ${item.nextAction}`);
@@ -528,10 +589,27 @@ export function upsertBacklogItem(
   const existingItems = [...readBacklog(crewDir)];
   const existingIds = new Set(existingItems.map((i) => i.id));
   const targetNormTitle = normalizeKey(title);
-  const matchIdx = existingItems.findIndex(
+  const targetNormHyp = input.hypothesis?.trim() ? normalizeKey(input.hypothesis) : "";
+  let matchIdx = existingItems.findIndex(
     (item) =>
       (input.id && item.id === input.id.trim()) || normalizeKey(item.title) === targetNormTitle,
   );
+  // Prevent creating a duplicate study for the exact same exhausted hypothesis under a new title.
+  if (
+    matchIdx < 0 &&
+    targetNormHyp &&
+    (normalizedStatus === "investigating" || normalizedStatus === "discovered")
+  ) {
+    const exhaustedHypIdx = existingItems.findIndex(
+      (item) =>
+        item.researchExhausted &&
+        item.hypothesis &&
+        normalizeKey(item.hypothesis) === targetNormHyp,
+    );
+    if (exhaustedHypIdx >= 0) {
+      matchIdx = exhaustedHypIdx;
+    }
+  }
   const existing = matchIdx >= 0 ? existingItems[matchIdx] : undefined;
 
   const newEvList = toStringList(input.newEvidence);
@@ -542,12 +620,14 @@ export function upsertBacklogItem(
   const nextPrUrl = input.prUrl?.trim() || input.deliveryReceipt?.url?.trim() || existing?.prUrl;
   const nextMeasured = input.measuredOutcome?.trim() || existing?.measuredOutcome;
 
-  // Enforce runtime transition rules (anti-reopen, live-only delivery receipt, verification gate).
+  // Enforce runtime transition rules (optimistic revision, anti-reopen, exhausted study, live-only delivery receipt, verification gate).
   const check = validateWorkItemTransition({
     ...(existing ? { existing } : {}),
     nextStatus: normalizedStatus,
+    ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
     newEvidence: newEvList,
     ...(input.newHypothesis ? { newHypothesis: input.newHypothesis } : {}),
+    ...(input.newInput ? { newInput: input.newInput } : {}),
     ...(input.deliveryReceipt ? { incomingDeliveries: [input.deliveryReceipt] } : {}),
     ...(input.verificationReceipt ? { incomingVerifications: [input.verificationReceipt] } : {}),
     nextSuccessCriteria,
@@ -590,6 +670,35 @@ export function upsertBacklogItem(
     input.blocker !== undefined ? input.blocker.trim() || undefined : existing?.blocker;
   const nextWaitingOn =
     input.waitingOn !== undefined ? input.waitingOn.trim() || undefined : existing?.waitingOn;
+  const nextWaitingDependency =
+    input.waitingDependency !== undefined
+      ? input.waitingDependency.trim() || undefined
+      : existing?.waitingDependency;
+  const nextWakeAtMs =
+    input.wakeAtMs !== undefined
+      ? Number.isFinite(input.wakeAtMs) && input.wakeAtMs > 0
+        ? Math.round(input.wakeAtMs)
+        : undefined
+      : normalizedStatus === "waiting" || normalizedStatus === "blocked"
+        ? existing?.wakeAtMs
+        : undefined;
+  const mergedMissingEvidence =
+    input.missingEvidence !== undefined
+      ? mergeStringList(existing?.missingEvidence, input.missingEvidence)
+      : (existing?.missingEvidence ?? []);
+  const nextMissingEvidenceRequestedAt =
+    input.missingEvidenceRequestedAt?.trim() || existing?.missingEvidenceRequestedAt;
+  // Clear researchExhausted when a genuinely new hypothesis/evidence/input passes validation into investigating.
+  const reopenedStudy =
+    Boolean(existing?.researchExhausted) &&
+    (normalizedStatus === "investigating" || normalizedStatus === "discovered");
+  const nextResearchExhausted =
+    input.researchExhausted !== undefined
+      ? input.researchExhausted
+      : reopenedStudy
+        ? false
+        : existing?.researchExhausted;
+  const nextResearchAttempts = reopenedStudy ? 0 : existing?.researchAttempts;
   const nextAction =
     input.nextAction !== undefined ? input.nextAction.trim() || undefined : existing?.nextAction;
   const nextDecision = input.decision?.trim() || existing?.decision;
@@ -597,7 +706,12 @@ export function upsertBacklogItem(
   const nextReopenRequires = input.reopenRequires?.trim() || existing?.reopenRequires;
   const nextImpact = input.estimatedImpact?.trim() || existing?.estimatedImpact;
   const nextEntityKey = input.entityKey?.trim() || existing?.entityKey;
-  const nextOwnerRole = input.ownerRole?.trim() || existing?.ownerRole;
+  // Preserve existing owner unless explicitly transferring ownership.
+  const nextOwnerRole = existing?.ownerRole
+    ? input.allowOwnerTransfer && input.ownerRole?.trim()
+      ? input.ownerRole.trim()
+      : existing.ownerRole
+    : input.ownerRole?.trim() || undefined;
   const nextPriority =
     typeof input.priority === "number" && Number.isFinite(input.priority)
       ? Math.max(1, Math.min(5, Math.round(input.priority)))
@@ -617,6 +731,14 @@ export function upsertBacklogItem(
     successCriteria: nextSuccessCriteria,
     ...(nextBlocker ? { blocker: nextBlocker.slice(0, 400) } : {}),
     ...(nextWaitingOn ? { waitingOn: nextWaitingOn.slice(0, 300) } : {}),
+    ...(nextWaitingDependency ? { waitingDependency: nextWaitingDependency.slice(0, 300) } : {}),
+    ...(nextWakeAtMs !== undefined ? { wakeAtMs: nextWakeAtMs } : {}),
+    ...(mergedMissingEvidence.length > 0 ? { missingEvidence: mergedMissingEvidence } : {}),
+    ...(nextMissingEvidenceRequestedAt
+      ? { missingEvidenceRequestedAt: nextMissingEvidenceRequestedAt }
+      : {}),
+    ...(nextResearchAttempts !== undefined ? { researchAttempts: nextResearchAttempts } : {}),
+    ...(nextResearchExhausted ? { researchExhausted: true } : {}),
     ...(nextAction ? { nextAction: nextAction.slice(0, 400) } : {}),
     verificationStatus: deriveVerificationStatus(mergedVerifications),
     verificationReceipts: mergedVerifications,
@@ -667,15 +789,32 @@ export function recordWorkAttempt(
   if (!existing) {
     return { ok: false, error: `Work item not found: ${key}` };
   }
+  if (existing.researchExhausted && input.outcome === "inconclusive") {
+    return {
+      ok: false,
+      error: `research_exhausted_requires_new_evidence: "${existing.title}" (${existing.id}) already exhausted research; provide new evidence, input, or a changed hypothesis via work.upsert before repeating.`,
+    };
+  }
   const attempt: WorkItemAttempt = {
     summary: summary.slice(0, 400),
     outcome: input.outcome,
     at: new Date(nowMs).toISOString(),
     ...(input.actor?.trim() ? { actor: input.actor.trim().slice(0, 120) } : {}),
   };
+  const nextResearchAttempts =
+    input.outcome === "inconclusive" && existing.status === "investigating"
+      ? (existing.researchAttempts ?? 0) + 1
+      : existing.researchAttempts;
+  const becameExhausted =
+    existing.researchExhausted ||
+    (input.outcome === "inconclusive" &&
+      existing.status === "investigating" &&
+      (nextResearchAttempts ?? 0) >= 2);
   const updated: WorkItem = {
     ...existing,
     triedApproaches: [...existing.triedApproaches, attempt].slice(-20),
+    ...(nextResearchAttempts !== undefined ? { researchAttempts: nextResearchAttempts } : {}),
+    ...(becameExhausted ? { researchExhausted: true } : {}),
     updatedAt: attempt.at,
     revision: existing.revision + 1,
   };

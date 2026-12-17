@@ -1096,6 +1096,14 @@ export async function executeBuiltInTool(
         ...(strArr(args.successCriteria) ? { successCriteria: strArr(args.successCriteria) } : {}),
         ...(typeof args.blocker === "string" ? { blocker: args.blocker } : {}),
         ...(typeof args.waitingOn === "string" ? { waitingOn: args.waitingOn } : {}),
+        ...(typeof args.waitingDependency === "string"
+          ? { waitingDependency: args.waitingDependency }
+          : {}),
+        ...(typeof args.wakeAtMs === "number" && Number.isFinite(args.wakeAtMs)
+          ? { wakeAtMs: args.wakeAtMs }
+          : {}),
+        ...(strArr(args.missingEvidence) ? { missingEvidence: strArr(args.missingEvidence) } : {}),
+        ...(args.researchExhausted === true ? { researchExhausted: true } : {}),
         ...(typeof args.nextAction === "string" ? { nextAction: args.nextAction } : {}),
         ...(typeof args.decision === "string" ? { decision: args.decision } : {}),
         ...(typeof args.decisionReason === "string" ? { decisionReason: args.decisionReason } : {}),
@@ -1110,9 +1118,14 @@ export async function executeBuiltInTool(
         ...(strArr(args.humanFeedback) ? { humanFeedback: strArr(args.humanFeedback) } : {}),
         ...(typeof args.entityKey === "string" ? { entityKey: args.entityKey } : {}),
         ...(typeof args.ownerRole === "string" ? { ownerRole: args.ownerRole } : {}),
+        ...(args.allowOwnerTransfer === true ? { allowOwnerTransfer: true } : {}),
+        ...(typeof args.expectedRevision === "number" && Number.isFinite(args.expectedRevision)
+          ? { expectedRevision: args.expectedRevision }
+          : {}),
         ...(priority !== undefined ? { priority } : {}),
         ...(newEv !== undefined ? { newEvidence: newEv } : {}),
         ...(typeof args.newHypothesis === "string" ? { newHypothesis: args.newHypothesis } : {}),
+        ...(typeof args.newInput === "string" ? { newInput: args.newInput } : {}),
       },
       ctx.nowMs(),
     );

@@ -17,6 +17,14 @@ export interface PersistentOwnerState {
     readonly role: string;
     readonly summary: string;
     readonly revisionFingerprint?: string;
+    readonly isReview?: boolean;
+  }[];
+  /** Read-only review notes attached without transferring deliverable ownership. */
+  readonly reviewNotes?: readonly {
+    readonly at: string;
+    readonly reviewerRole: string;
+    readonly summary: string;
+    readonly revisionFingerprint?: string;
   }[];
   readonly updatedAt: string;
 }
@@ -53,11 +61,43 @@ export function savePersistentOwnerCheckpoint(
     readonly revisionFingerprint?: string;
     readonly summary: string;
     readonly clearVerificationFindings?: boolean;
+    /** Must be explicitly true to transfer ownership away from an existing accountable owner. */
+    readonly allowOwnerTransfer?: boolean;
     readonly nowMs: number;
   },
 ): PersistentOwnerState {
   const prev = readPersistentOwnerState(crewDir, input.entityKey);
   const nowIso = new Date(input.nowMs).toISOString();
+
+  // Invariant: A read-only reviewer MUST NEVER silently displace an existing deliverable owner
+  // or overwrite the owner's outcome summary. Attach as a review note while preserving owner state.
+  const isDisplacingExistingOwner =
+    Boolean(prev) &&
+    !input.allowOwnerTransfer &&
+    (input.ownerMode === "read_only" ||
+      (prev !== null && prev.ownerRole !== input.ownerRole && prev.ownerMode !== "read_only"));
+
+  if (prev && isDisplacingExistingOwner) {
+    const next: PersistentOwnerState = {
+      ...prev,
+      ...(input.workItemId && !prev.workItemId ? { workItemId: input.workItemId } : {}),
+      reviewNotes: [
+        ...(prev.reviewNotes ?? []),
+        {
+          at: nowIso,
+          reviewerRole: input.ownerRole,
+          summary: input.summary.slice(0, 1_600),
+          ...(input.revisionFingerprint ? { revisionFingerprint: input.revisionFingerprint } : {}),
+        },
+      ].slice(-8),
+      updatedAt: nowIso,
+    };
+    const dir = join(crewDir, "entities");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(ownerStatePath(crewDir, input.entityKey), JSON.stringify(next, null, 2), "utf8");
+    return next;
+  }
+
   const next: PersistentOwnerState = {
     entityKey: input.entityKey,
     ownerRole: input.ownerRole,
@@ -85,6 +125,7 @@ export function savePersistentOwnerCheckpoint(
         ...(input.revisionFingerprint ? { revisionFingerprint: input.revisionFingerprint } : {}),
       },
     ].slice(-8),
+    ...(prev?.reviewNotes && prev.reviewNotes.length > 0 ? { reviewNotes: prev.reviewNotes } : {}),
     updatedAt: nowIso,
   };
   const dir = join(crewDir, "entities");
@@ -124,6 +165,40 @@ export function recordOwnerVerificationFeedback(
             `[${nowIso.slice(0, 19)} · ${input.verifierRole} FAILED]: ${input.findingsSummary.slice(0, 2_000)}`,
           ],
     checkpoints: prev?.checkpoints ?? [],
+    updatedAt: nowIso,
+  };
+  const dir = join(crewDir, "entities");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(ownerStatePath(crewDir, input.entityKey), JSON.stringify(next, null, 2), "utf8");
+  return next;
+}
+
+export function recordOwnerReviewNote(
+  crewDir: string,
+  input: {
+    readonly entityKey: string;
+    readonly reviewerRole: string;
+    readonly summary: string;
+    readonly revisionFingerprint?: string;
+    readonly nowMs: number;
+  },
+): PersistentOwnerState | null {
+  const prev = readPersistentOwnerState(crewDir, input.entityKey);
+  if (!prev) {
+    return null;
+  }
+  const nowIso = new Date(input.nowMs).toISOString();
+  const next: PersistentOwnerState = {
+    ...prev,
+    reviewNotes: [
+      ...(prev.reviewNotes ?? []),
+      {
+        at: nowIso,
+        reviewerRole: input.reviewerRole,
+        summary: input.summary.slice(0, 1_600),
+        ...(input.revisionFingerprint ? { revisionFingerprint: input.revisionFingerprint } : {}),
+      },
+    ].slice(-8),
     updatedAt: nowIso,
   };
   const dir = join(crewDir, "entities");

@@ -23,7 +23,7 @@ import {
   parseFleetTopologyJson,
   resolveFleetRoute,
 } from "@horizon/core";
-import type { ConnectedMcpServer } from "@horizon/proxy";
+import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import { type RuntimeStore, canonicalIdempotencyKey } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { buildCrewCapabilityRegistry } from "./capability-registry.js";
@@ -350,6 +350,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       : join(input.dataDir, "crews", slug);
   const goalHeadline = input.crew.goal?.headline ?? input.crew.summary;
 
+  const ownerId = input.crew.ownerId?.trim() || undefined;
   const liveTools = isReplay
     ? new Map<string, ResolvedToolEntry>()
     : buildLiveConnectorTools({
@@ -357,7 +358,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         mcpServers: input.mcpServers,
         fetchImpl: input.fetchImpl,
         allowAskInbox: true,
-        teamIds: input.crew.access.sharedTeams,
+        ...(ownerId ? { userId: ownerId } : {}),
       });
 
   const externalToolLines = isReplay
@@ -676,6 +677,75 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const authoredArtifacts: HarnessArtifact[] = [];
   const registeredPrograms: FleetProgram[] = [];
   const createdInboxItems: InboxItem[] = [];
+  const surfacedMissingConnectors = new Set<string>();
+  const resolveConnectorForTool = (toolName: string): string | undefined => {
+    const dot = toolName.indexOf(".");
+    if (dot <= 0) {
+      return undefined;
+    }
+    const plugin = DEFAULT_CONNECTOR_REGISTRY.get(toolName.slice(0, dot));
+    if (!plugin) {
+      return undefined;
+    }
+    return plugin.createTools().some((t) => t.name === toolName) ? plugin.id : undefined;
+  };
+  const extractMissingConnector = (obs: unknown): string | undefined => {
+    if (obs && typeof obs === "object" && !Array.isArray(obs)) {
+      const err = (obs as Record<string, unknown>).error;
+      if (typeof err === "string" && err.startsWith("missing_credential:")) {
+        return err.slice("missing_credential:".length).trim() || undefined;
+      }
+    }
+    return undefined;
+  };
+  const surfaceMissingCredentialInbox = async (
+    connectorId: string,
+    toolName: string,
+    atMs: number,
+    eventSeq: number,
+  ): Promise<void> => {
+    const cleanConnector = connectorId.trim().toLowerCase();
+    if (isReplay || !cleanConnector || surfacedMissingConnectors.has(cleanConnector)) {
+      return;
+    }
+    surfacedMissingConnectors.add(cleanConnector);
+    const plugin = DEFAULT_CONNECTOR_REGISTRY.get(cleanConnector);
+    const displayName = plugin?.displayName ?? cleanConnector;
+    const ownerAssignee = input.crewTeamContext?.owner ?? input.assignee;
+    const rawContext = ownerId
+      ? `${input.crew.name} needed ${displayName} (${toolName}), but you do not have a personal ${displayName} connection yet. Connect your personal ${displayName} account in Workspace settings -> Connectors so this crew can run under your account.`
+      : `${input.crew.name} needed ${displayName} (${toolName}), but this crew has no owner assigned and runs fail closed without the owner's personal ${displayName} connection. Assign a crew owner and connect their personal ${displayName} account in Workspace settings -> Connectors.`;
+    const brief = await composeInboxBrief({
+      category: "concern",
+      crewName: input.crew.name,
+      crewGoal: goalHeadline,
+      rawTitle: `Connect your personal ${displayName} account`,
+      rawContext,
+      pausedBy: `Missing personal ${displayName} connection for crew owner`,
+      orgModel: input.orgModel,
+      ...(apiKey ? { apiKey } : {}),
+      fetchImpl: input.fetchImpl,
+      allowLiveCli: input.allowLiveCli,
+    });
+    createdInboxItems.push({
+      id: `inb_cred_${slug}_${cleanConnector}_${atMs}`,
+      crewId: input.crew.id,
+      crewName: input.crew.name,
+      category: "concern",
+      assignedTo: ownerAssignee.name,
+      assignedRole: ownerAssignee.role,
+      title: brief.title,
+      summary: brief.summary,
+      contextEntity: `connector:${cleanConnector}`,
+      proposedAction: brief.proposedAction,
+      confidence: 1,
+      createdAt: "just now",
+      status: "open",
+      pausedBy: `Missing personal ${displayName} connection`,
+      sourceSessionId: input.runId,
+      sourceEventSeq: eventSeq,
+    });
+  };
   const spawnedSpecialists: {
     readonly role: string;
     readonly model: string;
@@ -794,8 +864,16 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               args: toolArgs,
               secretVault: input.secretVault,
               nowSec: Math.floor(input.nowMs() / 1000),
-              teamIds: input.crew.access.sharedTeams,
+              ...(ownerId ? { userId: ownerId } : {}),
             });
+            if (!invoked.ok && invoked.error.startsWith("missing_credential:")) {
+              await surfaceMissingCredentialInbox(
+                invoked.error.slice("missing_credential:".length),
+                toolName,
+                input.nowMs(),
+                seq + 1,
+              );
+            }
             return invoked.ok
               ? boundJsonValue(invoked.result, 30, 3_500)
               : { error: invoked.error };
@@ -1040,6 +1118,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     if (builtIn.handled) {
       effect = builtIn.effect;
       observation = builtIn.observation;
+      const missingBuiltIn = extractMissingConnector(observation);
+      if (missingBuiltIn) {
+        await surfaceMissingCredentialInbox(missingBuiltIn, step.tool, stepAtMs, seq + 1);
+      }
       if (builtIn.memorySaved) {
         memorySavedThisRun = true;
       }
@@ -1056,7 +1138,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     } else {
       const entry = liveTools.get(step.tool);
       if (!entry) {
-        observation = { error: "tool_unavailable", tool: step.tool };
+        const missingConnector = resolveConnectorForTool(step.tool);
+        if (missingConnector) {
+          await surfaceMissingCredentialInbox(missingConnector, step.tool, stepAtMs, seq + 1);
+          observation = { error: `missing_credential:${missingConnector}`, tool: step.tool };
+        } else {
+          observation = { error: "tool_unavailable", tool: step.tool };
+        }
       } else if (entry.def.effect === "read") {
         const invoked = await invokeLiveTool({
           def: entry.def,
@@ -1066,8 +1154,16 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           args: step.args,
           secretVault: input.secretVault,
           nowSec: Math.floor(stepAtMs / 1000),
-          teamIds: input.crew.access.sharedTeams,
+          ...(ownerId ? { userId: ownerId } : {}),
         });
+        if (!invoked.ok && invoked.error.startsWith("missing_credential:")) {
+          await surfaceMissingCredentialInbox(
+            invoked.error.slice("missing_credential:".length),
+            entry.def.name,
+            stepAtMs,
+            seq + 1,
+          );
+        }
         const maxChars = entry.def.name === "github.getFile" ? 6_000 : 1_800;
         observation = invoked.ok
           ? boundJsonValue(invoked.result, 30, maxChars)
@@ -1248,7 +1344,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 args: writeArgs,
                 secretVault: input.secretVault,
                 nowSec: Math.floor(stepAtMs / 1000),
-                teamIds: input.crew.access.sharedTeams,
+                ...(ownerId ? { userId: ownerId } : {}),
               });
               if (invoked.ok) {
                 deliveryTelemetry.externalDeliveries += 1;
@@ -1264,6 +1360,14 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                   updatedAt: stepAtMs,
                 });
               } else {
+                if (invoked.error.startsWith("missing_credential:")) {
+                  await surfaceMissingCredentialInbox(
+                    invoked.error.slice("missing_credential:".length),
+                    entry.def.name,
+                    stepAtMs,
+                    eventSeq,
+                  );
+                }
                 observation = { error: invoked.error };
                 input.store.saveOutbox({
                   idempotencyKey: crossSessionIdempotencyKey,

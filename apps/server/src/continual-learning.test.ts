@@ -522,11 +522,12 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     };
 
     const vault = createEncryptedHostVault(dir);
-    vault.setNamed("posthog", "phx_super_secret_token#9988");
-    vault.setNamed("slack", "xoxb_super_secret_slack_token");
+    vault.setNamed("personal:usr_tester:posthog", "phx_super_secret_token#9988");
+    vault.setNamed("personal:usr_tester:slack", "xoxb_super_secret_slack_token");
 
     const state = createInitialWorkbenchState();
     const crew = makeTestCrew({
+      ownerId: "usr_tester",
       autonomy: "propose",
       fleet: {
         triggers: [],

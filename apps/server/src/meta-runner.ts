@@ -791,6 +791,7 @@ export async function runTraceReplayedMetaLoop(
     secretVault: input.secretVault,
     mcpServers: input.mcpServers,
     fetchImpl: input.fetchImpl,
+    ...(input.crew.ownerId ? { userId: input.crew.ownerId } : {}),
   });
   const replayToolMap = new Map<
     string,

@@ -30,6 +30,7 @@ import { answerCrewChat } from "../crew-chat.js";
 import { planCrewWithModel, refineCrewPlanWithModel } from "../crew-planner.js";
 import { crewSlug, rollbackMaterializedHarnessPatch } from "../daemon-helpers.js";
 import { ensureCrewFleetTopology, syncCrewFleetFromTopology } from "../fleet-topology-store.js";
+import { resolveScopedConnectorSecret } from "../runner-connectors.js";
 import { trimClean } from "../runner-helpers.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
@@ -346,7 +347,8 @@ export async function handleMutatingCrewRoutes(
   path: string,
 ): Promise<boolean> {
   if (method === "POST" && path === "/api/crews/plan") {
-    if (!requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
       return true;
     }
     const body = await readJson(req);
@@ -356,10 +358,11 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const connectedConnectors: string[] = [];
-    if (ctx.secretVault.getNamed("github")) {
+    const githubToken = resolveScopedConnectorSecret(ctx.secretVault, "github", caller.userId);
+    if (githubToken) {
       connectedConnectors.push("GitHub");
     }
-    if (ctx.secretVault.getNamed("slack")) {
+    if (resolveScopedConnectorSecret(ctx.secretVault, "slack", caller.userId)) {
       connectedConnectors.push("Slack");
     }
     for (const s of ctx.getMcpServers()) {
@@ -367,11 +370,6 @@ export async function handleMutatingCrewRoutes(
         connectedConnectors.push(s.name);
       }
     }
-    const githubToken =
-      ctx.secretVault.getNamed("github") ??
-      (ctx.allowLiveCli && /github\.com\//i.test(goal)
-        ? ((await ctx.readGitHubCliToken()) ?? undefined)
-        : undefined);
     const planned = await planCrewWithModel(goal, ctx.getOrgModel(), {
       orgName: ctx.getOrgMeta().orgName || ctx.getState().orgName,
       connectedConnectors,

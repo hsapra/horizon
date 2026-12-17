@@ -7,6 +7,7 @@ import {
   resolveFleetModels,
   resolveWikiModelConfig,
 } from "./llm-adapter.js";
+import { resolveScopedConnectorSecret } from "./runner-connectors.js";
 import { extractFirstJsonObject } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -45,11 +46,11 @@ export interface WikiBootstrapResult {
 }
 
 export interface WikiLibrarian {
-  bootstrap(): Promise<WikiBootstrapResult>;
+  bootstrap(userId?: string): Promise<WikiBootstrapResult>;
   ingest(input: WikiIngestInput): Promise<WikiIngestResult>;
   enqueueIngest(input: WikiIngestInput): void;
-  enqueueConnectorSync(connectorId: string): void;
-  syncMissingConnectors(): readonly string[];
+  enqueueConnectorSync(connectorId: string, userId?: string): void;
+  syncMissingConnectors(userId?: string): readonly string[];
   lint(): Promise<{ readonly report: WikiLintReport; readonly updatedPages: readonly string[] }>;
 }
 
@@ -121,9 +122,16 @@ interface ConnectorSnapshot {
 async function collectConnectorSnapshot(
   deps: WikiLibrarianDeps,
   connectorId: string,
+  userId?: string,
 ): Promise<ConnectorSnapshot | null> {
   if (connectorId === "github") {
-    const ghRepos = (await safeToolRead(deps, "github", "github.listRepos", { limit: 6 })) as {
+    const ghRepos = (await safeToolRead(
+      deps,
+      "github",
+      "github.listRepos",
+      { limit: 6 },
+      userId,
+    )) as {
       repos?: { fullName: string; description?: string; openIssues?: number }[];
     } | null;
     if (!ghRepos?.repos || ghRepos.repos.length === 0) {
@@ -139,21 +147,33 @@ async function collectConnectorSnapshot(
     ];
     for (const repo of ghRepos.repos.slice(0, 3)) {
       for (const docFile of ["README.md", "AGENTS.md", "package.json"]) {
-        const file = (await safeToolRead(deps, "github", "github.getFile", {
-          repo: repo.fullName,
-          path: docFile,
-          startLine: 1,
-          endLine: 120,
-        })) as { content?: string } | null;
+        const file = (await safeToolRead(
+          deps,
+          "github",
+          "github.getFile",
+          {
+            repo: repo.fullName,
+            path: docFile,
+            startLine: 1,
+            endLine: 120,
+          },
+          userId,
+        )) as { content?: string } | null;
         if (file?.content) {
           repoDetails.push(`\n## ${repo.fullName} — ${docFile}\n${file.content.slice(0, 2_200)}`);
         }
       }
-      const prs = (await safeToolRead(deps, "github", "github.listPullRequests", {
-        repo: repo.fullName,
-        state: "open",
-        limit: 6,
-      })) as { pullRequests?: { number: number; title: string; user: string }[] } | null;
+      const prs = (await safeToolRead(
+        deps,
+        "github",
+        "github.listPullRequests",
+        {
+          repo: repo.fullName,
+          state: "open",
+          limit: 6,
+        },
+        userId,
+      )) as { pullRequests?: { number: number; title: string; user: string }[] } | null;
       if (prs?.pullRequests && prs.pullRequests.length > 0) {
         repoDetails.push(
           `\n## ${repo.fullName} — Open PRs\n${prs.pullRequests.map((p) => `- #${p.number} ${p.title} (@${p.user})`).join("\n")}`,
@@ -169,7 +189,7 @@ async function collectConnectorSnapshot(
   if (!entry) {
     return null;
   }
-  const data = await safeToolRead(deps, entry.connector, entry.tool, entry.args);
+  const data = await safeToolRead(deps, entry.connector, entry.tool, entry.args, userId);
   if (!data) {
     return null;
   }
@@ -189,8 +209,10 @@ async function safeToolRead(
   connector: string,
   toolName: string,
   args: Record<string, unknown>,
+  userId?: string,
 ): Promise<unknown | null> {
-  const secret = deps.secretVault.getNamed(connector);
+  const cleanUserId = userId?.trim() || undefined;
+  const secret = resolveScopedConnectorSecret(deps.secretVault, connector, cleanUserId);
   const plugin = DEFAULT_CONNECTOR_REGISTRY.get(connector);
   if (!secret || !plugin) {
     return null;
@@ -207,7 +229,8 @@ async function safeToolRead(
         crewId: "system/wiki-librarian",
         responsibilityId: "wiki/bootstrap",
         goalId: "wiki/bootstrap",
-        authMode: "service-only",
+        authMode: cleanUserId ? "user-scoped" : "service-only",
+        ...(cleanUserId ? { userId: cleanUserId } : {}),
         allowedTools: [toolName],
         budgetCapUsd: 1,
         iat: nowSec,
@@ -371,17 +394,17 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
     }
   }
 
-  async function bootstrapImpl(): Promise<WikiBootstrapResult> {
+  async function bootstrapImpl(userId?: string): Promise<WikiBootstrapResult> {
     const orgName = deps.getOrgName();
     const teams = deps.getTeams();
     const schema = deps.wiki.ensureSchema(orgName);
     const archivedSources: string[] = [];
     const sourceSections: string[] = [];
 
-    // 1. Collect read-only snapshots from every connected connector
+    // 1. Collect read-only snapshots from the triggering user's connected personal connectors
     const snapshotIds = ["github", ...SIMPLE_CONNECTOR_SNAPSHOTS.map((c) => c.connector)];
     for (const connectorId of snapshotIds) {
-      const snap = await collectConnectorSnapshot(deps, connectorId);
+      const snap = await collectConnectorSnapshot(deps, connectorId, userId);
       if (snap) {
         archivedSources.push(snap.rawPath);
         const cap = connectorId === "github" ? 5_000 : 1_800;
@@ -390,7 +413,7 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
     }
 
     const connectedNames = DEFAULT_CONNECTOR_REGISTRY.ids().filter((id) =>
-      Boolean(deps.secretVault.getNamed(id)),
+      Boolean(resolveScopedConnectorSecret(deps.secretVault, id, userId)),
     );
     const written: WikiPage[] = [];
 
@@ -694,9 +717,12 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
     return { report: deps.wiki.lint({ teamIds: [] }), updatedPages: updated.map((u) => u.path) };
   }
 
-  async function syncConnectorImpl(connectorId: string): Promise<WikiIngestResult | null> {
+  async function syncConnectorImpl(
+    connectorId: string,
+    userId?: string,
+  ): Promise<WikiIngestResult | null> {
     deps.wiki.ensureSchema(deps.getOrgName());
-    const snap = await collectConnectorSnapshot(deps, connectorId);
+    const snap = await collectConnectorSnapshot(deps, connectorId, userId);
     if (!snap) {
       return null;
     }
@@ -711,7 +737,7 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
   }
 
   return {
-    bootstrap: () => enqueue(bootstrapImpl),
+    bootstrap: (userId?: string) => enqueue(() => bootstrapImpl(userId)),
     ingest: (input) => enqueue(() => ingestImpl(input)),
     enqueueIngest(input) {
       void enqueue(async () => {
@@ -725,9 +751,9 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
         }
       });
     },
-    enqueueConnectorSync(connectorId) {
+    enqueueConnectorSync(connectorId, userId) {
       void enqueue(async () => {
-        const res = await syncConnectorImpl(connectorId);
+        const res = await syncConnectorImpl(connectorId, userId);
         if (res && !res.skipped && res.updatedPages.length > 0) {
           ingestsSinceLint += 1;
           if (ingestsSinceLint >= 10) {
@@ -737,13 +763,16 @@ export function createWikiLibrarian(deps: WikiLibrarianDeps): WikiLibrarian {
         }
       });
     },
-    syncMissingConnectors() {
+    syncMissingConnectors(userId) {
       const queued: string[] = [];
       for (const id of DEFAULT_CONNECTOR_REGISTRY.ids()) {
-        if (deps.secretVault.getNamed(id) && !deps.wiki.hasRaw(`onboarding/${id}.md`)) {
+        if (
+          resolveScopedConnectorSecret(deps.secretVault, id, userId) &&
+          !deps.wiki.hasRaw(`onboarding/${id}.md`)
+        ) {
           queued.push(id);
           void enqueue(async () => {
-            await syncConnectorImpl(id);
+            await syncConnectorImpl(id, userId);
           });
         }
       }

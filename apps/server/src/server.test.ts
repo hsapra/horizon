@@ -785,15 +785,17 @@ describe("@horizon/server live control plane integration", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5-coder:14b" }),
     });
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
     await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ connector: "github", token: "ghp_mock_token" }),
+      body: JSON.stringify({ connector: "github", token: "ghp_mock_token", scope: "personal" }),
     });
     await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        ownerId: adminUserId,
         status: "active",
         autonomy: "guarded",
         guardrails: ["Ask before posting public comments on external GitHub issues"],
@@ -1105,16 +1107,18 @@ describe("@horizon/server live control plane integration", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
     await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ connector: "github", token: "ghp_mock" }),
+      body: JSON.stringify({ connector: "github", token: "ghp_mock", scope: "personal" }),
     });
     const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
     await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        ownerId: adminUserId,
         status: "active",
         autonomy: "guarded",
         guardrails: ["Never push directly to main; all changes go through a pull request."],
@@ -1679,7 +1683,8 @@ describe("@horizon/server live control plane integration", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
-    cp.secretVault.setNamed("github", "ghp_mock");
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    cp.secretVault.setNamed(`personal:${adminUserId}:github`, "ghp_mock");
 
     // 1. Bootstrap dense wiki from connected GitHub repo
     const bootRes = await fetch(`${baseUrl}/api/wiki/bootstrap`, { method: "POST" });
@@ -1840,13 +1845,15 @@ describe("@horizon/server live control plane integration", () => {
     expect(statusBody.orgModel.model).toBe("qwen2.5:14b");
     expect(statusBody.orgModel.wikiModel?.model).toBe("qwen2.5:7b-wiki");
 
-    // Connecting GitHub automatically triggers incremental wiki sync using wikiModel
+    // Connecting personal GitHub and triggering wiki sync uses wikiModel and the user's personal token
+    const adminUserId = cp1.getState().orgMembers[0]?.id ?? "usr_admin";
     const connRes = await fetch(`${baseUrl1}/api/connectors/test`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ connector: "github", token: "ghp_test_auto" }),
+      body: JSON.stringify({ connector: "github", token: "ghp_test_auto", scope: "personal" }),
     });
     expect(connRes.status).toBe(200);
+    cp1.wikiLibrarian.enqueueConnectorSync("github", adminUserId);
     // Drain the librarian queue deterministically via lint()
     await cp1.wikiLibrarian.lint();
     expect(cp1.wiki.hasRaw("onboarding/github.md")).toBe(true);
@@ -1863,8 +1870,8 @@ describe("@horizon/server live control plane integration", () => {
     const resetBody = (await resetRes.json()) as { orgModel: { wikiModel?: unknown } };
     expect(resetBody.orgModel.wikiModel).toBeUndefined();
 
-    // Add Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
-    cp1.secretVault.setNamed("slack", "xoxb-test-boot");
+    // Add personal Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
+    cp1.secretVault.setNamed(`personal:${adminUserId}:slack`, "xoxb-test-boot");
     await cp1.close();
 
     seenConnectorReads.length = 0;
@@ -1878,9 +1885,10 @@ describe("@horizon/server live control plane integration", () => {
       await cp2.close();
     });
     await cp2.listen(0);
+    cp2.wikiLibrarian.syncMissingConnectors(adminUserId);
     await cp2.wikiLibrarian.lint();
 
-    // Boot auto-sync fetched missing Slack snapshot and did NOT redundantly re-fetch GitHub
+    // Syncing missing connectors for the user fetched Slack and did NOT redundantly re-fetch GitHub
     expect(cp2.wiki.hasRaw("onboarding/slack.md")).toBe(true);
     expect(seenConnectorReads).toContain("slack:channels");
     expect(seenConnectorReads).not.toContain("github:repos");
@@ -3051,7 +3059,8 @@ describe("@horizon/server live control plane integration", () => {
     expect(patchPool.status).toBe(200);
 
     // 4. Local GitHub ETag poller: baseline -> 304 -> new events -> suppressed after live webhook
-    cp1.secretVault.setNamed("github", "ghp_poller_test");
+    const pollerOwnerId = cp1.getState().orgMembers[0]?.id ?? "usr_admin";
+    cp1.secretVault.setNamed(`personal:${pollerOwnerId}:github`, "ghp_poller_test");
     const baseCrew = cp1.getState().crews[0];
     if (baseCrew) {
       await fetch(`${url1}/api/crews`, {
@@ -3061,6 +3070,7 @@ describe("@horizon/server live control plane integration", () => {
           crew: {
             ...baseCrew,
             id: "crew/acme-repo",
+            ownerId: pollerOwnerId,
             name: "Acme Repo Crew",
             summary: "Maintains acme/app repository",
             access: { ...baseCrew.access, serviceConnectors: ["github"] },

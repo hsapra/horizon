@@ -180,11 +180,13 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     expect(restored?.access.sharedTeams).toEqual(["Sales", "RevOps"]);
   });
 
-  it("scopes team connectors strictly to owner + collaborators' teams and never leaks unrelated teams", async () => {
+  it("scopes connector credentials strictly to the owner's personal vault keys and never leaks org, team, or other users' tokens", async () => {
     const { cp } = await bootServer();
-    cp.secretVault.setNamed("team:sales:hubspot", "hs_sales_secret");
-    cp.secretVault.setNamed("team:revops:slack", "xoxb_revops_secret");
-    cp.secretVault.setNamed("team:engineering:github", "ghp_eng_secret");
+    cp.secretVault.setNamed("personal:usr_priya:hubspot", "hs_priya_secret");
+    cp.secretVault.setNamed("personal:usr_priya:slack", "xoxb_priya_secret");
+    cp.secretVault.setNamed("personal:usr_sam:github", "ghp_sam_secret");
+    cp.secretVault.setNamed("github", "ghp_org_secret");
+    cp.secretVault.setNamed("team:sales:github", "ghp_team_secret");
 
     const seenHeaders: string[] = [];
     const mockFetch: typeof fetch = async (input, init) => {
@@ -203,7 +205,7 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
       secretVault: cp.secretVault,
       mcpServers: [],
       fetchImpl: mockFetch,
-      teamIds: ["Sales", "RevOps"],
+      userId: "usr_priya",
     });
 
     const toolNames = [...tools.keys()];
@@ -222,12 +224,14 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
         args: {},
         secretVault: cp.secretVault,
         nowSec: Math.floor(Date.now() / 1000),
-        teamIds: ["Sales", "RevOps"],
+        userId: "usr_priya",
       });
       expect(invoked.ok).toBe(true);
     }
-    expect(seenHeaders.some((h) => h.includes("xoxb_revops_secret"))).toBe(true);
-    expect(seenHeaders.some((h) => h.includes("ghp_eng_secret"))).toBe(false);
+    expect(seenHeaders.some((h) => h.includes("xoxb_priya_secret"))).toBe(true);
+    expect(seenHeaders.some((h) => h.includes("ghp_sam_secret"))).toBe(false);
+    expect(seenHeaders.some((h) => h.includes("ghp_org_secret"))).toBe(false);
+    expect(seenHeaders.some((h) => h.includes("ghp_team_secret"))).toBe(false);
   });
 
   it("routes Inbox items to crew.ownerId (respecting @mention first) and injects team context into prompts", async () => {
@@ -566,6 +570,7 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     expect(imported.imported[0]?.slackUserId).toBe("U_PRIYA");
     expect(imported.imported[0]?.email).toBe("priya@northstar.dev");
     expect(imported.imported[0]?.team).toBe("Sales");
+    cp.secretVault.setNamed(`personal:${priyaId}:slack`, "xoxb_live_test");
 
     // 2. Create crew owned by Priya on #leads & trigger tick that queues an approval write
     await fetch(`${baseUrl}/api/crews`, {

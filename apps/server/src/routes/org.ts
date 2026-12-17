@@ -609,10 +609,11 @@ export async function handleMutatingOrgRoutes(
   }
 
   if (method === "POST" && path === "/api/wiki/bootstrap") {
-    if (!requireRole(ctx, req, res, ["admin", "builder"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
+    if (!caller) {
       return true;
     }
-    const result = await ctx.wikiLibrarian.bootstrap();
+    const result = await ctx.wikiLibrarian.bootstrap(caller.userId);
     sendJson(res, 200, { ok: true, ...result });
     return true;
   }

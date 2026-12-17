@@ -59,7 +59,7 @@ function authorizeOAuthScope(
   req: IncomingMessage,
   res: ServerResponse,
   scope: OAuthScope,
-  requestedUserId: unknown,
+  _requestedUserId: unknown,
   requestedTeamId: unknown,
 ):
   | { readonly ok: true; readonly userId?: string; readonly teamId?: string }
@@ -69,13 +69,7 @@ function authorizeOAuthScope(
     if (!caller) {
       return { ok: false };
     }
-    const resolved = ctx.resolveCaller(req);
-    const fallbackUserId =
-      typeof requestedUserId === "string" && requestedUserId.trim()
-        ? requestedUserId.trim()
-        : undefined;
-    const userId = ctx.requireAuth || resolved ? caller.userId : fallbackUserId;
-    return userId ? { ok: true, userId } : { ok: true };
+    return { ok: true, userId: caller.userId };
   }
   if (scope === "team") {
     const teamId = typeof requestedTeamId === "string" ? requestedTeamId.trim() : "";
@@ -256,9 +250,7 @@ export async function handlePublicOAuthRoutes(
       if (!caller) {
         return true;
       }
-      const resolved = ctx.resolveCaller(req);
-      userId =
-        ctx.requireAuth || resolved ? caller.userId : (url.searchParams.get("userId") ?? undefined);
+      userId = caller.userId;
     } else if (scope === "team") {
       const rawTeam = url.searchParams.get("teamId")?.trim() ?? "";
       if (!rawTeam || !teamSlug(rawTeam)) {

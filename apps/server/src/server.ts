@@ -67,7 +67,6 @@ export interface ControlPlaneOptions {
   readonly staticDir?: string;
   readonly allowedOrigins?: readonly string[];
   readonly publicUrl?: string;
-  readonly requireAuth?: boolean;
   readonly requireSignedWebhooks?: boolean;
   readonly adminToken?: string;
   readonly skipCliProbes?: boolean;
@@ -137,8 +136,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     options.requireSignedWebhooks ??
     persisted?.requireSignedWebhooks ??
     (process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "true" ||
-      process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "1" ||
-      Boolean(options.requireAuth));
+      process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "1");
   let controlPlaneUrl = "http://127.0.0.1:4310";
   const persist = () => {
     try {
@@ -285,10 +283,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   });
 
   const activeRunsByCrew = new Map<string, Set<string>>();
-  const sseClients = new Map<
-    ServerResponse,
-    { readonly rawToken: string | null; readonly fallbackSession: AuthenticatedSession | null }
-  >();
+  const sseClients = new Map<ServerResponse, string>();
   const inviteSigner = createInviteSigner(randomBytes(32));
   const usedInvites = new Set<string>();
   const persistedAdminToken = secretVault.getNamed("control-plane:admin-token");
@@ -341,15 +336,13 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
   bus.subscribe("*", (evt) => {
     const frame = `event: bus\ndata: ${JSON.stringify(evt)}\n\n`;
-    for (const [res, client] of sseClients.entries()) {
+    for (const [res, rawToken] of sseClients.entries()) {
       if (res.destroyed || res.writableEnded) {
         sseClients.delete(res);
         continue;
       }
-      const liveSession = client.rawToken
-        ? sessionStore.resolveToken(client.rawToken)
-        : client.fallbackSession;
-      if (client.rawToken && !liveSession && Boolean(options.requireAuth)) {
+      const liveSession = sessionStore.resolveToken(rawToken);
+      if (!liveSession) {
         // Session was revoked while SSE stream was open.
         try {
           res.end();
@@ -359,7 +352,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      if (!isBusEventVisibleToCaller(evt, liveSession, Boolean(options.requireAuth))) {
+      if (!isBusEventVisibleToCaller(evt, liveSession)) {
         continue;
       }
       try {
@@ -372,7 +365,6 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
   const ctx: RouteContext = {
     dataDir: options.dataDir,
-    requireAuth: Boolean(options.requireAuth),
     nowMs,
     fetchImpl,
     skipCliProbes: options.skipCliProbes ?? false,
@@ -541,20 +533,17 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
           path === "/api/oauth/providers" &&
           oauthScope !== "personal" &&
           oauthScope !== "team");
-      if (options.requireAuth && !isBootstrapPublic && !caller) {
+      if (!isBootstrapPublic && !caller) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
 
       if (method === "GET" && path === "/api/auth/me") {
-        const effective = caller ?? {
-          userId: state.orgMembers[0]?.id ?? "usr_admin",
-          name: orgMeta.adminName ?? state.orgMembers[0]?.name ?? "Org Admin",
-          role: "admin" as const,
-          teams: orgMeta.teams,
-          createdAtMs: 0,
-        };
-        sendJson(res, 200, { session: effective });
+        if (!caller) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
+        sendJson(res, 200, { session: caller });
         return;
       }
 
@@ -570,14 +559,18 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         return;
       }
       if (method === "GET" && path === "/api/events") {
+        const rawTok = extractRequestToken(req, queryToken);
+        if (!rawTok || !caller) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
         res.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-cache",
           connection: "keep-alive",
         });
         res.write(": connected\n\n");
-        const rawTok = extractRequestToken(req, queryToken);
-        sseClients.set(res, { rawToken: rawTok, fallbackSession: caller });
+        sseClients.set(res, rawTok);
         const dropClient = () => sseClients.delete(res);
         req.on("close", dropClient);
         res.on("error", dropClient);

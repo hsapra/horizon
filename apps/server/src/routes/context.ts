@@ -36,7 +36,6 @@ export interface InvitePayload {
 
 export interface RouteContext {
   readonly dataDir: string;
-  readonly requireAuth: boolean;
   readonly nowMs: () => number;
   readonly fetchImpl: typeof fetch;
   readonly skipCliProbes: boolean;
@@ -202,9 +201,7 @@ export function isBearerAuthorized(
 
 /**
  * Enforces server-side RBAC on a route.
- * - When `ctx.requireAuth` is true: requires a valid Bearer session AND matching role (`401`/`403`).
- * - When `ctx.requireAuth` is false (local dev): if a Bearer session IS supplied, enforces its role;
- *   otherwise synthesizes the local default org admin session.
+ * Requires a valid Bearer session AND matching role (`401`/`403`).
  */
 export function requireRole(
   ctx: RouteContext,
@@ -214,18 +211,8 @@ export function requireRole(
 ): AuthenticatedSession | null {
   const session = ctx.resolveCaller(req);
   if (!session) {
-    if (ctx.requireAuth) {
-      sendJson(res, 401, { error: "unauthorized" });
-      return null;
-    }
-    const firstMember = ctx.getState().orgMembers[0];
-    return {
-      userId: firstMember?.id ?? "usr_admin",
-      name: ctx.getOrgMeta().adminName ?? firstMember?.name ?? "Org Admin",
-      role: "admin",
-      teams: ctx.getOrgMeta().teams,
-      createdAtMs: ctx.nowMs(),
-    };
+    sendJson(res, 401, { error: "unauthorized" });
+    return null;
   }
   if (!allowedRoles.includes(session.role)) {
     sendJson(res, 403, { error: "forbidden", requiredRoles: allowedRoles });
@@ -252,18 +239,8 @@ export function requireTeamAccess(
   }
   const session = ctx.resolveCaller(req);
   if (!session) {
-    if (ctx.requireAuth) {
-      sendJson(res, 401, { error: "unauthorized" });
-      return null;
-    }
-    const firstMember = ctx.getState().orgMembers[0];
-    return {
-      userId: firstMember?.id ?? "usr_admin",
-      name: ctx.getOrgMeta().adminName ?? firstMember?.name ?? "Org Admin",
-      role: "admin",
-      teams: ctx.getOrgMeta().teams,
-      createdAtMs: ctx.nowMs(),
-    };
+    sendJson(res, 401, { error: "unauthorized" });
+    return null;
   }
   const allowed = session.role === "admin" || session.teams.some((t) => teamSlug(t) === targetSlug);
   if (!allowed) {

@@ -218,11 +218,8 @@ export function filterStateForCaller(
   state: HorizonWorkbenchState,
   caller: AuthenticatedSession | null,
 ): HorizonWorkbenchState {
-  if (!caller) {
-    return state;
-  }
   const filteredThreads = state.threads.filter(
-    (t) => t.scope !== "personal" || t.ownerId === caller.userId,
+    (t) => t.scope !== "personal" || (caller !== null && t.ownerId === caller.userId),
   );
   if (filteredThreads.length === state.threads.length) {
     return state;
@@ -240,8 +237,10 @@ export function filterStateForCaller(
 export function isBusEventVisibleToCaller(
   evt: BusEvent,
   caller: AuthenticatedSession | null,
-  requireAuth: boolean,
 ): boolean {
+  if (!caller) {
+    return false;
+  }
   const payload =
     evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
       ? (evt.payload as Record<string, unknown>)
@@ -255,9 +254,6 @@ export function isBusEventVisibleToCaller(
       : undefined;
   const ownerUserId = personalOwnerFromScope || personalOwnerFromPayload;
   if (ownerUserId) {
-    if (!caller) {
-      return !requireAuth;
-    }
     return caller.userId === ownerUserId;
   }
 
@@ -274,9 +270,6 @@ export function isBusEventVisibleToCaller(
       : undefined;
   const rawTeamTarget = teamFromScope || teamFromPayload;
   if (rawTeamTarget) {
-    if (!caller) {
-      return !requireAuth;
-    }
     if (caller.role === "admin") {
       return true;
     }

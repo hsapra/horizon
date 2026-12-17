@@ -311,7 +311,10 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
 
     const patchRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(targetCrew.id)}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      },
       body: JSON.stringify({ dailyBudgetUsd: 50 }),
     });
     expect(patchRes.status).toBe(200);
@@ -463,7 +466,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
 
     const blockedTick = await fetch(
       `${urlToday}/api/crews/${encodeURIComponent(targetCrew.id)}/tick`,
-      { method: "POST" },
+      { method: "POST", headers: { authorization: `Bearer ${cpToday.adminToken}` } },
     );
     expect(blockedTick.status).toBe(409);
     const blockedBody = (await blockedTick.json()) as {
@@ -510,7 +513,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
 
     const resumedTick = await fetch(
       `${urlNextDay}/api/crews/${encodeURIComponent(targetCrew.id)}/tick`,
-      { method: "POST" },
+      { method: "POST", headers: { authorization: `Bearer ${cpNextDay.adminToken}` } },
     );
     expect(resumedTick.status).toBe(200);
     const refreshedCrew = cpNextDay.getState().crews.find((c) => c.id === targetCrew.id);

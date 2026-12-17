@@ -679,11 +679,15 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     );
 
     // 1. Live steering nudge -> records `steering_correction` to OUTCOMES.jsonl
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${cp.adminToken}`,
+    };
     const nudgeRes = await fetch(
       `${baseUrl}/api/crews/${encodeURIComponent(targetCrew.id)}/nudge`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ text: "Use 10 hours/week threshold instead of 20 hours/week." }),
       },
     );
@@ -696,7 +700,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
         `${baseUrl}/api/inbox/${encodeURIComponent(openInbox.id)}/resolve`,
         {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({
             decision: "reject",
             resolutionNote: "Do not email customers directly without account owner review",
@@ -710,7 +714,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     // Ensure crew matches GitHub webhook by ensuring GitHub connector is listed
     const patchRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(targetCrew.id)}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({ status: "active" }),
     });
     expect(patchRes.status).toBe(200);

@@ -62,31 +62,12 @@ function ensureOrgTeams(ctx: RouteContext, incoming: readonly string[]): readonl
   return merged;
 }
 
-function resolveWikiCaller(
-  ctx: RouteContext,
-  req: IncomingMessage,
-  defaultTeams: readonly string[],
-): WikiCaller {
+function resolveWikiCaller(ctx: RouteContext, req: IncomingMessage): WikiCaller {
   const caller = ctx.resolveCaller(req);
   if (caller) {
     return { userId: caller.userId, teamIds: [...caller.teams] };
   }
-  if (ctx.requireAuth) {
-    return { teamIds: [] };
-  }
-  const userId = req.headers["x-horizon-user"];
-  const teamsHeader = req.headers["x-horizon-teams"];
-  const teamIds =
-    typeof teamsHeader === "string"
-      ? teamsHeader
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [...defaultTeams];
-  return {
-    ...(typeof userId === "string" && userId ? { userId } : {}),
-    teamIds,
-  };
+  return { teamIds: [] };
 }
 
 function formatExternalResult(result: unknown): string {
@@ -346,13 +327,13 @@ export async function handlePublicOrgRoutes(
 ): Promise<boolean> {
   if (method === "GET" && path === "/api/wiki/search") {
     const q = url.searchParams.get("q") ?? "";
-    const hits = ctx.wiki.search(q, resolveWikiCaller(ctx, req, []));
+    const hits = ctx.wiki.search(q, resolveWikiCaller(ctx, req));
     sendJson(res, 200, { hits });
     return true;
   }
 
   if (method === "GET" && path === "/api/wiki/pages") {
-    const caller = resolveWikiCaller(ctx, req, ctx.getOrgMeta().teams);
+    const caller = resolveWikiCaller(ctx, req);
     const pages = ctx.wiki.listPages(caller);
     const lint = ctx.wiki.lint(caller);
     const log = ctx.wiki.readLog(30);
@@ -368,7 +349,7 @@ export async function handlePublicOrgRoutes(
       return true;
     }
     try {
-      const page = ctx.wiki.readPage(reqPath, resolveWikiCaller(ctx, req, ctx.getOrgMeta().teams));
+      const page = ctx.wiki.readPage(reqPath, resolveWikiCaller(ctx, req));
       if (!page) {
         sendJson(res, 404, { error: "not_found" });
         return true;

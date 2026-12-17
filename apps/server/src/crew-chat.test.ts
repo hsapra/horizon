@@ -473,10 +473,14 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
     const baseUrl = await cp.listen(0);
 
     try {
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      };
       // Configure OpenAI api_key model so both crew runner & live chat use our mock fetchImpl
       const cfgRes = await fetch(`${baseUrl}/api/models/config`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4.1" }),
       });
       expect(cfgRes.status).toBe(200);
@@ -494,7 +498,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
       // 1. Create a persistent thread while tickCrew is blocked on Step 1
       const createRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}/threads`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ title: "Live check-in", scope: "personal", ownerId: "usr-1" }),
       });
       expect(createRes.status).toBe(201);
@@ -506,7 +510,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
         `${baseUrl}/api/crews/${encodeURIComponent(crewId)}/threads/${encodeURIComponent(created.thread.id)}/messages`,
         {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({
             text: "Where are you right now? Also focus on DACH leads first.",
             authorId: "usr-1",
@@ -530,7 +534,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
       expect(msgBody.thread.messages).toHaveLength(2);
 
       // Confirm thread is persisted in GET /api/state
-      const stateRes = await fetch(`${baseUrl}/api/state`);
+      const stateRes = await fetch(`${baseUrl}/api/state`, { headers: authHeaders });
       const stateJson = (await stateRes.json()) as {
         threads: readonly { id: string; messages: readonly unknown[] }[];
         crews: readonly { id: string; nudges?: readonly string[] }[];
@@ -553,7 +557,7 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
         `${baseUrl}/api/crews/${encodeURIComponent(crewId)}/nudge/clear`,
         {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({ text: "Focus strictly on DACH enterprise leads first" }),
         },
       );
@@ -586,7 +590,10 @@ describe("fast checkpoint pacing, mid-run live nudges & live crew chat", () => {
     try {
       const chatRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${cp.adminToken}`,
+        },
         body: JSON.stringify({ text: "What is next on your plan?", ownerId: "usr-1" }),
       });
       expect(chatRes.status).toBe(200);

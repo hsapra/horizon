@@ -72,9 +72,13 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
 
     const baseUrl = await cp.listen(0);
     cp.secretVault.setNamed("llm:openai", "sk-fleet-routing");
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${cp.adminToken}`,
+    };
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({
         provider: "openai",
         mode: "api_key",
@@ -127,7 +131,7 @@ describe("Persistent Fleet Topology, Strict Roster, Stage Routing & Per-Agent Cr
 
     const createRes = await fetch(`${baseUrl}/api/crews`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({ crew: newCrew }),
     });
     expect(createRes.status).toBe(201);

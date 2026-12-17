@@ -31,7 +31,7 @@ async function bootServer() {
     await cp.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  return baseUrl;
+  return { baseUrl, adminToken: cp.adminToken };
 }
 
 describe("readJson", () => {
@@ -67,10 +67,13 @@ describe("server malformed JSON handling", () => {
     `${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/nudge`;
 
   it("returns 400 invalid_json without echoing the parser message", async () => {
-    const baseUrl = await bootServer();
+    const { baseUrl, adminToken } = await bootServer();
     const res = await fetch(nudgeUrl(baseUrl), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${adminToken}`,
+      },
       body: "{not json",
     });
     expect(res.status).toBe(400);
@@ -78,18 +81,24 @@ describe("server malformed JSON handling", () => {
   });
 
   it("does not return 400 invalid_json for an empty body", async () => {
-    const baseUrl = await bootServer();
-    const res = await fetch(nudgeUrl(baseUrl), { method: "POST" });
+    const { baseUrl, adminToken } = await bootServer();
+    const res = await fetch(nudgeUrl(baseUrl), {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
     expect(res.status).not.toBe(500);
     const json = (await res.json()) as { error?: string };
     expect(json.error).not.toBe("invalid_json");
   });
 
   it("still returns 413 for oversized bodies", async () => {
-    const baseUrl = await bootServer();
+    const { baseUrl, adminToken } = await bootServer();
     const res = await fetch(nudgeUrl(baseUrl), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${adminToken}`,
+      },
       body: JSON.stringify({ message: "a".repeat(1024 * 1024 + 16) }),
     });
     expect(res.status).toBe(413);

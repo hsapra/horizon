@@ -125,7 +125,10 @@ describe("Independent Full-Harness Meta-Loops", () => {
     cp.secretVault.setNamed("llm:openai", "sk-test-nonblocking");
     const cfgRes = await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      },
       body: JSON.stringify({
         provider: "openai",
         mode: "api_key",
@@ -770,9 +773,13 @@ describe("Independent Full-Harness Meta-Loops", () => {
     ];
 
     // Approve specialist proposal via Human Inbox API
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${cp.adminToken}`,
+    };
     const approveSpecRes = await fetch(`${baseUrl}/api/inbox/inb_meta_spec_1/resolve`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({ decision: "approve", resolutionNote: "Looks solid" }),
     });
     expect(approveSpecRes.status).toBe(200);
@@ -799,7 +806,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
     // Approve script proposal via Human Inbox API
     const approveScriptRes = await fetch(`${baseUrl}/api/inbox/inb_meta_script_2/resolve`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({ decision: "approve", resolutionNote: "Ship $0 script" }),
     });
     expect(approveScriptRes.status).toBe(200);
@@ -823,7 +830,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
     // Reject policy proposal via Human Inbox API -> dismissed, NOT written to disk!
     const rejectRes = await fetch(`${baseUrl}/api/inbox/inb_meta_reject_3/resolve`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({ decision: "reject", resolutionNote: "Keep hard cap strict" }),
     });
     expect(rejectRes.status).toBe(200);

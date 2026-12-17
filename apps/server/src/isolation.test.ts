@@ -107,7 +107,6 @@ async function bootAuthServer(opts?: {
   const ownsDir = !opts?.dataDir;
   const cp: HorizonControlPlane = createHorizonControlPlane({
     dataDir,
-    requireAuth: true,
     skipCliProbes: true,
     ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
   });
@@ -130,7 +129,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url1 = await cp1.listen(0);
@@ -202,7 +200,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     await cp1.close();
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url2 = await cp2.listen(0);
@@ -665,7 +662,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url1 = await cp1.listen(0);
@@ -739,7 +735,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url2 = await cp2.listen(0);
@@ -857,7 +852,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url1 = await cp1.listen(0);
@@ -948,7 +942,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     await cp1.close();
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url2 = await cp2.listen(0);
@@ -1338,7 +1331,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
       fetchImpl: fakeFetch,
     });

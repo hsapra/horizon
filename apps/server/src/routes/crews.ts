@@ -842,11 +842,7 @@ export async function handleMutatingCrewRoutes(
     const existingThread = ctx
       .getState()
       .threads.find((t) => t.id === threadId && t.crewId === crewId);
-    if (
-      existingThread?.scope === "personal" &&
-      (ctx.requireAuth || ctx.resolveCaller(req)) &&
-      existingThread.ownerId !== caller.userId
-    ) {
+    if (existingThread?.scope === "personal" && existingThread.ownerId !== caller.userId) {
       sendJson(res, 404, { error: "thread_not_found" });
       return true;
     }
@@ -856,12 +852,7 @@ export async function handleMutatingCrewRoutes(
       sendJson(res, 400, { error: "empty_message" });
       return true;
     }
-    const authenticated = Boolean(ctx.requireAuth || ctx.resolveCaller(req));
-    const authorId = authenticated
-      ? caller.userId
-      : typeof body.authorId === "string" && body.authorId.trim()
-        ? body.authorId.trim()
-        : caller.userId;
+    const authorId = caller.userId;
     const steer = typeof body.steer === "boolean" ? body.steer : undefined;
     const result = await sendThreadChatMessage(ctx, crewId, threadId, {
       text,
@@ -891,12 +882,7 @@ export async function handleMutatingCrewRoutes(
     const body = await readJson(req);
     const title = typeof body.title === "string" ? body.title.trim() : undefined;
     const scope: ThreadScope = body.scope === "shared" ? "shared" : "personal";
-    const authenticated = Boolean(ctx.requireAuth || ctx.resolveCaller(req));
-    const ownerId = authenticated
-      ? caller.userId
-      : typeof body.ownerId === "string" && body.ownerId.trim()
-        ? body.ownerId.trim()
-        : caller.userId;
+    const ownerId = caller.userId;
     const thread = createPersistedThread(ctx, crewId, {
       ...(title ? { title } : {}),
       scope,
@@ -936,12 +922,7 @@ export async function handleMutatingCrewRoutes(
       sendJson(res, 400, { error: "empty_message" });
       return true;
     }
-    const authenticated = Boolean(ctx.requireAuth || ctx.resolveCaller(req));
-    const ownerId = authenticated
-      ? caller.userId
-      : typeof body.ownerId === "string" && body.ownerId.trim()
-        ? body.ownerId.trim()
-        : caller.userId;
+    const ownerId = caller.userId;
     const scope: ThreadScope = body.scope === "shared" ? "shared" : "personal";
     const requestedThreadId =
       typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;

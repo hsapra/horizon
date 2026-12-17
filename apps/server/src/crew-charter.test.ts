@@ -67,7 +67,6 @@ function signSlack(secret: string, tsSec: number, rawBody: string): Record<strin
 
 async function bootServer(opts?: {
   readonly dataDir?: string;
-  readonly requireAuth?: boolean;
   readonly fetchImpl?: typeof fetch;
   readonly nowMs?: () => number;
 }) {
@@ -75,7 +74,6 @@ async function bootServer(opts?: {
   const ownsDir = !opts?.dataDir;
   const cp: HorizonControlPlane = createHorizonControlPlane({
     dataDir,
-    requireAuth: opts?.requireAuth ?? true,
     skipCliProbes: true,
     ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     ...(opts?.nowMs ? { nowMs: opts.nowMs } : {}),
@@ -99,7 +97,6 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url1 = await cp1.listen(0);
@@ -161,7 +158,6 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     // Restart control plane and confirm persistence
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url2 = await cp2.listen(0);

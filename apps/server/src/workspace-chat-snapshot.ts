@@ -12,6 +12,7 @@ import { crewSlug } from "./daemon-helpers.js";
 import type { LiveRunSnapshot } from "./daemon.js";
 import { readFleetTopology } from "./fleet-topology-store.js";
 import type { RouteContext } from "./routes/context.js";
+import { resolveScopedConnectorSecret } from "./runner-connectors.js";
 import { readCrewMemory, readCrewPlan, trimClean } from "./runner-helpers.js";
 import { type AuthenticatedSession, filterStateForCaller } from "./sessions.js";
 import {
@@ -384,12 +385,16 @@ export function buildWorkspaceChatSnapshot(
       targetFiles: [p.targetPath, ...(p.companionFiles?.map((f) => f.path) ?? [])],
     }));
 
-  const connectorAccounts = ctx.getConnectorAccounts();
+  const scopedCrew = scopedCrewId ? state.crews.find((c) => c.id === scopedCrewId) : undefined;
+  const relevantUserId = scopedCrew ? scopedCrew.ownerId : opts.caller.userId;
+  const relevantPersonalMap = relevantUserId
+    ? ctx.getPersonalConnectorAccounts(relevantUserId)
+    : {};
   const orgConnectors = DEFAULT_CONNECTOR_REGISTRY.ids()
-    .filter((id) => Boolean(ctx.secretVault.getNamed(id)))
+    .filter((id) => Boolean(resolveScopedConnectorSecret(ctx.secretVault, id, relevantUserId)))
     .map((id) => ({
       id,
-      ...(connectorAccounts[id] ? { account: connectorAccounts[id] } : {}),
+      ...(relevantPersonalMap[id] ? { account: relevantPersonalMap[id] } : {}),
     }));
 
   const mcpServers = ctx.getMcpServers().map((s) => ({
@@ -417,7 +422,7 @@ export function buildWorkspaceChatSnapshot(
   }
   const personalMap = ctx.getPersonalConnectorAccounts(opts.caller.userId);
   for (const id of DEFAULT_CONNECTOR_REGISTRY.ids()) {
-    if (ctx.secretVault.getNamed(`personal:${opts.caller.userId}:${id}`)) {
+    if (resolveScopedConnectorSecret(ctx.secretVault, id, opts.caller.userId)) {
       personalConnectors.push({
         provider: id,
         ...(personalMap[id] ? { email: personalMap[id] } : {}),
@@ -432,7 +437,6 @@ export function buildWorkspaceChatSnapshot(
   const pendingProposalsCount = state.metaProposals.filter(
     (p) => p.status === "needs_review" || p.status === "ready_to_promote",
   ).length;
-  const scopedCrew = scopedCrewId ? state.crews.find((c) => c.id === scopedCrewId) : undefined;
 
   const summary: WorkspaceChatSnapshotSummary = {
     scope: scopedCrewId ? "crew" : "workspace",

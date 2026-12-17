@@ -322,10 +322,10 @@ describe("PR #32: Durable Runtime Dispatcher, Autonomous $0 FleetPrograms & Cros
     const dir = mkdtempSync(join(tmpdir(), "horizon-cross-session-dedupe-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
-    const crew = makeTestCrew({ id: "crew_dedupe_writes" });
+    const crew = makeTestCrew({ id: "crew_dedupe_writes", ownerId: "usr_alex" });
     const vault = createEncryptedHostVault(dir);
     vault.setNamed("llm:openai", "sk-test-dedupe");
-    vault.setNamed("slack", "xoxb-test-token");
+    vault.setNamed("personal:usr_alex:slack", "xoxb-test-token");
     const store = createRuntimeStore(join(dir, "runtime.json"));
     const wiki = createOrgWiki(join(dir, "org-wiki"));
 

@@ -1189,7 +1189,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(sBob).not.toContain("sales-only-evt-777");
   });
 
-  it("scopes crew runtime connector credentials strictly to sharedTeams and never leaks other teams", async () => {
+  it("scopes crew runtime connector credentials strictly to ownerId personal keys and never borrows org, team, or other users' tokens", async () => {
     const seenTokens: string[] = [];
     const fakeFetch: typeof fetch = async (_input, init) => {
       const auth = new Headers(init?.headers).get("authorization") ?? "";
@@ -1198,61 +1198,97 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     };
 
     const { cp } = await bootAuthServer({ fetchImpl: fakeFetch });
-    cp.secretVault.setNamed("team:engineering:github", "ghp_eng_only_secret");
-    cp.secretVault.setNamed("team:sales:github", "ghp_sales_only_secret");
+    cp.secretVault.setNamed("personal:usr_alice:github", "ghp_alice_only_secret");
+    cp.secretVault.setNamed("personal:usr_bob:github", "ghp_bob_only_secret");
+    cp.secretVault.setNamed("github", "ghp_org_admin_secret");
+    cp.secretVault.setNamed("team:operations:github", "ghp_ops_team_secret");
 
-    const engCrew = makeTestCrew("crew/eng-only", "Eng Crew");
-    const opsCrew: Crew = {
-      ...makeTestCrew("crew/ops-only", "Ops Crew"),
-      access: { ...makeTestCrew("crew/ops-only", "Ops Crew").access, sharedTeams: ["Operations"] },
+    const aliceCrew: Crew = {
+      ...makeTestCrew("crew/alice-only", "Alice Crew"),
+      ownerId: "usr_alice",
+    };
+    const unownedCrew: Crew = {
+      ...makeTestCrew("crew/no-owner", "Unowned Crew"),
+      access: {
+        ...makeTestCrew("crew/no-owner", "Unowned Crew").access,
+        sharedTeams: ["Operations"],
+      },
+    };
+    const charlieCrew: Crew = {
+      ...makeTestCrew("crew/charlie-only", "Charlie Crew"),
+      ownerId: "usr_charlie",
+      access: {
+        ...makeTestCrew("crew/charlie-only", "Charlie Crew").access,
+        sharedTeams: ["Operations"],
+      },
     };
 
-    // Engineering crew discovers github tools and injects Engineering secret (never Sales)
-    const engTools = buildLiveConnectorTools({
+    // Alice's crew discovers github tools and injects Alice's personal secret (never Bob's or org)
+    const aliceTools = buildLiveConnectorTools({
       secretVault: cp.secretVault,
       mcpServers: [],
       fetchImpl: fakeFetch,
-      teamIds: engCrew.access.sharedTeams,
+      userId: aliceCrew.ownerId,
     });
-    const listIssues = engTools.get("github.listIssues");
+    const listIssues = aliceTools.get("github.listIssues");
     expect(listIssues).toBeDefined();
 
     if (listIssues) {
       const invoked = await invokeLiveTool({
         def: listIssues.def,
-        runId: "run_eng_1",
-        crew: engCrew,
-        crewId: engCrew.id,
+        runId: "run_alice_1",
+        crew: aliceCrew,
+        crewId: aliceCrew.id,
         args: { repo: "acme/app" },
         secretVault: cp.secretVault,
         nowSec: Math.floor(Date.now() / 1000),
-        teamIds: engCrew.access.sharedTeams,
+        userId: aliceCrew.ownerId,
       });
       expect(invoked.ok).toBe(true);
-      expect(seenTokens).toEqual(["Bearer ghp_eng_only_secret"]);
+      expect(seenTokens).toEqual(["Bearer ghp_alice_only_secret"]);
     }
 
-    // Operations crew has no org secret and no Operations team secret -> zero github tools!
-    const opsTools = buildLiveConnectorTools({
+    // Charlie has no personal github secret (even though org and Operations team secrets exist) -> zero github tools!
+    const charlieTools = buildLiveConnectorTools({
       secretVault: cp.secretVault,
       mcpServers: [],
       fetchImpl: fakeFetch,
-      teamIds: opsCrew.access.sharedTeams,
+      userId: charlieCrew.ownerId,
     });
-    expect(opsTools.has("github.listIssues")).toBe(false);
+    expect(charlieTools.has("github.listIssues")).toBe(false);
+
+    // Crew with no ownerId fails closed -> zero github tools!
+    const unownedTools = buildLiveConnectorTools({
+      secretVault: cp.secretVault,
+      mcpServers: [],
+      fetchImpl: fakeFetch,
+      ...(unownedCrew.ownerId ? { userId: unownedCrew.ownerId } : {}),
+    });
+    expect(unownedTools.has("github.listIssues")).toBe(false);
 
     if (listIssues) {
       const denied = await invokeLiveTool({
         def: listIssues.def,
-        runId: "run_ops_1",
-        crew: opsCrew,
-        crewId: opsCrew.id,
+        runId: "run_charlie_1",
+        crew: charlieCrew,
+        crewId: charlieCrew.id,
         args: { repo: "acme/app" },
         secretVault: cp.secretVault,
         nowSec: Math.floor(Date.now() / 1000),
-        teamIds: opsCrew.access.sharedTeams,
+        userId: charlieCrew.ownerId,
       });
       expect(denied).toEqual({ ok: false, error: "missing_credential:github" });
+
+      const deniedUnowned = await invokeLiveTool({
+        def: listIssues.def,
+        runId: "run_unowned_1",
+        crew: unownedCrew,
+        crewId: unownedCrew.id,
+        args: { repo: "acme/app" },
+        secretVault: cp.secretVault,
+        nowSec: Math.floor(Date.now() / 1000),
+      });
+      expect(deniedUnowned).toEqual({ ok: false, error: "missing_credential:github" });
     }
   });
 
@@ -1339,9 +1375,10 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       await cp.close();
     });
 
-    // Configure Anthropic API key + org GitHub token + propose-mode crew
+    // Configure Anthropic API key + owner's personal GitHub token + propose-mode crew
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
     cp.secretVault.setNamed("llm:anthropic", "sk-ant-test");
-    cp.secretVault.setNamed("github", "ghp_test_token");
+    cp.secretVault.setNamed(`personal:${adminUserId}:github`, "ghp_test_token");
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
       headers: authHeaders(cp.adminToken),
@@ -1350,6 +1387,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const crew: Crew = {
       ...makeTestCrew("crew/inbox-dedup", "Inbox Dedup Crew"),
+      ownerId: adminUserId,
       autonomy: "propose",
     };
     const createRes = await fetch(`${baseUrl}/api/crews`, {

@@ -16,6 +16,7 @@ import type { OrgWiki } from "@horizon/wiki";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { crewSlug, loadCrewHarnessFiles } from "./daemon-helpers.js";
 import { readFleetTopology } from "./fleet-topology-store.js";
+import { resolveScopedConnectorSecret } from "./runner-connectors.js";
 import { deriveExternalWriteIdentity } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -272,7 +273,8 @@ export function buildForensicDigest(
   const crewDir = join(input.dataDir, "crews", slug);
 
   const connectorStatus = DEFAULT_CONNECTOR_REGISTRY.ids().map(
-    (id) => `${id}=${input.secretVault.getNamed(id) ? "connected" : "NOT connected"}`,
+    (id) =>
+      `${id}=${resolveScopedConnectorSecret(input.secretVault, id, input.crew.ownerId) ? "connected" : "NOT connected"}`,
   );
   const mcpNames = input.mcpServers
     .filter((s) => s.status === "connected")

@@ -47,6 +47,7 @@ import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oau
 import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
+import { resolveScopedConnectorSecret } from "./runner-connectors.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import {
   type AuthenticatedSession,
@@ -215,9 +216,11 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const pendingWrites = new Map<string, PendingToolWrite>();
   const proxy = createHorizonProxyServer({
     credentials: {
-      getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
-      getPersonalSecret: (userId, c) => secretVault.getNamed(`personal:${userId}:${c}`),
+      getServiceSecret: () => undefined,
+      getPersonalSecret: (userId, c) => resolveScopedConnectorSecret(secretVault, c, userId),
     },
+    resolveServiceSecret: (c, claims) =>
+      resolveScopedConnectorSecret(secretVault, c, claims.userId),
     tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((plugin) => plugin.createTools({ fetchImpl })),
     llmHandler: (req) =>
       invokeOrgModel(orgModel, req, { fetchImpl, allowLiveCli: options.allowLiveCli ?? false }),

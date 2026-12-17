@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { GlobalEventBus } from "@horizon/bus";
-import type { HorizonWorkbenchState } from "@horizon/core";
+import type { Crew, HorizonWorkbenchState } from "@horizon/core";
 import type { ConnectedMcpServer, HorizonProxyServer } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import type { SandboxProviderRegistry } from "@horizon/sandbox";
@@ -219,6 +219,70 @@ export function requireRole(
     return null;
   }
   return session;
+}
+
+export type CrewMutationKind = "steer" | "pause" | "archive" | "assign_owner";
+
+export function isCrewOwner(crew: Crew, userId: string): boolean {
+  const ownerId = crew.ownerId?.trim();
+  return Boolean(ownerId && ownerId === userId);
+}
+
+/**
+ * Checks whether an authenticated caller can steer or mutate a crew:
+ * - Crew owner (`crew.ownerId === caller.userId`): allowed for any mutation.
+ * - Unowned crew (`!crew.ownerId`): org admin only, and only to assign an owner, pause, or archive.
+ * - Non-owner admin on an owned crew: emergency stop only (`pause` or `archive`).
+ * - Everyone else: denied.
+ */
+export function canMutateCrew(
+  crew: Crew,
+  caller: Pick<AuthenticatedSession, "userId" | "role">,
+  kind: CrewMutationKind = "steer",
+): boolean {
+  const ownerId = crew.ownerId?.trim();
+  if (!ownerId) {
+    return (
+      caller.role === "admin" && (kind === "assign_owner" || kind === "pause" || kind === "archive")
+    );
+  }
+  if (ownerId === caller.userId) {
+    return true;
+  }
+  return caller.role === "admin" && (kind === "pause" || kind === "archive");
+}
+
+/**
+ * Shared server-side crew ownership enforcement for all steering and mutating crew routes.
+ * Returns 401 when unauthenticated, 404 when the crew does not exist, and 403 `not_crew_owner`
+ * when the caller does not own the crew (except admin emergency pause/archive or unowned assignment).
+ */
+export function requireCrewOwner(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  crewId: string,
+  kind: CrewMutationKind = "steer",
+): { readonly caller: AuthenticatedSession; readonly crew: Crew } | null {
+  const caller = ctx.resolveCaller(req);
+  if (!caller) {
+    sendJson(res, 401, { error: "unauthorized" });
+    return null;
+  }
+  const crew = ctx.getState().crews.find((c) => c.id === crewId);
+  if (!crew) {
+    sendJson(res, 404, { error: "crew_not_found" });
+    return null;
+  }
+  if (!canMutateCrew(crew, caller, kind)) {
+    sendJson(res, 403, {
+      error: "not_crew_owner",
+      crewId: crew.id,
+      ...(crew.ownerId ? { ownerId: crew.ownerId } : {}),
+    });
+    return null;
+  }
+  return { caller, crew };
 }
 
 /**

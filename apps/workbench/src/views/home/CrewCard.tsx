@@ -36,13 +36,10 @@ export function CrewCard({
     crew.goal?.headline ??
     crew.summary;
   const ownerMember = crew.ownerId ? members.find((m) => m.id === crew.ownerId) : undefined;
-  const collabCount = crew.collaboratorIds?.length ?? 0;
+  const ownerLabel = ownerMember ? `Owner: ${ownerMember.name}` : "Unowned";
   const channelSummary = (crew.channels ?? []).slice(0, 2).join(" ");
   const teamMetaParts = [
-    ownerMember?.name,
-    collabCount > 0
-      ? `+${collabCount} ${collabCount === 1 ? "collaborator" : "collaborators"}`
-      : "",
+    ownerLabel,
     channelSummary ||
       (crew.access.sharedTeams.length > 0 && ownerMember ? crew.access.sharedTeams.join(", ") : ""),
   ].filter(Boolean);

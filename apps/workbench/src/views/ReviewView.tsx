@@ -1,4 +1,4 @@
-import type { InboxItem, InboxResolutionInput, MetaProposal } from "@horizon/core";
+import type { Crew, InboxItem, InboxResolutionInput, MetaProposal, OrgMember } from "@horizon/core";
 import { ArrowUpRight, Inbox, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "../components/Button";
@@ -97,7 +97,10 @@ function matchesQuery(item: InboxItem, needle: string): boolean {
 interface ReviewViewProps {
   readonly items: readonly InboxItem[];
   readonly proposals: readonly MetaProposal[];
+  readonly crews?: readonly Crew[];
+  readonly members?: readonly OrgMember[];
   readonly selectedId: string | null;
+  readonly activeUserId?: string;
   readonly activeUserName?: string;
   readonly activeUserTeams?: readonly string[];
   readonly onSelect: (itemId: string) => void;
@@ -108,7 +111,10 @@ interface ReviewViewProps {
 export function ReviewView({
   items,
   proposals,
+  crews = [],
+  members = [],
   selectedId,
+  activeUserId,
   activeUserName,
   activeUserTeams,
   onSelect,
@@ -288,19 +294,33 @@ export function ReviewView({
 
       <section aria-label="Message" className="min-w-0 flex-1 overflow-y-auto px-4 py-4">
         {current ? (
-          <Message
-            key={current.id}
-            item={current}
-            patch={
-              current.category === "meta_proposal"
-                ? (proposals.find((p) => p.id === current.proposalId) ??
-                  proposals.find((p) => current.contextEntity.includes(p.targetPath)))
-                : undefined
-            }
-            onOpenCrew={onOpenCrew}
-            onResolve={resolve}
-            onSkip={skip}
-          />
+          (() => {
+            const currentCrew = crews.find((c) => c.id === current.crewId);
+            const crewOwner = currentCrew?.ownerId
+              ? members.find((m) => m.id === currentCrew.ownerId)
+              : undefined;
+            const canResolve =
+              !currentCrew ||
+              !activeUserId ||
+              Boolean(currentCrew.ownerId && currentCrew.ownerId === activeUserId);
+            return (
+              <Message
+                key={current.id}
+                item={current}
+                patch={
+                  current.category === "meta_proposal"
+                    ? (proposals.find((p) => p.id === current.proposalId) ??
+                      proposals.find((p) => current.contextEntity.includes(p.targetPath)))
+                    : undefined
+                }
+                canResolve={canResolve}
+                {...(crewOwner ? { ownerName: crewOwner.name } : {})}
+                onOpenCrew={onOpenCrew}
+                onResolve={resolve}
+                onSkip={skip}
+              />
+            );
+          })()
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center">
             <Inbox aria-hidden="true" className="h-5 w-5 text-[var(--muted)]" strokeWidth={1.75} />
@@ -322,12 +342,16 @@ export function ReviewView({
 function Message({
   item,
   patch,
+  canResolve = true,
+  ownerName,
   onOpenCrew,
   onResolve,
   onSkip,
 }: {
   readonly item: InboxItem;
   readonly patch: MetaProposal | undefined;
+  readonly canResolve?: boolean;
+  readonly ownerName?: string;
   readonly onOpenCrew?: (crewId: string) => void;
   readonly onResolve: (input: InboxResolutionInput) => Promise<InboxResolveResult>;
   readonly onSkip: () => void;
@@ -451,6 +475,12 @@ function Message({
             maxLines={4}
             className="text-[var(--ink-secondary)]"
           />
+        </div>
+      ) : !canResolve ? (
+        <div className="mt-8 border-t border-[var(--border)] pt-4 text-[13px] leading-[1.55] text-[var(--muted)]">
+          {ownerName
+            ? `Owned by ${ownerName}. Only the crew owner can approve or decline this item.`
+            : "This crew has no owner assigned. Assign an owner before resolving Inbox items."}
         </div>
       ) : (
         <form

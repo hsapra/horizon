@@ -551,9 +551,11 @@ export function App() {
     if (!r.ok) {
       const errMsg =
         r.message ??
-        (r.error === "forbidden"
-          ? "You don't have permission to resolve this item."
-          : "Couldn't save to the control plane.");
+        (r.error === "not_crew_owner"
+          ? "Only the crew owner can approve or decline this item."
+          : r.error === "forbidden"
+            ? "You don't have permission to resolve this item."
+            : "Couldn't save to the control plane.");
       notify(errMsg);
       return { ok: false, error: errMsg };
     }
@@ -677,11 +679,40 @@ export function App() {
         apply((prev) => updateCrewSettings(prev, crewId, patch), "Autonomy updated.");
       },
       onNudge: (text) => {
+        const targetCrew = state.crews.find((c) => c.id === crewId);
+        const isOwner = Boolean(targetCrew?.ownerId && targetCrew.ownerId === userId);
+        if (!isOwner) {
+          const ownerMember = targetCrew?.ownerId
+            ? state.orgMembers.find((m) => m.id === targetCrew.ownerId)
+            : undefined;
+          if (!live) {
+            notify(
+              ownerMember
+                ? `Suggestion sent to ${ownerMember.name}.`
+                : "Only the crew owner can steer this crew.",
+            );
+            return;
+          }
+          void api.nudge(crewId, text).then(async (res) => {
+            if (!res.ok) {
+              notify(res.message ?? "Only the crew owner can steer this crew.");
+              return;
+            }
+            const latest = await api.getState();
+            if (latest.ok) {
+              setState((prev) => mergeServerState(prev, latest.data));
+            }
+            notify(
+              `Suggestion sent to ${res.data.assignedTo ?? ownerMember?.name ?? "the owner"}.`,
+            );
+          });
+          return;
+        }
         const isRunning = state.workingNow.some((w) => w.crewId === crewId);
         sync(api.nudge(crewId, text));
         apply(
           (prev) => addNudge(prev, crewId, text),
-          isRunning ? "Nudge sent — applies on next turn." : "Steering saved.",
+          isRunning ? "Nudge sent (applies on next turn)." : "Steering saved.",
         );
       },
       onClearNudge: (text) => {
@@ -1272,6 +1303,8 @@ export function App() {
             <CommandChatView
               state={state}
               crewId={route.crewId ?? null}
+              activeUserId={userId}
+              activeUserRole={authenticatedRole}
               onCrewChange={(nextCrewId) =>
                 setRoute(nextCrewId ? { kind: "chat", crewId: nextCrewId } : { kind: "chat" })
               }
@@ -1287,7 +1320,10 @@ export function App() {
             <ReviewView
               items={state.inbox}
               proposals={state.metaProposals}
+              crews={state.crews}
+              members={state.orgMembers}
               selectedId={reviewId}
+              activeUserId={userId}
               activeUserName={activeMember?.name}
               activeUserTeams={effectiveActiveTeams}
               onSelect={setReviewId}
@@ -1380,6 +1416,8 @@ export function App() {
               crew={crew}
               tab={route.tab}
               threads={threads.filter((t) => t.crewId === crew.id)}
+              activeUserId={userId}
+              activeUserRole={authenticatedRole}
               onTabChange={(tab) => setRoute({ kind: "crew", crewId: crew.id, tab })}
               actions={crewActions(crew.id)}
               api={api}
@@ -1393,6 +1431,7 @@ export function App() {
               thread={thread}
               crew={crew}
               owner={state.orgMembers.find((m) => m.id === thread.ownerId)}
+              canSteer={Boolean(crew?.ownerId && crew.ownerId === userId)}
               {...(state.workingNow.find((w) => w.crewId === thread.crewId)?.label
                 ? { runningLabel: state.workingNow.find((w) => w.crewId === thread.crewId)?.label }
                 : {})}

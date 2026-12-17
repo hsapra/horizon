@@ -23,6 +23,7 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
       {
         id: "crew/revenue",
         name: "Revenue & Outbound",
+        ownerId: "usr-1",
         domain: "revenue",
         summary:
           "Enriches, qualifies, routes, and follows up with inbound and outbound leads across HubSpot, Clearbit, Slack, and email.",
@@ -212,6 +213,7 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
       {
         id: "crew/account-mgmt",
         name: "Account Management",
+        ownerId: "usr-2",
         domain: "account-management",
         summary:
           "Monitors customer health, drives adoption via in-product nudges, manages renewal risks, and coordinates tailored outreach.",
@@ -345,6 +347,7 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
       {
         id: "crew/recruiting",
         name: "Recruiting Coordination",
+        ownerId: "usr-3",
         domain: "recruiting",
         summary:
           "Coordinates top-of-funnel sourcing, pipeline hygiene, panel scheduling, and onsite debrief preparation across hiring teams.",
@@ -563,6 +566,7 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
       {
         id: "crew/risk",
         name: "Risk & Compliance",
+        ownerId: "usr-4",
         domain: "risk",
         summary:
           "Screens high-value accounts and vendors, investigates velocity anomalies, and maintains immutable audit trails.",

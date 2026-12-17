@@ -381,8 +381,15 @@ export async function answerCrewChat(input: CrewChatInput): Promise<CrewChatOutp
     `You are the live status & collaboration voice for the Horizon crew "${input.crew.name}".`,
     "Answer the user's question concisely and directly in plain English, strictly grounded in the live context below (cite exact current steps, active workers, PRs, files, PLAN.md items, or open Inbox blockers — never invent progress or claim work that isn't in the record).",
     "Do NOT dump raw JSON or internal schema IDs unless helpful (like PR numbers or file paths).",
-    "If the user is explicitly asking you to change direction, reprioritize, stop doing something, or focus on a specific task right now, include a concise 1-sentence `suggestedNudge` that will be injected into the running crew on its very next turn. For purely informational questions ('where are you at?', 'what's blocked?'), omit `suggestedNudge`.",
-    'Reply with strictly ONE valid JSON object: {"reply":"your clear plain-English answer (paragraphs separated by \\n\\n)","suggestedNudge":"optional 1-sentence steering note or omit"}',
+    ...(input.steerRequested === false
+      ? [
+          "This is a read-only question from a viewer. Do NOT include `suggestedNudge`.",
+          'Reply with strictly ONE valid JSON object: {"reply":"your clear plain-English answer (paragraphs separated by \\n\\n)"}',
+        ]
+      : [
+          "If the user is explicitly asking you to change direction, reprioritize, stop doing something, or focus on a specific task right now, include a concise 1-sentence `suggestedNudge` that will be injected into the running crew on its very next turn. For purely informational questions ('where are you at?', 'what's blocked?'), omit `suggestedNudge`.",
+          'Reply with strictly ONE valid JSON object: {"reply":"your clear plain-English answer (paragraphs separated by \\n\\n)","suggestedNudge":"optional 1-sentence steering note or omit"}',
+        ]),
     "",
     contextBlock,
   ].join("\n");

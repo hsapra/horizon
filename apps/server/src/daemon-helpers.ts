@@ -23,6 +23,7 @@ import {
   rollbackMetaPatch,
   selectPrimaryMetric,
 } from "@horizon/core";
+import type { RolloutJournalRecord, RuntimeStore } from "@horizon/runtime";
 import { readFleetTopology, syncCrewFleetFromTopology } from "./fleet-topology-store.js";
 import { type OrgModelConfig, resolveFleetModels } from "./llm-adapter.js";
 
@@ -862,10 +863,140 @@ export function applyMaterializedHarnessPatch(options: {
   };
 }
 
+export function sha256Hex(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+export function computeCrewPolicyPin(crew: Crew): string {
+  return sha256Hex(
+    JSON.stringify({
+      autonomy: crew.autonomy,
+      guardrails: crew.guardrails ?? [],
+      pausedGuardrails: crew.pausedGuardrails ?? [],
+      dailyBudgetUsd: crew.dailyBudgetUsd ?? null,
+      sharedTeams: crew.access.sharedTeams,
+      personalToSharedPolicy: crew.access.personalToSharedPolicy,
+    }),
+  );
+}
+
+export type ProposalActivationCheckResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "missing_proposed_content"
+        | "proposed_content_mismatch"
+        | "stale_base_hash"
+        | "stale_policy_pin"
+        | "elevated_permission_requires_review";
+      readonly reason: string;
+    };
+
+const HUMAN_ONLY_TARGET_KINDS = new Set<PatchTargetKind>([
+  "hard_policy",
+  "budget_cap",
+  "connector_scope",
+]);
+
+/**
+ * Rechecks content hashes, base file hashes, policy pins, and permission boundaries right
+ * before activating a `MetaProposal` on disk (both auto-promotion and Inbox approval).
+ */
+export function verifyProposalActivationPreconditions(options: {
+  readonly proposal: MetaProposal;
+  readonly crew: Crew | undefined;
+  readonly dataDir: string;
+  readonly requireHumanForElevated: boolean;
+}): ProposalActivationCheckResult {
+  const { proposal, crew, dataDir, requireHumanForElevated } = options;
+  const content = proposal.proposedContent;
+  if (!content || !content.trim()) {
+    return {
+      ok: false,
+      code: "missing_proposed_content",
+      reason: `Proposal "${proposal.id}" has no proposedContent to activate.`,
+    };
+  }
+  if (proposal.proposedContentHash && sha256Hex(content) !== proposal.proposedContentHash) {
+    return {
+      ok: false,
+      code: "proposed_content_mismatch",
+      reason: `Proposal "${proposal.id}" content digest drifted since replay.`,
+    };
+  }
+  const targetKind = proposal.targetKind ?? inferTargetKindFromPath(proposal.targetPath);
+  if (
+    requireHumanForElevated &&
+    (proposal.expandsWritePermissions === true ||
+      proposal.modifiesBudget === true ||
+      HUMAN_ONLY_TARGET_KINDS.has(targetKind))
+  ) {
+    return {
+      ok: false,
+      code: "elevated_permission_requires_review",
+      reason: `Proposal "${proposal.id}" modifies hard policy, budget, or write permissions and requires explicit human approval.`,
+    };
+  }
+
+  const crewRoot = join(dataDir, "crews", crewSlug(proposal.crewId));
+  if (proposal.baseContentHash !== undefined) {
+    const cleanRel = proposal.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    const targetDisk = join(crewRoot, cleanRel);
+    const currentHash = existsSync(targetDisk) ? sha256Hex(readFileSync(targetDisk, "utf8")) : null;
+    if (currentHash !== proposal.baseContentHash) {
+      return {
+        ok: false,
+        code: "stale_base_hash",
+        reason: `Target "${cleanRel}" changed on disk since replay (expected ${proposal.baseContentHash?.slice(0, 12) ?? "missing"}, found ${currentHash?.slice(0, 12) ?? "missing"}). Re-run replay before activating.`,
+      };
+    }
+  }
+  if (proposal.companionBaseHashes) {
+    for (const [compPath, expectedHash] of Object.entries(proposal.companionBaseHashes)) {
+      const cleanComp = compPath.replace(/\\/g, "/").replace(/^\/+/, "");
+      const compDisk = join(crewRoot, cleanComp);
+      const currentHash = existsSync(compDisk) ? sha256Hex(readFileSync(compDisk, "utf8")) : null;
+      if (currentHash !== expectedHash) {
+        return {
+          ok: false,
+          code: "stale_base_hash",
+          reason: `Companion "${cleanComp}" changed on disk since replay; re-run replay before activating.`,
+        };
+      }
+    }
+  }
+  if (proposal.policyPin && crew && computeCrewPolicyPin(crew) !== proposal.policyPin) {
+    return {
+      ok: false,
+      code: "stale_policy_pin",
+      reason: `Crew policy/guardrails/budget changed since proposal "${proposal.id}" was evaluated; re-run replay before activating.`,
+    };
+  }
+  return { ok: true };
+}
+
+function collectOutstandingOutboxKeys(
+  store: RuntimeStore | undefined,
+  crewId: string,
+): readonly string[] {
+  if (!store) {
+    return [];
+  }
+  return store
+    .listOutbox()
+    .filter(
+      (rec) =>
+        rec.crewId === crewId && (rec.status === "pending" || rec.status === "uncertain_reconcile"),
+    )
+    .map((rec) => rec.idempotencyKey);
+}
+
 /**
  * Shared promotion materializer used by BOTH automatic Meta-Loop promotion and
  * Human Inbox approval (`POST /api/inbox/:id/resolve`): writes the promoted file (and any
- * companion files) to disk, upserts `state.artifacts`, and syncs `crew.fleet`.
+ * companion files) to disk, journals the activation in `RuntimeStore`, upserts `state.artifacts`,
+ * and syncs `crew.fleet`.
  */
 export async function materializePromotedHarnessPatch(options: {
   readonly state: HorizonWorkbenchState;
@@ -873,6 +1004,8 @@ export async function materializePromotedHarnessPatch(options: {
   readonly dataDir: string;
   readonly orgModel: OrgModelConfig;
   readonly allowSandboxExec: boolean;
+  readonly store?: RuntimeStore;
+  readonly nowMs?: number;
   readonly content?: string;
   readonly artifactIdSuffix?: string;
 }): Promise<{
@@ -890,13 +1023,30 @@ export async function materializePromotedHarnessPatch(options: {
   }
   const targetKind =
     options.proposal.targetKind ?? inferTargetKindFromPath(options.proposal.targetPath);
+  const normTargetPath = options.proposal.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
   const crewRoot = join(options.dataDir, "crews", crewSlug(options.proposal.crewId));
-  const targetDiskPath = join(crewRoot, options.proposal.targetPath.replace(/^\/+/, ""));
+  const targetDiskPath = join(crewRoot, normTargetPath);
   const previousContent =
     options.proposal.previousContent !== undefined
       ? options.proposal.previousContent
       : existsSync(targetDiskPath)
         ? readFileSync(targetDiskPath, "utf8")
+        : null;
+  const crewBefore = options.state.crews.find((c) => c.id === options.proposal.crewId);
+  const existingProgram = crewBefore?.fleet?.scripts.find((s) => s.path === normTargetPath);
+  const previousProgramSnapshot =
+    options.proposal.previousProgramSnapshot !== undefined
+      ? options.proposal.previousProgramSnapshot
+      : existingProgram
+        ? {
+            path: existingProgram.path,
+            ...(existingProgram.versionHash ? { versionHash: existingProgram.versionHash } : {}),
+            ...(existingProgram.triggers ? { triggers: existingProgram.triggers } : {}),
+            ...(existingProgram.pinnedAllowedTools
+              ? { pinnedAllowedTools: existingProgram.pinnedAllowedTools }
+              : {}),
+            ...(existingProgram.description ? { description: existingProgram.description } : {}),
+          }
         : null;
   const enrichedCompanions = options.proposal.companionFiles?.map((c) => {
     const p = join(crewRoot, c.path.replace(/^\/+/, ""));
@@ -913,18 +1063,75 @@ export async function materializePromotedHarnessPatch(options: {
   const proposalWithSnapshot: MetaProposal = {
     ...options.proposal,
     previousContent,
+    previousProgramSnapshot,
+    proposedContentHash: options.proposal.proposedContentHash ?? sha256Hex(content),
+    baseContentHash:
+      options.proposal.baseContentHash !== undefined
+        ? options.proposal.baseContentHash
+        : previousContent !== null
+          ? sha256Hex(previousContent)
+          : null,
     ...(enrichedCompanions ? { companionFiles: enrichedCompanions } : {}),
   };
 
-  const persisted = await persistHarnessPatchToDisk({
-    dataDir: options.dataDir,
-    crewId: proposalWithSnapshot.crewId,
-    targetKind,
-    targetPath: proposalWithSnapshot.targetPath,
-    content,
-    ...(enrichedCompanions ? { companionFiles: enrichedCompanions } : {}),
-    allowSandboxExec: options.allowSandboxExec,
-  });
+  const startedAtMs = options.nowMs ?? Date.now();
+  const journalId = `rollout_activate_${proposalWithSnapshot.id}_${startedAtMs}`;
+  const outstandingOutboxKeys = collectOutstandingOutboxKeys(
+    options.store,
+    proposalWithSnapshot.crewId,
+  );
+  if (options.store) {
+    options.store.saveRolloutJournal({
+      id: journalId,
+      proposalId: proposalWithSnapshot.id,
+      crewId: proposalWithSnapshot.crewId,
+      action: "activate",
+      status: "in_progress",
+      targetPath: normTargetPath,
+      ...(proposalWithSnapshot.baseContentHash !== undefined
+        ? { baseContentHash: proposalWithSnapshot.baseContentHash }
+        : {}),
+      ...(proposalWithSnapshot.proposedContentHash
+        ? { proposedContentHash: proposalWithSnapshot.proposedContentHash }
+        : {}),
+      previousContent,
+      proposedContent: content,
+      outstandingOutboxKeys,
+      startedAtMs,
+    });
+  }
+
+  let persisted: PersistedHarnessPatch;
+  try {
+    persisted = await persistHarnessPatchToDisk({
+      dataDir: options.dataDir,
+      crewId: proposalWithSnapshot.crewId,
+      targetKind,
+      targetPath: proposalWithSnapshot.targetPath,
+      content,
+      ...(enrichedCompanions ? { companionFiles: enrichedCompanions } : {}),
+      allowSandboxExec: options.allowSandboxExec,
+    });
+  } catch (err) {
+    if (options.store) {
+      options.store.saveRolloutJournal({
+        id: journalId,
+        proposalId: proposalWithSnapshot.id,
+        crewId: proposalWithSnapshot.crewId,
+        action: "activate",
+        status: "failed",
+        targetPath: normTargetPath,
+        previousContent,
+        proposedContent: content,
+        outstandingOutboxKeys,
+        startedAtMs,
+        completedAtMs: options.nowMs ?? Date.now(),
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    throw err;
+  }
+
   const stateWithSnapshot: HorizonWorkbenchState = {
     ...options.state,
     metaProposals: options.state.metaProposals.map((p) =>
@@ -939,6 +1146,27 @@ export async function materializePromotedHarnessPatch(options: {
     orgModel: options.orgModel,
     ...(options.artifactIdSuffix ? { artifactIdSuffix: options.artifactIdSuffix } : {}),
   });
+  if (options.store) {
+    options.store.saveRolloutJournal({
+      id: journalId,
+      proposalId: proposalWithSnapshot.id,
+      crewId: proposalWithSnapshot.crewId,
+      action: "activate",
+      status: "completed",
+      targetPath: persisted.persistedPath,
+      ...(proposalWithSnapshot.baseContentHash !== undefined
+        ? { baseContentHash: proposalWithSnapshot.baseContentHash }
+        : {}),
+      ...(proposalWithSnapshot.proposedContentHash
+        ? { proposedContentHash: proposalWithSnapshot.proposedContentHash }
+        : {}),
+      previousContent,
+      proposedContent: content,
+      outstandingOutboxKeys,
+      startedAtMs,
+      completedAtMs: options.nowMs ?? Date.now(),
+    });
+  }
   return {
     nextState: applied.nextState,
     persistedPath: persisted.persistedPath,
@@ -948,24 +1176,49 @@ export async function materializePromotedHarnessPatch(options: {
 
 /**
  * True disk + state rollback for a promoted `MetaProposal` (used by both the live Reality
- * Watchdog and manual rollback): reverts `state.metaProposals` & `crew.harnessVersion`,
- * restores `previousContent` (or removes newly created files) on disk for both `targetPath`
- * and `companionFiles`, updates `state.artifacts`, and re-syncs `crew.fleet`.
+ * Watchdog and manual rollback): validates `status === "promoted"` BEFORE touching disk,
+ * journals the rollback alongside outstanding outbox effects, restores `previousContent`
+ * and prior `FleetProgram` registration (triggers, `versionHash`, `pinnedAllowedTools`),
+ * updates `state.artifacts`, and re-syncs `crew.fleet`.
  */
 export function rollbackMaterializedHarnessPatch(options: {
   readonly state: HorizonWorkbenchState;
   readonly proposalId: string;
   readonly dataDir: string;
   readonly orgModel: OrgModelConfig;
+  readonly store?: RuntimeStore;
+  readonly nowMs?: number;
 }): {
   readonly nextState: HorizonWorkbenchState;
   readonly revertedPaths: readonly string[];
+  readonly skippedReason?: string;
 } {
   const proposal = options.state.metaProposals.find((p) => p.id === options.proposalId);
   if (!proposal) {
-    return { nextState: options.state, revertedPaths: [] };
+    return { nextState: options.state, revertedPaths: [], skippedReason: "proposal_not_found" };
+  }
+  if (proposal.status !== "promoted") {
+    return { nextState: options.state, revertedPaths: [], skippedReason: "not_promoted" };
   }
   const crewRoot = join(options.dataDir, "crews", crewSlug(proposal.crewId));
+  const normTargetPath = proposal.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const startedAtMs = options.nowMs ?? Date.now();
+  const journalId = `rollout_rollback_${proposal.id}_${startedAtMs}`;
+  const outstandingOutboxKeys = collectOutstandingOutboxKeys(options.store, proposal.crewId);
+  if (options.store) {
+    options.store.saveRolloutJournal({
+      id: journalId,
+      proposalId: proposal.id,
+      crewId: proposal.crewId,
+      action: "rollback",
+      status: "in_progress",
+      targetPath: normTargetPath,
+      previousContent: proposal.previousContent ?? null,
+      ...(proposal.proposedContent ? { proposedContent: proposal.proposedContent } : {}),
+      outstandingOutboxKeys,
+      startedAtMs,
+    });
+  }
   const revertedPaths: string[] = [];
 
   const revertOneFile = (relPath: string, prev: string | null | undefined): void => {
@@ -1007,7 +1260,7 @@ export function rollbackMaterializedHarnessPatch(options: {
     return typeof prev === "string" ? [{ ...art, content: prev, updatedAt: "rolled back" }] : [];
   });
 
-  // Remove newly promoted scripts/programs from crew.fleet.scripts and resync fleet.json
+  // Restore prior FleetProgram registration (versionHash, triggers, pinnedAllowedTools) or remove new script
   const restoredTopology = readFleetTopology(crewRoot);
   const nextCrews = nextState.crews.map((c) => {
     if (c.id !== proposal.crewId) {
@@ -1016,16 +1269,43 @@ export function rollbackMaterializedHarnessPatch(options: {
     let updated = c;
     if (
       updated.fleet &&
-      (proposal.targetKind === "script" || proposal.targetPath.endsWith(".py")) &&
-      typeof proposal.previousContent !== "string"
+      (proposal.targetKind === "script" || proposal.targetPath.endsWith(".py"))
     ) {
-      updated = {
-        ...updated,
-        fleet: {
-          ...updated.fleet,
-          scripts: updated.fleet.scripts.filter((s) => s.path !== proposal.targetPath),
-        },
-      };
+      const prevSnap = proposal.previousProgramSnapshot;
+      if (prevSnap) {
+        const restoredHash =
+          prevSnap.versionHash ??
+          (typeof proposal.previousContent === "string"
+            ? sha256Hex(proposal.previousContent)
+            : undefined);
+        updated = {
+          ...updated,
+          fleet: {
+            ...updated.fleet,
+            scripts: updated.fleet.scripts.map((s) =>
+              s.path === normTargetPath
+                ? {
+                    ...s,
+                    ...(restoredHash ? { versionHash: restoredHash } : {}),
+                    ...(prevSnap.triggers ? { triggers: prevSnap.triggers } : {}),
+                    ...(prevSnap.pinnedAllowedTools
+                      ? { pinnedAllowedTools: prevSnap.pinnedAllowedTools }
+                      : {}),
+                    ...(prevSnap.description ? { description: prevSnap.description } : {}),
+                  }
+                : s,
+            ),
+          },
+        };
+      } else if (typeof proposal.previousContent !== "string") {
+        updated = {
+          ...updated,
+          fleet: {
+            ...updated.fleet,
+            scripts: updated.fleet.scripts.filter((s) => s.path !== normTargetPath),
+          },
+        };
+      }
     }
     if (restoredTopology) {
       updated = syncCrewFleetFromTopology(updated, restoredTopology, options.orgModel);
@@ -1038,5 +1318,122 @@ export function rollbackMaterializedHarnessPatch(options: {
     artifacts: nextArtifacts,
     crews: nextCrews,
   };
+  if (options.store) {
+    options.store.saveRolloutJournal({
+      id: journalId,
+      proposalId: proposal.id,
+      crewId: proposal.crewId,
+      action: "rollback",
+      status: "completed",
+      targetPath: normTargetPath,
+      previousContent: proposal.previousContent ?? null,
+      ...(proposal.proposedContent ? { proposedContent: proposal.proposedContent } : {}),
+      outstandingOutboxKeys,
+      startedAtMs,
+      completedAtMs: options.nowMs ?? Date.now(),
+    });
+  }
   return { nextState, revertedPaths };
+}
+
+/**
+ * Startup crash-recovery reconciliation for interrupted rollout/rollback journal records.
+ * Never loses or duplicates outstanding outbox writes while restoring disk/state consistency.
+ */
+export function reconcileRolloutJournal(options: {
+  readonly store: RuntimeStore;
+  readonly state: HorizonWorkbenchState;
+  readonly dataDir: string;
+  readonly orgModel: OrgModelConfig;
+  readonly nowMs?: number;
+}): {
+  readonly nextState: HorizonWorkbenchState;
+  readonly reconciledCount: number;
+  readonly preservedOutboxKeys: readonly string[];
+} {
+  const inProgress = options.store.listRolloutJournal({ status: "in_progress" });
+  if (inProgress.length === 0) {
+    return { nextState: options.state, reconciledCount: 0, preservedOutboxKeys: [] };
+  }
+  let nextState = options.state;
+  const preservedOutboxKeys = new Set<string>();
+  let reconciledCount = 0;
+
+  for (const rec of inProgress) {
+    for (const k of rec.outstandingOutboxKeys) {
+      if (options.store.getOutbox(k)) {
+        preservedOutboxKeys.add(k);
+      }
+    }
+    const proposal = nextState.metaProposals.find((p) => p.id === rec.proposalId);
+    const crewRoot = join(options.dataDir, "crews", crewSlug(rec.crewId));
+    const cleanRel = rec.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    const targetFull = cleanRel && !cleanRel.includes("..") ? resolve(crewRoot, cleanRel) : null;
+    const rootAbs = resolve(crewRoot);
+    const safeTarget =
+      targetFull && (targetFull.startsWith(`${rootAbs}/`) || targetFull === rootAbs)
+        ? targetFull
+        : null;
+
+    if (rec.action === "rollback") {
+      if (safeTarget) {
+        if (typeof rec.previousContent === "string") {
+          mkdirSync(dirname(safeTarget), { recursive: true });
+          writeFileSync(safeTarget, rec.previousContent, "utf8");
+        } else if (existsSync(safeTarget)) {
+          rmSync(safeTarget, { force: true });
+        }
+      }
+      if (proposal?.status === "promoted") {
+        nextState = rollbackMaterializedHarnessPatch({
+          state: nextState,
+          proposalId: proposal.id,
+          dataDir: options.dataDir,
+          orgModel: options.orgModel,
+        }).nextState;
+      }
+      const done: RolloutJournalRecord = {
+        ...rec,
+        status: "completed",
+        completedAtMs: options.nowMs ?? Date.now(),
+      };
+      options.store.saveRolloutJournal(done);
+      reconciledCount += 1;
+    } else if (rec.action === "activate") {
+      if (proposal?.status === "promoted") {
+        if (safeTarget && typeof rec.proposedContent === "string") {
+          mkdirSync(dirname(safeTarget), { recursive: true });
+          writeFileSync(safeTarget, rec.proposedContent, "utf8");
+        }
+        options.store.saveRolloutJournal({
+          ...rec,
+          status: "completed",
+          completedAtMs: options.nowMs ?? Date.now(),
+        });
+      } else {
+        // Crash occurred after touching disk but before state committed "promoted" -> roll back disk cleanly.
+        if (safeTarget) {
+          if (typeof rec.previousContent === "string") {
+            mkdirSync(dirname(safeTarget), { recursive: true });
+            writeFileSync(safeTarget, rec.previousContent, "utf8");
+          } else if (existsSync(safeTarget)) {
+            rmSync(safeTarget, { force: true });
+          }
+        }
+        options.store.saveRolloutJournal({
+          ...rec,
+          status: "failed",
+          completedAtMs: options.nowMs ?? Date.now(),
+          error: "Interrupted activation rolled back cleanly on startup reconciliation",
+        });
+      }
+      reconciledCount += 1;
+    }
+  }
+
+  return {
+    nextState,
+    reconciledCount,
+    preservedOutboxKeys: [...preservedOutboxKeys],
+  };
 }

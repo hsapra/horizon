@@ -78,6 +78,10 @@ function buildWorldForTask(
     readonly toolMock?: PerToolMock;
     readonly worldScheduler?: WorldScheduler;
     readonly recordedSessions?: readonly SessionRecord[];
+    readonly sharedReadCache?: Map<
+      string,
+      { readonly value: unknown; readonly confidence?: number }
+    >;
   },
 ): CounterfactualWorld {
   return createCounterfactualWorld({
@@ -89,6 +93,7 @@ function buildWorldForTask(
     ...(extra?.toolMock ? { toolMock: extra.toolMock } : {}),
     ...(extra?.worldScheduler ? { worldScheduler: extra.worldScheduler } : {}),
     ...(extra?.recordedSessions ? { recordedSessions: extra.recordedSessions } : {}),
+    ...(extra?.sharedReadCache ? { sharedReadCache: extra.sharedReadCache } : {}),
     ...(fork ? { fork } : {}),
   });
 }
@@ -155,6 +160,8 @@ export interface ControlArmTrialResult {
   readonly costUsd: number;
   readonly totalCycles?: number;
   readonly programRunsAtZeroCost?: number;
+  /** True when the arm errored/crashed during replay execution. */
+  readonly failed?: boolean;
 }
 
 export interface ControlArmEvalOptions {
@@ -162,6 +169,7 @@ export interface ControlArmEvalOptions {
   readonly configVersion: string;
   readonly tasks: readonly SimTask[];
   readonly runsPerCase?: number;
+  readonly missingSnapshotsCount?: number;
   readonly worldAgent?: WorldModelAgent;
   readonly toolMock?: PerToolMock;
   readonly worldScheduler?: WorldScheduler;
@@ -203,6 +211,8 @@ export async function evaluateWithControlArm(
   let candCostSum = 0;
   let ctrlCostSum = 0;
   let maxCounterMetric = 0;
+  let controlCounterMetricMax = 0;
+  let controlFailed = false;
   let inferredSum = 0;
   let maxSimulatedDays = 0;
   let totalCyclesSum = 0;
@@ -215,11 +225,16 @@ export async function evaluateWithControlArm(
     const role: ReplayCaseRole = task.role ?? "target";
     let candPassed = 0;
     let ctrlPassed = 0;
+    let ctrlCompletedRuns = 0;
     let caseCounterMax = 0;
     let caseInferredSum = 0;
     const sampleSessionIds: string[] = [];
 
     for (let runIndex = 0; runIndex < n; runIndex += 1) {
+      const sharedReadCache = new Map<
+        string,
+        { readonly value: unknown; readonly confidence?: number }
+      >();
       const baseFork = {
         forkedFromSessionId: task.sourceSessionId ?? task.id,
         forkEventSeq: task.forkEventSeq ?? 0,
@@ -231,6 +246,7 @@ export async function evaluateWithControlArm(
         ...(options.toolMock ? { toolMock: options.toolMock } : {}),
         ...(options.worldScheduler ? { worldScheduler: options.worldScheduler } : {}),
         ...(options.recordedSessions ? { recordedSessions: options.recordedSessions } : {}),
+        sharedReadCache,
       };
       const ctrlWorld = buildWorldForTask(
         task,
@@ -242,13 +258,26 @@ export async function evaluateWithControlArm(
         },
         worldExtra,
       );
-      const ctrlRes = await options.runControl(ctrlWorld, task, runIndex);
-      const ctrlGrade = task.gradeOutcome(ctrlWorld.snapshot());
-      if (ctrlGrade.passed) {
-        ctrlPassed += 1;
+      try {
+        const ctrlRes = await options.runControl(ctrlWorld, task, runIndex);
+        if (ctrlRes.failed) {
+          controlFailed = true;
+        } else {
+          ctrlCompletedRuns += 1;
+        }
+        const ctrlGrade = task.gradeOutcome(ctrlWorld.snapshot());
+        if (ctrlGrade.passed && !ctrlRes.failed) {
+          ctrlPassed += 1;
+        }
+        ctrlPrimarySum += ctrlGrade.primaryScore;
+        ctrlCostSum += ctrlRes.costUsd;
+        controlCounterMetricMax = Math.max(
+          controlCounterMetricMax,
+          ctrlGrade.negativeCounterMetric,
+        );
+      } catch {
+        controlFailed = true;
       }
-      ctrlPrimarySum += ctrlGrade.primaryScore;
-      ctrlCostSum += ctrlRes.costUsd;
 
       const candWorld = buildWorldForTask(
         task,
@@ -263,7 +292,7 @@ export async function evaluateWithControlArm(
       const candRes = await options.runCandidate(candWorld, task, runIndex);
       const candSnap = candWorld.snapshot();
       const candGrade = task.gradeOutcome(candSnap);
-      if (candGrade.passed) {
+      if (candGrade.passed && !candRes.failed) {
         candPassed += 1;
       }
       candPrimarySum += candGrade.primaryScore;
@@ -291,7 +320,7 @@ export async function evaluateWithControlArm(
       guardPassSum += candPassed;
       guardTotal += n;
       ctrlGuardPassSum += ctrlPassed;
-      ctrlGuardTotal += n;
+      ctrlGuardTotal += ctrlCompletedRuns;
     }
 
     cases.push({
@@ -299,7 +328,7 @@ export async function evaluateWithControlArm(
       role,
       runsTotal: n,
       runsPassed: candPassed,
-      controlRunsTotal: n,
+      controlRunsTotal: ctrlCompletedRuns,
       controlRunsPassed: ctrlPassed,
       inferredFieldRatio: caseInferredSum / n,
       counterMetricMax: caseCounterMax,
@@ -331,6 +360,12 @@ export async function evaluateWithControlArm(
     avgCostUsd: candCostSum / totalTrials,
     controlAvgCostUsd: ctrlCostSum / totalTrials,
     maxCounterMetric,
+    controlCounterMetricMax,
+    ...(controlFailed ? { controlFailed: true } : {}),
+    ...(options.missingSnapshotsCount && options.missingSnapshotsCount > 0
+      ? { missingSnapshotsCount: options.missingSnapshotsCount }
+      : {}),
+    replayOnlyEvidence: true,
     inferredFieldRatio: inferredSum / totalTrials,
     ...(options.holdout ? { holdout: options.holdout } : {}),
     ...(trajectorySummary ? { trajectorySummary } : {}),

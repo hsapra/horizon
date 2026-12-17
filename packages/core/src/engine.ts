@@ -264,28 +264,29 @@ export function answerKnownUnknown(
 export function promoteMetaPatch(
   state: HorizonWorkbenchState,
   proposalId: string,
+  nowMs?: number,
 ): HorizonWorkbenchState {
   const proposal = state.metaProposals.find((p) => p.id === proposalId);
   if (!proposal || proposal.status === "promoted") {
     return state;
   }
 
+  const promotedAtMs = nowMs ?? Date.now();
   const updatedProposals = state.metaProposals.map((p) =>
-    p.id === proposalId ? { ...p, status: "promoted" as const } : p,
+    p.id === proposalId ? { ...p, status: "promoted" as const, promotedAtMs } : p,
   );
 
+  // Never book simulated replay cost estimates (`costDeltaMonthlyUsd`) into live realized
+  // `crew.monthlySavingsUsd` — offline replay evidence stays strictly distinct from realized impact.
   const updatedCrews = state.crews.map((crew) => {
     if (crew.id !== proposal.crewId) {
       return crew;
     }
     const [major, minor, patch] = crew.harnessVersion.replace("v", "").split(".").map(Number);
     const nextVersion = `v${major ?? 1}.${minor ?? 0}.${(patch ?? 0) + 1}`;
-    const savingsDelta =
-      proposal.costDeltaMonthlyUsd < 0 ? Math.abs(proposal.costDeltaMonthlyUsd) : 0;
     return {
       ...crew,
       harnessVersion: nextVersion,
-      monthlySavingsUsd: crew.monthlySavingsUsd + savingsDelta,
     };
   });
 

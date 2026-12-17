@@ -339,6 +339,38 @@ export interface MetaProposal {
   readonly programTriggers?: readonly FleetProgramTrigger[];
   /** Explicit read-only tool allowlist pinned to a graduated $0 FleetProgram's SHA-256 versionHash. */
   readonly pinnedAllowedTools?: readonly string[];
+  /** True when the candidate adds external write tools, elevates permissions, or widens scope. */
+  readonly expandsWritePermissions?: boolean;
+  /** True when the candidate edits budget caps or spend limits (always requires human review). */
+  readonly modifiesBudget?: boolean;
+  /** SHA-256 hex digest of `proposedContent` frozen at replay time and rechecked at activation. */
+  readonly proposedContentHash?: string;
+  /** SHA-256 hex digest of disk target before promotion (`null` if file did not exist), rechecked at activation. */
+  readonly baseContentHash?: string | null;
+  /** SHA-256 hex digests of companion files before promotion (`null` if new), rechecked at activation. */
+  readonly companionBaseHashes?: Readonly<Record<string, string | null>>;
+  /** Digest of crew autonomy, guardrails, and daily budget cap pinned during paired replay. */
+  readonly policyPin?: string;
+  /** Exact model identifier pinned across both control and candidate replay arms. */
+  readonly modelPin?: string;
+  /** Daily budget cap pinned across both control and candidate replay arms. */
+  readonly budgetPinUsd?: number;
+  /** Snapshot of prior `FleetProgram` registration on `targetPath` for exact rollback restoration. */
+  readonly previousProgramSnapshot?: {
+    readonly path: string;
+    readonly versionHash?: string;
+    readonly triggers?: readonly FleetProgramTrigger[];
+    readonly pinnedAllowedTools?: readonly string[];
+    readonly description?: string;
+  } | null;
+  readonly promotedAtMs?: number;
+  /** Realized post-promotion live business impact, kept strictly distinct from offline replay estimates. */
+  readonly realizedImpact?: {
+    readonly verifiedLiveSessions: number;
+    readonly realizedMonthlySavingsUsd?: number;
+    readonly measuredOutcomeDelta?: string;
+    readonly updatedAtMs: number;
+  };
   readonly baseVersion?: string;
   readonly candidateVersion?: string;
   readonly replayVerdict?: ReplayVerdict;

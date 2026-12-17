@@ -93,6 +93,23 @@ export interface WorkItemClaim {
   readonly expectedRevision: number;
 }
 
+export interface RolloutJournalRecord {
+  readonly id: string;
+  readonly proposalId: string;
+  readonly crewId: string;
+  readonly action: "activate" | "rollback";
+  readonly status: "in_progress" | "completed" | "failed";
+  readonly targetPath: string;
+  readonly baseContentHash?: string | null;
+  readonly proposedContentHash?: string;
+  readonly previousContent?: string | null;
+  readonly proposedContent?: string;
+  readonly outstandingOutboxKeys: readonly string[];
+  readonly startedAtMs: number;
+  readonly completedAtMs?: number;
+  readonly error?: string;
+}
+
 export interface RuntimeStore {
   getStep(runId: string, stepKey: string): { readonly found: boolean; readonly value?: unknown };
   saveStep(runId: string, stepKey: string, value: unknown): void;
@@ -132,6 +149,12 @@ export interface RuntimeStore {
     | { readonly ok: false; readonly holder: WorkItemClaim };
   releaseWorkItemClaim(crewId: string, itemKey: string, ownerId: string): boolean;
   getWorkItemClaim(crewId: string, itemKey: string): WorkItemClaim | undefined;
+  saveRolloutJournal(record: RolloutJournalRecord): void;
+  getRolloutJournal(id: string): RolloutJournalRecord | undefined;
+  listRolloutJournal(filter?: {
+    readonly crewId?: string;
+    readonly status?: RolloutJournalRecord["status"];
+  }): readonly RolloutJournalRecord[];
 }
 
 export function utcDayStartMs(nowMs: number): number {
@@ -152,6 +175,7 @@ interface PersistedState {
   consumedWakes: Record<string, number>;
   approvals: Record<string, PendingApprovalRecord>;
   claims: Record<string, WorkItemClaim>;
+  rolloutJournal: Record<string, RolloutJournalRecord>;
 }
 
 /**
@@ -319,6 +343,20 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
     getWorkItemClaim(crewId, itemKey) {
       return state.claims[`${crewId}::${itemKey}`];
     },
+    saveRolloutJournal(record) {
+      state.rolloutJournal[record.id] = record;
+      flush();
+    },
+    getRolloutJournal(id) {
+      return state.rolloutJournal[id];
+    },
+    listRolloutJournal(filter) {
+      return Object.values(state.rolloutJournal).filter(
+        (rec) =>
+          (!filter?.crewId || rec.crewId === filter.crewId) &&
+          (!filter?.status || rec.status === filter.status),
+      );
+    },
   };
 }
 
@@ -333,6 +371,7 @@ function loadInitial(filePath?: string): PersistedState {
       consumedWakes: raw.consumedWakes ?? {},
       approvals: raw.approvals ?? {},
       claims: raw.claims ?? {},
+      rolloutJournal: raw.rolloutJournal ?? {},
     };
   }
   return {
@@ -343,5 +382,6 @@ function loadInitial(filePath?: string): PersistedState {
     consumedWakes: {},
     approvals: {},
     claims: {},
+    rolloutJournal: {},
   };
 }

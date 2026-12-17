@@ -74,7 +74,7 @@ describe("@horizon/core domain transitions", () => {
     expect(next.proceduralMemory[0]?.source).toBe("Bootstrapping Known Unknowns Elicitation");
   });
 
-  it("promotes a Meta-Loop patch, bumps harness version, and accrues cost savings", () => {
+  it("promotes a Meta-Loop patch and bumps harness version without booking offline replay estimates as realized savings", () => {
     const fixture = createInitialWorkbenchState();
     const initial = {
       ...fixture,
@@ -87,7 +87,7 @@ describe("@horizon/core domain transitions", () => {
     const afterCrew = next.crews.find((c) => c.id === "crew/revenue");
 
     expect(afterCrew?.harnessVersion).toBe("v2.4.2");
-    expect(afterCrew?.monthlySavingsUsd).toBe((beforeCrew?.monthlySavingsUsd ?? 0) + 290);
+    expect(afterCrew?.monthlySavingsUsd).toBe(beforeCrew?.monthlySavingsUsd);
     expect(next.metaProposals.find((p) => p.id === "meta-1")?.status).toBe("promoted");
   });
 

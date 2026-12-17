@@ -676,13 +676,27 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const timeoutSec = Math.min(180, Math.max(5, Math.round(input.timeoutSec ?? 60)));
       const timeoutMs = timeoutSec * 1000;
       const t0 = Date.now();
-      const codeModeSession = options.codeModeBridge
-        ? await options.codeModeBridge.prepareRun(crew, {
+      let codeModeSession: Awaited<
+        ReturnType<NonNullable<typeof options.codeModeBridge>["prepareRun"]>
+      > | null = null;
+      if (options.codeModeBridge) {
+        try {
+          codeModeSession = await options.codeModeBridge.prepareRun(crew, {
             relPath: rel,
             timeoutSec,
+            diskPath: hostTarget,
+            ...(input.expectedVersionHash
+              ? { expectedVersionHash: input.expectedVersionHash }
+              : {}),
             ...(input.pinnedAllowedTools ? { pinnedAllowedTools: input.pinnedAllowedTools } : {}),
-          })
-        : null;
+          });
+        } catch (err) {
+          return {
+            error: err instanceof Error ? err.message : String(err),
+            path: input.path,
+          };
+        }
+      }
       const codeModeEnv = codeModeSession
         ? {
             PYTHONPATH: lease.isolation === "container" ? "/horizon-sdk" : sdkDir,

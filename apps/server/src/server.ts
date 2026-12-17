@@ -15,6 +15,7 @@ import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
 import { createCodeModeBridge } from "./code-mode-bridge.js";
 import type { PendingToolWrite } from "./crew-runner.js";
+import { reconcileRolloutJournal } from "./daemon-helpers.js";
 import { type CrewDaemon, createCrewDaemon } from "./daemon.js";
 import { readGitHubCliToken } from "./doctor.js";
 import { type ConnectorEventPoller, createConnectorEventPoller } from "./event-poller.js";
@@ -218,6 +219,17 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   });
   const pendingWrites = new Map<string, PendingToolWrite>();
   hydratePendingWritesFromStore(store, pendingWrites);
+  const rolloutRecovery = reconcileRolloutJournal({
+    store,
+    state,
+    dataDir: options.dataDir,
+    orgModel,
+    nowMs: nowMs(),
+  });
+  if (rolloutRecovery.reconciledCount > 0) {
+    state = rolloutRecovery.nextState;
+    persist();
+  }
   const proxy = createHorizonProxyServer({
     credentials: {
       getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),

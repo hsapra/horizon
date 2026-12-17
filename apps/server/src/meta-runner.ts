@@ -51,13 +51,15 @@ const execFileAsync = promisify(execFile);
 import { readBacklog, writeBacklog } from "./crew-backlog.js";
 import { buildLiveConnectorTools, executeCrewRun } from "./crew-runner.js";
 import {
-  applyMaterializedHarnessPatch,
   bumpPatchVersion,
+  computeCrewPolicyPin,
   crewSlug,
   loadCrewHarnessFiles,
-  persistHarnessPatchToDisk,
+  materializePromotedHarnessPatch,
+  sha256Hex,
+  verifyProposalActivationPreconditions,
 } from "./daemon-helpers.js";
-import { readFleetTopology, writeFleetTopology } from "./fleet-topology-store.js";
+import { readFleetTopology } from "./fleet-topology-store.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 import { collectSignals, verifyScriptSyntax } from "./meta-forensics.js";
@@ -265,41 +267,23 @@ export function extractReplayPersonas(
   return personas;
 }
 
-/**
- * Seeds a clean, isolated per-trial virtual workspace (`mkdtempSync`) with arm-specific
- * `fleet.json`, sanitized `BACKLOG.json`, `PLAN.md`, `MEMORY.md`, and `memory/agents/*.md`
- * so Day 1 starts with realistic production memory and Day 2+ persists evolved state without
- * ever mutating live `dataDir`.
- */
-function createIsolatedReplayWorkspace(params: {
-  readonly liveCrewDir: string;
-  readonly armFiles: readonly { readonly path: string; readonly content: string }[];
-}): string {
-  const wsDir = mkdtempSync(join(tmpdir(), "horizon-replay-ws-"));
-  const armTopologyFile = params.armFiles.find((f) => f.path === "fleet.json");
-  if (armTopologyFile) {
-    writeFileSync(join(wsDir, "fleet.json"), armTopologyFile.content, "utf8");
-  } else {
-    const liveTopo = readFleetTopology(params.liveCrewDir);
-    if (liveTopo) {
-      writeFleetTopology(wsDir, liveTopo);
-    }
-  }
-  const sanitizedBacklog = readBacklog(params.liveCrewDir).slice(0, 40);
-  if (sanitizedBacklog.length > 0) {
-    writeBacklog(wsDir, sanitizedBacklog);
-  }
-  const existingPlan = readCrewPlan(params.liveCrewDir, 8_000);
-  if (existingPlan.trim()) {
-    writeFileSync(join(wsDir, "PLAN.md"), existingPlan, "utf8");
-  }
-  const existingMemory = readCrewMemory(params.liveCrewDir, 8_000);
-  if (existingMemory.trim()) {
-    writeFileSync(join(wsDir, "MEMORY.md"), existingMemory, "utf8");
-  }
-  const liveAgentMemDir = join(params.liveCrewDir, "memory", "agents");
+interface FrozenWorkspaceSnapshot {
+  readonly topologyJson: string | null;
+  readonly backlog: ReturnType<typeof readBacklog>;
+  readonly planText: string;
+  readonly memoryText: string;
+  readonly agentMemories: Readonly<Record<string, string>>;
+}
+
+function captureFrozenWorkspaceSnapshot(liveCrewDir: string): FrozenWorkspaceSnapshot {
+  const liveTopo = readFleetTopology(liveCrewDir);
+  const topologyJson = liveTopo ? JSON.stringify(liveTopo, null, 2) : null;
+  const backlog = readBacklog(liveCrewDir).slice(0, 40);
+  const planText = readCrewPlan(liveCrewDir, 8_000);
+  const memoryText = readCrewMemory(liveCrewDir, 8_000);
+  const agentMemories: Record<string, string> = {};
+  const liveAgentMemDir = join(liveCrewDir, "memory", "agents");
   if (existsSync(liveAgentMemDir)) {
-    const wsAgentMemDir = join(wsDir, "memory", "agents");
     try {
       for (const entry of readdirSync(liveAgentMemDir, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith(".md")) {
@@ -307,12 +291,47 @@ function createIsolatedReplayWorkspace(params: {
         }
         const raw = readFileSync(join(liveAgentMemDir, entry.name), "utf8");
         if (raw.trim()) {
-          mkdirSync(wsAgentMemDir, { recursive: true });
-          writeFileSync(join(wsAgentMemDir, entry.name), raw.slice(0, 8_000), "utf8");
+          agentMemories[entry.name] = raw.slice(0, 8_000);
         }
       }
     } catch {
-      // Ignore unreadable agent memory directory in replay seed.
+      // Ignore unreadable agent memory directory in replay snapshot.
+    }
+  }
+  return { topologyJson, backlog, planText, memoryText, agentMemories };
+}
+
+/**
+ * Seeds a clean, isolated per-trial virtual workspace (`mkdtempSync`) from an immutable
+ * `FrozenWorkspaceSnapshot` captured ONCE before paired replay starts so Control and
+ * Candidate arms always begin from byte-identical disk state.
+ */
+function createIsolatedReplayWorkspace(params: {
+  readonly frozen: FrozenWorkspaceSnapshot;
+  readonly armFiles: readonly { readonly path: string; readonly content: string }[];
+}): string {
+  const wsDir = mkdtempSync(join(tmpdir(), "horizon-replay-ws-"));
+  const armTopologyFile = params.armFiles.find((f) => f.path === "fleet.json");
+  if (armTopologyFile) {
+    writeFileSync(join(wsDir, "fleet.json"), armTopologyFile.content, "utf8");
+  } else if (params.frozen.topologyJson) {
+    writeFileSync(join(wsDir, "fleet.json"), params.frozen.topologyJson, "utf8");
+  }
+  if (params.frozen.backlog.length > 0) {
+    writeBacklog(wsDir, structuredClone(params.frozen.backlog));
+  }
+  if (params.frozen.planText.trim()) {
+    writeFileSync(join(wsDir, "PLAN.md"), params.frozen.planText, "utf8");
+  }
+  if (params.frozen.memoryText.trim()) {
+    writeFileSync(join(wsDir, "MEMORY.md"), params.frozen.memoryText, "utf8");
+  }
+  const agentEntries = Object.entries(params.frozen.agentMemories);
+  if (agentEntries.length > 0) {
+    const wsAgentMemDir = join(wsDir, "memory", "agents");
+    mkdirSync(wsAgentMemDir, { recursive: true });
+    for (const [name, content] of agentEntries) {
+      writeFileSync(join(wsAgentMemDir, name), content, "utf8");
     }
   }
   return wsDir;
@@ -728,23 +747,27 @@ export async function runTraceReplayedMetaLoop(
   const minedTargets = mined.filter((c) => c.role === "target").slice(0, 2);
   const minedGuards = mined.filter((c) => c.role === "guard").slice(0, 2);
   const byId = new Map(input.sessions.map((s) => [s.sessionId, s]));
+  let missingSnapshotsCount = 0;
   const tasks: SimTask[] = [...minedTargets, ...minedGuards].flatMap((c) => {
     const s = byId.get(c.sourceSessionId);
-    return s
-      ? [
-          buildReplayTask(
-            c.id,
-            c.role,
-            c.origin,
-            s,
-            c.origin === "inbox_feedback" ? c.expectedOutcome : undefined,
-            c.forkEventSeq,
-            personas,
-          ),
-        ]
-      : [];
+    if (!s) {
+      missingSnapshotsCount += 1;
+      return [];
+    }
+    return [
+      buildReplayTask(
+        c.id,
+        c.role,
+        c.origin,
+        s,
+        c.origin === "inbox_feedback" ? c.expectedOutcome : undefined,
+        c.forkEventSeq,
+        personas,
+      ),
+    ];
   });
   // Include pinned watchdog rollback golden cases so prior Sim-to-Real regressions actively gate future promotions.
+  // Never silently ignore missing historical snapshots for pinned golden cases.
   const seenTaskIds = new Set(tasks.map((t) => t.id));
   for (const pinned of currentSnapshot.replayCases ?? []) {
     if (
@@ -768,6 +791,8 @@ export async function runTraceReplayedMetaLoop(
         ),
       );
       seenTaskIds.add(pinned.id);
+    } else {
+      missingSnapshotsCount += 1;
     }
   }
   const latest = input.sessions.at(-1);
@@ -862,6 +887,59 @@ export async function runTraceReplayedMetaLoop(
   const horizonDays = Math.max(1, input.horizonDays ?? 3);
   const maxTrajectoryCycles = Math.max(1, input.maxTrajectoryCycles ?? 3);
   const liveCrewDir = join(input.dataDir, "crews", crewSlug(input.crew.id));
+  // Freeze starting workspace, pins (model, budget, policy), and disk base hashes ONCE before paired replay.
+  const frozenWorkspace = captureFrozenWorkspaceSnapshot(liveCrewDir);
+  const pinnedPolicyDigest = computeCrewPolicyPin(input.crew);
+  const pinnedModelId = input.orgModel.model ?? input.orgModel.provider;
+  const pinnedBudgetUsd = input.crew.dailyBudgetUsd ?? 25;
+  const frozenOrgModel: OrgModelConfig = {
+    ...input.orgModel,
+    ...(input.orgModel.model ? { model: input.orgModel.model } : {}),
+    reasoningEffort: "low",
+  };
+  const frozenControlCrew: Crew = structuredClone(input.crew);
+  const targetDiskFileBefore = join(liveCrewDir, synth.targetPath.replace(/^\/+/, ""));
+  const previousContent = existsSync(targetDiskFileBefore)
+    ? readFileSync(targetDiskFileBefore, "utf8")
+    : null;
+  const baseContentHash = previousContent !== null ? sha256Hex(previousContent) : null;
+  const proposedContentHash = sha256Hex(synth.content);
+  const companionFilesWithSnapshots = synth.companionFiles?.map((cf) => {
+    const cfDisk = join(liveCrewDir, cf.path.replace(/^\/+/, ""));
+    return {
+      path: cf.path,
+      content: cf.content,
+      previousContent: existsSync(cfDisk) ? readFileSync(cfDisk, "utf8") : null,
+    };
+  });
+  const companionBaseHashes: Record<string, string | null> | undefined =
+    companionFilesWithSnapshots && companionFilesWithSnapshots.length > 0
+      ? Object.fromEntries(
+          companionFilesWithSnapshots.map((cf) => [
+            cf.path,
+            cf.previousContent !== null ? sha256Hex(cf.previousContent) : null,
+          ]),
+        )
+      : undefined;
+  const normSynthPath = synth.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const existingProgramBefore = frozenControlCrew.fleet?.scripts.find(
+    (s) => s.path === normSynthPath,
+  );
+  const previousProgramSnapshot = existingProgramBefore
+    ? {
+        path: existingProgramBefore.path,
+        ...(existingProgramBefore.versionHash
+          ? { versionHash: existingProgramBefore.versionHash }
+          : {}),
+        ...(existingProgramBefore.triggers ? { triggers: existingProgramBefore.triggers } : {}),
+        ...(existingProgramBefore.pinnedAllowedTools
+          ? { pinnedAllowedTools: existingProgramBefore.pinnedAllowedTools }
+          : {}),
+        ...(existingProgramBefore.description
+          ? { description: existingProgramBefore.description }
+          : {}),
+      }
+    : null;
 
   const isAutonomousPythonProgram =
     synth.targetKind === "script" &&
@@ -909,10 +987,18 @@ export async function runTraceReplayedMetaLoop(
     const effectiveMaxCycles =
       task.role === "guard" && !input.multiDayGuards ? 1 : maxTrajectoryCycles;
 
-    // Isolated per-trial virtual workspace (PLAN.md, MEMORY.md, BACKLOG.json, memory/agents/*.md)
-    // so Day 2+ cycles see Day 1's persisted state without ever touching live dataDir.
-    const replayWorkspaceDir = createIsolatedReplayWorkspace({ liveCrewDir, armFiles });
+    // Isolated per-trial virtual workspace hydrated from the single frozen snapshot captured
+    // before replay started so Control & Candidate always begin from byte-identical state.
+    const replayWorkspaceDir = createIsolatedReplayWorkspace({
+      frozen: frozenWorkspace,
+      armFiles,
+    });
     let programHarness: ReplayProgramHarness | null = null;
+    const controlHasExistingPythonProgram =
+      arm === "control" &&
+      isAutonomousPythonProgram &&
+      typeof previousContent === "string" &&
+      Boolean(existingProgramBefore?.triggers?.length);
 
     let cumulativeCostUsd = 0;
     let totalCycles = 0;
@@ -947,21 +1033,31 @@ export async function runTraceReplayedMetaLoop(
             ? formatWorldEventsFeedback(activeEvents, task.startMs)
             : "";
 
-        // Hybrid Dispatcher Phase A parity in replay: when evaluating an autonomous $0 Python
-        // FleetProgram on the candidate arm, execute it directly through a scrubbed loopback
-        // HorizonProxyServer backed by `world.asToolTransport()` BEFORE waking an LLM.
+        // Hybrid Dispatcher Phase A parity in replay: run the candidate's $0 FleetProgram on
+        // the candidate arm AND run any pre-existing promoted $0 FleetProgram on the control arm
+        // through a scrubbed loopback HorizonProxyServer backed by `world.asToolTransport()`.
         let programEscalationNote: string | undefined;
         let handledByZeroCostProgram = false;
-        if (arm === "candidate" && isAutonomousPythonProgram) {
+        const armProgramSource =
+          arm === "candidate" && isAutonomousPythonProgram
+            ? synth.content
+            : controlHasExistingPythonProgram
+              ? previousContent
+              : null;
+        if (armProgramSource !== null) {
           if (!programHarness) {
-            const allowedReadTools =
-              synth.pinnedAllowedTools && synth.pinnedAllowedTools.length > 0
+            const armPinnedTools =
+              arm === "candidate"
                 ? synth.pinnedAllowedTools
+                : existingProgramBefore?.pinnedAllowedTools;
+            const allowedReadTools =
+              armPinnedTools && armPinnedTools.length > 0
+                ? armPinnedTools
                 : replayTools.filter((t) => t.effect === "read").map((t) => t.name);
             programHarness = await createReplayProgramHarness({
               crewId: input.crew.id,
               targetPath: synth.targetPath,
-              source: synth.content,
+              source: armProgramSource,
               allowedTools: allowedReadTools,
               replayTools,
               replayTransport: world.asToolTransport(),
@@ -1004,7 +1100,10 @@ export async function runTraceReplayedMetaLoop(
             .join("\n");
           const out = await executeCrewRun({
             runId: `replay_${proposalId}_${task.id}_${arm}_${runIndex}_c${cycleIdx + 1}`,
-            crew: arm === "candidate" ? { ...input.crew, harnessVersion: nextVersion } : input.crew,
+            crew:
+              arm === "candidate"
+                ? { ...frozenControlCrew, harnessVersion: nextVersion }
+                : frozenControlCrew,
             assignee: {
               name: assignee?.name ?? "Org Admin",
               role: assignee?.role ?? "Org Admin",
@@ -1015,7 +1114,7 @@ export async function runTraceReplayedMetaLoop(
             wiki: input.wiki,
             secretVault: input.secretVault,
             mcpServers: input.mcpServers,
-            orgModel: { ...input.orgModel, reasoningEffort: "low" },
+            orgModel: frozenOrgModel,
             fetchImpl: input.fetchImpl,
             allowLiveCli: input.allowLiveCli,
             pendingWrites: new Map(),
@@ -1216,6 +1315,7 @@ export async function runTraceReplayedMetaLoop(
     configVersion: nextVersion,
     tasks,
     runsPerCase,
+    ...(missingSnapshotsCount > 0 ? { missingSnapshotsCount } : {}),
     recordedSessions: input.sessions,
     ...(toolMock ? { toolMock } : {}),
     ...(worldScheduler ? { worldScheduler } : {}),
@@ -1234,11 +1334,19 @@ export async function runTraceReplayedMetaLoop(
     summary: synth.title,
     version: nextVersion,
     ...(synth.expandsWritePermissions ? { expandsWritePermissions: true } : {}),
+    ...(synth.modifiesBudget ? { modifiesBudget: true } : {}),
+    ...(synth.isNoOp ? { isNoOp: true } : {}),
+    ...(missingSnapshotsCount > 0 ? { missingHistoricalSnapshot: true } : {}),
   };
-  const decision = evaluatePromotionGate(
+  let decision = evaluatePromotionGate(
     patch,
     verdict,
-    { minTargetPassRate: 0.75, maxAllowedCounterMetric: 0.05, minHoldoutAccuracy: 0.7 },
+    {
+      minTargetPassRate: 0.75,
+      maxAllowedCounterMetric: 0.05,
+      minHoldoutAccuracy: 0.7,
+      maxInferredFieldRatio: 0.35,
+    },
     input.nowMs,
   );
   const costDeltaMonthlyUsd = Number(
@@ -1248,17 +1356,6 @@ export async function runTraceReplayedMetaLoop(
       30
     ).toFixed(2),
   );
-  const crewRootDir = join(input.dataDir, "crews", crewSlug(input.crew.id));
-  const targetDiskFile = join(crewRootDir, synth.targetPath.replace(/^\/+/, ""));
-  const previousContent = existsSync(targetDiskFile) ? readFileSync(targetDiskFile, "utf8") : null;
-  const companionFilesWithSnapshots = synth.companionFiles?.map((cf) => {
-    const cfDisk = join(crewRootDir, cf.path.replace(/^\/+/, ""));
-    return {
-      path: cf.path,
-      content: cf.content,
-      previousContent: existsSync(cfDisk) ? readFileSync(cfDisk, "utf8") : null,
-    };
-  });
   const proposal: MetaProposal = {
     id: proposalId,
     crewId: input.crew.id,
@@ -1269,12 +1366,21 @@ export async function runTraceReplayedMetaLoop(
     targetPath: synth.targetPath,
     simPassRate: Number((verdict.targetPassRate * 100).toFixed(1)),
     costDeltaMonthlyUsd,
-    metricImpact: `${Math.round(verdict.targetPassRate * 100)}% target · ${Math.round(verdict.guardPassRate * 100)}% guard · ${costDeltaMonthlyUsd < 0 ? `-$${Math.abs(costDeltaMonthlyUsd).toFixed(2)}/mo` : "$0/mo"}`,
+    metricImpact: `Replay (${verdict.runsPerCase}x): ${Math.round(verdict.targetPassRate * 100)}% target · ${Math.round(verdict.guardPassRate * 100)}% guard · est. ${costDeltaMonthlyUsd < 0 ? `-$${Math.abs(costDeltaMonthlyUsd).toFixed(2)}/mo` : "$0/mo"}`,
     diffPreview: synth.diffPreview,
     status: "ready_to_promote",
     targetKind: synth.targetKind,
     proposedContent: synth.content,
     previousContent,
+    proposedContentHash,
+    baseContentHash,
+    ...(companionBaseHashes ? { companionBaseHashes } : {}),
+    policyPin: pinnedPolicyDigest,
+    modelPin: pinnedModelId,
+    budgetPinUsd: pinnedBudgetUsd,
+    previousProgramSnapshot,
+    ...(synth.expandsWritePermissions ? { expandsWritePermissions: true } : {}),
+    ...(synth.modifiesBudget ? { modifiesBudget: true } : {}),
     ...(companionFilesWithSnapshots && companionFilesWithSnapshots.length > 0
       ? { companionFiles: companionFilesWithSnapshots }
       : {}),
@@ -1286,6 +1392,28 @@ export async function runTraceReplayedMetaLoop(
     gateDecision: decision,
   };
 
+  // Recheck hashes, policy pins, and permissions at activation time BEFORE writing to disk.
+  if (decision.outcome === "promote") {
+    const liveCrewNow = input.getState().crews.find((c) => c.id === input.crew.id);
+    const activationCheck = verifyProposalActivationPreconditions({
+      proposal,
+      crew: liveCrewNow,
+      dataDir: input.dataDir,
+      requireHumanForElevated: true,
+    });
+    if (!activationCheck.ok) {
+      decision = {
+        ...decision,
+        outcome:
+          activationCheck.code === "elevated_permission_requires_review"
+            ? "route_to_inbox"
+            : "revise",
+        reason: activationCheck.reason,
+      };
+    }
+  }
+  const finalProposal: MetaProposal = { ...proposal, gateDecision: decision };
+
   const writerApiKey =
     input.orgModel.mode === "api_key"
       ? input.secretVault.getNamed(`llm:${input.orgModel.provider}`)
@@ -1296,14 +1424,14 @@ export async function runTraceReplayedMetaLoop(
           category: "meta_proposal",
           crewName: input.crew.name,
           crewGoal: input.crew.goal?.headline ?? input.crew.summary,
-          rawTitle: proposal.title,
-          rawContext: proposal.rationale,
+          rawTitle: finalProposal.title,
+          rawContext: finalProposal.rationale,
           pausedBy: decision.reason,
           patch: {
-            targetPath: proposal.targetPath,
-            rationale: proposal.rationale,
+            targetPath: finalProposal.targetPath,
+            rationale: finalProposal.rationale,
             gateReason: decision.reason,
-            diffPreview: proposal.diffPreview,
+            diffPreview: finalProposal.diffPreview,
           },
           orgModel: { ...input.orgModel, reasoningEffort: "low" },
           ...(writerApiKey ? { apiKey: writerApiKey } : {}),
@@ -1315,7 +1443,7 @@ export async function runTraceReplayedMetaLoop(
   // Always merge onto the FRESH latest state AFTER async replay completes so concurrent user edits are never clobbered.
   const latestState = input.getState();
   let nextState: HorizonWorkbenchState = recordReplayVerdict(
-    { ...latestState, metaProposals: [proposal, ...latestState.metaProposals] },
+    { ...latestState, metaProposals: [finalProposal, ...latestState.metaProposals] },
     decision,
   );
   if (inboxBrief) {
@@ -1335,31 +1463,40 @@ export async function runTraceReplayedMetaLoop(
   }
   if (decision.outcome === "promote") {
     const slug = crewSlug(input.crew.id);
-    const persisted = await persistHarnessPatchToDisk({
+    const materialized = await materializePromotedHarnessPatch({
+      state: promoteMetaPatch(nextState, proposalId, input.nowMs),
+      proposal: finalProposal,
       dataDir: input.dataDir,
-      crewId: input.crew.id,
-      targetKind: synth.targetKind,
-      targetPath: synth.targetPath,
-      content: synth.content,
-      ...(proposal.companionFiles ? { companionFiles: proposal.companionFiles } : {}),
-      allowSandboxExec: input.allowLiveCli,
-    });
-    // Re-read fresh state again after optional sandbox verification
-    const postVerify = input.getState();
-    nextState = recordReplayVerdict(
-      { ...postVerify, metaProposals: [proposal, ...postVerify.metaProposals] },
-      decision,
-    );
-    nextState = promoteMetaPatch(nextState, proposalId);
-    const applied = applyMaterializedHarnessPatch({
-      state: nextState,
-      proposal,
-      persisted,
-      content: synth.content,
       orgModel: input.orgModel,
+      allowSandboxExec: input.allowLiveCli,
+      store: input.store,
+      nowMs: input.nowMs,
       artifactIdSuffix: String(input.cycleNumber),
     });
-    nextState = applied.nextState;
+    // Merge onto latest state preserving concurrent edits while committing promoted version + artifacts
+    const postVerify = input.getState();
+    const promotedBase = promoteMetaPatch(
+      recordReplayVerdict(
+        { ...postVerify, metaProposals: [finalProposal, ...postVerify.metaProposals] },
+        decision,
+      ),
+      proposalId,
+      input.nowMs,
+    );
+    nextState = {
+      ...promotedBase,
+      artifacts: materialized.nextState.artifacts,
+      crews: promotedBase.crews.map((c) => {
+        const matCrew = materialized.nextState.crews.find((mc) => mc.id === c.id);
+        return matCrew && c.id === input.crew.id
+          ? {
+              ...c,
+              harnessVersion: matCrew.harnessVersion,
+              ...(matCrew.fleet ? { fleet: matCrew.fleet } : {}),
+            }
+          : c;
+      }),
+    };
     input.wiki.writePage(`playbooks/meta-${slug}-${input.cycleNumber}`, {
       title: `Promoted ${nextVersion} (${input.crew.name}) — ${AGENT_LABELS[kind]}`,
       visibility: "org-shared",

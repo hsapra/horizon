@@ -1850,6 +1850,8 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                         proposalId: latestPromoted.id,
                         dataDir: options.dataDir,
                         orgModel: modelConfig,
+                        store: options.store,
+                        nowMs: options.nowMs(),
                       });
                       const goldenCase: ReplayCase = {
                         id: watchdogVerdict.newGoldenCaseId,

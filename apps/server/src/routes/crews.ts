@@ -640,12 +640,18 @@ export async function handleMutatingCrewRoutes(
       state = assignCrewToSandbox(state, crewId, body.sandboxPoolId.trim());
     }
     if (typeof body.rollbackProposalId === "string" && body.rollbackProposalId.trim()) {
-      state = rollbackMaterializedHarnessPatch({
+      const rolled = rollbackMaterializedHarnessPatch({
         state,
         proposalId: body.rollbackProposalId.trim(),
         dataDir: ctx.dataDir,
         orgModel: ctx.getOrgModel(),
-      }).nextState;
+        store: ctx.store,
+        nowMs: ctx.nowMs(),
+      });
+      state = rolled.nextState;
+      if (!rolled.skippedReason) {
+        revokeCrewRuns(ctx, crewId);
+      }
     }
 
     const guardrails = extractStringArray(body.guardrails);
@@ -1037,12 +1043,18 @@ export async function handleMutatingCrewRoutes(
         (p) => p.crewId === crewId && p.status === "promoted",
       );
       if (latestPromoted) {
-        state = rollbackMaterializedHarnessPatch({
+        const rolled = rollbackMaterializedHarnessPatch({
           state,
           proposalId: latestPromoted.id,
           dataDir: ctx.dataDir,
           orgModel: ctx.getOrgModel(),
-        }).nextState;
+          store: ctx.store,
+          nowMs: ctx.nowMs(),
+        });
+        state = rolled.nextState;
+        if (!rolled.skippedReason) {
+          revokeCrewRuns(ctx, crewId);
+        }
       }
       const goldenCase: ReplayCase = {
         id: verdict.newGoldenCaseId,

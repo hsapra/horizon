@@ -9,7 +9,11 @@ import {
   recordWorkDelivery,
 } from "../crew-backlog.js";
 import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
-import { crewSlug, materializePromotedHarnessPatch } from "../daemon-helpers.js";
+import {
+  crewSlug,
+  materializePromotedHarnessPatch,
+  verifyProposalActivationPreconditions,
+} from "../daemon-helpers.js";
 import { ApprovalExecutionError } from "../runner-connectors.js";
 import { type SessionRole, teamSlug } from "../sessions.js";
 import { fetchSlackDirectory, updateSlackInboxMessage } from "../slack-bridge.js";
@@ -217,7 +221,32 @@ export async function resolveInboxItemServerSide(
   }
 
   if (decision === "approve" && item?.category === "meta_proposal" && item.proposalId) {
-    state = promoteMetaPatch(state, item.proposalId);
+    if (input.actorRole && input.actorRole !== "admin" && input.actorRole !== "builder") {
+      return {
+        ok: false,
+        status: 403,
+        error: "forbidden",
+        message: "Only org admins and builders can approve and activate harness proposals.",
+      };
+    }
+    const candidateProposal = state.metaProposals.find((p) => p.id === item.proposalId);
+    if (candidateProposal) {
+      const check = verifyProposalActivationPreconditions({
+        proposal: candidateProposal,
+        crew,
+        dataDir: ctx.dataDir,
+        requireHumanForElevated: false,
+      });
+      if (!check.ok) {
+        return {
+          ok: false,
+          status: 409,
+          error: check.code,
+          message: check.reason,
+        };
+      }
+    }
+    state = promoteMetaPatch(state, item.proposalId, ctx.nowMs());
     const promotedProposal = state.metaProposals.find((p) => p.id === item.proposalId);
     if (promotedProposal) {
       const materialized = await materializePromotedHarnessPatch({
@@ -226,6 +255,8 @@ export async function resolveInboxItemServerSide(
         dataDir: ctx.dataDir,
         orgModel: ctx.getOrgModel(),
         allowSandboxExec: ctx.allowLiveCli,
+        store: ctx.store,
+        nowMs: ctx.nowMs(),
       });
       state = materialized.nextState;
       if (materialized.artifact) {

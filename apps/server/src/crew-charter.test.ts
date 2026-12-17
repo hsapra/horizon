@@ -179,7 +179,7 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
   it("scopes connector credentials strictly to the owner's personal vault keys and never leaks org, team, or other users' tokens", async () => {
     const { cp } = await bootServer();
     cp.secretVault.setNamed("personal:usr_priya:hubspot", "hs_priya_secret");
-    cp.secretVault.setNamed("personal:usr_priya:slack", "xoxb_priya_secret");
+    cp.secretVault.setNamed("slack", "xoxb_priya_secret");
     cp.secretVault.setNamed("personal:usr_sam:github", "ghp_sam_secret");
     cp.secretVault.setNamed("github", "ghp_org_secret");
     cp.secretVault.setNamed("team:sales:github", "ghp_team_secret");
@@ -566,7 +566,6 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     expect(imported.imported[0]?.slackUserId).toBe("U_PRIYA");
     expect(imported.imported[0]?.email).toBe("priya@northstar.dev");
     expect(imported.imported[0]?.team).toBe("Sales");
-    cp.secretVault.setNamed(`personal:${priyaId}:slack`, "xoxb_live_test");
 
     // 2. Create crew owned by Priya on #leads & trigger tick that queues an approval write
     await fetch(`${baseUrl}/api/crews`, {

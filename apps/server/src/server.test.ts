@@ -1905,8 +1905,8 @@ describe("@horizon/server live control plane integration", () => {
     cp1.wikiLibrarian.enqueueConnectorSync("github", adminUserId);
     // Drain the librarian queue deterministically via lint()
     await cp1.wikiLibrarian.lint();
-    expect(cp1.wiki.hasRaw("onboarding/slack.md")).toBe(true);
-    expect(seenConnectorReads).toContain("slack:channels");
+    expect(cp1.wiki.hasRaw("onboarding/github.md")).toBe(true);
+    expect(seenConnectorReads).toContain("github:repos");
     expect(seenWikiModels).toContain("qwen2.5:7b-wiki");
     expect(seenWikiModels).not.toContain("qwen2.5:14b");
 
@@ -2724,7 +2724,9 @@ describe("@horizon/server live control plane integration", () => {
     });
 
     // 1. Discover guided OAuth provider & allowlist URLs
-    const listBefore = (await (await fetch(`${baseUrl}/api/oauth/providers`)).json()) as {
+    const listBefore = (await (
+      await fetch(`${baseUrl}/api/oauth/providers`, { headers: authHeaders(cp.adminToken) })
+    ).json()) as {
       providers: {
         id: string;
         redirectUri: string;
@@ -2885,11 +2887,7 @@ describe("@horizon/server live control plane integration", () => {
       teams: ["Sales"],
     });
 
-    const connectOne = async (
-      code: string,
-      token: string,
-      opts: { label?: string },
-    ) => {
+    const connectOne = async (code: string, token: string, opts: { label?: string }) => {
       const start = await fetch(`${baseUrl}/api/oauth/start`, {
         method: "POST",
         headers: authHeaders(token),

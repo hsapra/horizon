@@ -23,10 +23,6 @@ export interface SessionStoreOptions {
   readonly nowMs?: () => number;
 }
 
-export function normalizeTeam(team: string): string {
-  return team.trim().toLowerCase();
-}
-
 export function teamSlug(team: string): string {
   return team
     .trim()

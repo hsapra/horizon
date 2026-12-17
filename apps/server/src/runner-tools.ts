@@ -14,6 +14,7 @@ import type {
 import {
   canonicalHarnessPath,
   evaluateVerificationFreshness,
+  isValidWorkItemStatus,
   parseAgentHarnessSpec,
   resolveStrictRosterHandoff,
 } from "@horizon/core";
@@ -25,7 +26,6 @@ import type {
 } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import {
-  isValidBacklogStatus,
   readBacklog,
   recordBacklogOutcome,
   recordOutcomeEntry,
@@ -1012,7 +1012,7 @@ export async function executeBuiltInTool(
   if (tool === "work.list" || tool === "backlog.list") {
     const items = canUseWorkspaceDisk ? readBacklog(ctx.crewDir) : [];
     const statusFilter =
-      typeof args.status === "string" && isValidBacklogStatus(args.status)
+      typeof args.status === "string" && isValidWorkItemStatus(args.status)
         ? args.status
         : undefined;
     const filtered = statusFilter ? items.filter((i) => i.status === statusFilter) : items;
@@ -1034,7 +1034,7 @@ export async function executeBuiltInTool(
   if (tool === "work.upsert" || tool === "backlog.upsert") {
     const title = typeof args.title === "string" ? args.title.trim() : "";
     const status = args.status;
-    if (!title || !isValidBacklogStatus(status)) {
+    if (!title || !isValidWorkItemStatus(status)) {
       return {
         handled: true,
         effect: "write",
@@ -1240,7 +1240,7 @@ export async function executeBuiltInTool(
       };
     }
     const status =
-      typeof args.status === "string" && isValidBacklogStatus(args.status)
+      typeof args.status === "string" && isValidWorkItemStatus(args.status)
         ? args.status
         : undefined;
     const prUrl = typeof args.prUrl === "string" ? args.prUrl.trim() : undefined;

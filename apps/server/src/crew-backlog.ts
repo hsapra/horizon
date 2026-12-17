@@ -8,17 +8,12 @@ import {
   type WorkDeliveryReceipt,
   type WorkItem,
   type WorkItemAttempt,
-  type WorkItemStatus,
   type WorkTransitionErrorCode,
   type WorkVerificationReceipt,
-  isValidWorkItemStatus,
   normalizeWorkItemStatus,
   selectActionableWorkItems,
   validateWorkItemTransition,
 } from "@horizon/core";
-
-export type BacklogStatus = WorkItemStatus;
-export type BacklogItem = WorkItem;
 
 export interface UpsertBacklogItemInput {
   readonly id?: string;
@@ -295,10 +290,6 @@ function deriveVerificationStatus(
     return "unverified";
   }
   return latest.verdict === "pass" ? "passed" : "failed";
-}
-
-export function isValidBacklogStatus(raw: unknown): raw is LegacyWorkItemStatus {
-  return isValidWorkItemStatus(raw);
 }
 
 export function readBacklog(crewDir: string): readonly WorkItem[] {

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type {
   AgentHarnessSpec,
   Crew,
+  CrewRunStatus,
   CrewStatus,
   FleetProgram,
   FleetTopology,
@@ -11,6 +12,7 @@ import type {
   InboxItem,
   PersistentAgentNode,
   SessionRecord,
+  ToolBlockerVerdict,
   ToolTransport,
   TraceEvent,
 } from "@horizon/core";
@@ -80,6 +82,13 @@ import {
 } from "./runner-helpers.js";
 import { createDeliveryTelemetry, executeBuiltInTool } from "./runner-tools.js";
 import type { SandboxManager } from "./sandbox-manager.js";
+import {
+  type ToolBlockerValidationResult,
+  buildLeadToolCatalog,
+  formatToolBlockerCorrectionPrompt,
+  summarizeUnsupportedToolBlockers,
+  validateToolBlockerClaims,
+} from "./tool-receipts.js";
 import type { EncryptedHostVault } from "./vault.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
 
@@ -174,7 +183,7 @@ export interface CrewRunOutput {
   readonly action: string;
   readonly summary: string;
   readonly overallProgress?: string;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: CrewRunStatus;
   readonly costUsd: number;
   readonly nextCheckSeconds: number;
   readonly authoredArtifacts: readonly HarnessArtifact[];
@@ -182,6 +191,7 @@ export interface CrewRunOutput {
   readonly createdInboxItems: readonly InboxItem[];
   readonly plane: "script" | "agent";
   readonly nextStep?: string;
+  readonly toolBlockerVerdicts?: readonly ToolBlockerVerdict[];
   readonly spawnedSpecialists?: readonly {
     readonly role: string;
     readonly model: string;
@@ -325,7 +335,8 @@ function buildSystemPrompt(params: {
     "",
     `Reply with strictly ONE valid JSON object (up to ${params.maxSteps} tool steps before automatic checkpoint & 5s resume):`,
     '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
-    '2) {"type":"final","status":"progressed"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional updated PLAN.md","memoryUpdate":"optional updated MEMORY.md scratchpad","nextCheckSeconds":60,"inboxQuestion":"ONLY as a last resort when ALL remaining work is blocked on a human product/business decision","kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+    '2) {"type":"final","status":"progressed"|"waiting"|"blocked"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional updated PLAN.md","memoryUpdate":"optional updated MEMORY.md scratchpad","nextCheckSeconds":60,"inboxQuestion":"ONLY as a last resort when ALL remaining work is blocked on a human product/business decision","toolBlockers":[{"tool":"<name>","receiptSeq":7}],"kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+    'If you believe a tool blocked you, list it in toolBlockers with its exact receiptSeq (e.g. [{"tool":"sandbox.exec","receiptSeq":7}]); the host verifies every toolBlockers claim against its recorded receipts.',
     "Only include a kpiReadings entry when you directly observed or measured that KPI using your tools in this run; never guess or invent counts.",
     ...(params.harnessContext ? ["", "Active harness files:", params.harnessContext] : []),
   ].join("\n");
@@ -510,6 +521,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const harnessContext = harnessSections.join("\n\n");
 
   const hasSandbox = !isReplay && Boolean(input.sandboxManager);
+  const leadToolCatalog = buildLeadToolCatalog({
+    isReplay,
+    hasSandbox,
+    liveToolNames: liveTools.keys(),
+    replayToolNames: (input.replayTools ?? []).map((t) => t.name),
+  });
   const externalCapabilityTools = isReplay
     ? (input.replayTools ?? []).map((t) => ({
         name: t.name,
@@ -683,6 +700,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }[] = [];
   let totalCostUsd = 0;
   let finalStep: Extract<RunnerStep, { type: "final" }> | null = null;
+  let finalBlockerValidation: ToolBlockerValidationResult | null = null;
+  let blockerCorrectionUsed = false;
   let consecutiveParseFailures = 0;
   let hitDailyBudgetMidRun = false;
   let pausedMidRun = false;
@@ -776,6 +795,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const readOnlyConnectors =
     !isReplay && readOnlyEntries.size > 0
       ? {
+          names: [...readOnlyEntries.keys()],
           toolLines: [...readOnlyEntries.values()].map(
             ({ def }) =>
               `- ${def.name} (read)${def.description ? ` — ${def.description}` : ""}${def.inputSchema ? ` | args: ${def.inputSchema}` : ""}`,
@@ -803,6 +823,25 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         }
       : undefined;
   const spentBeforeRun = isReplay ? 0 : (input.crew.spentTodayUsd ?? 0);
+  const hasBudgetRemaining = (): boolean => {
+    if (isReplay) {
+      return true;
+    }
+    const activeDailyCap = getCurrentDailyCap();
+    if (activeDailyCap > 0 && spentBeforeRun + totalCostUsd >= activeDailyCap) {
+      return false;
+    }
+    if (input.getOrgMonthlyBudgetStatus) {
+      const orgBudget = input.getOrgMonthlyBudgetStatus();
+      if (
+        orgBudget.monthlyCapUsd > 0 &&
+        orgBudget.spentThisMonthUsd + totalCostUsd >= orgBudget.monthlyCapUsd
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const MAX_LEAD_ADAPTIVE_STEPS = 30;
   const MAX_LEAD_EXTENSIONS = 2;
@@ -884,6 +923,40 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         });
         continue;
       }
+      if (!step.parseFailed && step.toolBlockers && step.toolBlockers.length > 0) {
+        const validation = validateToolBlockerClaims({
+          claims: step.toolBlockers,
+          events,
+          catalog: leadToolCatalog,
+        });
+        if (validation.unsupported) {
+          const canCorrect =
+            !blockerCorrectionUsed &&
+            stepIdx + 1 < currentMaxSteps &&
+            hasBudgetRemaining() &&
+            (isReplay || input.getCrewStatus?.() !== "paused");
+          if (canCorrect) {
+            blockerCorrectionUsed = true;
+            messages.push({ role: "assistant", content: llmRes.content.slice(0, 600) });
+            messages.push({
+              role: "user",
+              content: formatToolBlockerCorrectionPrompt({
+                validation,
+                catalog: leadToolCatalog,
+                events,
+              }),
+            });
+            continue;
+          }
+          finalBlockerValidation = validation;
+          finalStep = step;
+          break;
+        }
+        finalBlockerValidation = validation;
+        finalStep = step;
+        break;
+      }
+      finalBlockerValidation = null;
       finalStep = step;
       break;
     }
@@ -954,8 +1027,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             : {}),
         };
       }
+      const receiptSeq = nextSeq();
       pushEvent({
-        seq: nextSeq(),
+        seq: receiptSeq,
         atMs: stepAtMs,
         kind: "tool_call",
         tool: step.tool,
@@ -968,7 +1042,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       });
       messages.push({
         role: "user",
-        content: `Tool result for ${step.tool}:\n${JSON.stringify(observation)}\n\nContinue toward your goal (${currentMaxSteps - stepIdx - 1} step(s) left).`,
+        content: `Tool result (${step.tool}, receipt #${receiptSeq}): ${JSON.stringify(observation)}\n\nContinue toward your goal (${currentMaxSteps - stepIdx - 1} step(s) left).`,
       });
       continue;
     }
@@ -1284,8 +1358,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
     const toolFinishedAt = input.nowMs();
     toolAuditLog.push(`${step.tool}: ${trimClean(step.reason, 90)}`);
+    const receiptSeq = nextSeq();
     pushEvent({
-      seq: nextSeq(),
+      seq: receiptSeq,
       atMs: stepAtMs,
       kind: "tool_call",
       tool: step.tool,
@@ -1329,7 +1404,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         : "";
     messages.push({
       role: "user",
-      content: `Tool result (${step.tool}): ${JSON.stringify(observation)}${stepHint}${activeBgTag}${bgNotice}\nRespond with strictly ONE tool_call JSON or final JSON.`,
+      content: `Tool result (${step.tool}, receipt #${receiptSeq}): ${JSON.stringify(observation)}${stepHint}${activeBgTag}${bgNotice}\nRespond with strictly ONE tool_call JSON or final JSON.`,
     });
   }
 
@@ -1356,6 +1431,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         fetchImpl: input.fetchImpl,
         allowLiveCli: input.allowLiveCli,
         modelOverride: leadModel,
+        expectJson: true,
+        jsonSchema: LEAD_STEP_JSON_SCHEMA,
       },
     );
     const wrapEnd = input.nowMs();
@@ -1374,15 +1451,30 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     });
     const parsedWrap = parseRunnerStep(wrapRes.content);
     if (parsedWrap.type === "final") {
+      if (
+        !parsedWrap.parseFailed &&
+        parsedWrap.toolBlockers &&
+        parsedWrap.toolBlockers.length > 0
+      ) {
+        finalBlockerValidation = validateToolBlockerClaims({
+          claims: parsedWrap.toolBlockers,
+          events,
+          catalog: leadToolCatalog,
+        });
+      } else {
+        finalBlockerValidation = null;
+      }
       finalStep = parsedWrap;
     }
   }
 
-  if (canUseWorkspaceDisk && finalStep?.planUpdate) {
+  const hasUnsupportedToolBlockers = Boolean(finalBlockerValidation?.unsupported);
+
+  if (canUseWorkspaceDisk && finalStep?.planUpdate && !hasUnsupportedToolBlockers) {
     mkdirSync(crewDir, { recursive: true });
     writeFileSync(join(crewDir, "PLAN.md"), finalStep.planUpdate, "utf8");
   }
-  if (canUseWorkspaceDisk && finalStep?.memoryUpdate) {
+  if (canUseWorkspaceDisk && finalStep?.memoryUpdate && !hasUnsupportedToolBlockers) {
     writeCrewMemory(crewDir, finalStep.memoryUpdate, "replace");
     memorySavedThisRun = true;
   } else if (
@@ -1405,36 +1497,40 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }
 
   const finishedAt = input.nowMs();
-  const validFinal = finalStep && !finalStep.parseFailed ? finalStep : null;
-  const action =
-    validFinal?.action ??
-    (pausedMidRun
-      ? "paused_by_user"
-      : hitDailyBudgetMidRun
-        ? "checkpoint_daily_budget"
-        : "complete_tool_steps");
-  const summary =
-    validFinal?.summary ??
-    (finalStep?.parseFailed
-      ? "Cycle paused after malformed model output; retrying on next tick."
-      : pausedMidRun
-        ? "Paused mid-run by user; progress checkpointed."
+  const parsedFinal = finalStep && !finalStep.parseFailed ? finalStep : null;
+  const validFinal = parsedFinal && !hasUnsupportedToolBlockers ? parsedFinal : null;
+  const action = hasUnsupportedToolBlockers
+    ? "rejected_unsupported_tool_blockers"
+    : (validFinal?.action ??
+      (pausedMidRun
+        ? "paused_by_user"
         : hitDailyBudgetMidRun
-          ? `Paused mid-run at $${getCurrentDailyCap().toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
-          : createdInboxItems.length > 0
-            ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
-            : "Completed continuous crew cycle.");
-  const status = validFinal?.status ?? "progressed";
+          ? "checkpoint_daily_budget"
+          : "complete_tool_steps"));
+  const summary =
+    hasUnsupportedToolBlockers && finalBlockerValidation
+      ? summarizeUnsupportedToolBlockers(finalBlockerValidation)
+      : (validFinal?.summary ??
+        (finalStep?.parseFailed
+          ? "Cycle paused after malformed model output; retrying on next tick."
+          : pausedMidRun
+            ? "Paused mid-run by user; progress checkpointed."
+            : hitDailyBudgetMidRun
+              ? `Paused mid-run at $${getCurrentDailyCap().toFixed(0)}/day spend cap (checkpoint saved to MEMORY.md).`
+              : createdInboxItems.length > 0
+                ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
+                : "Completed continuous crew cycle."));
+  const status: CrewRunStatus = parsedFinal?.status ?? "progressed";
   const nextCheckSeconds =
     hitDailyBudgetMidRun || pausedMidRun
       ? 300
       : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
         ? 5
-        : (finalStep?.nextCheckSeconds ?? (status === "needs_human_input" ? 300 : 90));
+        : (finalStep?.nextCheckSeconds ?? (status === "progressed" ? 90 : 300));
   const llmTurns = events.filter((e) => e.kind === "llm_turn").length;
   const plane: "script" | "agent" = llmTurns === 0 ? "script" : "agent";
 
-  if (!isReplay && status === "needs_human_input") {
+  if (!isReplay && status === "needs_human_input" && !hasUnsupportedToolBlockers) {
     const brief = await composeInboxBrief({
       category: "known_unknown",
       crewName: input.crew.name,
@@ -1465,7 +1561,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   }
 
   const nextStep =
-    finalStep?.nextMilestone ??
+    validFinal?.nextMilestone ??
     (canUseWorkspaceDisk ? extractNextStepFromPlan(readCrewPlan(crewDir)) : undefined);
 
   const hadToolError = events.some(
@@ -1482,25 +1578,32 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     kind: "decision",
     plane,
     summary,
-    outcome: isDryRun
-      ? "Drafted in dry run"
-      : pausedMidRun
-        ? "Paused by user"
-        : createdInboxItems.length > 0
-          ? "Waiting on human in Inbox"
-          : hadToolError
-            ? "Completed with tool error"
-            : "Completed run",
+    outcome: hasUnsupportedToolBlockers
+      ? "Rejected unsupported tool blocker claims"
+      : isDryRun
+        ? "Drafted in dry run"
+        : pausedMidRun
+          ? "Paused by user"
+          : createdInboxItems.length > 0
+            ? "Waiting on human in Inbox"
+            : hadToolError
+              ? "Completed with tool error"
+              : "Completed run",
+    ...(finalBlockerValidation && finalBlockerValidation.verdicts.length > 0
+      ? { toolBlockerVerdicts: finalBlockerValidation.verdicts }
+      : {}),
   });
 
   const hadToolCall = events.some((e) => e.kind === "tool_call");
   const groundedReadings =
-    hadToolCall && finalStep?.kpiReadings && Object.keys(finalStep.kpiReadings).length > 0
+    !hasUnsupportedToolBlockers &&
+    hadToolCall &&
+    finalStep?.kpiReadings &&
+    Object.keys(finalStep.kpiReadings).length > 0
       ? finalStep.kpiReadings
       : undefined;
 
-  const passed =
-    Boolean(finalStep) && !finalStep?.parseFailed && status === "progressed" && !hadToolError;
+  const passed = Boolean(validFinal) && status === "progressed" && !hadToolError;
 
   const recentOutcomes = isReplay
     ? []
@@ -1517,7 +1620,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
 
   const scoreSignals = extractRunScoreSignalsFromEvents({
     events,
-    validFinal: Boolean(finalStep && !finalStep.parseFailed),
+    validFinal: Boolean(validFinal),
     status,
     isReplay,
     groundedKpiReadings: groundedReadings ? Object.keys(groundedReadings).length : 0,
@@ -1559,6 +1662,9 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     createdInboxItems,
     plane,
     ...(nextStep ? { nextStep } : {}),
+    ...(finalBlockerValidation && finalBlockerValidation.verdicts.length > 0
+      ? { toolBlockerVerdicts: finalBlockerValidation.verdicts }
+      : {}),
     ...(spawnedSpecialists.length > 0 ? { spawnedSpecialists } : {}),
   };
 }

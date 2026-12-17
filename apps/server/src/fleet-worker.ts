@@ -1,6 +1,7 @@
 import {
   type AgentHarnessSpec,
   type PersistentAgentNode,
+  type TraceEvent,
   crewMode,
   evaluateVerificationFreshness,
 } from "@horizon/core";
@@ -26,6 +27,15 @@ import {
   trimClean,
 } from "./runner-helpers.js";
 import type { BuiltInToolContext, BuiltInToolOutcome } from "./runner-tools.js";
+import {
+  type ToolBlockerClaim,
+  type ToolBlockerValidationResult,
+  type ToolBlockerVerdict,
+  formatToolBlockerCorrectionPrompt,
+  parseToolBlockerClaims,
+  summarizeUnsupportedToolBlockers,
+  validateToolBlockerClaims,
+} from "./tool-receipts.js";
 
 export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
 export type WorkerCompletionStatus = "completed" | "malformed" | "exhausted" | "failed";
@@ -69,6 +79,9 @@ export interface DelegatedWorkerResult {
   readonly entityKey?: string;
   readonly verdict?: "pass" | "fail";
   readonly output: string;
+  readonly toolBlockers?: readonly ToolBlockerClaim[];
+  readonly toolBlockerVerdicts?: readonly ToolBlockerVerdict[];
+  readonly unsupportedToolBlockers?: boolean;
 }
 
 export interface BackgroundWorkerHandle {
@@ -181,6 +194,7 @@ type WorkerAction =
       readonly type: "final";
       readonly verdict?: "pass" | "fail";
       readonly output: string;
+      readonly toolBlockers?: readonly ToolBlockerClaim[];
       readonly parseFailed?: boolean;
     };
 
@@ -485,7 +499,100 @@ function workerToolCatalog(mode: WorkerMode, depth: number, hasSandbox: boolean)
   return lines;
 }
 
-function parseWorkerAction(raw: string): WorkerAction {
+const WORKER_CATALOG_BUILTINS: readonly string[] = [
+  "sandbox.status",
+  "sandbox.repoSync",
+  "sandbox.fs",
+  "sandbox.exec",
+  "sandbox.browser",
+  "sandbox.devEnv",
+  "sandbox.runCode",
+  "sandbox.worktree",
+  "program.register",
+  "work.list",
+  "work.upsert",
+  "work.recordAttempt",
+  "work.recordDelivery",
+  "work.recordOutcome",
+  "work.getEvidence",
+  "backlog.list",
+  "backlog.upsert",
+  "backlog.recordOutcome",
+  "fleet.delegate",
+  "fleet.await",
+  "fleet.extendTurns",
+  "workspace.listFiles",
+  "workspace.readFile",
+  "workspace.writeFile",
+  "agent.updateMemory",
+  "wiki.list",
+  "wiki.search",
+  "wiki.read",
+  "web.search",
+  "web.fetch",
+];
+
+const WORKER_CORE_ALWAYS_ALLOWED = new Set([
+  "work.list",
+  "work.getEvidence",
+  "agent.updateMemory",
+  "fleet.extendTurns",
+]);
+
+export function buildWorkerToolCatalog(params: {
+  readonly mode: WorkerMode;
+  readonly depth: number;
+  readonly isReplay: boolean;
+  readonly hasSandbox: boolean;
+  readonly readOnlyConnectorNames?: Iterable<string>;
+  readonly explicitAllowlist?: readonly string[];
+}): ReadonlySet<string> {
+  const allowlist = params.explicitAllowlist ?? [];
+  const passesAllowlist = (tool: string): boolean =>
+    allowlist.length === 0 || WORKER_CORE_ALWAYS_ALLOWED.has(tool) || allowlist.includes(tool);
+  const probeArgsFor = (tool: string): Record<string, unknown> => {
+    if (tool === "sandbox.fs") {
+      return { op: "read" };
+    }
+    if (tool === "sandbox.devEnv") {
+      return { op: "inspect" };
+    }
+    if (tool === "sandbox.worktree") {
+      return { op: "list" };
+    }
+    if (tool === "workspace.writeFile") {
+      return { path: "agents/probe.md" };
+    }
+    return {};
+  };
+
+  const catalog = new Set<string>();
+  for (const tool of WORKER_CATALOG_BUILTINS) {
+    if (tool.startsWith("sandbox.") && !params.hasSandbox) {
+      continue;
+    }
+    if ((tool === "web.search" || tool === "web.fetch") && params.isReplay) {
+      continue;
+    }
+    if (
+      passesAllowlist(tool) &&
+      isToolAllowedForWorker(tool, probeArgsFor(tool), params.mode, params.depth)
+    ) {
+      catalog.add(tool);
+    }
+  }
+  if (params.readOnlyConnectorNames) {
+    for (const tool of params.readOnlyConnectorNames) {
+      const clean = tool.trim();
+      if (clean && passesAllowlist(clean)) {
+        catalog.add(clean);
+      }
+    }
+  }
+  return catalog;
+}
+
+export function parseWorkerAction(raw: string): WorkerAction {
   const jsonText = extractFirstJsonObject(raw);
   if (!jsonText) {
     const looksLikeXmlTool = raw.includes("<invoke") || raw.includes("</invoke>");
@@ -522,11 +629,13 @@ function parseWorkerAction(raw: string): WorkerAction {
     const findings = Array.isArray(obj.findings)
       ? obj.findings.map((f) => (typeof f === "string" ? `- ${f}` : `- ${JSON.stringify(f)}`))
       : [];
+    const toolBlockers = parseToolBlockerClaims(obj.toolBlockers);
     const output = findings.length > 0 ? `${summary}\n${findings.join("\n")}` : summary;
     return {
       type: "final",
       ...(verdict ? { verdict } : {}),
       output,
+      ...(toolBlockers ? { toolBlockers } : {}),
     };
   } catch {
     return { type: "final", output: raw.trim(), parseFailed: true };
@@ -609,6 +718,7 @@ export async function runDelegatedWorker(
     spec.mode === "verify"
       ? '- Final verdict: {"type":"final","verdict":"pass"|"fail","summary":"concise evidence","findings":["exact file:line or test result"]}'
       : '- Final deliverable: {"type":"final","summary":"compressed high-signal deliverable","findings":["exact file:line, diff, or verified fact"]}',
+    'If you believe a tool blocked you, list it in toolBlockers with its exact receiptSeq (e.g. [{"tool":"sandbox.exec","receiptSeq":7}]); the host verifies every toolBlockers claim against your recorded receipts.',
   ].join("\n");
 
   const entityHistory =
@@ -749,6 +859,25 @@ export async function runDelegatedWorker(
   let extensionsUsed = 0;
   let completedWithFinal = false;
   let exitedMalformed = false;
+  let blockerCorrectionUsed = false;
+  let workerBlockerValidation: ToolBlockerValidationResult | null = null;
+  let finalToolBlockers: readonly ToolBlockerClaim[] | undefined;
+  const workerEvents: TraceEvent[] = [];
+  const readOnlyConnectorNames =
+    ctx.readOnlyConnectors?.names ??
+    (ctx.readOnlyConnectors?.toolLines ?? [])
+      .map((line) => /^-\s+([a-zA-Z0-9_.-]+)/.exec(line.trim())?.[1] ?? "")
+      .filter(Boolean);
+  const workerCatalog = buildWorkerToolCatalog({
+    mode: spec.mode,
+    depth,
+    isReplay: ctx.isReplay,
+    hasSandbox,
+    readOnlyConnectorNames,
+    ...(spec.persistentAgent?.allowedTools
+      ? { explicitAllowlist: spec.persistentAgent.allowedTools }
+      : {}),
+  });
   const workerSeenNudges = new Set<string>(initialNudges);
   let lastWorkerDailyCap = ctx.getLiveBudgetStatus?.().dailyCapUsd;
 
@@ -849,6 +978,46 @@ export async function runDelegatedWorker(
             'FORMAT ERROR: Never emit XML <invoke> tags. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","summary":"...","findings":[...]}.',
         });
         continue;
+      }
+      if (!action.parseFailed && action.toolBlockers && action.toolBlockers.length > 0) {
+        const validation = validateToolBlockerClaims({
+          claims: action.toolBlockers,
+          events: workerEvents,
+          catalog: workerCatalog,
+          workerId,
+        });
+        if (validation.unsupported) {
+          const canCorrect =
+            !blockerCorrectionUsed &&
+            stepIdx + 1 < currentMaxSteps &&
+            !ctx.isBudgetExhausted?.() &&
+            (ctx.isReplay || !ctx.isCrewPaused?.());
+          if (canCorrect) {
+            blockerCorrectionUsed = true;
+            messages.push({ role: "assistant", content: res.content.slice(0, 500) });
+            messages.push({
+              role: "user",
+              content: formatToolBlockerCorrectionPrompt({
+                validation,
+                catalog: workerCatalog,
+                events: workerEvents,
+                workerId,
+              }),
+            });
+            continue;
+          }
+          workerBlockerValidation = validation;
+          finalToolBlockers = action.toolBlockers;
+          completedWithFinal = false;
+          finalVerdict = spec.mode === "verify" ? "fail" : action.verdict;
+          finalOutput = `${summarizeUnsupportedToolBlockers(validation)}\n${action.output}`;
+          break;
+        }
+        workerBlockerValidation = validation;
+        finalToolBlockers = action.toolBlockers;
+      } else {
+        workerBlockerValidation = null;
+        finalToolBlockers = undefined;
       }
       completedWithFinal = !action.parseFailed;
       exitedMalformed = Boolean(action.parseFailed);
@@ -977,8 +1146,9 @@ export async function runDelegatedWorker(
 
     toolCalls += 1;
     const toolEndMs = ctx.nowMs();
-    ctx.recordEvent({
-      seq: ctx.nextSeq(),
+    const receiptSeq = ctx.nextSeq();
+    const toolEvent: TraceEvent = {
+      seq: receiptSeq,
       atMs: toolStartMs,
       kind: "tool_call",
       tool: action.tool,
@@ -988,7 +1158,9 @@ export async function runDelegatedWorker(
       result: boundJsonValue(observation, 40, 4_000),
       durationMs: Math.max(0, toolEndMs - toolStartMs),
       provenance: [{ path: "/", kind: "recorded" }],
-    });
+    };
+    workerEvents.push(toolEvent);
+    ctx.recordEvent(toolEvent);
 
     const remaining = currentMaxSteps - stepIdx - 1;
     const obsText = JSON.stringify(boundJsonValue(observation, 60, 10_000)).slice(0, 16_000);
@@ -1019,8 +1191,8 @@ export async function runDelegatedWorker(
       role: "user",
       content:
         remaining <= 1
-          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.${extendHint}`
-          : `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
+          ? `Tool result (${action.tool}, receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: return {"type":"final",...} now with your compressed deliverable.${extendHint}`
+          : `Tool result (${action.tool}, receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or return {"type":"final",...}.`,
     });
   }
 
@@ -1028,7 +1200,24 @@ export async function runDelegatedWorker(
     await scopedPool.awaitWorkers({ mode: "all" });
   }
 
-  const hitStepLimit = !completedWithFinal && !exitedMalformed && stepsUsed >= currentMaxSteps;
+  const hasUnsupportedBlockers = Boolean(workerBlockerValidation?.unsupported);
+  if (hasUnsupportedBlockers && workerBlockerValidation) {
+    ctx.recordEvent({
+      seq: ctx.nextSeq(),
+      atMs: ctx.nowMs(),
+      kind: "decision",
+      plane: "agent",
+      summary: `Worker "${spec.role}" (${workerId}): ${summarizeUnsupportedToolBlockers(workerBlockerValidation)}`,
+      outcome: "Rejected unsupported tool blocker claims",
+      toolBlockerVerdicts: workerBlockerValidation.verdicts,
+    });
+  }
+
+  const hitStepLimit =
+    !completedWithFinal &&
+    !exitedMalformed &&
+    !hasUnsupportedBlockers &&
+    stepsUsed >= currentMaxSteps;
   if (!finalOutput) {
     finalOutput = `Completed ${stepsUsed}/${currentMaxSteps} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
@@ -1039,13 +1228,13 @@ export async function runDelegatedWorker(
   }
   const completionStatus: WorkerCompletionStatus = exitedMalformed
     ? "malformed"
-    : finalVerdict === "fail"
+    : hasUnsupportedBlockers || finalVerdict === "fail"
       ? "failed"
       : hitStepLimit
         ? "exhausted"
         : "completed";
 
-  if (canUseWorkspaceDisk && spec.entityKey && !exitedMalformed) {
+  if (canUseWorkspaceDisk && spec.entityKey && !exitedMalformed && !hasUnsupportedBlockers) {
     const finishNow = ctx.nowMs();
     const stamp = new Date(finishNow).toISOString().slice(0, 19);
     const endRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
@@ -1114,6 +1303,9 @@ export async function runDelegatedWorker(
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
     summary: finalOutput.slice(0, 2_400),
+    ...(workerBlockerValidation && workerBlockerValidation.verdicts.length > 0
+      ? { toolBlockerVerdicts: workerBlockerValidation.verdicts }
+      : {}),
   });
   ctx.onProgress?.(`Finished ${spec.role} (${spec.mode})`);
 
@@ -1144,6 +1336,11 @@ export async function runDelegatedWorker(
     costUsd: Number(workerCostUsd.toFixed(4)),
     ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
+    ...(finalToolBlockers ? { toolBlockers: finalToolBlockers } : {}),
+    ...(workerBlockerValidation && workerBlockerValidation.verdicts.length > 0
+      ? { toolBlockerVerdicts: workerBlockerValidation.verdicts }
+      : {}),
+    ...(hasUnsupportedBlockers ? { unsupportedToolBlockers: true } : {}),
     output: finalOutput.slice(0, 6_000),
   };
 }

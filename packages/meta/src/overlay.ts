@@ -1,6 +1,7 @@
 import type {
   FieldProvenanceEntry,
   FieldProvenanceKind,
+  ReplayForkMetadata,
   SessionRecord,
   TraceEvent,
 } from "@horizon/core";
@@ -47,21 +48,44 @@ export interface IndexedRecordedHistory {
 }
 
 /**
- * Indexes recorded sessions while enforcing the ADR 0004 personal-scope privacy floor:
- * `scope: "personal"` sessions and events are excluded unless `allowPersonal` is explicitly true.
+ * Indexes recorded sessions while enforcing:
+ * 1. ADR 0004 personal-scope privacy floor (`scope: "personal"` excluded unless `allowPersonal`).
+ * 2. Strict causal fork boundary: when `fork` is provided, sessions that started AFTER the forked
+ *    session and events strictly after `fork.forkEventSeq` on the forked session are excluded so
+ *    zero future-session leakage can contaminate paired replay.
  */
 export function indexRecordedHistory(
   sessions: readonly SessionRecord[],
   allowPersonal: boolean,
+  fork?: ReplayForkMetadata,
 ): IndexedRecordedHistory {
   const allowedHistory: TraceEvent[] = [];
   const exactReadIndex = new Map<string, { readonly result: unknown; readonly seq: number }>();
+
+  const forkedSession = fork?.forkedFromSessionId
+    ? sessions.find((s) => s.sessionId === fork.forkedFromSessionId)
+    : undefined;
+  const maxSessionStartMs = forkedSession?.startedAtMs;
 
   for (const session of sessions) {
     if (session.scope === "personal" && !allowPersonal) {
       continue;
     }
+    if (
+      maxSessionStartMs !== undefined &&
+      session.sessionId !== forkedSession?.sessionId &&
+      session.startedAtMs > maxSessionStartMs
+    ) {
+      continue;
+    }
+    const maxEventSeq =
+      fork?.forkedFromSessionId === session.sessionId && fork.forkEventSeq > 0
+        ? fork.forkEventSeq
+        : undefined;
     for (const evt of session.events) {
+      if (maxEventSeq !== undefined && evt.seq > maxEventSeq) {
+        continue;
+      }
       const isPersonal =
         (evt.kind === "tool_call" || evt.kind === "inbound_trigger") && evt.scope === "personal";
       if (isPersonal && !allowPersonal) {

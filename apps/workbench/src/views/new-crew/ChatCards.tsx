@@ -1,5 +1,5 @@
-import type { CrewMode, CrewModelTier, CrewPlan, PlanScenario } from "@horizon/core";
-import { ArrowRight, Check, FileCode2, Pencil, Plus, Shield, Sparkles, X } from "lucide-react";
+import type { CrewMode, CrewModelTier, PlanScenario } from "@horizon/core";
+import { ArrowRight, Check, Pencil } from "lucide-react";
 import { useState } from "react";
 import { Button } from "../../components/Button";
 import {
@@ -7,227 +7,6 @@ import {
   type MentionOption,
   renderWithMentions,
 } from "../../components/MentionInput";
-import { Switch } from "../../components/Switch";
-
-export function PlanCard({ plan }: { readonly plan: CrewPlan }) {
-  return (
-    <div className="space-y-3.5">
-      <p className="text-[15px] leading-[1.45] font-medium text-[var(--ink)]">{plan.goal}</p>
-
-      <ul className="tabular-nums flex flex-wrap gap-x-5 gap-y-1 text-[12.5px]">
-        {plan.kpis.map((k) => (
-          <li key={k.label} className="text-[var(--ink-secondary)]">
-            {k.label} <span className="font-medium text-[var(--ink)]">{k.target}</span>
-          </li>
-        ))}
-      </ul>
-
-      <p className="border-t border-[var(--border)] pt-3 text-[12px] text-[var(--muted)]">
-        Runs continuously · Wakes on {plan.trigger.label.toLowerCase()} · Context:{" "}
-        <span className="text-[var(--ink-secondary)]">{plan.sources.join(", ")}</span>
-      </p>
-
-      <details className="text-[12.5px]">
-        <summary className="cursor-pointer text-[12px] text-[var(--muted)] hover:text-[var(--ink)]">
-          Initial architecture ({plan.scripts.length} deterministic modules · {plan.agents.length}{" "}
-          agent roles)
-        </summary>
-        <div className="mt-3 grid grid-cols-1 gap-x-6 gap-y-4 border-t border-[var(--border)] pt-3 sm:grid-cols-2">
-          <div>
-            <div className="text-[12px] font-semibold text-[var(--ink-secondary)]">
-              Deterministic code · $0
-            </div>
-            <ul className="mt-2 space-y-2">
-              {plan.scripts.map((s) => (
-                <li key={s.path} className="flex items-start gap-2">
-                  <FileCode2
-                    aria-hidden="true"
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-secondary)]"
-                  />
-                  <span className="min-w-0">
-                    <span className="font-mono-code block truncate text-[12px] text-[var(--ink)]">
-                      {s.path}
-                    </span>
-                    <span className="line-clamp-2 block text-[12px] text-[var(--muted)]">
-                      {s.does}
-                    </span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-          <div>
-            <div className="text-[12px] font-semibold text-[var(--ink-secondary)]">
-              Autonomous judgment
-            </div>
-            <ul className="mt-2 space-y-2">
-              {plan.agents.map((a) => (
-                <li key={a.name} className="flex items-start gap-2">
-                  <Sparkles
-                    aria-hidden="true"
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--muted)]"
-                  />
-                  <span className="min-w-0">
-                    <span className="block text-[12.5px] font-medium text-[var(--ink)]">
-                      {a.name}
-                    </span>
-                    <span className="line-clamp-2 block text-[12px] text-[var(--muted)]">
-                      {a.role}
-                    </span>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </details>
-    </div>
-  );
-}
-
-interface GuardrailsCardProps {
-  readonly plan: CrewPlan;
-  readonly mentions?: readonly MentionOption[];
-  readonly onToggle: (guardrailId: string) => void;
-  readonly onEdit: (guardrailId: string, text: string) => void;
-  readonly onRemove: (guardrailId: string) => void;
-  readonly onAdd: (text: string) => void;
-}
-
-export function GuardrailsCard({
-  plan,
-  mentions = [],
-  onToggle,
-  onEdit,
-  onRemove,
-  onAdd,
-}: GuardrailsCardProps) {
-  const [draft, setDraft] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editText, setEditText] = useState("");
-
-  function startEdit(id: string, text: string) {
-    setEditingId(id);
-    setEditText(text);
-  }
-
-  function saveEdit(id: string) {
-    if (editText.trim()) {
-      onEdit(id, editText);
-    }
-    setEditingId(null);
-  }
-
-  return (
-    <div>
-      <ul className="-mt-2 divide-y divide-[var(--border)]">
-        {plan.guardrails.map((g) => {
-          const editing = editingId === g.id;
-          return (
-            <li key={g.id} className="group flex items-center gap-2.5 py-2">
-              <Shield
-                aria-hidden="true"
-                className={`h-3.5 w-3.5 shrink-0 ${g.enabled ? "text-[var(--ink-secondary)]" : "text-[var(--faint)]"}`}
-                strokeWidth={1.75}
-              />
-              {editing ? (
-                <form
-                  className="flex min-w-0 flex-1 items-center gap-1.5"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    saveEdit(g.id);
-                  }}
-                >
-                  <MentionInput
-                    autoFocus
-                    ariaLabel="Edit guardrail"
-                    value={editText}
-                    onChange={setEditText}
-                    options={mentions}
-                    onEscape={() => setEditingId(null)}
-                    className="h-7 w-full rounded-[6px] border border-[var(--accent)] bg-[var(--bg)] px-2 text-[13px] text-[var(--ink)] outline-none"
-                  />
-                  <Button type="submit" variant="secondary" className="h-7 px-2 text-[12px]">
-                    Save
-                  </Button>
-                  <button
-                    type="button"
-                    aria-label="Cancel edit"
-                    onClick={() => setEditingId(null)}
-                    className="flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </form>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => startEdit(g.id, g.text)}
-                    title="Click to edit guardrail"
-                    className={`min-w-0 flex-1 text-left text-[13px] ${g.enabled ? "text-[var(--ink)]" : "text-[var(--muted)] line-through"}`}
-                  >
-                    {renderWithMentions(g.text)}
-                    {g.origin !== "suggested" ? (
-                      <span className="ml-2 text-[11.5px] text-[var(--muted)] no-underline">
-                        {g.origin === "correction" ? "from your correction" : "edited"}
-                      </span>
-                    ) : null}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Edit guardrail: ${g.text}`}
-                    onClick={() => startEdit(g.id, g.text)}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--muted)] opacity-60 transition-opacity duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] group-hover:opacity-100"
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </button>
-                  <Switch checked={g.enabled} label={g.text} onChange={() => onToggle(g.id)} />
-                  <button
-                    type="button"
-                    aria-label={`Remove guardrail: ${g.text}`}
-                    onClick={() => onRemove(g.id)}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--muted)] opacity-60 transition-opacity duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] group-hover:opacity-100"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-      <form
-        className="mt-2 flex items-center gap-2 border-t border-[var(--border)] pt-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (draft.trim()) {
-            onAdd(draft);
-            setDraft("");
-          }
-        }}
-      >
-        <Plus aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
-        <MentionInput
-          value={draft}
-          onChange={setDraft}
-          options={mentions}
-          ariaLabel="Add guardrail"
-          placeholder="Add guardrail, e.g. Ask @name before merging or pushing"
-          className="h-7 w-full bg-transparent text-[13px] outline-none placeholder:text-[var(--faint)]"
-        />
-        <Button
-          type="submit"
-          variant="secondary"
-          disabled={!draft.trim()}
-          className="h-7 px-2.5 text-[12.5px]"
-        >
-          Add
-        </Button>
-      </form>
-    </div>
-  );
-}
 
 interface SimulationCardProps {
   readonly scenarios: readonly PlanScenario[];
@@ -405,6 +184,8 @@ interface LaunchBarProps {
   readonly modelTier: CrewModelTier;
   readonly dailyBudgetUsd: number;
   readonly hideNameInput?: boolean;
+  readonly launching?: boolean;
+  readonly launchError?: string | null;
   readonly onName: (name: string) => void;
   readonly onModelTier: (tier: CrewModelTier) => void;
   readonly onDailyBudget: (usd: number) => void;
@@ -412,8 +193,14 @@ interface LaunchBarProps {
 }
 
 export function LaunchBar(props: LaunchBarProps) {
-  const ready = props.pending === 0 && props.name.trim().length > 0 && !props.nameTaken;
+  const ready =
+    !props.launching && props.pending === 0 && props.name.trim().length > 0 && !props.nameTaken;
   const activeTier = MODEL_TIERS.find((t) => t.id === props.modelTier) ?? MODEL_TIERS[1];
+  const helperText = props.nameTaken
+    ? "A crew with this name already exists."
+    : props.pending > 0
+      ? `Approve or edit ${props.pending} pending launch ${props.pending === 1 ? "check" : "checks"} above before launching.`
+      : "Dry run drafts without sending. Active works continuously within your budget and guardrails.";
 
   return (
     <div className="space-y-4">
@@ -483,25 +270,22 @@ export function LaunchBar(props: LaunchBarProps) {
             />
           </label>
         ) : (
-          <p className="min-w-0 flex-1 text-[12px] text-[var(--muted)]">
-            {props.nameTaken
-              ? "A crew with this name already exists."
-              : "Dry run drafts without sending. Active works continuously within your budget and guardrails."}
-          </p>
+          <p className="min-w-0 flex-1 text-[12px] text-[var(--muted)]">{helperText}</p>
         )}
         <div className="flex shrink-0 items-center gap-2">
           <Button disabled={!ready} onClick={() => props.onLaunch("dry_run")}>
-            Dry run
+            {props.launching ? "Validating…" : "Dry run"}
           </Button>
           <Button variant="primary" disabled={!ready} onClick={() => props.onLaunch("guarded")}>
-            Launch <ArrowRight className="h-3.5 w-3.5" />
+            {props.launching ? "Launching…" : "Launch"} <ArrowRight className="h-3.5 w-3.5" />
           </Button>
         </div>
         {!props.hideNameInput ? (
-          <p className="w-full text-[12px] text-[var(--muted)]">
-            {props.nameTaken
-              ? "A crew with this name already exists."
-              : "Dry run drafts without sending. Active works continuously toward the goal within your budget and guardrails."}
+          <p className="w-full text-[12px] text-[var(--muted)]">{helperText}</p>
+        ) : null}
+        {props.launchError ? (
+          <p role="alert" className="w-full text-[12.5px] font-medium text-[var(--danger)]">
+            {props.launchError}
           </p>
         ) : null}
       </div>

@@ -135,24 +135,41 @@ export interface ReplayForkMetadata {
   readonly arm: "control" | "candidate";
 }
 
+export type RunStepStatus = "progressed" | "waiting" | "blocked" | "needs_human_input";
+
+export interface KpiReadingRecord {
+  readonly value: number;
+  readonly display?: string;
+  readonly evidence: string;
+  readonly unit?: string;
+  readonly measuredAtMs?: number;
+  readonly sampleSize?: number;
+  readonly populationSize?: number;
+  readonly coverage?: number;
+  readonly source?: string;
+  readonly sourceRevision?: string;
+  readonly guardrailReadings?: Readonly<Record<string, number>>;
+}
+
 export interface SessionOutcome {
   readonly passed: boolean;
+  readonly status?: RunStepStatus;
   readonly primaryScore: number;
   readonly counterMetric: number;
   readonly summary?: string;
+  readonly blockedReason?: string;
+  readonly waitingOn?: string;
+  readonly waitingDependency?: string;
+  readonly dueAtMs?: number;
+  readonly ownerRole?: string;
+  readonly workItemId?: string;
+  readonly workItemRevision?: number;
+  readonly missingEvidence?: readonly string[];
+  readonly evidence?: readonly string[];
   readonly scoreBreakdown?: RunScoreBreakdown;
   readonly outcomeAxes?: RunOutcomeAxes;
   readonly scoreLabel?: string;
-  readonly kpiReadings?: Readonly<
-    Record<
-      string,
-      {
-        readonly value: number;
-        readonly display?: string;
-        readonly evidence: string;
-      }
-    >
-  >;
+  readonly kpiReadings?: Readonly<Record<string, KpiReadingRecord>>;
 }
 
 export interface SessionRecord {
@@ -227,6 +244,12 @@ export interface HarnessPatch {
   readonly version: string;
   /** True when a topology or program patch expands external write-tool permissions (always human-gated). */
   readonly expandsWritePermissions?: boolean;
+  /** True when candidate content + companions are identical to current disk state (no-op). */
+  readonly isNoOp?: boolean;
+  /** True when candidate modifies budget caps or spend limits (always human-gated). */
+  readonly modifiesBudget?: boolean;
+  /** True when one or more required historical session snapshots were missing during replay. */
+  readonly missingHistoricalSnapshot?: boolean;
 }
 
 export interface CaseRunSummary {
@@ -269,6 +292,11 @@ export interface ReplayVerdict {
   readonly avgCostUsd: number;
   readonly controlAvgCostUsd: number;
   readonly maxCounterMetric: number;
+  readonly controlCounterMetricMax?: number;
+  readonly controlFailed?: boolean;
+  readonly missingSnapshotsCount?: number;
+  /** Marks verdict as offline simulation evidence — never realized production business impact. */
+  readonly replayOnlyEvidence?: true;
   readonly inferredFieldRatio: number;
   readonly holdout?: MockHoldoutReport;
   readonly trajectorySummary?: TrajectorySummary;
@@ -317,14 +345,52 @@ export function evaluatePromotionGate(
   policy: PromotionGatePolicy,
   evaluatedAtMs = 0,
 ): PromotionGateDecision {
-  if (HUMAN_GATED_KINDS.has(patch.targetKind) || patch.expandsWritePermissions === true) {
+  if (patch.isNoOp === true) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "revise",
+      reason: "No-op candidate produces zero harness diff and earns no gain.",
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  if (patch.missingHistoricalSnapshot === true || (verdict.missingSnapshotsCount ?? 0) > 0) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "revise",
+      reason: `Missing historical session snapshot(s) (${verdict.missingSnapshotsCount ?? 1}); paired replay cannot verify this proposal.`,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  if (
+    HUMAN_GATED_KINDS.has(patch.targetKind) ||
+    patch.expandsWritePermissions === true ||
+    patch.modifiesBudget === true
+  ) {
     const reason = patch.expandsWritePermissions
       ? "Safety floor: expanding external write-tool permissions never auto-promotes and requires human Inbox approval."
-      : `Safety floor: ${patch.targetKind} edits never auto-promote and require human Inbox approval.`;
+      : patch.modifiesBudget
+        ? "Safety floor: budget-cap edits never auto-promote and require human Inbox approval."
+        : `Safety floor: ${patch.targetKind} edits never auto-promote and require human Inbox approval.`;
     return {
       proposalId: verdict.proposalId,
       outcome: "route_to_inbox",
       reason,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
+  const totalControlRuns = verdict.cases.reduce((acc, c) => acc + c.controlRunsTotal, 0);
+  if (verdict.controlFailed === true || (verdict.cases.length > 0 && totalControlRuns === 0)) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "revise",
+      reason:
+        "Control arm failed or lacked valid baseline trials; refusing to attribute gain to candidate.",
       verdict,
       evaluatedAtMs,
     };
@@ -352,11 +418,20 @@ export function evaluatePromotionGate(
     };
   }
 
-  // Paired control-arm guard check: only fail when candidate regresses BELOW control arm.
+  // Paired control-arm guard check: require valid control baseline and reject any regression below control.
   const tolerance = policy.guardRegressionTolerance ?? 0;
   for (const c of verdict.cases) {
-    if (c.role !== "guard" || c.runsTotal === 0 || c.controlRunsTotal === 0) {
+    if (c.role !== "guard" || c.runsTotal === 0) {
       continue;
+    }
+    if (c.controlRunsTotal === 0) {
+      return {
+        proposalId: verdict.proposalId,
+        outcome: "revise",
+        reason: `Guard case "${c.caseId}" had no control-arm baseline trials; cannot certify non-regression.`,
+        verdict,
+        evaluatedAtMs,
+      };
     }
     const candRate = c.runsPassed / c.runsTotal;
     const ctrlRate = c.controlRunsPassed / c.controlRunsTotal;
@@ -369,6 +444,19 @@ export function evaluatePromotionGate(
         evaluatedAtMs,
       };
     }
+  }
+
+  if (
+    verdict.controlCounterMetricMax !== undefined &&
+    verdict.maxCounterMetric > verdict.controlCounterMetricMax + 1e-6
+  ) {
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "revise",
+      reason: `Guardrail counter-metric regressed above control (${verdict.maxCounterMetric.toFixed(3)} vs control ${verdict.controlCounterMetricMax.toFixed(3)}).`,
+      verdict,
+      evaluatedAtMs,
+    };
   }
 
   // Only enforce LLM mock holdout accuracy when replay actually relied on inferred mock fields.

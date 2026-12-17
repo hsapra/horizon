@@ -13,6 +13,7 @@ import type { GmailEventPoller } from "../gmail-poller.js";
 import type { OrgModelConfig } from "../llm-adapter.js";
 import type { OAuthManager } from "../oauth.js";
 import type { OrgConnectorId, PersistedOrgMeta } from "../persistence.js";
+import type { ReconcileWriteHook } from "../runner-connectors.js";
 import type { SandboxManager } from "../sandbox-manager.js";
 import {
   type AuthenticatedSession,
@@ -56,6 +57,7 @@ export interface RouteContext {
   readonly sandboxManager: SandboxManager;
   readonly activeRunsByCrew: Map<string, Set<string>>;
   readonly pendingWrites: Map<string, PendingToolWrite>;
+  readonly reconcileWrite?: ReconcileWriteHook;
   readonly sessionStore: SessionStore;
   readonly validSessionTokens: Set<string>;
   readonly usedInvites: Set<string>;

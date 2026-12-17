@@ -118,6 +118,8 @@ export interface CounterfactualWorldOptions {
   readonly allowPersonalRecordings?: boolean;
   readonly personas?: readonly PersonaSpec[];
   readonly fork?: ReplayForkMetadata;
+  /** Optional per-trial frozen inference cache shared across paired control & candidate arms. */
+  readonly sharedReadCache?: Map<string, { readonly value: unknown; readonly confidence?: number }>;
   readonly toolMock?: PerToolMock;
   readonly worldScheduler?: WorldScheduler;
   readonly worldAgent?: WorldModelAgent;
@@ -172,6 +174,7 @@ export function createCounterfactualWorld(
   const { allowedHistory, exactReadIndex: exactIndex } = indexRecordedHistory(
     options.recordedSessions ?? [],
     allowPersonal,
+    options.fork,
   );
 
   let totalFields = 0;
@@ -361,13 +364,21 @@ export function createCounterfactualWorld(
       });
       statefulEvidence.push(...searchHistoryEvidence(allowedHistory, tool, args).slice(0, 5));
 
-      const inferred = await options.toolMock.inferRead({
-        nowMs: clockMs,
-        tool,
-        args,
-        overlay,
-        evidence: statefulEvidence,
-      });
+      const sharedKey = `stateful:${worldRevision}:${key}`;
+      const sharedHit = options.sharedReadCache?.get(sharedKey);
+      const inferred =
+        sharedHit !== undefined
+          ? structuredClone(sharedHit)
+          : await options.toolMock.inferRead({
+              nowMs: clockMs,
+              tool,
+              args,
+              overlay,
+              evidence: statefulEvidence,
+            });
+      if (sharedHit === undefined && options.sharedReadCache) {
+        options.sharedReadCache.set(sharedKey, structuredClone(inferred));
+      }
       return finishRead({
         tool,
         scope,
@@ -462,15 +473,23 @@ export function createCounterfactualWorld(
       });
     }
 
-    // Tier 4: Inference fallback (written back to overlay so later reads agree)
+    // Tier 4: Inference fallback (frozen in sharedReadCache across paired arms + written back to overlay)
     if (options.toolMock?.inferRead) {
-      const inferred = await options.toolMock.inferRead({
-        nowMs: clockMs,
-        tool,
-        args,
-        overlay,
-        evidence,
-      });
+      const sharedKey = `infer:${worldRevision}:${key}`;
+      const sharedHit = options.sharedReadCache?.get(sharedKey);
+      const inferred =
+        sharedHit !== undefined
+          ? structuredClone(sharedHit)
+          : await options.toolMock.inferRead({
+              nowMs: clockMs,
+              tool,
+              args,
+              overlay,
+              evidence,
+            });
+      if (sharedHit === undefined && options.sharedReadCache) {
+        options.sharedReadCache.set(sharedKey, structuredClone(inferred));
+      }
       return finishRead({
         tool,
         scope,

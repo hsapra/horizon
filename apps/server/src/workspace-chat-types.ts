@@ -22,47 +22,6 @@ export interface WorkspaceChatRequest {
   readonly attachments?: readonly WorkspaceChatAttachment[];
 }
 
-export type WorkspaceChatAction =
-  | { readonly type: "nudge_crew"; readonly crewId: string; readonly text: string }
-  | {
-      readonly type: "update_crew_status";
-      readonly crewId: string;
-      readonly status: "active" | "dry-run" | "paused";
-    }
-  | {
-      readonly type: "update_crew_autonomy";
-      readonly crewId: string;
-      readonly autonomy: AutonomyTier;
-    }
-  | {
-      readonly type: "update_crew_budget";
-      readonly crewId: string;
-      readonly dailyBudgetUsd: number;
-    }
-  | { readonly type: "add_crew_guardrail"; readonly crewId: string; readonly rule: string }
-  | { readonly type: "remove_crew_guardrail"; readonly crewId: string; readonly rule: string }
-  | { readonly type: "trigger_crew_run"; readonly crewId: string; readonly reason?: string }
-  | { readonly type: "trigger_meta_loop"; readonly crewId: string }
-  | {
-      readonly type: "rollback_proposal";
-      readonly crewId: string;
-      readonly proposalId: string;
-    }
-  | {
-      readonly type: "update_org_settings";
-      readonly monthlyCapUsd?: number;
-      readonly model?: string;
-      readonly reasoningEffort?: ReasoningEffort;
-      readonly speedMode?: "standard" | "fast";
-      readonly defaultSandboxPoolId?: string;
-    }
-  | {
-      readonly type: "resolve_inbox_item";
-      readonly itemId: string;
-      readonly decision: "approve" | "decline";
-      readonly note?: string;
-    };
-
 export interface WorkspaceChatActionReceipt {
   readonly type: string;
   readonly label: string;

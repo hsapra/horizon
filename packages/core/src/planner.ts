@@ -18,8 +18,18 @@ import type {
 } from "./types.js";
 
 export interface PlanKpi {
+  readonly id?: string;
   readonly label: string;
   readonly target: string;
+  readonly direction?: "lower_is_better" | "higher_is_better";
+  readonly targetValue?: number;
+  readonly unit?: string;
+  readonly baselineValue?: number;
+  readonly source?: string;
+  readonly population?: string;
+  readonly window?: string;
+  readonly minCoverage?: number;
+  readonly maxAgeMs?: number;
 }
 
 export interface PlanScript {
@@ -259,7 +269,16 @@ export function updatePlanKpi(
   }
   return {
     ...plan,
-    kpis: plan.kpis.map((k, i) => (i === index ? { label: nextLabel, target: nextTarget } : k)),
+    kpis: plan.kpis.map((k, i) => {
+      if (i !== index) {
+        return k;
+      }
+      const targetChanged = nextTarget !== k.target;
+      const { targetValue: _tv, direction: _dir, unit: _u, ...metadata } = k;
+      return targetChanged
+        ? { ...metadata, label: nextLabel, target: nextTarget }
+        : { ...k, label: nextLabel, target: nextTarget };
+    }),
   };
 }
 
@@ -422,6 +441,32 @@ export function launchCrew(
     hasSlackChannel && !crew.access.surfaces.includes("Slack")
       ? ([...crew.access.surfaces, "Slack"] as const)
       : crew.access.surfaces;
+  const enrichedResponsibilities = crew.responsibilities.map((r, idx) => {
+    const planKpi = plan.kpis[idx];
+    return {
+      ...r,
+      metrics: r.metrics.map((m, mIdx) => {
+        const kpiDef = mIdx === 0 ? planKpi : undefined;
+        return {
+          ...m,
+          ...(kpiDef?.id ? { id: kpiDef.id } : {}),
+          responsibilityId: r.id,
+          status: "unknown" as const,
+          ...(kpiDef?.direction ? { direction: kpiDef.direction } : {}),
+          ...(kpiDef?.targetValue !== undefined ? { targetValue: kpiDef.targetValue } : {}),
+          ...(kpiDef?.unit ? { unit: kpiDef.unit } : {}),
+          ...(kpiDef?.baselineValue !== undefined ? { baselineValue: kpiDef.baselineValue } : {}),
+          ...(kpiDef?.source ? { source: kpiDef.source } : {}),
+          ...(kpiDef?.population ? { population: kpiDef.population } : {}),
+          ...(kpiDef?.window ? { window: kpiDef.window } : {}),
+          ...(kpiDef?.minCoverage !== undefined ? { minCoverage: kpiDef.minCoverage } : {}),
+          ...(kpiDef?.maxAgeMs !== undefined ? { maxAgeMs: kpiDef.maxAgeMs } : {}),
+        };
+      }),
+    };
+  });
+  const primaryMetricId = enrichedResponsibilities[0]?.metrics[0]?.id;
+
   const launched: Crew = {
     ...crew,
     ownerId: effectiveOwnerId,
@@ -432,6 +477,7 @@ export function launchCrew(
     modelTier: effectiveTier,
     ...(effectiveBudget !== undefined ? { dailyBudgetUsd: effectiveBudget } : {}),
     codeShareHistory: [0],
+    responsibilities: enrichedResponsibilities,
     access: {
       ...crew.access,
       sharedTeams,
@@ -441,9 +487,13 @@ export function launchCrew(
     goal: {
       headline: plan.goal,
       kpiLabel: firstKpi?.label.toLowerCase() ?? "goal",
+      ...(primaryMetricId ? { primaryMetricId } : {}),
       currentLabel: "—",
       targetLabel: firstKpi?.target ?? "",
       progress: 0,
+      status: "unknown",
+      owner: crew.access.owner,
+      nextAction: "collect_evidence",
       secondary: "warming up",
     },
     fleet: {

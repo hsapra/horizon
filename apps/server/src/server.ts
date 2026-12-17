@@ -15,6 +15,7 @@ import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
 import { createCodeModeBridge } from "./code-mode-bridge.js";
 import type { PendingToolWrite } from "./crew-runner.js";
+import { reconcileRolloutJournal } from "./daemon-helpers.js";
 import { type CrewDaemon, createCrewDaemon } from "./daemon.js";
 import { readGitHubCliToken } from "./doctor.js";
 import { type ConnectorEventPoller, createConnectorEventPoller } from "./event-poller.js";
@@ -47,6 +48,7 @@ import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oau
 import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
+import { type ReconcileWriteHook, hydratePendingWritesFromStore } from "./runner-connectors.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import {
   type AuthenticatedSession,
@@ -78,6 +80,7 @@ export interface ControlPlaneOptions {
   readonly eventPollIntervalMs?: number;
   readonly allowLiveCli?: boolean;
   readonly readGitHubCliToken?: () => Promise<string | null>;
+  readonly reconcileWrite?: ReconcileWriteHook;
 }
 
 export interface HorizonControlPlane {
@@ -215,6 +218,18 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     skipContainerProbes: options.skipCliProbes ?? false,
   });
   const pendingWrites = new Map<string, PendingToolWrite>();
+  hydratePendingWritesFromStore(store, pendingWrites);
+  const rolloutRecovery = reconcileRolloutJournal({
+    store,
+    state,
+    dataDir: options.dataDir,
+    orgModel,
+    nowMs: nowMs(),
+  });
+  if (rolloutRecovery.reconciledCount > 0) {
+    state = rolloutRecovery.nextState;
+    persist();
+  }
   const proxy = createHorizonProxyServer({
     credentials: {
       getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
@@ -392,6 +407,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     sandboxManager,
     activeRunsByCrew,
     pendingWrites,
+    ...(options.reconcileWrite ? { reconcileWrite: options.reconcileWrite } : {}),
     sessionStore,
     validSessionTokens,
     usedInvites,

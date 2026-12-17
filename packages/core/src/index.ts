@@ -8,3 +8,4 @@ export * from "./scoring.js";
 export * from "./capabilities.js";
 export * from "./fleet-topology.js";
 export * from "./work-items.js";
+export * from "./metrics.js";

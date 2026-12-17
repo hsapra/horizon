@@ -11,6 +11,12 @@ import { useEffect, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
 import { LiveSpinner } from "../../components/LiveSpinner";
 import { GoalsPanel } from "./GoalsPanel";
+import {
+  formatCoverage,
+  formatMetricNextAction,
+  formatMetricStatus,
+  metricStatusTone,
+} from "./metricFormat";
 
 function formatElapsed(seconds: number): string {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
@@ -281,6 +287,17 @@ function GoalProgressSummary({
     "Just launched — completing its first baseline check.";
   const nextStep = crew.goal?.nextStep;
   const statsLine = crew.goal?.secondary;
+  const statusLabel = formatMetricStatus(crew.goal?.status);
+  const coverageText = formatCoverage(crew.goal?.coverage);
+  const freshnessText =
+    crew.goal?.freshnessOk === false ? "Stale" : crew.goal?.freshnessOk === true ? "Fresh" : null;
+  const outcomeMeta = [coverageText, freshnessText].filter(Boolean).join(" · ");
+  const ownerLabel = crew.goal?.owner ?? crew.access.owner;
+  const evidenceLabel = crew.goal?.evidence;
+  const blockerLabel = crew.goal?.blocker;
+  const nextActionLabel = crew.goal?.nextAction
+    ? formatMetricNextAction(crew.goal.nextAction)
+    : null;
 
   return (
     <section aria-labelledby="overview-heading">
@@ -311,6 +328,23 @@ function GoalProgressSummary({
       <div className="mt-2 space-y-3 border-y border-[var(--border)] py-4">
         <p className="text-[14.5px] leading-[1.45] font-medium text-[var(--ink)]">{goalText}</p>
         <dl className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-[var(--border)] pt-3 text-[13px] leading-[1.5] sm:grid-cols-[118px_minmax(0,1fr)]">
+          {crew.goal ? (
+            <>
+              <dt className="text-[var(--muted)]">Outcome</dt>
+              <dd className="tabular-nums flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[var(--ink)]">
+                <span className="font-medium">{crew.goal.currentLabel}</span>
+                <span className="text-[var(--muted)]">
+                  / {crew.goal.targetLabel} {crew.goal.kpiLabel}
+                </span>
+                <span className={`text-[12px] ${metricStatusTone(crew.goal.status)}`}>
+                  · {statusLabel}
+                </span>
+                {outcomeMeta ? (
+                  <span className="text-[12px] text-[var(--muted)]">· {outcomeMeta}</span>
+                ) : null}
+              </dd>
+            </>
+          ) : null}
           <dt className="text-[var(--muted)]">Overall progress</dt>
           <dd className="min-w-0">
             <ExpandableText
@@ -319,11 +353,35 @@ function GoalProgressSummary({
               className="text-[var(--ink-secondary)]"
             />
           </dd>
-          {nextStep ? (
+          {evidenceLabel ? (
             <>
-              <dt className="text-[var(--muted)]">Next milestone</dt>
+              <dt className="text-[var(--muted)]">Evidence</dt>
+              <dd className="min-w-0 break-words text-[12.5px] text-[var(--ink-secondary)]">
+                {evidenceLabel}
+              </dd>
+            </>
+          ) : null}
+          {ownerLabel ? (
+            <>
+              <dt className="text-[var(--muted)]">Owner</dt>
+              <dd className="text-[12.5px] text-[var(--ink-secondary)]">{ownerLabel}</dd>
+            </>
+          ) : null}
+          {blockerLabel ? (
+            <>
+              <dt className="text-[var(--muted)]">Blocker</dt>
+              <dd className="text-[12.5px] text-[var(--danger)]">{blockerLabel}</dd>
+            </>
+          ) : null}
+          {nextStep || nextActionLabel ? (
+            <>
+              <dt className="text-[var(--muted)]">Next action</dt>
               <dd className="min-w-0">
-                <ExpandableText text={nextStep} maxLines={3} className="text-[var(--ink)]" />
+                <ExpandableText
+                  text={nextStep ?? nextActionLabel ?? ""}
+                  maxLines={3}
+                  className="text-[var(--ink)]"
+                />
               </dd>
             </>
           ) : null}

@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { type Crew, type HorizonWorkbenchState, crewMode } from "@horizon/core";
 import {
   type CapabilityClaims,
@@ -28,6 +29,10 @@ export interface CodeModeBridge {
     input: {
       readonly relPath: string;
       readonly timeoutSec: number;
+      /** Optional host disk path to verify SHA-256 against pinned `versionHash`. */
+      readonly diskPath?: string;
+      /** Optional expected SHA-256 hex hash of the script being executed. */
+      readonly expectedVersionHash?: string;
       /** Optional explicit permission pin for a version-hashed FleetProgram. */
       readonly pinnedAllowedTools?: readonly string[];
     },
@@ -237,14 +242,34 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 
       const normPath = input.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
       const registeredProgram = crew.fleet?.scripts.find((s) => s.path === normPath);
+      const pinnedVersionHash = input.expectedVersionHash ?? registeredProgram?.versionHash;
+      if (pinnedVersionHash && input.diskPath) {
+        if (!existsSync(input.diskPath)) {
+          throw new Error(`program_version_hash_mismatch: missing script at ${normPath}`);
+        }
+        const actualHash = createHash("sha256")
+          .update(readFileSync(input.diskPath, "utf8"))
+          .digest("hex");
+        if (actualHash !== pinnedVersionHash) {
+          throw new Error(
+            `program_version_hash_mismatch: ${normPath} expected ${pinnedVersionHash.slice(0, 12)}, got ${actualHash.slice(0, 12)}`,
+          );
+        }
+      }
       const effectivePinnedTools =
         input.pinnedAllowedTools ?? registeredProgram?.pinnedAllowedTools;
       const pinnedSet = effectivePinnedTools ? new Set(effectivePinnedTools) : null;
 
       const toolsByName = new Map<string, RpcToolDefinition>();
       const allowedTools: string[] = [];
+      // Fail closed on autonomous/guarded write permissions: scripts only receive write tools in
+      // capability JWTs when explicitly pinned via `pinnedAllowedTools` (except `propose` mode
+      // where the Action Firewall synchronously blocks every write with `403 requires_inbox_approval`).
       const allowWritesInToken =
-        promoted && crew.autonomy !== "shadow" && crewMode(crew) !== "dry_run";
+        promoted &&
+        crew.autonomy !== "shadow" &&
+        crewMode(crew) !== "dry_run" &&
+        (pinnedSet !== null || crew.autonomy === "propose");
 
       for (const [name, entry] of resolvedTools.entries()) {
         toolsByName.set(name, entry.def);

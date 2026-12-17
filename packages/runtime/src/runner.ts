@@ -18,6 +18,16 @@ export interface OutboxActionInput<TResult = unknown> {
   readonly effect?: ToolEffect;
   readonly scope?: ToolScope;
   readonly execute: (idempotencyKey: string) => Promise<TResult>;
+  /**
+   * Optional reconciliation lookup invoked before retrying a crashed `pending` or
+   * `uncertain_reconcile` outbox entry. If `found: true`, transitions to `sent` without a second write.
+   */
+  readonly reconcile?: (
+    idempotencyKey: string,
+  ) => Promise<
+    | { readonly found: true; readonly result: TResult }
+    | { readonly found: false; readonly definitive?: boolean }
+  >;
 }
 
 export interface OutboxReceipt<TResult = unknown> {
@@ -121,25 +131,106 @@ export function runDurable<T>(
             result: existing.result as TOut,
           };
         }
-        // Never blindly resend a non-idempotent action whose prior attempt crashed mid-flight.
-        if (existing?.status === "uncertain_reconcile") {
-          return {
-            idempotencyKey,
-            status: "uncertain_reconcile",
-            deduped: true,
-            ...(existing.error !== undefined ? { error: existing.error } : {}),
-          };
+        // Reconcile ambiguous prior attempts (`pending` after crash or `uncertain_reconcile`) BEFORE retrying!
+        if (existing?.status === "uncertain_reconcile" || existing?.status === "pending") {
+          if (input.reconcile) {
+            try {
+              const lookup = await input.reconcile(idempotencyKey);
+              if (lookup.found) {
+                const reconciledAt = nowMs();
+                store.saveOutbox({
+                  idempotencyKey,
+                  runId: spec.runId,
+                  stepKey: input.stepKey,
+                  crewId: spec.crewId,
+                  actionType: input.actionType,
+                  idempotent: input.idempotent,
+                  status: "sent",
+                  hostAttested: true,
+                  reconciledAtMs: reconciledAt,
+                  result: lookup.result,
+                  updatedAt: reconciledAt,
+                });
+                return {
+                  idempotencyKey,
+                  status: "sent",
+                  deduped: true,
+                  result: lookup.result,
+                };
+              }
+              if (lookup.definitive && existing.status === "pending") {
+                // Proven externally absent — safe to fall through and execute once.
+              } else if (!input.idempotent || existing.status === "uncertain_reconcile") {
+                const msg =
+                  existing.error ??
+                  "Prior attempt had uncertain external outcome and reconciliation could not confirm absence";
+                store.saveOutbox({
+                  ...existing,
+                  status: "uncertain_reconcile",
+                  error: msg,
+                  updatedAt: nowMs(),
+                });
+                const receipt: OutboxReceipt<TOut> = {
+                  idempotencyKey,
+                  status: "uncertain_reconcile",
+                  deduped: true,
+                  error: msg,
+                };
+                spec.onUncertainAction?.(receipt);
+                return receipt;
+              }
+            } catch (reconcileErr) {
+              const msg = `Reconciliation lookup failed: ${reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)}`;
+              store.saveOutbox({
+                ...existing,
+                status: "uncertain_reconcile",
+                error: msg,
+                updatedAt: nowMs(),
+              });
+              const receipt: OutboxReceipt<TOut> = {
+                idempotencyKey,
+                status: "uncertain_reconcile",
+                deduped: true,
+                error: msg,
+              };
+              spec.onUncertainAction?.(receipt);
+              return receipt;
+            }
+          } else if (!input.idempotent || existing.status === "uncertain_reconcile") {
+            const msg =
+              existing.error ??
+              "Prior non-idempotent attempt crashed before local receipt; reconciliation unavailable";
+            if (existing.status === "pending") {
+              store.saveOutbox({
+                ...existing,
+                status: "uncertain_reconcile",
+                error: msg,
+                updatedAt: nowMs(),
+              });
+            }
+            const receipt: OutboxReceipt<TOut> = {
+              idempotencyKey,
+              status: "uncertain_reconcile",
+              deduped: true,
+              error: msg,
+            };
+            spec.onUncertainAction?.(receipt);
+            return receipt;
+          }
         }
 
         // Commit intent BEFORE touching the external API.
+        const startedAt = nowMs();
         store.saveOutbox({
           idempotencyKey,
           runId: spec.runId,
           stepKey: input.stepKey,
+          crewId: spec.crewId,
           actionType: input.actionType,
           idempotent: input.idempotent,
           status: "pending",
-          updatedAt: nowMs(),
+          executionStartedAtMs: startedAt,
+          updatedAt: startedAt,
         });
 
         try {
@@ -149,9 +240,12 @@ export function runDurable<T>(
             idempotencyKey,
             runId: spec.runId,
             stepKey: input.stepKey,
+            crewId: spec.crewId,
             actionType: input.actionType,
             idempotent: input.idempotent,
             status: "sent",
+            hostAttested: true,
+            executionStartedAtMs: startedAt,
             result,
             updatedAt: sentAt,
           });

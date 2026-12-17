@@ -187,4 +187,69 @@ describe("Multi-dimensional outcome-grounded run scoring", () => {
     expect(scored.score).toBeGreaterThanOrEqual(0.85);
     expect(scored.label).toBe("verified-delivery");
   });
+
+  it("separates Execution, Live Delivery (strictly 0 during replay), and Objective Impact", () => {
+    const events: readonly TraceEvent[] = [
+      {
+        seq: 1,
+        atMs: 1000,
+        kind: "worker_status",
+        workerId: "w_1",
+        parentId: "lead",
+        role: "Verifier",
+        mode: "verify",
+        depth: 1,
+        model: "gpt-4.1",
+        status: "completed",
+        verdict: "pass",
+        summary: "All tests pass",
+        toolCalls: 2,
+      },
+      {
+        seq: 2,
+        atMs: 2000,
+        kind: "tool_call",
+        tool: "github.createPullRequest",
+        effect: "write",
+        scope: "service",
+        args: { owner: "acme", repo: "app", head: "fix/a", base: "main" },
+        result: { number: 12, url: "https://github.com/acme/app/pull/12" },
+        provenance: [{ path: "/", kind: "recorded" }],
+      },
+    ];
+
+    const liveSignals = extractRunScoreSignalsFromEvents({
+      events,
+      validFinal: true,
+      status: "progressed",
+      isReplay: false,
+      groundedKpiReadings: 0,
+    });
+    const liveScore = computeRunOutcomeScore(liveSignals);
+    expect(liveScore.axes.executionScore).toBe(1);
+    expect(liveScore.axes.deliveryScore).toBe(1);
+    expect(liveScore.axes.liveDeliveryConfirmed).toBe(true);
+    expect(liveScore.axes.independentVerificationPassed).toBe(true);
+    expect(liveScore.axes.objectiveScore).toBeNull();
+
+    const replaySignals = extractRunScoreSignalsFromEvents({
+      events,
+      validFinal: true,
+      status: "progressed",
+      isReplay: true,
+      groundedKpiReadings: 0,
+    });
+    const replayScore = computeRunOutcomeScore(replaySignals);
+    expect(replayScore.axes.executionScore).toBe(1);
+    expect(replayScore.axes.deliveryScore).toBe(0);
+    expect(replayScore.axes.liveDeliveryConfirmed).toBe(false);
+    expect(replayScore.axes.independentVerificationPassed).toBe(false);
+
+    const withOutcomes = computeRunOutcomeScore({
+      ...liveSignals,
+      positiveFeedbackCount: 3,
+      negativeFeedbackCount: 1,
+    });
+    expect(withOutcomes.axes.objectiveScore).toBe(0.75);
+  });
 });

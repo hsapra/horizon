@@ -9,6 +9,7 @@ import {
   type MetaAgentKind,
   type SessionRecord,
   isExternalWriteTool,
+  selectPrimaryMetric,
 } from "@horizon/core";
 import type { FeedbackMatchInput } from "@horizon/meta";
 import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
@@ -81,6 +82,22 @@ export function collectSignals(input: MetaForensicsContext): {
         errorTools.add(evt.tool);
       }
     }
+  }
+
+  const primaryMetric = selectPrimaryMetric(input.crew);
+  const primaryStatus = primaryMetric?.evaluation?.status ?? primaryMetric?.status;
+  if (latestSid && (primaryStatus === "missed" || primaryStatus === "breached")) {
+    feedback.push({
+      sessionId: latestSid,
+      origin: "outcome_anomaly",
+      title:
+        primaryStatus === "breached"
+          ? `Guardrail breached on ${primaryMetric?.label ?? "primary metric"}`
+          : `Missed target on ${primaryMetric?.label ?? "primary metric"}`,
+      expectedOutcome:
+        primaryMetric?.evaluation?.reason ??
+        `Achieve target ${primaryMetric?.target ?? ""} without breaching guardrails.`,
+    });
   }
 
   const recentFailed = input.sessions.slice(-3).filter((s) => s.outcome?.passed === false).length;

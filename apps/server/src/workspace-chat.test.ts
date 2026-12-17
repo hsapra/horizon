@@ -478,7 +478,9 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       dataDir,
       fetchImpl: async () => {
         const poolId = cp.getState().sandboxPools[0]?.id ?? "";
-        const openItemId = cp.getState().inbox.find((i) => i.status === "open")?.id ?? "";
+        const openItemId =
+          cp.getState().inbox.find((i) => i.status === "open" && i.category === "known_unknown")
+            ?.id ?? "";
         return openAiJsonResponse(
           JSON.stringify({
             reply: "Applied org settings and approved the open inbox item.",
@@ -509,7 +511,9 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     });
     cp.secretVault.setNamed("llm:openai", "sk-test");
     const baseUrl = await cp.listen(0);
-    const openItemId = cp.getState().inbox.find((i) => i.status === "open")?.id;
+    const openItemId = cp
+      .getState()
+      .inbox.find((i) => i.status === "open" && i.category === "known_unknown")?.id;
     expect(openItemId).toBeDefined();
 
     try {

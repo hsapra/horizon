@@ -13,6 +13,7 @@ import { WORKER_STEP_JSON_SCHEMA, boundJsonValue, invokeOrgModel } from "./llm-a
 import {
   formatPersistentOwnerResumeBrief,
   readPersistentOwnerState,
+  recordOwnerReviewNote,
   recordOwnerVerificationFeedback,
   savePersistentOwnerCheckpoint,
 } from "./owner-continuity.js";
@@ -34,6 +35,7 @@ export const MAX_DELEGATION_DEPTH = 3;
 export const DEFAULT_WORKER_STEPS = 8;
 export const MAX_WORKER_STEPS = 16;
 export const MAX_WORKER_ADAPTIVE_STEPS = 28;
+const DEFAULT_MAX_CONCURRENT_WORKERS = 4;
 const MAX_WORKER_TURN_EXTENSIONS = 2;
 const MAX_WORKER_STEPS_PER_EXTENSION = 6;
 
@@ -81,6 +83,8 @@ export interface BackgroundWorkerHandle {
 
 export interface BackgroundWorkerPool {
   register(handle: BackgroundWorkerHandle, promise: Promise<DelegatedWorkerResult>): void;
+  /** Executes `fn` under the pool's 4-slot concurrency semaphore (5th+ tasks wait). */
+  runInSlot<T>(fn: () => Promise<T>): Promise<T>;
   drainCompleted(): readonly DelegatedWorkerResult[];
   activeHandles(): readonly BackgroundWorkerHandle[];
   awaitWorkers(options?: {
@@ -92,12 +96,33 @@ export interface BackgroundWorkerPool {
   }>;
 }
 
-export function createBackgroundWorkerPool(): BackgroundWorkerPool {
+export function createBackgroundWorkerPool(
+  maxConcurrent = DEFAULT_MAX_CONCURRENT_WORKERS,
+): BackgroundWorkerPool {
   const active = new Map<
     string,
     { readonly handle: BackgroundWorkerHandle; readonly promise: Promise<DelegatedWorkerResult> }
   >();
   const completedQueue: DelegatedWorkerResult[] = [];
+  let runningSlots = 0;
+  const slotWaiters: (() => void)[] = [];
+  const slotCap = Math.max(1, maxConcurrent);
+
+  async function runInSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (runningSlots >= slotCap) {
+      await new Promise<void>((resolve) => slotWaiters.push(resolve));
+    }
+    runningSlots += 1;
+    try {
+      return await fn();
+    } finally {
+      runningSlots -= 1;
+      const next = slotWaiters.shift();
+      if (next) {
+        next();
+      }
+    }
+  }
 
   const drainCompleted = (): readonly DelegatedWorkerResult[] => {
     if (completedQueue.length === 0) {
@@ -140,6 +165,7 @@ export function createBackgroundWorkerPool(): BackgroundWorkerPool {
         });
       active.set(handle.workerId, { handle, promise: tracked });
     },
+    runInSlot,
     drainCompleted,
     activeHandles,
     async awaitWorkers(options) {
@@ -214,12 +240,9 @@ export function isToolAllowedForWorker(
     tool === "work.list" ||
     tool === "work.upsert" ||
     tool === "work.recordAttempt" ||
-    tool === "work.recordDelivery" ||
-    tool === "work.recordOutcome" ||
     tool === "work.getEvidence" ||
     tool === "backlog.list" ||
     tool === "backlog.upsert" ||
-    tool === "backlog.recordOutcome" ||
     tool === "wiki.list" ||
     tool === "wiki.search" ||
     tool === "wiki.read" ||
@@ -230,6 +253,13 @@ export function isToolAllowedForWorker(
     tool === "agent.updateMemory"
   ) {
     return true;
+  }
+  if (
+    tool === "work.recordDelivery" ||
+    tool === "work.recordOutcome" ||
+    tool === "backlog.recordOutcome"
+  ) {
+    return mode === "coder" || mode === "manager";
   }
   if (tool === "sandbox.repoSync") {
     return mode === "coder" || mode === "manager";
@@ -1056,7 +1086,8 @@ export async function runDelegatedWorker(
     );
     // Persist owner continuity for end-to-end deliverable owners so future follow-ups or
     // verification failures resume this SAME owner with full working context.
-    if (spec.mode === "coder" || spec.mode === "manager" || spec.mode === "read_only") {
+    // A read_only reviewer NEVER displaces or becomes the deliverable owner.
+    if (spec.mode === "coder" || spec.mode === "manager") {
       savePersistentOwnerCheckpoint(ctx.crewDir, {
         entityKey: spec.entityKey,
         ownerRole: spec.role,
@@ -1065,6 +1096,14 @@ export async function runDelegatedWorker(
         revisionFingerprint: endRevisionFingerprint,
         summary: finalOutput,
         clearVerificationFindings: spec.mode === "coder",
+        nowMs: finishNow,
+      });
+    } else if (spec.mode === "read_only") {
+      recordOwnerReviewNote(ctx.crewDir, {
+        entityKey: spec.entityKey,
+        reviewerRole: spec.role,
+        summary: finalOutput,
+        revisionFingerprint: endRevisionFingerprint,
         nowMs: finishNow,
       });
     }

@@ -410,7 +410,7 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
     for (const r of updatedCrew.responsibilities) {
       for (const m of r.metrics) {
         expect(m.current).toBe("—");
-        expect(m.status).toBe("watch");
+        expect(m.status).toBe("unknown");
       }
     }
 

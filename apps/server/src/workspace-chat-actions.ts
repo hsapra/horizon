@@ -238,6 +238,8 @@ async function handleResolveInboxAction(
     ...(note ? { resolutionNote: note } : {}),
     actorUserId: caller.userId,
     actorName: caller.name,
+    actorRole: caller.role,
+    actorTeams: caller.teams,
     source: "workbench",
   });
   if (!resolved.ok) {

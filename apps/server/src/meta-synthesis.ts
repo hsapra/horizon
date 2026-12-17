@@ -56,6 +56,8 @@ export type SynthesisOutcome =
       readonly programTriggers?: readonly FleetProgramTrigger[];
       readonly pinnedAllowedTools?: readonly string[];
       readonly expandsWritePermissions?: boolean;
+      readonly modifiesBudget?: boolean;
+      readonly isNoOp?: boolean;
     };
 
 /**
@@ -75,6 +77,7 @@ export function createExternalWriteToolClassifier(
   for (const srv of mcpServers) {
     for (const tool of srv.tools) {
       knownEffects.set(`mcp:${srv.id}:${tool.name}`, tool.effect);
+      knownEffects.set(`mcp.${srv.id}.${tool.name}`, tool.effect);
       if (!knownEffects.has(tool.name)) {
         knownEffects.set(tool.name, tool.effect);
       }
@@ -335,10 +338,37 @@ export async function synthesizePatch(
         const existingArtifact = input
           .getState()
           .artifacts.find((a) => a.crewId === input.crew.id && a.path === targetPath);
-        const diskExisting = join(input.dataDir, "crews", slug, targetPath);
+        const crewDirRoot = join(input.dataDir, "crews", slug);
+        const diskExisting = join(crewDirRoot, targetPath);
         const prev =
           existingArtifact?.content ??
           (existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : "");
+        const prevDiskExact = existsSync(diskExisting) ? readFileSync(diskExisting, "utf8") : null;
+        let allCompanionsUnchanged = true;
+        for (const cf of companionParsed.files) {
+          const cfPath = join(crewDirRoot, cf.path);
+          const cfPrev = existsSync(cfPath) ? readFileSync(cfPath, "utf8") : null;
+          if (cfPrev !== cf.content) {
+            allCompanionsUnchanged = false;
+          }
+          if (cf.path === "fleet.json") {
+            const cfTopo = parseFleetTopologyJson(cf.content);
+            if (cfTopo.ok) {
+              const prevTopo = readFleetTopology(crewDirRoot) ?? input.crew.fleet?.topology ?? null;
+              if (
+                diffFleetTopologyWritePermissions(prevTopo, cfTopo.topology, isExternalWrite)
+                  .length > 0
+              ) {
+                expandsWritePermissions = true;
+              }
+            }
+          }
+        }
+        const isNoOp = prevDiskExact === finalContent && allCompanionsUnchanged;
+        const modifiesBudget =
+          p.modifiesBudget === true ||
+          targetPath.toLowerCase().includes("budget") ||
+          targetPath.toLowerCase().includes("policy");
         return {
           skipped: false,
           targetKind,
@@ -357,6 +387,8 @@ export async function synthesizePatch(
           ...(programTriggers ? { programTriggers } : {}),
           ...(pinnedAllowedTools && pinnedAllowedTools.length > 0 ? { pinnedAllowedTools } : {}),
           ...(expandsWritePermissions ? { expandsWritePermissions: true } : {}),
+          ...(modifiesBudget ? { modifiesBudget: true } : {}),
+          ...(isNoOp ? { isNoOp: true } : {}),
         };
       }
     } catch {

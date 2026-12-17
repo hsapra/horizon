@@ -514,6 +514,8 @@ export function resolveFleetRoute(
     readonly trigger?: { readonly topic: string; readonly triggerKind?: string };
     readonly activeWorkItems: readonly WorkItem[];
     readonly preferredAgentId?: string;
+    readonly targetEntityKey?: string;
+    readonly ownerRole?: string;
   },
 ): FleetRouteResolution | null {
   const activeAgents = topology.agents.filter((a) => a.status === "active");
@@ -521,6 +523,24 @@ export function resolveFleetRoute(
     return null;
   }
   const activeById = new Map(activeAgents.map((a) => [a.id, a]));
+  const entityWorkItem = input.targetEntityKey
+    ? input.activeWorkItems.find(
+        (w) => w.id === input.targetEntityKey || w.entityKey === input.targetEntityKey,
+      )
+    : undefined;
+
+  const findAgentByOwner = (roleOrId: string | undefined): PersistentAgentNode | undefined => {
+    if (!roleOrId?.trim()) {
+      return undefined;
+    }
+    const slug = slugifyAgentId(roleOrId);
+    const byId = activeById.get(slug);
+    if (byId) {
+      return byId;
+    }
+    const lower = roleOrId.trim().toLowerCase();
+    return activeAgents.find((a) => a.name.trim().toLowerCase() === lower);
+  };
 
   const resolveFromRoute = (
     route: FleetStageRoute,
@@ -551,14 +571,31 @@ export function resolveFleetRoute(
 
   // 1. Explicit agent override (e.g. program escalation targeting a specific persistent agent)
   if (input.preferredAgentId) {
-    const hit = activeById.get(slugifyAgentId(input.preferredAgentId));
+    const hit = findAgentByOwner(input.preferredAgentId);
     if (hit) {
+      const focus = entityWorkItem ?? input.activeWorkItems[0];
       return {
         primaryAgent: hit,
         parallelAgents: [],
         routeId: "route_explicit",
         routeReason: `Explicitly routed to persistent agent "${hit.name}"`,
-        ...(input.activeWorkItems[0] ? { focusWorkItem: input.activeWorkItems[0] } : {}),
+        ...(focus ? { focusWorkItem: focus } : {}),
+      };
+    }
+  }
+
+  // 1b. Persistent owner continuity: if the targeted WorkItem (or escalation) already has an
+  // accountable owner in the fleet topology, resume that SAME owner directly in context.
+  const ownerCandidate = input.ownerRole ?? entityWorkItem?.ownerRole;
+  if (ownerCandidate) {
+    const ownerAgent = findAgentByOwner(ownerCandidate);
+    if (ownerAgent) {
+      return {
+        primaryAgent: ownerAgent,
+        parallelAgents: [],
+        routeId: "route_persistent_owner",
+        routeReason: `Resumed accountable owner "${ownerAgent.name}"${entityWorkItem ? ` for WorkItem "${entityWorkItem.id}"` : ""}`,
+        ...(entityWorkItem ? { focusWorkItem: entityWorkItem } : {}),
       };
     }
   }
@@ -572,7 +609,7 @@ export function resolveFleetRoute(
       const resolved = resolveFromRoute(
         exactEventRoute,
         `Matched event route "${input.trigger.topic}"`,
-        selectActionableWorkItems(input.activeWorkItems, 1)[0],
+        entityWorkItem ?? selectActionableWorkItems(input.activeWorkItems, 1)[0],
       );
       if (resolved) {
         return resolved;
@@ -580,8 +617,8 @@ export function resolveFleetRoute(
     }
   }
 
-  // 3. Highest-priority actionable WorkItem stage route
-  const topItem = selectActionableWorkItems(input.activeWorkItems, 1)[0];
+  // 3. Targeted entity WorkItem (when present) or highest-priority actionable WorkItem stage route
+  const topItem = entityWorkItem ?? selectActionableWorkItems(input.activeWorkItems, 1)[0];
   if (topItem) {
     const stageRoute = topology.routes.find(
       (r) => r.trigger.kind === "stage" && r.trigger.stage === topItem.status,

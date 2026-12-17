@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
+import type { KpiReadingRecord, RunStepStatus } from "@horizon/core";
 
 export const DEFAULT_CHECKPOINT_STEPS = 15;
 const COMPACT_RECENT_MESSAGES = 14;
@@ -24,11 +25,7 @@ const IGNORED_WORKSPACE_DIRS = new Set([
   "build",
 ]);
 
-export type KpiReadingEntry = {
-  readonly value: number;
-  readonly display?: string;
-  readonly evidence: string;
-};
+export type KpiReadingEntry = KpiReadingRecord;
 
 export type RunnerStep =
   | {
@@ -39,9 +36,18 @@ export type RunnerStep =
     }
   | {
       readonly type: "final";
-      readonly status: "progressed" | "needs_human_input";
+      readonly status: RunStepStatus;
       readonly action: string;
       readonly summary: string;
+      readonly blocker?: string;
+      readonly waitingOn?: string;
+      readonly waitingDependency?: string;
+      readonly dueAtMs?: number;
+      readonly ownerRole?: string;
+      readonly workItemId?: string;
+      readonly workItemRevision?: number;
+      readonly missingEvidence?: readonly string[];
+      readonly evidence?: readonly string[];
       readonly overallProgress?: string;
       readonly nextMilestone?: string;
       readonly planUpdate?: string;
@@ -517,17 +523,142 @@ export function parseRunnerStep(raw: string): RunnerStep {
           parseFailed: true,
         };
       }
-      const status = parsed.status === "needs_human_input" ? "needs_human_input" : "progressed";
+      const status: RunStepStatus =
+        parsed.status === "needs_human_input" ||
+        parsed.status === "blocked" ||
+        parsed.status === "waiting" ||
+        parsed.status === "progressed"
+          ? parsed.status
+          : "progressed";
       const rawNext =
         typeof parsed.nextCheckSeconds === "number" && Number.isFinite(parsed.nextCheckSeconds)
           ? parsed.nextCheckSeconds
-          : status === "needs_human_input"
+          : status === "needs_human_input" || status === "blocked" || status === "waiting"
             ? 300
             : 90;
+      const blocker =
+        typeof parsed.blocker === "string" && parsed.blocker.trim()
+          ? parsed.blocker.trim().slice(0, 400)
+          : typeof parsed.blockedReason === "string" && parsed.blockedReason.trim()
+            ? parsed.blockedReason.trim().slice(0, 400)
+            : undefined;
+      const waitingOn =
+        typeof parsed.waitingOn === "string" && parsed.waitingOn.trim()
+          ? parsed.waitingOn.trim().slice(0, 300)
+          : undefined;
+      const waitingDependency =
+        typeof parsed.waitingDependency === "string" && parsed.waitingDependency.trim()
+          ? parsed.waitingDependency.trim().slice(0, 300)
+          : typeof parsed.dependency === "string" && parsed.dependency.trim()
+            ? parsed.dependency.trim().slice(0, 300)
+            : waitingOn;
+      const dueAtMs =
+        typeof parsed.dueAtMs === "number" && Number.isFinite(parsed.dueAtMs) && parsed.dueAtMs > 0
+          ? Math.round(parsed.dueAtMs)
+          : undefined;
+      const ownerRole =
+        typeof parsed.ownerRole === "string" && parsed.ownerRole.trim()
+          ? parsed.ownerRole.trim().slice(0, 80)
+          : undefined;
+      const workItemId =
+        typeof parsed.workItemId === "string" && parsed.workItemId.trim()
+          ? parsed.workItemId.trim().slice(0, 120)
+          : undefined;
+      const workItemRevision =
+        typeof parsed.workItemRevision === "number" &&
+        Number.isFinite(parsed.workItemRevision) &&
+        parsed.workItemRevision >= 1
+          ? Math.round(parsed.workItemRevision)
+          : typeof parsed.revision === "number" &&
+              Number.isFinite(parsed.revision) &&
+              parsed.revision >= 1
+            ? Math.round(parsed.revision)
+            : undefined;
+      const parseStrList = (rawList: unknown): readonly string[] | undefined => {
+        if (typeof rawList === "string" && rawList.trim()) {
+          return [rawList.trim().slice(0, 400)];
+        }
+        if (Array.isArray(rawList)) {
+          const items = rawList
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map((x) => x.trim().slice(0, 400))
+            .slice(0, 20);
+          return items.length > 0 ? items : undefined;
+        }
+        return undefined;
+      };
+      const missingEvidence = parseStrList(parsed.missingEvidence);
+      const evidence = parseStrList(parsed.evidence);
       const inboxQuestion =
         typeof parsed.inboxQuestion === "string" && parsed.inboxQuestion.trim()
           ? parsed.inboxQuestion.trim()
           : undefined;
+      const parseReadingObject = (rec: Record<string, unknown>): KpiReadingEntry | null => {
+        const value =
+          typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
+        const ev = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
+        if (!Number.isFinite(value) || !ev) {
+          return null;
+        }
+        const display =
+          typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
+        const unit = typeof rec.unit === "string" && rec.unit.trim() ? rec.unit.trim() : undefined;
+        const measuredAtMs =
+          typeof rec.measuredAtMs === "number" && Number.isFinite(rec.measuredAtMs)
+            ? Math.round(rec.measuredAtMs)
+            : undefined;
+        const sampleSize =
+          typeof rec.sampleSize === "number" &&
+          Number.isFinite(rec.sampleSize) &&
+          rec.sampleSize >= 0
+            ? Math.round(rec.sampleSize)
+            : undefined;
+        const populationSize =
+          typeof rec.populationSize === "number" &&
+          Number.isFinite(rec.populationSize) &&
+          rec.populationSize >= 0
+            ? Math.round(rec.populationSize)
+            : undefined;
+        const coverage =
+          typeof rec.coverage === "number" && Number.isFinite(rec.coverage)
+            ? rec.coverage
+            : undefined;
+        const source =
+          typeof rec.source === "string" && rec.source.trim() ? rec.source.trim() : undefined;
+        const sourceRevision =
+          typeof rec.sourceRevision === "string" && rec.sourceRevision.trim()
+            ? rec.sourceRevision.trim()
+            : undefined;
+        let guardrailReadings: Record<string, number> | undefined;
+        if (
+          rec.guardrailReadings &&
+          typeof rec.guardrailReadings === "object" &&
+          !Array.isArray(rec.guardrailReadings)
+        ) {
+          const gr: Record<string, number> = {};
+          for (const [gk, gv] of Object.entries(rec.guardrailReadings as Record<string, unknown>)) {
+            if (typeof gv === "number" && Number.isFinite(gv)) {
+              gr[gk] = gv;
+            }
+          }
+          if (Object.keys(gr).length > 0) {
+            guardrailReadings = gr;
+          }
+        }
+        return {
+          value,
+          evidence: ev.slice(0, 260),
+          ...(display ? { display: display.slice(0, 40) } : {}),
+          ...(unit ? { unit: unit.slice(0, 32) } : {}),
+          ...(measuredAtMs !== undefined ? { measuredAtMs } : {}),
+          ...(sampleSize !== undefined ? { sampleSize } : {}),
+          ...(populationSize !== undefined ? { populationSize } : {}),
+          ...(coverage !== undefined ? { coverage } : {}),
+          ...(source ? { source: source.slice(0, 120) } : {}),
+          ...(sourceRevision ? { sourceRevision: sourceRevision.slice(0, 120) } : {}),
+          ...(guardrailReadings ? { guardrailReadings } : {}),
+        };
+      };
       const kpiReadings: Record<string, KpiReadingEntry> = {};
       if (Array.isArray(parsed.kpiReadings)) {
         for (const item of parsed.kpiReadings) {
@@ -535,18 +666,34 @@ export function parseRunnerStep(raw: string): RunnerStep {
             continue;
           }
           const rec = item as Record<string, unknown>;
-          const label = typeof rec.label === "string" ? rec.label.trim() : "";
-          const value =
-            typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
-          const evidence = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
-          const display =
-            typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
-          if (label && Number.isFinite(value) && evidence) {
-            kpiReadings[label] = {
-              value,
-              evidence: evidence.slice(0, 260),
-              ...(display ? { display: display.slice(0, 40) } : {}),
-            };
+          const key =
+            typeof rec.metricId === "string" && rec.metricId.trim()
+              ? rec.metricId.trim()
+              : typeof rec.id === "string" && rec.id.trim()
+                ? rec.id.trim()
+                : typeof rec.label === "string"
+                  ? rec.label.trim()
+                  : "";
+          const entry = parseReadingObject(rec);
+          if (key && entry) {
+            kpiReadings[key] = entry;
+          }
+        }
+      } else if (
+        parsed.kpiReadings &&
+        typeof parsed.kpiReadings === "object" &&
+        !Array.isArray(parsed.kpiReadings)
+      ) {
+        for (const [rawKey, rawVal] of Object.entries(
+          parsed.kpiReadings as Record<string, unknown>,
+        )) {
+          const key = rawKey.trim();
+          if (!key || !rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) {
+            continue;
+          }
+          const entry = parseReadingObject(rawVal as Record<string, unknown>);
+          if (entry) {
+            kpiReadings[key] = entry;
           }
         }
       }
@@ -577,11 +724,20 @@ export function parseRunnerStep(raw: string): RunnerStep {
           typeof parsed.summary === "string" && parsed.summary.trim()
             ? parsed.summary.trim()
             : "Completed crew cycle.",
+        ...(blocker ? { blocker } : {}),
+        ...(waitingOn ? { waitingOn } : {}),
+        ...(waitingDependency ? { waitingDependency } : {}),
+        ...(dueAtMs !== undefined ? { dueAtMs } : {}),
+        ...(ownerRole ? { ownerRole } : {}),
+        ...(workItemId ? { workItemId } : {}),
+        ...(workItemRevision !== undefined ? { workItemRevision } : {}),
+        ...(missingEvidence ? { missingEvidence } : {}),
+        ...(evidence ? { evidence } : {}),
         ...(overallProgress ? { overallProgress } : {}),
         ...(nextMilestone ? { nextMilestone } : {}),
         ...(planUpdate ? { planUpdate } : {}),
         ...(memoryUpdate ? { memoryUpdate } : {}),
-        nextCheckSeconds: Math.max(5, Math.min(600, Math.round(rawNext))),
+        nextCheckSeconds: Math.max(5, Math.min(86_400, Math.round(rawNext))),
         ...(inboxQuestion ? { inboxQuestion } : {}),
         ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
       };

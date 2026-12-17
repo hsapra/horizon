@@ -23,6 +23,7 @@ import {
   normalizeCollaboratorIds,
   removeNudge,
   updateCrewSettings,
+  validateCrewLaunchDefinition,
 } from "@horizon/core";
 import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
 import { recordOutcomeEntry } from "../crew-backlog.js";
@@ -372,9 +373,15 @@ export async function handleMutatingCrewRoutes(
       (ctx.allowLiveCli && /github\.com\//i.test(goal)
         ? ((await ctx.readGitHubCliToken()) ?? undefined)
         : undefined);
-    const planned = await planCrewWithModel(goal, ctx.getOrgModel(), {
+    const orgModel = ctx.getOrgModel();
+    const apiKey =
+      orgModel.mode === "api_key"
+        ? ctx.secretVault.getNamed(`llm:${orgModel.provider}`)
+        : undefined;
+    const planned = await planCrewWithModel(goal, orgModel, {
       orgName: ctx.getOrgMeta().orgName || ctx.getState().orgName,
       connectedConnectors,
+      ...(apiKey ? { apiKey } : {}),
       ...(githubToken ? { githubToken } : {}),
       fetchImpl: ctx.fetchImpl,
       allowLiveCli: ctx.allowLiveCli,
@@ -434,6 +441,28 @@ export async function handleMutatingCrewRoutes(
     const rawCrew = body.crew as Crew | undefined;
     if (!rawCrew || typeof rawCrew.id !== "string" || typeof rawCrew.name !== "string") {
       sendJson(res, 400, { error: "invalid_crew" });
+      return true;
+    }
+    const incomingScenariosPreview = Array.isArray(body.scenarios)
+      ? (body.scenarios as HorizonWorkbenchState["refiningScenarios"])
+      : [];
+    const pendingScenarioCount = incomingScenariosPreview.filter(
+      (s) => s.status === "needs_review",
+    ).length;
+    const requireLaunchApproval =
+      body.requireLaunchApproval === true || body.launchApproved === false;
+    const launchApproved = body.launchApproved === true;
+    const launchValidation = validateCrewLaunchDefinition(rawCrew, {
+      requireLaunchApproval,
+      launchApproved,
+      pendingScenarioCount,
+    });
+    if (!launchValidation.ok) {
+      sendJson(res, 400, {
+        error: "invalid_launch_definition",
+        errors: launchValidation.errors,
+        message: launchValidation.errors.join(" "),
+      });
       return true;
     }
     const state = ctx.getState();
@@ -611,12 +640,18 @@ export async function handleMutatingCrewRoutes(
       state = assignCrewToSandbox(state, crewId, body.sandboxPoolId.trim());
     }
     if (typeof body.rollbackProposalId === "string" && body.rollbackProposalId.trim()) {
-      state = rollbackMaterializedHarnessPatch({
+      const rolled = rollbackMaterializedHarnessPatch({
         state,
         proposalId: body.rollbackProposalId.trim(),
         dataDir: ctx.dataDir,
         orgModel: ctx.getOrgModel(),
-      }).nextState;
+        store: ctx.store,
+        nowMs: ctx.nowMs(),
+      });
+      state = rolled.nextState;
+      if (!rolled.skippedReason) {
+        revokeCrewRuns(ctx, crewId);
+      }
     }
 
     const guardrails = extractStringArray(body.guardrails);
@@ -708,6 +743,7 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const crewId = decodeURIComponent(tickMatch[1]);
+    ctx.store.clearCrewWakeState(crewId);
     const session = await ctx.daemon.tickCrew(crewId);
     if (!session) {
       const current = ctx.getState().crews.find((c) => c.id === crewId);
@@ -1007,12 +1043,18 @@ export async function handleMutatingCrewRoutes(
         (p) => p.crewId === crewId && p.status === "promoted",
       );
       if (latestPromoted) {
-        state = rollbackMaterializedHarnessPatch({
+        const rolled = rollbackMaterializedHarnessPatch({
           state,
           proposalId: latestPromoted.id,
           dataDir: ctx.dataDir,
           orgModel: ctx.getOrgModel(),
-        }).nextState;
+          store: ctx.store,
+          nowMs: ctx.nowMs(),
+        });
+        state = rolled.nextState;
+        if (!rolled.skippedReason) {
+          revokeCrewRuns(ctx, crewId);
+        }
       }
       const goldenCase: ReplayCase = {
         id: verdict.newGoldenCaseId,

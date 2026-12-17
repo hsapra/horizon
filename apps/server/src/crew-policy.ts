@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { Crew } from "@horizon/core";
-import { type BacklogItem, formatBacklogDigest } from "./crew-backlog.js";
+import type { Crew, WorkItem } from "@horizon/core";
+import { formatBacklogDigest } from "./crew-backlog.js";
 import { type RepoSkillDescriptor, boundHeadTail } from "./runner-helpers.js";
 
 /**
@@ -24,7 +24,7 @@ export interface AuthoritativeBriefInput {
   readonly autonomyMode: string;
   readonly nudges?: readonly string[];
   readonly learnedRules?: readonly string[];
-  readonly backlogItems?: readonly BacklogItem[];
+  readonly backlogItems?: readonly WorkItem[];
   readonly backlogDigest?: string;
   readonly repoSkills?: readonly RepoSkillDescriptor[];
   readonly currentPlan?: string;

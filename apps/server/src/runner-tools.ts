@@ -13,10 +13,13 @@ import type {
 } from "@horizon/core";
 import {
   canonicalHarnessPath,
+  crewMode,
   evaluateVerificationFreshness,
+  isValidWorkItemStatus,
   parseAgentHarnessSpec,
   resolveStrictRosterHandoff,
 } from "@horizon/core";
+import type { RuntimeStore } from "@horizon/runtime";
 import type {
   DevServiceSpec,
   SandboxBrowserRequest,
@@ -25,7 +28,6 @@ import type {
 } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import {
-  isValidBacklogStatus,
   readBacklog,
   recordBacklogOutcome,
   recordOutcomeEntry,
@@ -191,6 +193,14 @@ export interface BuiltInToolContext {
   readonly wiki: OrgWiki;
   readonly wikiCaller: { readonly teamIds: string[] };
   readonly wikiLibrarian?: WikiLibrarian;
+  readonly store?: RuntimeStore;
+  /** Host-attested live external writes executed during this run (for verifying `work.recordDelivery`). */
+  readonly attestedWriteReceipts?: readonly {
+    readonly idempotencyKey: string;
+    readonly tool: string;
+    readonly url?: string;
+    readonly recordedAtMs: number;
+  }[];
   readonly sandboxManager?: SandboxManager;
   readonly replayTransport?: ToolTransport;
   readonly readOnlyConnectors?: {
@@ -928,6 +938,62 @@ export async function executeBuiltInTool(
         recordWorkerSpawnTelemetry(ctx.deliveryTelemetry, spec.mode);
       }
     }
+    const runWorkerBounded = (
+      spec: (typeof specs)[number],
+      opts?: { readonly workerId: string; readonly spawnSeq: number },
+    ) => {
+      const execOne = async () => {
+        const entityKey = spec.entityKey?.trim();
+        const needsOwnerClaim = Boolean(
+          entityKey && ctx.store && (spec.mode === "coder" || spec.mode === "manager"),
+        );
+        const ownerId = opts?.workerId ?? `${ctx.runId}_${spec.role}_${ctx.nowMs()}`;
+        if (needsOwnerClaim && entityKey && ctx.store) {
+          const nowClaim = ctx.nowMs();
+          const currentItem = canUseWorkspaceDisk
+            ? readBacklog(ctx.crewDir).find((w) => w.id === entityKey || w.entityKey === entityKey)
+            : undefined;
+          const claim = ctx.store.tryClaimWorkItem(
+            {
+              crewId: ctx.crew.id,
+              itemKey: entityKey,
+              ownerId,
+              ownerRole: spec.role,
+              claimedAtMs: nowClaim,
+              leaseExpiresAtMs: nowClaim + 5 * 60_000,
+              expectedRevision: currentItem?.revision ?? 0,
+            },
+            nowClaim,
+          );
+          if (!claim.ok) {
+            return {
+              workerId: ownerId,
+              role: spec.role,
+              mode: spec.mode,
+              depth: childDepth,
+              tier: "specialist" as const,
+              model: ctx.fleetModels.specialist,
+              stepsUsed: 0,
+              completionStatus: "failed" as const,
+              toolCalls: 0,
+              costUsd: 0,
+              entityKey,
+              verdict: "fail" as const,
+              output: `Work item "${entityKey}" is already owned by active worker "${claim.holder.ownerRole}" (${claim.holder.ownerId}). Wait or resume the existing owner instead of racing.`,
+            };
+          }
+        }
+        try {
+          return await runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool, opts);
+        } finally {
+          if (needsOwnerClaim && entityKey && ctx.store) {
+            ctx.store.releaseWorkItemClaim(ctx.crew.id, entityKey, ownerId);
+          }
+        }
+      };
+      return ctx.workerPool ? ctx.workerPool.runInSlot(execOne) : execOne();
+    };
+
     const isAsync = args.async === true && !ctx.isReplay && Boolean(ctx.workerPool);
     if (isAsync && ctx.workerPool) {
       const launched = specs.map((spec) => {
@@ -940,10 +1006,7 @@ export async function executeBuiltInTool(
           depth: childDepth,
           ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
         };
-        const promise = runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool, {
-          workerId,
-          spawnSeq,
-        });
+        const promise = runWorkerBounded(spec, { workerId, spawnSeq });
         ctx.workerPool?.register(handle, promise);
         return handle;
       });
@@ -961,9 +1024,7 @@ export async function executeBuiltInTool(
         }),
       };
     }
-    const results = await Promise.all(
-      specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
-    );
+    const results = await Promise.all(specs.map((spec) => runWorkerBounded(spec)));
     const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
     return {
       handled: true,
@@ -1012,7 +1073,7 @@ export async function executeBuiltInTool(
   if (tool === "work.list" || tool === "backlog.list") {
     const items = canUseWorkspaceDisk ? readBacklog(ctx.crewDir) : [];
     const statusFilter =
-      typeof args.status === "string" && isValidBacklogStatus(args.status)
+      typeof args.status === "string" && isValidWorkItemStatus(args.status)
         ? args.status
         : undefined;
     const filtered = statusFilter ? items.filter((i) => i.status === statusFilter) : items;
@@ -1034,7 +1095,7 @@ export async function executeBuiltInTool(
   if (tool === "work.upsert" || tool === "backlog.upsert") {
     const title = typeof args.title === "string" ? args.title.trim() : "";
     const status = args.status;
-    if (!title || !isValidBacklogStatus(status)) {
+    if (!title || !isValidWorkItemStatus(status)) {
       return {
         handled: true,
         effect: "write",
@@ -1043,6 +1104,20 @@ export async function executeBuiltInTool(
           error: "invalid_input",
           message:
             'work.upsert requires title and valid status ("discovered"|"investigating"|"ready"|"executing"|"verifying"|"delivered"|"measuring"|"completed"|"blocked"|"waiting"|"rejected"|"already_covered")',
+        },
+      };
+    }
+    if (
+      crewMode(ctx.crew) === "dry_run" &&
+      (status === "delivered" || status === "completed" || status === "shipped")
+    ) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "dry_run_delivery_rejected",
+          message: "Dry-run/shadow mode cannot mark work items as delivered or completed.",
         },
       };
     }
@@ -1096,6 +1171,14 @@ export async function executeBuiltInTool(
         ...(strArr(args.successCriteria) ? { successCriteria: strArr(args.successCriteria) } : {}),
         ...(typeof args.blocker === "string" ? { blocker: args.blocker } : {}),
         ...(typeof args.waitingOn === "string" ? { waitingOn: args.waitingOn } : {}),
+        ...(typeof args.waitingDependency === "string"
+          ? { waitingDependency: args.waitingDependency }
+          : {}),
+        ...(typeof args.wakeAtMs === "number" && Number.isFinite(args.wakeAtMs)
+          ? { wakeAtMs: args.wakeAtMs }
+          : {}),
+        ...(strArr(args.missingEvidence) ? { missingEvidence: strArr(args.missingEvidence) } : {}),
+        ...(args.researchExhausted === true ? { researchExhausted: true } : {}),
         ...(typeof args.nextAction === "string" ? { nextAction: args.nextAction } : {}),
         ...(typeof args.decision === "string" ? { decision: args.decision } : {}),
         ...(typeof args.decisionReason === "string" ? { decisionReason: args.decisionReason } : {}),
@@ -1106,13 +1189,24 @@ export async function executeBuiltInTool(
         ...(typeof args.measuredOutcome === "string"
           ? { measuredOutcome: args.measuredOutcome }
           : {}),
+        ...(typeof args.requiresObservation === "boolean"
+          ? { requiresObservation: args.requiresObservation }
+          : {}),
+        ...(typeof args.currentRevisionFingerprint === "string"
+          ? { currentRevisionFingerprint: args.currentRevisionFingerprint }
+          : {}),
         ...(typeof args.prUrl === "string" ? { prUrl: args.prUrl } : {}),
         ...(strArr(args.humanFeedback) ? { humanFeedback: strArr(args.humanFeedback) } : {}),
         ...(typeof args.entityKey === "string" ? { entityKey: args.entityKey } : {}),
         ...(typeof args.ownerRole === "string" ? { ownerRole: args.ownerRole } : {}),
+        ...(args.allowOwnerTransfer === true ? { allowOwnerTransfer: true } : {}),
+        ...(typeof args.expectedRevision === "number" && Number.isFinite(args.expectedRevision)
+          ? { expectedRevision: args.expectedRevision }
+          : {}),
         ...(priority !== undefined ? { priority } : {}),
         ...(newEv !== undefined ? { newEvidence: newEv } : {}),
         ...(typeof args.newHypothesis === "string" ? { newHypothesis: args.newHypothesis } : {}),
+        ...(typeof args.newInput === "string" ? { newInput: args.newInput } : {}),
       },
       ctx.nowMs(),
     );
@@ -1191,8 +1285,7 @@ export async function executeBuiltInTool(
       };
     }
     // Provenance is ALWAYS enforced by the runtime (never trusted from LLM args):
-    // simulated/replayed runs cannot forge live delivery receipts.
-    const provenance = ctx.isReplay ? "replayed" : "recorded";
+    // simulated/replayed runs and dry-run/shadow mode cannot forge live delivery receipts.
     if (ctx.isReplay) {
       return {
         handled: true,
@@ -1205,6 +1298,90 @@ export async function executeBuiltInTool(
         },
       };
     }
+    if (crewMode(ctx.crew) === "dry_run") {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "dry_run_delivery_rejected",
+          message: "Dry-run/shadow mode cannot establish live delivery receipts.",
+        },
+      };
+    }
+
+    // Only the host can attest a live effect: require a matching host-executed `"sent"` outbox
+    // or session write receipt backing this claim.
+    const requestedOutboxKey =
+      typeof args.outboxKey === "string" && args.outboxKey.trim()
+        ? args.outboxKey.trim()
+        : typeof args.idempotencyKey === "string" && args.idempotencyKey.trim()
+          ? args.idempotencyKey.trim()
+          : undefined;
+
+    const extractUrl = (res: unknown): string | undefined => {
+      if (res && typeof res === "object" && !Array.isArray(res)) {
+        const u = (res as Record<string, unknown>).url;
+        if (typeof u === "string" && u.trim()) {
+          return u.trim();
+        }
+      }
+      return undefined;
+    };
+
+    const sessionReceipt = (ctx.attestedWriteReceipts ?? []).find((r) => {
+      if (requestedOutboxKey) {
+        return r.idempotencyKey === requestedOutboxKey;
+      }
+      if (url && r.url && r.url === url) {
+        return true;
+      }
+      if (r.tool === kind) {
+        return !url || !r.url || r.url === url;
+      }
+      // Allow a session-executed external write to back a matching delivery receipt when URL matches or isn't mismatched.
+      return !url || !r.url || r.url === url;
+    });
+
+    const outboxReceipt = !sessionReceipt
+      ? (ctx.store?.listOutbox() ?? []).find((o) => {
+          if (o.status !== "sent" || o.hostAttested === false) {
+            return false;
+          }
+          if (o.crewId && o.crewId !== ctx.crew.id) {
+            return false;
+          }
+          if (!o.crewId && o.runId !== ctx.runId) {
+            return false;
+          }
+          if (requestedOutboxKey) {
+            return o.idempotencyKey === requestedOutboxKey;
+          }
+          const outUrl = extractUrl(o.result);
+          if (url && outUrl && outUrl === url) {
+            return true;
+          }
+          if (o.actionType === kind) {
+            return !url || !outUrl || outUrl === url;
+          }
+          return false;
+        })
+      : undefined;
+
+    const matchedKey = sessionReceipt?.idempotencyKey ?? outboxReceipt?.idempotencyKey;
+    if (!matchedKey) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "host_attestation_required",
+          message:
+            "Only host-executed external writes can establish a live delivery receipt. Execute the external action through Horizon first (no matching host-attested outbox receipt found).",
+        },
+      };
+    }
+
     const recorded = recordWorkDelivery(
       ctx.crewDir,
       {
@@ -1213,9 +1390,13 @@ export async function executeBuiltInTool(
         target: target || kind,
         summary,
         ...(url ? { url } : {}),
-        provenance,
-        ...(typeof args.confirmedBy === "string" ? { confirmedBy: args.confirmedBy } : {}),
+        provenance: "recorded",
+        confirmedBy: "host_outbox",
+        hostAttested: true,
+        outboxKey: matchedKey,
+        ...(outboxReceipt?.payloadDigest ? { attestationDigest: outboxReceipt.payloadDigest } : {}),
         markDelivered: args.markDelivered !== false,
+        policy: { requireHostAttestation: true },
       },
       ctx.nowMs(),
     );
@@ -1226,7 +1407,11 @@ export async function executeBuiltInTool(
     return {
       handled: true,
       effect: "write",
-      observation: boundJsonValue(recorded, 30, 4_000),
+      observation: boundJsonValue(
+        recorded.ok ? { ...recorded, hostAttested: true, outboxKey: matchedKey } : recorded,
+        30,
+        4_000,
+      ),
     };
   }
 
@@ -1240,9 +1425,23 @@ export async function executeBuiltInTool(
       };
     }
     const status =
-      typeof args.status === "string" && isValidBacklogStatus(args.status)
+      typeof args.status === "string" && isValidWorkItemStatus(args.status)
         ? args.status
         : undefined;
+    if (
+      crewMode(ctx.crew) === "dry_run" &&
+      (status === "delivered" || status === "completed" || status === "shipped")
+    ) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "dry_run_delivery_rejected",
+          message: "Dry-run/shadow mode cannot mark work items as delivered or completed.",
+        },
+      };
+    }
     const prUrl = typeof args.prUrl === "string" ? args.prUrl.trim() : undefined;
     const measuredOutcome =
       typeof args.measuredOutcome === "string" ? args.measuredOutcome.trim() : undefined;

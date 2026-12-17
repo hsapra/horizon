@@ -6,6 +6,8 @@ export interface GoalObservation {
   readonly goalId: string;
   readonly current: number;
   readonly target: number;
+  readonly direction?: "higher_is_better" | "lower_is_better";
+  readonly guardrailBreached?: boolean;
 }
 
 export interface ReconcileDispatch {
@@ -14,7 +16,7 @@ export interface ReconcileDispatch {
 }
 
 export interface ReconcileReport {
-  readonly status: "dispatched" | "on_target" | "budget_paused";
+  readonly status: "dispatched" | "on_target" | "budget_paused" | "guardrail_paused";
   readonly rolling24hSpendUsd: number;
   readonly dailyBudgetUsd: number;
   readonly dispatched: readonly ReconcileDispatch[];
@@ -58,8 +60,22 @@ export function createGoalReconciler(options: GoalReconcilerOptions): {
       }
 
       const observations = await options.observeGoals();
+      if (observations.some((obs) => obs.guardrailBreached)) {
+        return {
+          status: "guardrail_paused",
+          rolling24hSpendUsd: spent,
+          dailyBudgetUsd: options.dailyBudgetUsd,
+          dispatched: [],
+        };
+      }
       const gaps = observations
-        .map((obs) => ({ goalId: obs.goalId, gap: obs.target - obs.current }))
+        .map((obs) => ({
+          goalId: obs.goalId,
+          gap:
+            obs.direction === "lower_is_better"
+              ? obs.current - obs.target
+              : obs.target - obs.current,
+        }))
         .filter((item) => item.gap > 0)
         .sort((a, b) => b.gap - a.gap)
         .slice(0, maxDispatches);

@@ -1,4 +1,4 @@
-import type { TraceEvent } from "./replay.js";
+import type { RunStepStatus, TraceEvent } from "./replay.js";
 
 export interface RunScoreBreakdown {
   /** Valid final output & zero unhandled tool errors (0..0.20). */
@@ -31,9 +31,11 @@ export interface RunOutcomeAxes {
 
 export interface RunScoreInput {
   readonly validFinal: boolean;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: RunStepStatus;
   /** True during counterfactual replay/simulation — simulated outputs NEVER establish live delivery. */
   readonly isReplay?: boolean;
+  /** True during dry-run/shadow mode — drafted dry runs NEVER establish live delivery. */
+  readonly isDryRun?: boolean;
   readonly toolErrorCount: number;
   readonly totalToolCalls: number;
   readonly backlogUpdates: number;
@@ -74,7 +76,14 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
   // 1. Execution hygiene (0..0.20)
   let executionHygiene = 0;
   if (input.validFinal) {
-    executionHygiene = input.status === "progressed" ? 0.2 : 0.14;
+    executionHygiene =
+      input.status === "progressed"
+        ? 0.2
+        : input.status === "needs_human_input"
+          ? 0.14
+          : input.status === "waiting"
+            ? 0.1
+            : 0.06;
     if (input.toolErrorCount > 0) {
       executionHygiene = Math.max(0.04, executionHygiene - input.toolErrorCount * 0.08);
     }
@@ -174,15 +183,20 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
 
   // 5. Three-axis outcome decomposition: Execution vs. Live Delivery vs. Objective Impact.
   //    Simulated/replayed sessions NEVER establish live delivery (deliveryScore strictly 0).
-  const executionScore = clamp(
-    (input.validFinal ? (input.status === "progressed" ? 1 : 0.7) : 0.2) -
-      input.toolErrorCount * 0.25,
-    0,
-    1,
-  );
-  const liveDeliveryConfirmed = !input.isReplay && input.externalDeliverables > 0;
-  const independentVerificationPassed = !input.isReplay && input.verifyPassCount > 0;
-  const deliveryScore = input.isReplay
+  const baseExecution = !input.validFinal
+    ? 0.2
+    : input.status === "progressed"
+      ? 1
+      : input.status === "needs_human_input"
+        ? 0.7
+        : input.status === "waiting"
+          ? 0.5
+          : 0.3;
+  const executionScore = clamp(baseExecution - input.toolErrorCount * 0.25, 0, 1);
+  const nonLive = Boolean(input.isReplay || input.isDryRun);
+  const liveDeliveryConfirmed = !nonLive && input.externalDeliverables > 0;
+  const independentVerificationPassed = !nonLive && input.verifyPassCount > 0;
+  const deliveryScore = nonLive
     ? 0
     : clamp((liveDeliveryConfirmed ? 0.55 : 0) + (independentVerificationPassed ? 0.45 : 0), 0, 1);
   const totalFeedback = pos + neg;
@@ -239,8 +253,9 @@ function isErrorObject(val: unknown): boolean {
 export function extractRunScoreSignalsFromEvents(params: {
   readonly events: readonly TraceEvent[];
   readonly validFinal: boolean;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: RunStepStatus;
   readonly isReplay?: boolean;
+  readonly isDryRun?: boolean;
   readonly groundedKpiReadings: number;
   readonly authoredArtifactCount?: number;
   readonly positiveFeedbackCount?: number;
@@ -308,7 +323,13 @@ export function extractRunScoreSignalsFromEvents(params: {
         ) {
           priorArtAudits += 1;
         }
-        if (evt.tool === "work.recordDelivery") {
+        if (
+          evt.tool === "work.recordDelivery" &&
+          !params.isReplay &&
+          !params.isDryRun &&
+          resRec?.ok === true &&
+          resRec?.hostAttested === true
+        ) {
           externalDeliverables += 1;
         }
       }
@@ -338,6 +359,7 @@ export function extractRunScoreSignalsFromEvents(params: {
           : null;
       const isLiveProvenance =
         !params.isReplay &&
+        !params.isDryRun &&
         evt.provenance.some((p) => p.kind === "recorded") &&
         resRec?.status !== "dry_run_drafted" &&
         resRec?.status !== "queued_for_inbox" &&

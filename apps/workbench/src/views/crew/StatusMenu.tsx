@@ -37,7 +37,7 @@ export function StatusMenu({
   if (!canSteer) {
     return (
       <div className="flex shrink-0 items-center gap-2">
-        <span className="flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border)] px-3 text-[13px] font-medium text-[var(--muted)]">
+        <span className="glass-panel flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border-chrome)] px-3 text-[13px] font-medium text-[var(--ink-secondary)]">
           <StatusDot tone={dotTone} />
           {STATUS_COPY[status].label}
         </span>

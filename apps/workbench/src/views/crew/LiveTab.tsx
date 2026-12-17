@@ -96,7 +96,7 @@ export function LiveTab(props: LiveTabProps) {
                     : "Nudge this crew, e.g. Focus on EMEA this week, or stop mentioning Q3 pricing"
                   : `Suggest a change to ${props.ownerName} (sent to their Inbox for approval)`
               }
-              className="h-8 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--faint)]"
+              className="h-8 min-w-[160px] flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--faint)]"
             />
             {props.canSteer && isLiveRunning ? (
               <span className="hidden shrink-0 text-[11.5px] text-[var(--muted)] sm:inline">
@@ -106,7 +106,7 @@ export function LiveTab(props: LiveTabProps) {
             <button
               type="submit"
               disabled={!draft.trim()}
-              className="h-8 shrink-0 rounded-[7px] bg-[var(--primary)] px-3 text-[13px] font-medium text-[var(--on-primary)] transition-opacity duration-150 disabled:opacity-30"
+              className="ml-auto h-8 shrink-0 rounded-[7px] bg-[var(--primary)] px-3 text-[13px] font-medium text-[var(--on-primary)] transition-opacity duration-150 disabled:opacity-30 sm:ml-0"
             >
               {props.canSteer ? "Nudge" : `Suggest to ${props.ownerName}`}
             </button>
@@ -296,17 +296,17 @@ function GoalProgressSummary({
   const progressText =
     crew.goal?.progressSummary ??
     crew.responsibilities[0]?.latest?.headline ??
-    "Just launched — completing its first baseline check.";
+    "Just launched. Completing its first baseline check.";
   const nextStep = crew.goal?.nextStep;
   const statsLine = crew.goal?.secondary;
 
   return (
     <section aria-labelledby="overview-heading">
-      <div className="flex items-baseline justify-between gap-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h2 id="overview-heading" className="text-[13px] font-semibold">
           Goal & progress
         </h2>
-        <div className="flex items-center gap-3">
+        <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
           {onOpenInChat ? (
             <button
               type="button"
@@ -417,7 +417,7 @@ function WorkingOnNow({
             </div>
             <span className="tabular-nums w-[54px] shrink-0 text-right text-[11.5px] text-[var(--muted)]">
               {paused
-                ? "—"
+                ? "-"
                 : formatElapsed(
                     item.startedAtMs
                       ? Math.max(0, Math.floor((nowMs - item.startedAtMs) / 1000))

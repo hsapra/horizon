@@ -126,16 +126,18 @@ export function CrewView({
       ) : null}
 
       <div className="glass-sheet mt-6">
-        <Tabs
-          label={`${crew.name} sections`}
-          active={tab}
-          onChange={onTabChange}
-          tabs={[
-            { id: "live", label: CREW_TAB_LABEL.live, count: waiting.length || undefined },
-            { id: "controls", label: CREW_TAB_LABEL.controls },
-            { id: "runs", label: CREW_TAB_LABEL.runs },
-          ]}
-        />
+        <div className="overflow-x-auto">
+          <Tabs
+            label={`${crew.name} sections`}
+            active={tab}
+            onChange={onTabChange}
+            tabs={[
+              { id: "live", label: CREW_TAB_LABEL.live, count: waiting.length || undefined },
+              { id: "controls", label: CREW_TAB_LABEL.controls },
+              { id: "runs", label: CREW_TAB_LABEL.runs },
+            ]}
+          />
+        </div>
         <div className="mt-6">
           {tab === "live" ? (
             <LiveTab

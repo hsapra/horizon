@@ -169,10 +169,10 @@ export function ReviewView({
   }
 
   return (
-    <div className="flex h-[calc(100vh-48px)] min-h-[520px]">
+    <div className="flex flex-col md:h-[calc(100vh-48px)] md:min-h-[520px] md:flex-row">
       <section
         aria-label="Messages"
-        className="glass-pane-list flex w-[360px] shrink-0 flex-col border-r border-[var(--border-chrome)]"
+        className="glass-pane-list flex max-h-[38vh] w-full shrink-0 flex-col border-b border-[var(--border-chrome)] md:max-h-none md:w-[360px] md:border-r md:border-b-0"
       >
         <div className="flex items-center justify-between gap-2 px-4 pt-4">
           <h1 className="text-[15px] font-semibold">Inbox</h1>
@@ -229,7 +229,7 @@ export function ReviewView({
         <div
           role="tablist"
           aria-label="Filter messages"
-          className="flex gap-4 border-b border-[var(--border)] px-4 pt-3"
+          className="flex gap-4 overflow-x-auto border-b border-[var(--border)] px-4 pt-3"
         >
           {FILTERS.map((f) => (
             <button
@@ -238,7 +238,7 @@ export function ReviewView({
               role="tab"
               aria-selected={filter === f.id}
               onClick={() => setFilter(f.id)}
-              className={`-mb-px border-b-[1.5px] pb-2 text-[12.5px] transition-[color,border-color] duration-150 ${
+              className={`-mb-px shrink-0 border-b-[1.5px] pb-2 text-[12.5px] whitespace-nowrap transition-[color,border-color] duration-150 ${
                 filter === f.id
                   ? "border-[var(--accent)] font-medium text-[var(--ink)]"
                   : "border-transparent text-[var(--muted)] hover:text-[var(--ink)]"
@@ -397,9 +397,9 @@ function Message({
   }
 
   return (
-    <article className="glass-sheet mx-auto max-w-[720px] px-8 pt-7 pb-10">
-      <div className="flex items-start justify-between gap-4">
-        <h2 className="text-[19px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
+    <article className="glass-sheet mx-auto max-w-[720px] px-4 pt-5 pb-8 sm:px-8 sm:pt-7 sm:pb-10">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <h2 className="min-w-0 flex-1 text-[19px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
           {item.title}
         </h2>
         {onOpenCrew ? (

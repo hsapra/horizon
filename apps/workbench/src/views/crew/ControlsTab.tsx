@@ -532,17 +532,21 @@ export function ControlsTab({
         </SettingRow>
         <SettingRow title="Can collaborate with">
           <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-            {crews
-              .filter((c) => c.id !== crew.id)
-              .map((peer) => (
-                <Check
-                  key={peer.id}
-                  label={peer.name}
-                  checked={crew.collaborations.some((c) => c.peerCrewId === peer.id)}
-                  disabled={!canSteer}
-                  onChange={() => actions.onToggleCollaborator(peer.id)}
-                />
-              ))}
+            {crews.some((c) => c.id !== crew.id) ? (
+              crews
+                .filter((c) => c.id !== crew.id)
+                .map((peer) => (
+                  <Check
+                    key={peer.id}
+                    label={peer.name}
+                    checked={crew.collaborations.some((c) => c.peerCrewId === peer.id)}
+                    disabled={!canSteer}
+                    onChange={() => actions.onToggleCollaborator(peer.id)}
+                  />
+                ))
+            ) : (
+              <span className="text-[12.5px] text-[var(--muted)]">No other crews yet</span>
+            )}
           </div>
         </SettingRow>
       </Section>

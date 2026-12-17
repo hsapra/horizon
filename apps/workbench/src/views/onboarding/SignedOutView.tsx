@@ -18,6 +18,13 @@ export function SignedOutView({ orgName, onRetry }: SignedOutViewProps) {
         <p className="mt-1.5 text-[13.5px] leading-[1.55] text-[var(--muted)]">
           Your session isn't active. Ask your workspace admin for a new invite link to sign back in.
         </p>
+        <p className="mt-2 text-[13px] leading-[1.55] text-[var(--muted)]">
+          Running this server? Use the sign-in link printed by{" "}
+          <code className="font-mono-code text-[12px] text-[var(--ink-secondary)]">
+            horizon start
+          </code>
+          .
+        </p>
         <div className="mt-6 border-t border-[var(--border)] pt-5">
           <Button variant="secondary" onClick={onRetry}>
             Retry

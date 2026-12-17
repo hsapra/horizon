@@ -91,6 +91,9 @@ async function main(): Promise<void> {
       process.stdout.write(`Workbench UI served at ${url}\n`);
     }
     process.stdout.write(`Admin Bearer token: ${cp.adminToken}\n`);
+    process.stdout.write(
+      `Admin sign-in link: ${url.replace(/\/$/, "")}/#signin=${encodeURIComponent(cp.adminToken)}\n`,
+    );
 
     const shutdown = async () => {
       const timer = setTimeout(() => process.exit(0), 2_000);

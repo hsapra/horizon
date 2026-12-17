@@ -78,6 +78,7 @@ import {
 import { WorkspaceSettingsView } from "./views/settings/WorkspaceSettingsView";
 
 const SESSION_KEY = "horizon.session";
+const SIGNIN_HASH_PREFIX = "#signin=";
 
 function readSession(): string | null {
   try {
@@ -97,6 +98,25 @@ function saveSession(token: string | null) {
   } catch {
     // Storage can be unavailable in private windows; the session then lasts for this tab.
   }
+}
+
+function consumeSigninHash(): string | null {
+  if (typeof location === "undefined" || !location.hash.startsWith(SIGNIN_HASH_PREFIX)) {
+    return null;
+  }
+  const raw = location.hash.slice(SIGNIN_HASH_PREFIX.length);
+  let token: string;
+  try {
+    token = decodeURIComponent(raw).trim();
+  } catch {
+    token = raw.trim();
+  }
+  history.replaceState(null, "", `${location.pathname}${location.search}`);
+  if (!token) {
+    return null;
+  }
+  saveSession(token);
+  return token;
 }
 
 export function App() {
@@ -141,7 +161,7 @@ export function App() {
   const [chatPending, setChatPending] = useState(false);
   const api = useMemo(() => {
     const client = createControlPlane();
-    client.setToken(readSession());
+    client.setToken(consumeSigninHash() ?? readSession());
     return client;
   }, []);
   const live = connection === "live";
@@ -204,7 +224,7 @@ export function App() {
       }
       setConnection("live");
 
-      const storedToken = readSession();
+      const storedToken = readSession() ?? api.getToken();
       if (storedToken) {
         api.setToken(storedToken);
       } else if (desktopToken) {
@@ -316,6 +336,12 @@ export function App() {
 
   useEffect(() => {
     const onHash = () => {
+      const signinToken = consumeSigninHash();
+      if (signinToken) {
+        api.setToken(signinToken);
+        setSessionAttempt((n) => n + 1);
+        return;
+      }
       const next = routeFromHash(location.hash);
       if (next) {
         setRoute(next);
@@ -323,7 +349,7 @@ export function App() {
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [api]);
 
   useEffect(() => {
     const hash = hashForRoute(route);

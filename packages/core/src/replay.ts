@@ -48,6 +48,27 @@ export interface ToolTransport {
   invoke(req: ToolCallRequest): Promise<MockAnswer>;
 }
 
+export interface ToolBlockerClaim {
+  readonly tool: string;
+  readonly receiptSeq?: number;
+}
+
+export type ToolBlockerClassification =
+  | "absent"
+  | "denied"
+  | "failed"
+  | "succeeded"
+  | "never_dispatched";
+
+export interface ToolBlockerVerdict {
+  readonly tool: string;
+  readonly receiptSeq?: number;
+  readonly matchedReceiptSeq?: number;
+  readonly classification: ToolBlockerClassification;
+  readonly supported: boolean;
+  readonly reason: string;
+}
+
 /**
  * Unified append-only event format shared by production and replay sessions (ADR 0004).
  * Carries `atMs` on every event + `clock_advance` jumps (no noisy `clock_read` events).
@@ -104,6 +125,7 @@ export type TraceEvent =
       readonly plane: ExecutionPlane;
       readonly summary: string;
       readonly outcome?: string;
+      readonly toolBlockerVerdicts?: readonly ToolBlockerVerdict[];
     }
   | {
       readonly seq: number;
@@ -123,6 +145,7 @@ export type TraceEvent =
       readonly stepsUsed?: number;
       readonly toolCalls?: number;
       readonly costUsd?: number;
+      readonly toolBlockerVerdicts?: readonly ToolBlockerVerdict[];
     };
 
 export interface ReplayForkMetadata {

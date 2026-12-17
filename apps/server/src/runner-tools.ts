@@ -194,6 +194,7 @@ export interface BuiltInToolContext {
   readonly sandboxManager?: SandboxManager;
   readonly replayTransport?: ToolTransport;
   readonly readOnlyConnectors?: {
+    readonly names?: readonly string[];
     readonly toolLines: readonly string[];
     readonly has: (tool: string) => boolean;
     readonly invoke: (tool: string, args: Record<string, unknown>) => Promise<unknown>;

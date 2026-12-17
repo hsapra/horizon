@@ -1,8 +1,19 @@
 import type { HorizonWorkbenchState } from "@horizon/core";
-import { Activity, BookOpen, Inbox, PanelLeft, Plus, Settings } from "lucide-react";
+import {
+  Activity,
+  BookOpen,
+  Image as ImageIcon,
+  Inbox,
+  MessageSquare,
+  PanelLeft,
+  Plus,
+  Settings,
+} from "lucide-react";
 import type { ReactNode } from "react";
+import { BACKDROP_OPTIONS, type BackdropPreset } from "../components/AmbientBackdrop";
 import { Count } from "../components/Count";
 import { CrewEmblem, crewStatusLabel } from "../components/CrewEmblem";
+import { HorizonLogo } from "../components/HorizonLogo";
 import { StatusDot } from "../components/StatusDot";
 import type { Route } from "./route";
 
@@ -12,6 +23,8 @@ interface SidebarProps {
   readonly collapsed: boolean;
   readonly inboxCount: number;
   readonly activeCrewId: string | null;
+  readonly backdrop: BackdropPreset;
+  readonly onCycleBackdrop: () => void;
   readonly onNavigate: (route: Route) => void;
   readonly onOpenCrew: (crewId: string) => void;
   readonly onToggleCollapsed: () => void;
@@ -21,44 +34,69 @@ interface SidebarProps {
 const row =
   "flex w-full items-center gap-2.5 rounded-[7px] px-2 text-left text-[13px] transition-colors duration-150";
 const idle = "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]";
-const current = "bg-[var(--accent-soft)] text-[var(--accent-ink)]";
+const current = "bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium";
 
 export function Sidebar(props: SidebarProps) {
-  const { state, route, collapsed } = props;
+  const { state, route, collapsed, backdrop } = props;
+  const backdropMeta = BACKDROP_OPTIONS.find((o) => o.id === backdrop);
 
   return (
     <aside
       aria-label="Workbench"
-      className={`sticky top-0 flex h-screen shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] transition-[width] duration-200 ${
-        collapsed ? "w-[52px]" : "w-[256px]"
+      className={`glass-sidebar sticky top-0 z-10 flex h-screen shrink-0 flex-col border-r border-[var(--border-chrome)] transition-[width] duration-200 ${
+        collapsed ? "w-[56px]" : "w-[252px]"
       }`}
     >
       <div
-        className={`flex h-11 items-center ${collapsed ? "justify-center" : "justify-between pr-2 pl-4"}`}
+        className={`flex h-12 items-center ${collapsed ? "justify-center" : "justify-between pr-2 pl-3"}`}
       >
-        {collapsed ? null : (
+        {collapsed ? (
           <button
             type="button"
-            onClick={() => props.onNavigate({ kind: "home" })}
-            className="text-[13px] font-semibold tracking-[-0.01em] transition-colors duration-150 hover:text-[var(--ink-secondary)]"
+            aria-label="Expand sidebar"
+            title="Expand sidebar"
+            onClick={props.onToggleCollapsed}
+            className="pressable flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--surface-hover)]"
           >
-            {state.orgName}
+            <HorizonLogo size={22} />
           </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => props.onNavigate({ kind: "home" })}
+              className="pressable flex min-w-0 items-center gap-2 rounded-[7px] px-1 py-1 transition-colors duration-150 hover:bg-[var(--surface-hover)]"
+            >
+              <HorizonLogo size={22} />
+              <span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--ink)]">
+                Horizon
+              </span>
+            </button>
+            <SmallButton label="Collapse sidebar" onClick={props.onToggleCollapsed}>
+              <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+            </SmallButton>
+          </>
         )}
-        <SmallButton
-          label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-          onClick={props.onToggleCollapsed}
-        >
-          <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
-        </SmallButton>
       </div>
 
-      <nav aria-label="Organization" className="space-y-px px-2">
+      <nav aria-label="Organization" className="space-y-0.5 px-2">
+        <NavRow
+          collapsed={collapsed}
+          active={route.kind === "chat"}
+          label="Chat"
+          icon={<MessageSquare className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
+          onClick={() => props.onNavigate({ kind: "chat" })}
+          trailing={
+            <kbd className="font-mono-code rounded-[4px] border border-[var(--border-chrome)] px-1 text-[10px] text-[var(--muted)]">
+              ⌘J
+            </kbd>
+          }
+        />
         <NavRow
           collapsed={collapsed}
           active={route.kind === "inbox"}
           label="Inbox"
-          icon={<Inbox className="h-4 w-4" strokeWidth={1.75} />}
+          icon={<Inbox className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
           onClick={() => props.onNavigate({ kind: "inbox" })}
           trailing={props.inboxCount > 0 ? <Count value={props.inboxCount} /> : null}
         />
@@ -66,14 +104,14 @@ export function Sidebar(props: SidebarProps) {
           collapsed={collapsed}
           active={route.kind === "knowledge"}
           label="Knowledge"
-          icon={<BookOpen className="h-4 w-4" strokeWidth={1.75} />}
+          icon={<BookOpen className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
           onClick={() => props.onNavigate({ kind: "knowledge" })}
         />
         <NavRow
           collapsed={collapsed}
           active={route.kind === "activity"}
           label="Activity"
-          icon={<Activity className="h-4 w-4" strokeWidth={1.75} />}
+          icon={<Activity className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
           onClick={() => props.onNavigate({ kind: "activity" })}
         />
       </nav>
@@ -102,13 +140,13 @@ export function Sidebar(props: SidebarProps) {
             <button
               type="button"
               onClick={() => props.onNavigate({ kind: "new-crew" })}
-              className="flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+              className="pressable flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={2} /> New crew
             </button>
           )}
         </div>
-        <ul className="mt-1 space-y-px">
+        <ul className="mt-1 space-y-0.5">
           {state.crews.map((crew) => {
             const status = crewStatusLabel(crew);
             const active = props.activeCrewId === crew.id;
@@ -124,11 +162,11 @@ export function Sidebar(props: SidebarProps) {
                   <CrewEmblem crew={crew} size={collapsed ? 22 : 26} />
                   {collapsed ? null : (
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] text-[var(--ink)]">
+                      <span className="block truncate text-[13px] font-normal text-[var(--ink)]">
                         {crew.name}
                       </span>
                       {status.tone === "live" ? null : (
-                        <span className="block text-[11.5px] text-[var(--muted)]">
+                        <span className="block text-[11.5px] font-normal text-[var(--muted)]">
                           {status.label}
                         </span>
                       )}
@@ -143,6 +181,7 @@ export function Sidebar(props: SidebarProps) {
               <button
                 type="button"
                 aria-label="New crew"
+                title="New crew"
                 onClick={() => props.onNavigate({ kind: "new-crew" })}
                 className={`${row} h-9 justify-center px-0 ${idle}`}
               >
@@ -153,25 +192,41 @@ export function Sidebar(props: SidebarProps) {
         </ul>
       </nav>
 
-      <div className="border-t border-[var(--border)] p-2">
+      <div className="space-y-0.5 border-t border-[var(--border-chrome)] p-2">
         <NavRow
           collapsed={collapsed}
           active={route.kind === "settings"}
           label="Workspace settings"
-          icon={<Settings className="h-4 w-4" strokeWidth={1.75} />}
+          icon={<Settings className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
           onClick={() => props.onNavigate({ kind: "settings" })}
         />
         <div
-          className={`flex h-7 items-center gap-2 ${collapsed ? "justify-center" : "px-2"}`}
-          title={props.host ? `Connected to ${props.host}` : "Preview mode"}
+          className={`flex h-7 items-center ${collapsed ? "justify-center" : "justify-between gap-2 px-2"}`}
         >
-          <StatusDot tone={props.host ? "live" : "idle"} />
+          <div
+            className="flex min-w-0 items-center gap-2"
+            title={props.host ? `Connected to ${props.host}` : "Preview mode"}
+          >
+            <StatusDot tone={props.host ? "live" : "idle"} />
+            {collapsed ? null : (
+              <span
+                className={`truncate text-[11.5px] text-[var(--muted)] ${props.host ? "font-mono-code" : ""}`}
+              >
+                {props.host ?? "Preview mode"}
+              </span>
+            )}
+          </div>
           {collapsed ? null : (
-            <span
-              className={`truncate text-[11.5px] text-[var(--muted)] ${props.host ? "font-mono-code" : ""}`}
+            <button
+              type="button"
+              aria-label={`Canvas backdrop: ${backdropMeta?.label ?? "Coastal Sea"}. Click to switch`}
+              title={`Backdrop: ${backdropMeta?.label ?? "Coastal Sea"} (click to switch)`}
+              onClick={props.onCycleBackdrop}
+              className="pressable inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
             >
-              {props.host ?? "Preview mode"}
-            </span>
+              <ImageIcon aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+              <span className="whitespace-nowrap">{backdropMeta?.shortLabel ?? "Sea"}</span>
+            </button>
           )}
         </div>
       </div>
@@ -235,7 +290,7 @@ function SmallButton({
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+      className="pressable flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--muted)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
     >
       {children}
     </button>

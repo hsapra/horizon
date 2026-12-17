@@ -340,7 +340,7 @@ export function NewCrewChat({
     : "Add a guardrail, #channel, teammate, or key result…";
 
   return (
-    <div className="mx-auto flex min-h-[calc(100vh-44px)] w-full max-w-[740px] flex-col px-6 pt-10">
+    <div className="mx-auto flex min-h-[calc(100vh-48px)] w-full max-w-[740px] flex-col px-6 pt-10">
       {entries.length === 0 ? (
         <div className="flex flex-1 flex-col justify-center pb-8">
           {embedded ? (

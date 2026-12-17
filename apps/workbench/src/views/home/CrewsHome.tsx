@@ -30,7 +30,7 @@ export function CrewsHome({ state, onOpenCrew, onOpenInboxItem, onNewCrew }: Cre
       </div>
 
       {state.crews.length === 0 ? (
-        <div className="mt-6 border-y border-[var(--border)] py-16 text-center">
+        <div className="glass-list mt-6 px-6 py-16 text-center">
           <h2 className="text-[16px] font-semibold text-[var(--ink)]">No crews yet</h2>
           <p className="mx-auto mt-2 max-w-[46ch] text-[13.5px] text-[var(--muted)]">
             A crew owns one goal continuously. It builds structured deterministic code for

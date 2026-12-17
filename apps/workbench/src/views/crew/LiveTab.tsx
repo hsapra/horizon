@@ -6,7 +6,7 @@ import {
   type WorkingNowItem,
   crewStatus,
 } from "@horizon/core";
-import { ArrowUp, CirclePause, MessageCircle, Play, Plus, X } from "lucide-react";
+import { ArrowUp, CirclePause, MessageCircle, MessageSquare, Play, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
 import { LiveSpinner } from "../../components/LiveSpinner";
@@ -39,6 +39,7 @@ interface LiveTabProps {
   readonly onTarget: (metricId: string, target: string) => void;
   readonly onOpenInboxItem: (itemId: string) => void;
   readonly onOpenThread: (threadId: string) => void;
+  readonly onOpenInChat?: () => void;
   readonly onNewThread: () => void | Promise<void>;
   readonly onQuickChat: (text: string) => void | Promise<void>;
   readonly onRunNow: () => void | Promise<void>;
@@ -75,7 +76,7 @@ export function LiveTab(props: LiveTabProps) {
     <div className="space-y-7">
       <section aria-label="Steer this crew">
         <form
-          className="flex items-center gap-2 rounded-[10px] border border-[var(--border-strong)] py-1 pr-1 pl-3 transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
+          className="flex items-center gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-panel-strong)] py-1 pr-1 pl-3 transition-[border-color] duration-150 focus-within:border-[var(--accent)]"
           onSubmit={(e) => {
             e.preventDefault();
             nudge(draft);
@@ -127,7 +128,11 @@ export function LiveTab(props: LiveTabProps) {
 
       <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_300px]">
         <div className="min-w-0 space-y-8">
-          <GoalProgressSummary crew={crew} onViewTraces={props.onViewTraces} />
+          <GoalProgressSummary
+            crew={crew}
+            onViewTraces={props.onViewTraces}
+            {...(props.onOpenInChat ? { onOpenInChat: props.onOpenInChat } : {})}
+          />
           {props.waiting.length > 0 ? (
             <section aria-labelledby="waiting-heading">
               <h2 id="waiting-heading" className="text-[13px] font-semibold">
@@ -263,9 +268,11 @@ export function LiveTab(props: LiveTabProps) {
 function GoalProgressSummary({
   crew,
   onViewTraces,
+  onOpenInChat,
 }: {
   readonly crew: Crew;
   readonly onViewTraces: () => void;
+  readonly onOpenInChat?: () => void;
 }) {
   const goalText = crew.goal?.headline ?? crew.summary;
   const progressText =
@@ -281,13 +288,25 @@ function GoalProgressSummary({
         <h2 id="overview-heading" className="text-[13px] font-semibold">
           Goal & progress
         </h2>
-        <button
-          type="button"
-          onClick={onViewTraces}
-          className="text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:text-[var(--ink)] hover:underline"
-        >
-          View traces
-        </button>
+        <div className="flex items-center gap-3">
+          {onOpenInChat ? (
+            <button
+              type="button"
+              onClick={onOpenInChat}
+              className="inline-flex items-center gap-1 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:text-[var(--ink)] hover:underline"
+            >
+              <MessageSquare aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
+              Open in Chat
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={onViewTraces}
+            className="text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:text-[var(--ink)] hover:underline"
+          >
+            View traces
+          </button>
+        </div>
       </div>
       <div className="mt-2 space-y-3 border-y border-[var(--border)] py-4">
         <p className="text-[14.5px] leading-[1.45] font-medium text-[var(--ink)]">{goalText}</p>

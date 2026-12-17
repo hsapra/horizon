@@ -6,7 +6,7 @@ const VARIANT_STYLES: Record<ButtonVariant, string> = {
   primary:
     "bg-[var(--primary)] text-[var(--on-primary)] hover:bg-[var(--primary-hover)] disabled:opacity-40",
   secondary:
-    "border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)] hover:bg-[var(--surface-subtle)] disabled:opacity-50",
+    "border border-[var(--border-chrome)] bg-[var(--surface-panel-strong)] text-[var(--ink)] hover:bg-[var(--surface-hover)] disabled:opacity-50",
   ghost:
     "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-50",
 };

@@ -36,10 +36,17 @@ import {
   API_BASE,
   type InviteRole,
   type JoinSession,
+  type WorkspaceChatAttachment,
+  type WorkspaceChatMode,
   createControlPlane,
   mergeServerState,
   toBusEvent,
 } from "./api/controlPlane";
+import {
+  AmbientBackdrop,
+  BACKDROP_OPTIONS,
+  useBackdropPreference,
+} from "./components/AmbientBackdrop";
 import { Sidebar } from "./shell/Sidebar";
 import { type Crumb, type SearchEntry, TopBar } from "./shell/TopBar";
 import {
@@ -53,6 +60,7 @@ import { KnowledgeView } from "./views/KnowledgeView";
 import { type InboxResolveResult, ReviewView } from "./views/ReviewView";
 import { ThreadView } from "./views/ThreadView";
 import { ActivityView } from "./views/activity/ActivityView";
+import { type CommandChatMessage, CommandChatView } from "./views/chat/CommandChatView";
 import { type CrewActions, CrewView } from "./views/crew/CrewView";
 import { CrewsHome } from "./views/home/CrewsHome";
 import { NewCrewChat } from "./views/new-crew/NewCrewChat";
@@ -104,6 +112,9 @@ export function App() {
   const [appliedThreadNudges, setAppliedThreadNudges] = useState<Readonly<Record<string, string>>>(
     {},
   );
+  const [backdrop, setBackdrop] = useBackdropPreference();
+  const [chatMessages, setChatMessages] = useState<readonly CommandChatMessage[]>([]);
+  const [chatPending, setChatPending] = useState(false);
   const api = useMemo(() => {
     const client = createControlPlane();
     client.setToken(readSession());
@@ -183,6 +194,22 @@ export function App() {
     }
   }, [route]);
 
+  useEffect(() => {
+    function handleKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "j") {
+        if (route.kind === "setup" || route.kind === "join") {
+          return;
+        }
+        event.preventDefault();
+        setRoute((prev) =>
+          prev.kind === "crew" ? { kind: "chat", crewId: prev.crewId } : { kind: "chat" },
+        );
+      }
+    }
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [route.kind]);
+
   function sync(request: Promise<{ readonly ok: boolean; readonly message?: string }>) {
     if (live) {
       void request.then((r) => {
@@ -220,6 +247,108 @@ export function App() {
 
   function openThread(threadId: string) {
     go({ kind: "thread", threadId });
+  }
+
+  function handleNavigateHash(hash: string) {
+    const parsed = routeFromHash(hash);
+    if (parsed) {
+      go(parsed);
+    }
+  }
+
+  function cycleBackdrop() {
+    const idx = BACKDROP_OPTIONS.findIndex((o) => o.id === backdrop);
+    const next = BACKDROP_OPTIONS[(idx + 1) % BACKDROP_OPTIONS.length];
+    if (next) {
+      setBackdrop(next.id);
+    }
+  }
+
+  async function handleSendWorkspaceChat(input: {
+    readonly message: string;
+    readonly crewId: string | null;
+    readonly mode: WorkspaceChatMode;
+    readonly attachments: readonly WorkspaceChatAttachment[];
+  }) {
+    const nowTime = new Date().toISOString().slice(11, 16);
+    const userMsg: CommandChatMessage = {
+      id: `chat_${Date.now()}_u`,
+      role: "user",
+      content: input.message,
+      at: nowTime,
+      mode: input.mode,
+      ...(input.attachments.length > 0
+        ? { attachmentNames: input.attachments.map((a) => a.name) }
+        : {}),
+    };
+    const history = chatMessages
+      .filter(
+        (m): m is CommandChatMessage & { readonly role: "user" | "assistant" } =>
+          m.role === "user" || m.role === "assistant",
+      )
+      .slice(-14)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    setChatMessages((prev) => [...prev, userMsg]);
+    setChatPending(true);
+    try {
+      const res = await api.postWorkspaceChat({
+        message: input.message,
+        crewId: input.crewId,
+        mode: input.mode,
+        history,
+        ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
+      });
+      const replyTime = new Date().toISOString().slice(11, 16);
+      if (!res.ok) {
+        const errorRefs =
+          res.error === "llm_unavailable" || res.error === "llm_error"
+            ? [{ label: "Configure models", route: "#settings/models" }]
+            : [];
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `chat_${Date.now()}_e`,
+            role: "error",
+            content:
+              res.message ??
+              (res.error === "offline"
+                ? "The Horizon control plane is offline. Start it to use Command Chat."
+                : "Command Chat couldn't complete this request."),
+            at: replyTime,
+            errorCode: res.error,
+            references: errorRefs,
+          },
+        ]);
+        return;
+      }
+      if (res.data.updatedState) {
+        setState(res.data.updatedState);
+      }
+      const appliedCount = res.data.executedActions.filter((a) => a.ok).length;
+      if (appliedCount > 0) {
+        notify(
+          appliedCount === 1
+            ? (res.data.executedActions.find((a) => a.ok)?.label ?? "Applied 1 change.")
+            : `Applied ${appliedCount} workspace changes.`,
+        );
+      }
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `chat_${Date.now()}_a`,
+          role: "assistant",
+          content: res.data.reply,
+          at: replyTime,
+          mode: res.data.mode,
+          model: res.data.model,
+          executedActions: res.data.executedActions,
+          references: res.data.references,
+        },
+      ]);
+    } finally {
+      setChatPending(false);
+    }
   }
 
   function handleSelectUser(nextUserId: string) {
@@ -584,6 +713,7 @@ export function App() {
       },
       onOpenInboxItem: openInboxItem,
       onOpenThread: openThread,
+      onOpenInChat: () => go({ kind: "chat", crewId }),
       onNewThread: async () => {
         if (live) {
           const res = await api.createCrewThread(crewId, {
@@ -655,35 +785,48 @@ export function App() {
     };
   }
 
+  const chatScopedCrew =
+    route.kind === "chat" && route.crewId
+      ? state.crews.find((c) => c.id === route.crewId)
+      : undefined;
   const org: Crumb = { label: state.orgName, onClick: () => go({ kind: "home" }) };
   const crumbs: readonly Crumb[] =
     route.kind === "home"
       ? [org, { label: "Crews" }]
-      : route.kind === "inbox"
-        ? [org, { label: "Inbox" }]
-        : route.kind === "knowledge"
-          ? [org, { label: "Knowledge" }]
-          : route.kind === "activity"
-            ? [org, { label: "Activity" }]
-            : route.kind === "settings"
-              ? [org, { label: "Workspace settings" }]
-              : route.kind === "new-crew"
-                ? [org, { label: "New crew" }]
-                : route.kind === "crew" && crew
-                  ? [
-                      org,
-                      { label: crew.name, onClick: () => openCrew(crew.id) },
-                      { label: CREW_TAB_LABEL[route.tab] },
-                    ]
-                  : crew && thread
+      : route.kind === "chat"
+        ? chatScopedCrew
+          ? [
+              org,
+              { label: "Chat", onClick: () => go({ kind: "chat" }) },
+              { label: chatScopedCrew.name },
+            ]
+          : [org, { label: "Chat" }]
+        : route.kind === "inbox"
+          ? [org, { label: "Inbox" }]
+          : route.kind === "knowledge"
+            ? [org, { label: "Knowledge" }]
+            : route.kind === "activity"
+              ? [org, { label: "Activity" }]
+              : route.kind === "settings"
+                ? [org, { label: "Workspace settings" }]
+                : route.kind === "new-crew"
+                  ? [org, { label: "New crew" }]
+                  : route.kind === "crew" && crew
                     ? [
                         org,
                         { label: crew.name, onClick: () => openCrew(crew.id) },
-                        { label: thread.title },
+                        { label: CREW_TAB_LABEL[route.tab] },
                       ]
-                    : [org];
+                    : crew && thread
+                      ? [
+                          org,
+                          { label: crew.name, onClick: () => openCrew(crew.id) },
+                          { label: thread.title },
+                        ]
+                      : [org];
 
   const searchIndex: readonly SearchEntry[] = [
+    { id: "go-chat", group: "Org", label: "Command Chat", onSelect: () => go({ kind: "chat" }) },
     { id: "go-home", group: "Org", label: "Crews", onSelect: () => go({ kind: "home" }) },
     { id: "go-inbox", group: "Org", label: "Inbox", onSelect: () => go({ kind: "inbox" }) },
     {
@@ -886,20 +1029,32 @@ export function App() {
         : [];
 
   return (
-    <div className="flex min-h-screen bg-[var(--bg)] text-[var(--ink)]">
+    <div
+      data-backdrop={backdrop}
+      className={`relative flex min-h-screen w-full text-[var(--ink)] ${
+        backdrop === "none" ? "bg-[var(--bg)]" : ""
+      }`}
+    >
+      <AmbientBackdrop preset={backdrop} />
       <Sidebar
         state={state}
         route={route}
         collapsed={collapsed}
         inboxCount={openInbox.length}
         activeCrewId={activeCrewId}
+        backdrop={backdrop}
+        onCycleBackdrop={cycleBackdrop}
         onNavigate={go}
         onOpenCrew={(crewId) => openCrew(crewId)}
         onToggleCollapsed={() => setCollapsed((v) => !v)}
         host={live ? new URL(API_BASE || location.origin).host : null}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div
+        className={`relative z-10 flex min-w-0 flex-1 flex-col ${
+          backdrop === "none" ? "bg-[var(--bg)]" : "bg-transparent"
+        }`}
+      >
         <TopBar
           crumbs={crumbs}
           members={state.orgMembers}
@@ -915,6 +1070,21 @@ export function App() {
               onOpenCrew={(crewId) => openCrew(crewId)}
               onOpenInboxItem={openInboxItem}
               onNewCrew={() => go({ kind: "new-crew" })}
+            />
+          ) : null}
+          {route.kind === "chat" ? (
+            <CommandChatView
+              state={state}
+              crewId={route.crewId ?? null}
+              onCrewChange={(nextCrewId) =>
+                setRoute(nextCrewId ? { kind: "chat", crewId: nextCrewId } : { kind: "chat" })
+              }
+              messages={chatMessages}
+              pending={chatPending}
+              offline={!live}
+              onSend={handleSendWorkspaceChat}
+              onClearChat={() => setChatMessages([])}
+              onNavigateHash={handleNavigateHash}
             />
           ) : null}
           {route.kind === "inbox" ? (
@@ -949,6 +1119,7 @@ export function App() {
           ) : null}
           {route.kind === "settings" ? (
             <WorkspaceSettingsView
+              {...(route.tab ? { initialTab: route.tab } : {})}
               crews={state.crews}
               pools={state.sandboxPools}
               defaultPoolId={state.defaultSandboxPoolId}
@@ -957,7 +1128,6 @@ export function App() {
               orgTeams={orgTeams}
               activeUserId={userId}
               activeUserRole={authenticatedRole}
-              activeUserTeams={effectiveActiveTeams}
               controlPlaneUrl={state.hostAppliance.tailscaleUrl}
               onAssign={handleAssign}
               onSetDefault={handleSetDefault}

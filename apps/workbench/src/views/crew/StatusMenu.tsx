@@ -36,7 +36,7 @@ export function StatusMenu({
         aria-haspopup="true"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border)] px-3 text-[13px] font-medium text-[var(--ink)] transition-colors duration-150 hover:border-[var(--border-strong)]"
+        className="glass-panel flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border-chrome)] px-3 text-[13px] font-medium text-[var(--ink)] transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-panel-strong)]"
       >
         <StatusDot
           tone={status === "active" ? "live" : status === "dry_run" ? "attention" : "idle"}

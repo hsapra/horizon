@@ -25,7 +25,7 @@ interface TopBarProps {
 
 export function TopBar(props: TopBarProps) {
   return (
-    <header className="sticky top-0 z-[var(--z-sticky)] flex h-11 shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--bg)]/95 px-6 backdrop-blur">
+    <header className="glass-topbar sticky top-0 z-[var(--z-sticky)] flex h-12 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-6">
       <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[13px]">
         {props.crumbs.map((crumb, i) => {
           const last = i === props.crumbs.length - 1;
@@ -102,7 +102,7 @@ function SearchBox({ entries }: { readonly entries: readonly SearchEntry[] }) {
 
   return (
     <div ref={ref} className="relative">
-      <label className="flex h-7 w-[220px] items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[12.5px] focus-within:border-[var(--border-strong)]">
+      <label className="glass-panel flex h-7 w-[220px] items-center gap-2 rounded-[8px] border border-[var(--border-chrome)] px-2.5 text-[12.5px] focus-within:border-[var(--border-strong)]">
         <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
         <input
           ref={inputRef}

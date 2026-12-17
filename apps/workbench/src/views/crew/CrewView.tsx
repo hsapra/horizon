@@ -24,6 +24,7 @@ export interface CrewActions extends ControlsActions {
   readonly onTarget: (metricId: string, target: string) => void;
   readonly onOpenInboxItem: (itemId: string) => void;
   readonly onOpenThread: (threadId: string) => void;
+  readonly onOpenInChat?: () => void;
   readonly onNewThread: () => void | Promise<void>;
   readonly onQuickChat: (text: string) => void | Promise<void>;
   readonly onRollbackPatch: (proposalId: string) => void;
@@ -100,7 +101,7 @@ export function CrewView({
         </p>
       ) : null}
 
-      <div className="mt-6">
+      <div className="glass-sheet mt-6">
         <Tabs
           label={`${crew.name} sections`}
           active={tab}
@@ -111,54 +112,55 @@ export function CrewView({
             { id: "runs", label: CREW_TAB_LABEL.runs },
           ]}
         />
-      </div>
-      <div className="mt-6">
-        {tab === "live" ? (
-          <LiveTab
-            crew={crew}
-            waiting={waiting}
-            running={state.workingNow.filter((w) => w.crewId === crew.id)}
-            upcoming={state.upcoming.filter((u) => u.crewId === crew.id)}
-            threads={threads}
-            onNudge={actions.onNudge}
-            onClearNudge={actions.onClearNudge}
-            onTarget={actions.onTarget}
-            onOpenInboxItem={actions.onOpenInboxItem}
-            onOpenThread={actions.onOpenThread}
-            onNewThread={actions.onNewThread}
-            onQuickChat={actions.onQuickChat}
-            onRunNow={actions.onRunNow}
-            onViewTraces={() => openTraces()}
-            onInspectSession={(sessionId) => openTraces(sessionId)}
-          />
-        ) : null}
-        {tab === "controls" ? (
-          <ControlsTab
-            crew={crew}
-            crews={state.crews}
-            members={state.orgMembers}
-            pools={state.sandboxPools}
-            defaultPoolId={state.defaultSandboxPoolId}
-            scenarios={state.refiningScenarios.filter((s) => s.crewId === crew.id)}
-            {...(api ? { api } : {})}
-            offline={offline}
-            actions={actions}
-          />
-        ) : null}
-        {tab === "runs" ? (
-          <HowItRunsTab
-            crew={crew}
-            artifacts={state.artifacts.filter((a) => a.crewId === crew.id)}
-            proposals={state.metaProposals.filter((p) => p.crewId === crew.id)}
-            replayCases={(state.replayCases ?? []).filter((c) => c.crewId === crew.id)}
-            onRollbackPatch={actions.onRollbackPatch}
-            onRollbackCanary={actions.onRollbackCanary}
-            onRunMetaLoop={actions.onRunMetaLoop}
-            {...(focusSessionId ? { initialSessionId: focusSessionId } : {})}
-            {...(actions.onLoadSessions ? { onLoadSessions: actions.onLoadSessions } : {})}
-            traceRevision={traceRevision}
-          />
-        ) : null}
+        <div className="mt-6">
+          {tab === "live" ? (
+            <LiveTab
+              crew={crew}
+              waiting={waiting}
+              running={state.workingNow.filter((w) => w.crewId === crew.id)}
+              upcoming={state.upcoming.filter((u) => u.crewId === crew.id)}
+              threads={threads}
+              onNudge={actions.onNudge}
+              onClearNudge={actions.onClearNudge}
+              onTarget={actions.onTarget}
+              onOpenInboxItem={actions.onOpenInboxItem}
+              onOpenThread={actions.onOpenThread}
+              {...(actions.onOpenInChat ? { onOpenInChat: actions.onOpenInChat } : {})}
+              onNewThread={actions.onNewThread}
+              onQuickChat={actions.onQuickChat}
+              onRunNow={actions.onRunNow}
+              onViewTraces={() => openTraces()}
+              onInspectSession={(sessionId) => openTraces(sessionId)}
+            />
+          ) : null}
+          {tab === "controls" ? (
+            <ControlsTab
+              crew={crew}
+              crews={state.crews}
+              members={state.orgMembers}
+              pools={state.sandboxPools}
+              defaultPoolId={state.defaultSandboxPoolId}
+              scenarios={state.refiningScenarios.filter((s) => s.crewId === crew.id)}
+              {...(api ? { api } : {})}
+              offline={offline}
+              actions={actions}
+            />
+          ) : null}
+          {tab === "runs" ? (
+            <HowItRunsTab
+              crew={crew}
+              artifacts={state.artifacts.filter((a) => a.crewId === crew.id)}
+              proposals={state.metaProposals.filter((p) => p.crewId === crew.id)}
+              replayCases={(state.replayCases ?? []).filter((c) => c.crewId === crew.id)}
+              onRollbackPatch={actions.onRollbackPatch}
+              onRollbackCanary={actions.onRollbackCanary}
+              onRunMetaLoop={actions.onRunMetaLoop}
+              {...(focusSessionId ? { initialSessionId: focusSessionId } : {})}
+              {...(actions.onLoadSessions ? { onLoadSessions: actions.onLoadSessions } : {})}
+              traceRevision={traceRevision}
+            />
+          ) : null}
+        </div>
       </div>
     </div>
   );

@@ -31,7 +31,7 @@ export function ActivityView(props: ActivityViewProps) {
         title="Activity"
         description="Everything every crew did, live: the global event bus, cross-crew handoffs, decisions, and the rules they learned."
       />
-      <div className="mt-6">
+      <div className="glass-sheet mt-6">
         <Tabs
           label="Activity sections"
           active={tab}
@@ -43,12 +43,14 @@ export function ActivityView(props: ActivityViewProps) {
             { id: "memory", label: "Memory", count: props.memory.length },
           ]}
         />
-      </div>
-      <div className="mt-6">
-        {tab === "bus" ? <EventBusPanel events={props.events} onProbe={props.onProbe} /> : null}
-        {tab === "handoffs" ? <BoundariesPanel crews={props.crews} audits={props.audits} /> : null}
-        {tab === "ledger" ? <LedgerPanel records={props.ledger} /> : null}
-        {tab === "memory" ? <MemoryPanel rules={props.memory} /> : null}
+        <div className="mt-6">
+          {tab === "bus" ? <EventBusPanel events={props.events} onProbe={props.onProbe} /> : null}
+          {tab === "handoffs" ? (
+            <BoundariesPanel crews={props.crews} audits={props.audits} />
+          ) : null}
+          {tab === "ledger" ? <LedgerPanel records={props.ledger} /> : null}
+          {tab === "memory" ? <MemoryPanel rules={props.memory} /> : null}
+        </div>
       </div>
     </div>
   );

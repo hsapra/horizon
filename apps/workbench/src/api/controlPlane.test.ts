@@ -538,4 +538,72 @@ describe("control plane client", () => {
     expect(quick.ok && quick.data.reply.text).toContain("Step 2/15");
     expect(calls[3]?.url).toBe("http://cp/api/crews/crew%2Frevenue/chat");
   });
+
+  it("posts workspace command chat requests and maps llm_unavailable cleanly", async () => {
+    const replies = [
+      json(200, {
+        ok: true,
+        reply: "Revenue & Outbound daily budget raised to $50.",
+        mode: "configure",
+        crewId: "crew/revenue",
+        model: "gpt-4.1",
+        executedActions: [
+          {
+            type: "update_crew_budget",
+            label: "Updated Revenue & Outbound daily budget",
+            summary: "$25.00 → $50.00/day",
+            ok: true,
+            crewId: "crew/revenue",
+            route: "#crew/crew%2Frevenue/controls",
+          },
+        ],
+        references: [{ label: "Revenue & Outbound", route: "#crew/crew%2Frevenue/controls" }],
+        snapshotSummary: {
+          scope: "crew",
+          crewId: "crew/revenue",
+          crewsTotal: 5,
+          runningCrews: 1,
+          spentTodayUsd: 4.5,
+          spentThisMonthUsd: 12.2,
+          monthlyCapUsd: 500,
+          openInboxCount: 2,
+          pendingProposalsCount: 1,
+          capturedAtMs: 1_760_000_000_000,
+        },
+      }),
+      json(503, {
+        ok: false,
+        error: "llm_unavailable",
+        message: "No live model is configured.",
+      }),
+    ];
+    const { calls, fetchImpl } = fakeFetch(() => replies.shift() ?? json(500, {}));
+    const api = createControlPlane("http://cp", fetchImpl);
+
+    const res = await api.postWorkspaceChat({
+      message: "Raise budget to $50",
+      crewId: "crew/revenue",
+      mode: "configure",
+      attachments: [{ name: "brief.md", content: "Q4 budget notes" }],
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.data.executedActions).toHaveLength(1);
+      expect(res.data.executedActions[0]?.ok).toBe(true);
+    }
+    expect(calls[0]?.url).toBe("http://cp/api/chat");
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      message: "Raise budget to $50",
+      crewId: "crew/revenue",
+      mode: "configure",
+      attachments: [{ name: "brief.md", content: "Q4 budget notes" }],
+    });
+
+    const unavail = await api.postWorkspaceChat({ message: "Status?" });
+    expect(unavail.ok).toBe(false);
+    if (!unavail.ok) {
+      expect(unavail.error).toBe("llm_unavailable");
+      expect(unavail.message).toBe("No live model is configured.");
+    }
+  });
 });

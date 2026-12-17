@@ -48,7 +48,7 @@ export function CrewCard({
   ].filter(Boolean);
 
   return (
-    <article className="relative flex h-full flex-col rounded-[12px] border border-[var(--border)] bg-[var(--bg)] p-5 transition-[border-color] duration-150 hover:border-[var(--border-strong)] has-[.card-link:focus-visible]:ring-2 has-[.card-link:focus-visible]:ring-[var(--ring)]">
+    <article className="glass-panel relative flex h-full flex-col rounded-[12px] border border-[var(--border-chrome)] p-5 transition-[border-color,background-color] duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--surface-panel-strong)] has-[.card-link:focus-visible]:ring-2 has-[.card-link:focus-visible]:ring-[var(--ring)]">
       <header className="flex items-center gap-3">
         <CrewEmblem crew={crew} size={28} />
         <h3 className="min-w-0 flex-1 truncate text-[14px] font-semibold">
@@ -131,7 +131,7 @@ export function CrewCard({
             type="button"
             onClick={() => onOpenInboxItem(waiting.id)}
             title={waiting.title}
-            className="relative z-10 flex w-full items-center gap-2 border-t border-[var(--border)] pt-3 text-left text-[12.5px] text-[var(--ink)] transition-colors duration-150 hover:text-[var(--ink-secondary)]"
+            className="relative z-10 flex w-full items-center gap-2 border-t border-[var(--border-subtle)] pt-3 text-left text-[12.5px] text-[var(--ink)] transition-colors duration-150 hover:text-[var(--ink-secondary)]"
           >
             <span
               aria-hidden="true"

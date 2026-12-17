@@ -7,7 +7,6 @@ import { type NativeTool, encodeNativeStep } from "./native-tools.js";
 export async function openClaudeToolBridge(tools: readonly NativeTool[]) {
   const token = randomBytes(32).toString("hex");
   let pending: string | undefined;
-  let conflicted = false;
   const server = createServer(async (req, res) => {
     if (
       req.headers.host !== address ||
@@ -63,7 +62,9 @@ export async function openClaudeToolBridge(tools: readonly NativeTool[]) {
           break;
         case "tools/call":
           try {
-            if (pending || conflicted) throw new Error("Multiple calls");
+            // Each MCP request is independently acknowledged. Refuse extra requests
+            // without cancelling an already accepted action (e.g. parallel file reads).
+            if (pending) throw new Error("Turn already has a request");
             pending = encodeNativeStep(tools, params.name, params.arguments);
             reply({
               content: [
@@ -71,7 +72,6 @@ export async function openClaudeToolBridge(tools: readonly NativeTool[]) {
               ],
             });
           } catch {
-            conflicted = true;
             reply({
               isError: true,
               content: [{ type: "text", text: "Request exactly one valid tool per turn." }],
@@ -117,7 +117,7 @@ export async function openClaudeToolBridge(tools: readonly NativeTool[]) {
       "1",
     ],
     env: { HORIZON_TURN_TOKEN: token, ENABLE_TOOL_SEARCH: "false" },
-    action: () => (conflicted ? undefined : pending),
+    action: () => pending,
     close: () => {
       server.close();
       server.closeAllConnections();

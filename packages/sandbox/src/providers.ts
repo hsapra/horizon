@@ -204,6 +204,7 @@ function createRestSandboxProvider(
       if (errors.length > 0) {
         throw new Error(`Invalid ${spec.manifest.id} config: ${errors.join("; ")}`);
       }
+      const expired = new WeakSet<SandboxHandle>();
       const base = (config.baseUrl?.trim() || spec.defaultBaseUrl || "").replace(/\/$/, "");
       const headers = {
         ...spec.authHeader(config.apiKey ?? ""),
@@ -250,6 +251,10 @@ function createRestSandboxProvider(
           return { id: options.sandboxId, kind: "oci", containerName: remoteId };
         },
 
+        async isAlive(handle) {
+          return !expired.has(handle);
+        },
+
         async exec(
           handle,
           command,
@@ -264,6 +269,12 @@ function createRestSandboxProvider(
               signal: AbortSignal.timeout(timeoutMs + 2_000),
             },
           );
+          if (res.status === 404 || res.status === 410) {
+            expired.add(handle);
+            throw new Error(
+              `${spec.manifest.displayName} sandbox is gone. Check the workspace before resuming work.`,
+            );
+          }
           if (!res.ok) {
             return {
               exitCode: 1,
@@ -290,16 +301,24 @@ function createRestSandboxProvider(
             `${base}${spec.resumePath(encodeURIComponent(handle.containerName))}`,
             { method: "POST", headers },
           );
+          if (res.status === 404 || res.status === 410) expired.add(handle);
           if (!res.ok) {
             throw new Error(`${spec.manifest.displayName} resume failed (HTTP ${res.status})`);
           }
         },
 
         async stop(handle): Promise<void> {
-          await fetchImpl(`${base}${spec.deletePath(encodeURIComponent(handle.containerName))}`, {
-            method: "DELETE",
-            headers,
-          });
+          if (expired.has(handle)) return;
+          const result = await fetchImpl(
+            `${base}${spec.deletePath(encodeURIComponent(handle.containerName))}`,
+            {
+              method: "DELETE",
+              headers,
+            },
+          );
+          if (!result.ok && result.status !== 404 && result.status !== 410) {
+            throw new Error(`${spec.manifest.displayName} stop failed (HTTP ${result.status})`);
+          }
         },
       };
     },

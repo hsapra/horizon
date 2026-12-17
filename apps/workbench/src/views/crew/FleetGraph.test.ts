@@ -222,6 +222,40 @@ describe("eventMatchesAgent", () => {
     responsePreview: "Done",
   };
 
+  it("keeps parallel workers with the same role separate in the graph and trace", () => {
+    const session = makeSession([
+      { ...workerStatus, agentId: "north" },
+      { ...workerStatus, seq: 3, workerId: "w_1_3", agentId: "south" },
+      { ...workerTurn, seq: 4, workerId: "w_1_2" },
+      { ...workerTool, seq: 5 },
+    ]);
+    const [north, south] = buildDelegationTree(session).children;
+    expect(north).toMatchObject({ agentId: "north", turns: 1, toolCalls: 1 });
+    expect(south).toMatchObject({ agentId: "south", turns: 0, toolCalls: 0 });
+    if (!south) throw new Error("Missing second worker");
+    expect(session.events.filter((e) => eventMatchesAgent(e, south)).map((e) => e.seq)).toEqual([
+      3,
+    ]);
+  });
+
+  it("shows the active work item until the recorded outcome arrives", () => {
+    const { outcome: _, ...session } = makeSession([
+      { ...leadTrigger, payload: { workItemTitle: "Reconcile March invoices" } },
+    ]);
+    const live = { ...session, activeAgentId: "finance", workItemId: "wi_march" };
+    expect(buildDelegationTree(live)).toMatchObject({
+      agentId: "finance",
+      status: "running",
+      taskPreview: "Reconcile March invoices",
+    });
+    expect(
+      buildDelegationTree({
+        ...live,
+        outcome: { passed: false, primaryScore: 0, counterMetric: 0, summary: "Missing source" },
+      }),
+    ).toMatchObject({ status: "failed", activity: "Missing source" });
+  });
+
   it("matches lead events accurately and excludes worker events", () => {
     const lead = { id: "lead", role: "Lead Orchestrator", mode: "lead" as const };
     expect(eventMatchesAgent(leadTrigger, lead)).toBe(true);

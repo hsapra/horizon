@@ -46,7 +46,8 @@ format: ## Format repository files with Biome
 typecheck: ## Run strict TypeScript typechecking across all workspaces
 	npm run typecheck
 
-test: ## Run unit and contract test suites
+test: ## Run unit and contract tests, including isolated Python replay
+	docker image inspect python:3.12-slim >/dev/null 2>&1 || docker pull python:3.12-slim
 	npm run test
 
 check: lint typecheck test build ## Full local CI gate (lint + typecheck + test + build)

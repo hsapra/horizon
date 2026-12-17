@@ -164,7 +164,10 @@ describe("Plug-and-play SandboxProviderRegistry", () => {
     expect(execRes.stdout).toContain("hello from modal");
 
     await driver.stop(handle);
-    expect(events).toContain("volume:acme-ws-creweng");
+    expect(capturedCreateParams?.idleTimeoutMs).toBeUndefined();
+    expect(capturedCreateParams?.timeoutMs).toBe(86_400_000);
+    expect(capturedCreateParams?.name).toBeUndefined();
+    expect(events.some((event) => /^volume:acme-ws-[a-f0-9]{24}$/.test(event))).toBe(true);
     expect(events).toContain("sandbox:terminate");
     expect(events).toContain("client:close");
   });

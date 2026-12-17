@@ -1,10 +1,10 @@
-import type { CrewMode, CrewModelTier, CrewPlan, OrgMember, SandboxPool } from "@horizon/core";
+import type { CrewPlan, OrgMember, SandboxPool } from "@horizon/core";
 import { Check } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { HorizonLogo } from "../../components/HorizonLogo";
-import { NewCrewChat } from "../new-crew/NewCrewChat";
+import { NewCrewChat, type NewCrewChatProps } from "../new-crew/NewCrewChat";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
 import { ModelsConfigPanel } from "../shared/ModelsConfigPanel";
@@ -45,13 +45,7 @@ interface SetupWizardProps {
   readonly onCreateOrg: (org: OrgDraft) => Promise<void>;
   readonly onPoolAdded: (pool: SandboxPool) => void;
   readonly onPlanGoal?: (goal: string) => Promise<CrewPlan | null>;
-  readonly onLaunch: (input: {
-    readonly name: string;
-    readonly mode: CrewMode;
-    readonly plan: CrewPlan;
-    readonly modelTier?: CrewModelTier;
-    readonly dailyBudgetUsd?: number;
-  }) => void;
+  readonly onLaunch: NewCrewChatProps["onLaunch"];
   readonly onExit: () => void;
 }
 

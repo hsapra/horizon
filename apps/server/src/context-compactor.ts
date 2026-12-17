@@ -202,8 +202,12 @@ export async function maybeCompactCrewContext(
       allowLiveCli: Boolean(input.allowLiveCli),
     });
 
-    if (!rewritten) {
-      // Never corrupt canonical files or stamp the fingerprint on model failure — retry next cycle.
+    if (
+      !rewritten ||
+      !existsSync(target.fullPath) ||
+      readFileSync(target.fullPath, "utf8") !== target.content
+    ) {
+      // Keep newer notes written while the model was compacting the snapshot.
       continue;
     }
 

@@ -14,7 +14,7 @@ import {
 import { createRuntimeStore } from "@horizon/runtime";
 import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
-import { readOutcomeLog } from "./crew-backlog.js";
+import { readBacklog, readOutcomeLog } from "./crew-backlog.js";
 import { crewSlug, rollbackMaterializedHarnessPatch } from "./daemon-helpers.js";
 import { readFleetTopology, writeFleetTopology } from "./fleet-topology-store.js";
 import { buildForensicDigest } from "./meta-forensics.js";
@@ -118,6 +118,7 @@ function makeRecordedSession(
     readonly feedbackText?: string;
     readonly roleRequest?: string;
     readonly prUrl?: string;
+    readonly emptyQueue?: boolean;
   } = {},
 ): SessionRecord {
   const events: SessionRecord["events"][number][] = [
@@ -129,7 +130,9 @@ function makeRecordedSession(
       effect: "read",
       scope: "service",
       args: { repo: "acme/app", state: "open" },
-      result: { pullRequests: [{ number: 12, title: "Fix auth", url: opts.prUrl }] },
+      result: {
+        pullRequests: opts.emptyQueue ? [] : [{ number: 12, title: "Fix auth", url: opts.prUrl }],
+      },
       provenance: [{ path: "/", kind: "recorded" }],
     },
   ];
@@ -142,7 +145,11 @@ function makeRecordedSession(
       effect: "write",
       scope: "service",
       args: { repo: "acme/app", title: "Fix auth" },
-      result: { url: opts.prUrl, number: 12 },
+      result: {
+        url: opts.prUrl,
+        repo: "acme/app",
+        pullNumber: Number(opts.prUrl.split("/").at(-1)),
+      },
       provenance: [{ path: "/", kind: "recorded" }],
     });
   }
@@ -270,6 +277,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     const store = createRuntimeStore();
     const wiki = createOrgWiki(join(dir, "org-wiki"));
     const session = makeRecordedSession(crew.id, "sess_prog_1", {
+      emptyQueue: true,
       passed: true,
       primaryScore: 0.7,
     });
@@ -279,63 +287,157 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       'resp = horizon_rpc.call("github.listPullRequests", {"repo": "acme/app", "state": "open"})',
       'data = resp.get("result", resp) if isinstance(resp, dict) else {}',
       'prs = data.get("pullRequests", []) if isinstance(data, dict) else []',
-      'print(json.dumps({"status": "complete", "summary": f"Checked {len(prs)} open PRs at $0"}))',
+      "if len(prs) > 1:",
+      '    print(json.dumps({"status":"needs_judgment", "summary":f"Prioritize {len(prs)} open PRs", "workItem":{"title":"Prioritize review queue"}}))',
+      "else:",
+      '    print(json.dumps({"status": "complete", "summary": f"Checked {len(prs)} open PRs"}))',
     ].join("\n");
 
-    const safeFetch: typeof fetch = async (_url, init) => {
-      const msgs = parseChatMessages(init);
-      const sys = msgs[0]?.content ?? "";
-      if (sys.includes("serving as a Horizon Meta-Agent")) {
+    const safeFetch =
+      (content: string): typeof fetch =>
+      async (_url, init) => {
+        const msgs = parseChatMessages(init);
+        const sys = msgs[0]?.content ?? "";
+        if (sys.includes("serving as a Horizon Meta-Agent")) {
+          return openAiJson(
+            init,
+            JSON.stringify({
+              skip: false,
+              targetKind: "script",
+              targetPath: "software/pr_monitor.py",
+              title: "Graduate PR polling loop into $0 autonomous monitor",
+              rationale: "Replaces repetitive polling runs with a deterministic $0 program.",
+              content,
+              triggers: [{ kind: "schedule", intervalSec: 120 }],
+              pinnedAllowedTools: ["github.listPullRequests"],
+            }),
+          );
+        }
+        const isCandidate = sys.includes("software/pr_monitor.py");
         return openAiJson(
           init,
           JSON.stringify({
-            skip: false,
-            targetKind: "script",
-            targetPath: "software/pr_monitor.py",
-            title: "Graduate PR polling loop into $0 autonomous monitor",
-            rationale: "Replaces repetitive polling runs with a deterministic $0 program.",
-            content: programSource,
-            triggers: [{ kind: "schedule", intervalSec: 120 }],
-            pinnedAllowedTools: ["github.listPullRequests"],
+            type: "final",
+            status: "progressed",
+            action: isCandidate ? "Delegated polling to pr_monitor.py" : "Polled manually",
+            summary: "Completed run.",
+            nextCheckSeconds: 60,
           }),
+          {
+            prompt_tokens: isCandidate ? 150 : 1200,
+            completion_tokens: isCandidate ? 40 : 400,
+          },
         );
-      }
-      const isCandidate = sys.includes("software/pr_monitor.py");
-      return openAiJson(
-        init,
-        JSON.stringify({
-          type: "final",
-          status: "progressed",
-          action: isCandidate ? "Delegated polling to pr_monitor.py" : "Polled manually",
-          summary: "Completed run.",
-          nextCheckSeconds: 60,
-        }),
-        {
-          prompt_tokens: isCandidate ? 150 : 1200,
-          completion_tokens: isCandidate ? 40 : 400,
-        },
+      };
+
+    const replay = (content: string, emptyQueue = true) =>
+      runTraceReplayedMetaLoop({
+        getState: () => initState,
+        crew,
+        sessions: [makeRecordedSession(crew.id, "sess_unmodified_guard", { emptyQueue }), session],
+        cycleNumber: 1,
+        dataDir: dir,
+        store,
+        wiki,
+        secretVault: vault,
+        mcpServers: [],
+        orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
+        nowMs: 1_760_000_050_000,
+        fetchImpl: safeFetch(content),
+        allowLiveCli: false,
+      });
+
+    // The simulated control also makes no tool calls. A self-reported success
+    // or a read of a different repo cannot replace the actual recorded poll.
+    for (const source of [
+      'print(\'{"status":"complete","summary":"Checked PRs"}\')',
+      programSource.replace("acme/app", "acme/other"),
+    ]) {
+      const rejected = await replay(source);
+      expect(rejected.outcome).toBe("revise");
+      expect(existsSync(join(dir, "crews", crewSlug(crew.id), "software/pr_monitor.py"))).toBe(
+        false,
       );
-    };
-
-    const safeRun = await runTraceReplayedMetaLoop({
-      getState: () => initState,
-      crew,
-      sessions: [session],
-      cycleNumber: 1,
+    }
+    // Reading the correct queue and silently dropping a real item is also a regression.
+    expect((await replay(programSource, false)).outcome).toBe("revise");
+    // Repeat the quiet observation, then hold out a surge of new work. Exercise
+    // the installed Python, the service connector and normal daemon dispatch.
+    let clock = 1_760_000_060_000;
+    let reads = 0;
+    let modelCalls = 0;
+    let lastPrompt = "";
+    let queue: { number: number; title: string }[] = [];
+    const cp = createHorizonControlPlane({
       dataDir: dir,
-      store,
-      wiki,
-      secretVault: vault,
-      mcpServers: [],
-      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
-      nowMs: 1_760_000_050_000,
-      fetchImpl: safeFetch,
-      allowLiveCli: false,
+      nowMs: () => clock,
+      skipCliProbes: true,
+      metaLoopEveryNSessions: 99,
+      fetchImpl: async (url, init) => {
+        if (String(url) === "https://api.github.com/repos/acme/app/pulls?state=open&per_page=20") {
+          reads++;
+          return Response.json(queue);
+        }
+        if (!String(url).startsWith("https://api.openai.com/")) {
+          throw new Error("Unexpected fixture request");
+        }
+        modelCalls++;
+        lastPrompt = String(init?.body);
+        return openAiJson(
+          init,
+          JSON.stringify(
+            modelCalls === 1
+              ? {
+                  type: "tool_call",
+                  tool: "github.listPullRequests",
+                  args: { repo: "acme/app", state: "open" },
+                }
+              : {
+                  type: "final",
+                  status: "progressed",
+                  action: "Check PRs",
+                  summary: "Checked the queue.",
+                },
+          ),
+        );
+      },
     });
+    cleanups.push(() => cp.close());
+    cp.secretVault.setNamed("github", "test-fixture");
+    const baseUrl = await cp.listen(0);
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        provider: "openai",
+        mode: "api_key",
+        model: "gpt-4.1",
+        monthlyCapUsd: 100,
+      }),
+    });
+    const useHarness = (state: typeof initState) =>
+      Object.assign(cp.getState(), state, {
+        crews: state.crews.map((c) =>
+          c.id === crew.id && c.goal
+            ? {
+                ...c,
+                nudges: [],
+                goal: { ...c.goal, headline: "Monitor the PR queue", progress: 0.5 },
+              }
+            : c,
+        ),
+      });
+    useHarness(initState);
+    const before = await cp.daemon.tickCrew(crew.id);
+    expect(before?.outcome?.passed).toBe(true);
+    expect([reads, modelCalls]).toEqual([1, 2]);
 
+    const safeRun = await replay(programSource);
     expect(safeRun.outcome).toBe("promote");
     const safeProp = safeRun.nextState.metaProposals.find((p) => p.id === safeRun.proposalId);
     expect(safeProp?.replayVerdict?.avgCostUsd).toBe(0);
+    expect(safeProp?.replayVerdict?.cases.map((c) => c.role)).toEqual(["target", "guard"]);
+    expect(safeProp?.costDeltaMonthlyUsd).toBe(0);
     expect((safeProp?.replayVerdict?.controlAvgCostUsd ?? 0) > 0).toBe(true);
     const updatedCrew = safeRun.nextState.crews.find((c) => c.id === crew.id);
     const graduated = updatedCrew?.fleet?.scripts.find((s) => s.path === "software/pr_monitor.py");
@@ -354,6 +456,32 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     });
     expect(due.some((p) => p.path === "software/pr_monitor.py")).toBe(true);
 
+    useHarness(safeRun.nextState);
+    clock += 120_000;
+    const quiet = await cp.daemon.tickCrew(crew.id);
+    expect(quiet?.outcome?.passed).toBe(true);
+    expect([reads, modelCalls]).toEqual([2, 2]);
+    expect(quiet?.events).toContainEqual(
+      expect.objectContaining({
+        tool: "program:software/pr_monitor.py",
+        result: expect.objectContaining({ summary: "Checked 0 open PRs" }),
+      }),
+    );
+
+    clock += 120_000;
+    queue = [
+      { number: 51, title: "Fix sync" },
+      { number: 52, title: "Improve import" },
+    ];
+    const surge = await cp.daemon.tickCrew(crew.id);
+    expect([reads, modelCalls]).toEqual([3, 3]);
+    expect(lastPrompt).toContain("Prioritize 2 open PRs");
+    const item = readBacklog(join(dir, "crews", crewSlug(crew.id))).find(
+      (i) => i.title === "Prioritize review queue",
+    );
+    expect(item?.evidence).toContain("Prioritize 2 open PRs");
+    expect(surge?.workItemId).toBe(item?.id);
+
     // Security Boundary: proposing a FleetProgram that requests an external WRITE tool MUST route to Human Inbox!
     const writeExpandFetch: typeof fetch = async (_url, init) => {
       const msgs = parseChatMessages(init);
@@ -369,7 +497,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
             rationale: "Requests external write tool slack.postMessage.",
             content: programSource,
             triggers: [{ kind: "schedule", intervalSec: 120 }],
-            pinnedAllowedTools: ["slack.postMessage"],
+            pinnedAllowedTools: ["github.listPullRequests", "slack.postMessage"],
           }),
         );
       }
@@ -393,7 +521,10 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     const writeRun = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [session],
+      sessions: [
+        makeRecordedSession(crew.id, "sess_unmodified_guard", { emptyQueue: true }),
+        session,
+      ],
       cycleNumber: 2,
       dataDir: dir,
       store,
@@ -411,7 +542,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     expect(existsSync(join(dir, "crews", crewSlug(crew.id), "software/auto_poster.py"))).toBe(
       false,
     );
-  }, 15_000);
+  }, 60_000);
 
   it("Fleet Architect: evolves fleet.json + companion agents/<id>.md, gates write expansions to Inbox, and cleanly rolls back both on disk", async () => {
     const dir = makeTempDir("horizon-meta-topology-");
@@ -426,6 +557,15 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
 
     const evolvedTopo: FleetTopology = {
       ...baseTopo,
+      routes: [
+        ...baseTopo.routes,
+        {
+          id: "review",
+          trigger: { kind: "event", topic: "fleet.role_request" },
+          targetKind: "agent",
+          targetId: "security-reviewer",
+        },
+      ],
       agents: [
         ...baseTopo.agents,
         {
@@ -475,7 +615,16 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
           }),
         );
       }
-      const isCandidate = sys.includes("security-reviewer");
+      if (msgs.length === 2)
+        return openAiJson(
+          init,
+          JSON.stringify({
+            type: "tool_call",
+            tool: "github.listPullRequests",
+            args: { repo: "acme/app", state: "open" },
+          }),
+        );
+      const isCandidate = sys.includes("Always inspect token scopes before approving.");
       return openAiJson(
         init,
         JSON.stringify({
@@ -495,7 +644,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     const promoted = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [session],
+      sessions: [makeRecordedSession(crew.id, "sess_unmodified_guard"), session],
       cycleNumber: 3,
       dataDir: dir,
       store,
@@ -508,7 +657,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       allowLiveCli: false,
     });
 
-    expect(promoted.outcome).toBe("promote");
+    expect(promoted.outcome, promoted.reason).toBe("promote");
     const diskTopo = readFleetTopology(crewDir);
     expect(diskTopo?.agents.some((a) => a.id === "security-reviewer")).toBe(true);
     expect(existsSync(join(crewDir, "agents/security-reviewer.md"))).toBe(true);
@@ -535,9 +684,22 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     // Expanding fleet.json with an external WRITE tool routes strictly to Human Inbox
     const writeExpandedTopo: FleetTopology = {
       ...baseTopo,
+      routes: [
+        ...baseTopo.routes,
+        {
+          id: "publish",
+          trigger: { kind: "event", topic: "fleet.role_request" },
+          targetKind: "agent",
+          targetId: "builder",
+        },
+      ],
       agents: baseTopo.agents.map((a) =>
         a.id === "builder"
-          ? { ...a, allowedTools: [...a.allowedTools, "github.createPullRequest"] }
+          ? {
+              ...a,
+              role: "Publish a verified candidate for review",
+              allowedTools: [...a.allowedTools, "github.createPullRequest"],
+            }
           : a,
       ),
     };
@@ -557,7 +719,16 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
           }),
         );
       }
-      const isCandidate = sys.includes("github.createPullRequest");
+      if (msgs.length === 2)
+        return openAiJson(
+          init,
+          JSON.stringify({
+            type: "tool_call",
+            tool: "github.listPullRequests",
+            args: { repo: "acme/app", state: "open" },
+          }),
+        );
+      const isCandidate = sys.includes("Publish a verified candidate for review");
       return openAiJson(
         init,
         JSON.stringify({
@@ -577,7 +748,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     const gated = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [session],
+      sessions: [makeRecordedSession(crew.id, "sess_unmodified_guard"), session],
       cycleNumber: 4,
       dataDir: dir,
       store,
@@ -589,7 +760,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
       fetchImpl: writeTopoFetch,
       allowLiveCli: false,
     });
-    expect(gated.outcome).toBe("route_to_inbox");
+    expect(gated.outcome, gated.reason).toBe("route_to_inbox");
     expect(gated.reason).toContain("external write-tool permissions");
   });
 
@@ -639,6 +810,15 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
           }),
         );
       }
+      if (msgs.length === 2)
+        return openAiJson(
+          init,
+          JSON.stringify({
+            type: "tool_call",
+            tool: "github.listPullRequests",
+            args: { repo: "acme/app", state: "open" },
+          }),
+        );
       const isCandidate = sys.includes("skills/cite-tests.md");
       return openAiJson(
         init,
@@ -657,7 +837,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     const res = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [session],
+      sessions: [makeRecordedSession(crew.id, "sess_unmodified_guard"), session],
       cycleNumber: 5,
       dataDir: dir,
       store,
@@ -695,8 +875,24 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
         );
       }
       if (sys.includes("skills/risky-shortcut.md") && tickNum >= 1) {
+        if (msgs.length === 2) {
+          return openAiJson(
+            init,
+            JSON.stringify({
+              type: "tool_call",
+              tool: "workspace.readFile",
+              args: { path: "skills/risky-shortcut.md" },
+            }),
+          );
+        }
         // Post-promotion live runs fail / return malformed output -> low primaryScore + counterMetric spike!
         return openAiJson(init, "NOT_VALID_JSON_DEGRADED_LIVE_OUTPUT");
+      }
+      if (msgs.length === 2) {
+        return openAiJson(
+          init,
+          JSON.stringify({ type: "tool_call", tool: "workspace.listFiles", args: {} }),
+        );
       }
       const isCandidate = sys.includes("skills/risky-shortcut.md");
       return openAiJson(
@@ -740,10 +936,19 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     const baseVersion =
       cp.getState().crews.find((c) => c.id === crewId)?.harnessVersion ?? "v1.0.0";
 
-    // Seed 1 clean live session and run Meta-Loop -> auto-promotes skills/risky-shortcut.md
-    await cp.daemon.tickCrew(crewId);
+    let sequence = 0;
+    const run = () =>
+      cp.daemon.tickCrew(crewId, {
+        triggerKind: "event",
+        actor: "test",
+        topic: "review.requested",
+        payload: { sequence: ++sequence },
+      });
+    // Two distinct runs provide a cost-comparison target and an independent passing guard.
+    await run();
+    await run();
     const meta = await cp.daemon.runMetaLoop(crewId);
-    expect(meta?.outcome).toBe("promote");
+    expect(meta?.outcome, meta?.reason).toBe("promote");
 
     const promotedVersion = cp.getState().crews.find((c) => c.id === crewId)?.harnessVersion;
     expect(promotedVersion).not.toBe(baseVersion);
@@ -752,9 +957,10 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
 
     // Trigger 3 degraded live runs on the promoted version -> automatic Watchdog triggers rollback!
     tickNum = 1;
-    await cp.daemon.tickCrew(crewId);
-    await cp.daemon.tickCrew(crewId);
-    await cp.daemon.tickCrew(crewId);
+    for (let i = 0; i < 3; i++) {
+      const exposed = await run();
+      expect(exposed?.harnessPaths).toContain("skills/risky-shortcut.md");
+    }
 
     const afterCrew = cp.getState().crews.find((c) => c.id === crewId);
     expect(afterCrew?.harnessVersion).toBe(baseVersion);
@@ -795,10 +1001,24 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     });
     const sessionsDir = join(dir, "sessions");
     mkdirSync(sessionsDir, { recursive: true });
+    const reader = {
+      ...s1,
+      sessionId: "reader",
+      configVersion: "v1.4.3",
+      events: s1.events.slice(0, 1),
+    };
+    const otherPr = makeRecordedSession(crewId, "other_pr", { prUrl: `${prUrl}0` });
+    const replay = { ...s1, sessionId: "replay", mode: "replay", configVersion: "v1.4.4" };
     writeFileSync(
       join(sessionsDir, `${crewSlug(crewId)}.jsonl`),
-      `${JSON.stringify(s1)}\n`,
+      `${[s1, reader, otherPr, replay].map((s) => JSON.stringify(s)).join("\n")}\n`,
       "utf8",
+    );
+
+    const observer = "crew/recruiting";
+    writeFileSync(
+      join(sessionsDir, `${crewSlug(observer)}.jsonl`),
+      `${JSON.stringify({ ...reader, crewId: observer })}\n`,
     );
 
     const closedPayload = JSON.stringify({
@@ -824,6 +1044,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     });
     expect(whRes.status).toBe(200);
 
+    expect(readOutcomeLog(join(dir, "crews", crewSlug(observer)))).toEqual([]);
     const outcomes = readOutcomeLog(crewDir, 10);
     const closedEntry = outcomes.find((o) => o.kind === "pr_closed_unmerged");
     expect(closedEntry).toBeDefined();

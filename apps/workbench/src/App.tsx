@@ -1,17 +1,14 @@
 import {
-  type CrewMode,
-  type CrewModelTier,
   type CrewPlan,
   type HorizonWorkbenchState,
   type InboxResolutionInput,
+  type LaunchCrewInput,
   type OrgMember,
   type SandboxPool,
   addGuardrail,
   addNudge,
   appendThreadMessage,
   applyRefiningCorrection,
-  archiveCrew,
-  assignCrewToSandbox,
   createInitialWorkbenchState,
   evaluateInterCrewBoundary,
   launchCrew,
@@ -26,14 +23,13 @@ import {
   startThread,
   toggleCollaborator,
   toggleGuardrail,
-  updateCrewSettings,
   updateGuardrail,
-  updateMetricTarget,
   visibleThreads,
 } from "@horizon/core";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   API_BASE,
+  type CrewPatch,
   type InviteRole,
   type JoinSession,
   type WorkspaceChatAttachment,
@@ -121,13 +117,27 @@ export function App() {
     return client;
   }, []);
   const live = connection === "live";
+  const [workspaceSession, setWorkspaceSession] = useState<string | null>();
+  const requestId = useRef(0);
+  const applied = useRef<{ id: number; state: HorizonWorkbenchState } | null>(null);
+  const refreshState = useCallback(async () => {
+    const id = ++requestId.current;
+    const token = api.getToken();
+    const snapshot = await api.getState();
+    // A delayed snapshot must never undo a newer save or cross a session change.
+    if (token !== api.getToken()) return;
+    if (applied.current && id < applied.current.id) return applied.current.state;
+    if (!snapshot.ok) return;
+    applied.current = { id, state: snapshot.data };
+    setState((prev) => mergeServerState(prev, snapshot.data));
+    return snapshot.data;
+  }, [api]);
 
   useEffect(() => {
     setUserId((id) => reconcileUserId(state.orgMembers, id));
   }, [state.orgMembers]);
 
   useEffect(() => {
-    let stop = () => {};
     let cancelled = false;
     void (async () => {
       const found = await api.probe();
@@ -153,28 +163,31 @@ export function App() {
         if (me?.ok && me.data.session.userId) {
           setUserId(me.data.session.userId);
         }
-        stop = api.subscribe((evt) => {
-          setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
-          if (evt.topic === "wiki.page.updated") {
-            setWikiRevision((n) => n + 1);
-          } else if (
-            evt.topic === "crew.run.progress" ||
-            evt.topic === "crew.kpi.updated" ||
-            evt.topic === "meta.loop.completed"
-          ) {
-            setTraceRevision((n) => n + 1);
-          }
-          void api
-            .getState()
-            .then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
-        });
+        setWorkspaceSession(api.getToken());
       }
     })();
     return () => {
       cancelled = true;
-      stop();
     };
   }, [api]);
+
+  useEffect(() => {
+    if (workspaceSession === undefined || workspaceSession !== api.getToken()) return;
+    return api.subscribe((evt) => {
+      if (workspaceSession !== api.getToken()) return;
+      setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
+      if (evt.topic === "wiki.page.updated") {
+        setWikiRevision((n) => n + 1);
+      } else if (
+        evt.topic === "crew.run.progress" ||
+        evt.topic === "crew.kpi.updated" ||
+        evt.topic === "meta.loop.completed"
+      ) {
+        setTraceRevision((n) => n + 1);
+      }
+      void refreshState();
+    });
+  }, [api, refreshState, workspaceSession]);
 
   useEffect(() => {
     const onHash = () => {
@@ -210,9 +223,9 @@ export function App() {
     return () => document.removeEventListener("keydown", handleKey);
   }, [route.kind]);
 
-  function sync(request: Promise<{ readonly ok: boolean; readonly message?: string }>) {
+  function sync(request: () => Promise<{ readonly ok: boolean; readonly message?: string }>) {
     if (live) {
-      void request.then((r) => {
+      void request().then((r) => {
         if (!r.ok) {
           notify(r.message ?? "Couldn't save to the control plane.");
         }
@@ -323,7 +336,7 @@ export function App() {
         return;
       }
       if (res.data.updatedState) {
-        setState(res.data.updatedState);
+        await refreshState();
       }
       const appliedCount = res.data.executedActions.filter((a) => a.ok).length;
       if (appliedCount > 0) {
@@ -360,13 +373,10 @@ export function App() {
     notify(`Switched to ${member?.name ?? "member"}'s sub-session.`);
   }
 
-  function handleLaunch(input: {
-    readonly name: string;
-    readonly mode: CrewMode;
-    readonly plan: CrewPlan;
-    readonly modelTier?: CrewModelTier;
-    readonly dailyBudgetUsd?: number;
-  }) {
+  async function handleLaunch(input: Omit<LaunchCrewInput, "crewId" | "ownerId">) {
+    if (!live || workspaceSession === undefined) {
+      return "Connect to the control plane to launch this crew.";
+    }
     const slug = input.name
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
@@ -376,20 +386,23 @@ export function App() {
     const effectiveOwnerId = input.plan.ownerId ?? userId;
     const next = launchCrew(state, { crewId, ownerId: effectiveOwnerId, ...input });
     const created = next.crews.find((c) => c.id === crewId);
-    const createdArtifacts = next.artifacts.filter((a) => a.crewId === crewId);
-    const createdScenarios = next.refiningScenarios.filter((s) => s.crewId === crewId);
-    setState(next);
-    if (live && created) {
-      void api
-        .createCrew(created, { artifacts: createdArtifacts, scenarios: createdScenarios })
-        .then((r) => {
-          if (!r.ok && r.error !== "not_found") {
-            notify("Couldn't save the crew to the control plane.");
-          }
-        });
-    }
+    if (!created || next === state) return "Review the charter before launching this crew.";
+    const result = await api.createCrew(created, {
+      artifacts: next.artifacts.filter((a) => a.crewId === crewId),
+      scenarios: next.refiningScenarios.filter((s) => s.crewId === crewId),
+    });
+    if (!result.ok)
+      return result.message ?? "Couldn’t create this crew. Check your access and retry.";
+    if (result.data.crew?.id !== crewId)
+      return "Couldn’t confirm creation. Reload before retrying.";
+    const latest = await refreshState();
     go({ kind: "home" });
-    notify(`${input.name} is running.`);
+    notify(
+      latest?.crews.some((c) => c.id === crewId)
+        ? `${result.data.crew.name} created.`
+        : "Crew created. Reload to see the latest state.",
+    );
+    return undefined;
   }
 
   function openInboxItem(itemId: string) {
@@ -417,11 +430,10 @@ export function App() {
       notify(errMsg);
       return { ok: false, error: errMsg };
     }
-    const latest = await api.getState();
-    if (latest.ok) {
-      setState((prev) => mergeServerState(prev, latest.data));
-    } else {
-      setState((prev) => resolveInboxItem(prev, input));
+    const latest = await refreshState();
+    if (!latest) {
+      notify("Decision saved. Reload to see the latest state.");
+      return { ok: true };
     }
     notify(
       r.data.executedSummary
@@ -436,26 +448,61 @@ export function App() {
     };
   }
 
+  async function saveSettings(crewId: string, patch: CrewPatch, message?: string) {
+    if (!live) {
+      notify("Connect to the control plane to save crew settings.");
+      return false;
+    }
+    const result =
+      patch.status && Object.keys(patch).length === 1
+        ? await api.setStatus(crewId, patch.status)
+        : await api.patchCrew(crewId, patch);
+    if (!result.ok) {
+      notify(result.message ?? "Couldn’t save crew settings. Check your access and retry.");
+      return false;
+    }
+    const latest = await refreshState();
+    const saved = latest?.crews.find((c) => c.id === crewId);
+    const target = patch.responsibilities?.[0]?.metrics[0];
+    if (
+      !latest ||
+      (patch.archived ? !!saved : !saved) ||
+      (patch.status && saved?.status !== patch.status) ||
+      (patch.autonomy && saved?.autonomy !== patch.autonomy) ||
+      (patch.dailyBudgetUsd !== undefined && saved?.dailyBudgetUsd !== patch.dailyBudgetUsd) ||
+      (patch.sandboxPoolId && saved?.sandboxPoolId !== patch.sandboxPoolId) ||
+      (target &&
+        !saved?.responsibilities.some((r) =>
+          r.metrics.some((m) => m.id === target.id && m.target === target.target),
+        ))
+    ) {
+      notify("Couldn’t confirm the change. Reload to check the latest settings.");
+      return false;
+    }
+    if (message) notify(message);
+    return true;
+  }
+
   function handleAssign(crewId: string, poolId: string) {
     const moved = state.crews.find((c) => c.id === crewId);
     const pool = state.sandboxPools.find((p) => p.id === poolId);
-    setState((prev) => assignCrewToSandbox(prev, crewId, poolId));
     if (moved && pool && moved.sandboxPoolId !== poolId) {
-      sync(api.patchCrew(crewId, { sandboxPoolId: poolId }));
-      notify(`${moved.name} now runs on ${pool.name}.`);
+      void saveSettings(
+        crewId,
+        { sandboxPoolId: poolId },
+        `${moved.name} assigned to ${pool.name}.`,
+      );
     }
   }
 
-  function handleSetDefault(poolId: string) {
-    const pool = state.sandboxPools.find((p) => p.id === poolId);
-    setState((prev) => ({ ...prev, defaultSandboxPoolId: poolId }));
-    notify(`${pool?.name ?? "Pool"} is now the org default.`);
-    if (live) {
-      void api.setDefaultSandbox(poolId).then((r) => {
-        if (!r.ok && r.error !== "not_found") {
-          notify("Couldn't save the default sandbox.");
-        }
-      });
+  async function handleSetDefault(poolId: string) {
+    if (!live) {
+      notify("Connect to the control plane to change the default sandbox.");
+      return;
+    }
+    const result = await api.setDefaultSandbox(poolId);
+    if (!result.ok || (await refreshState())?.defaultSandboxPoolId !== poolId) {
+      notify("Couldn’t confirm the default sandbox. Reload to check the latest settings.");
     }
   }
 
@@ -520,47 +567,41 @@ export function App() {
       }
     }
     return {
-      onStatus: (status) => {
-        sync(api.setStatus(crewId, status));
-        apply(
-          (prev) => updateCrewSettings(prev, crewId, { status }),
-          status === "paused"
-            ? "Crew paused."
-            : status === "dry_run"
-              ? "Dry run: drafting only."
-              : "Crew is active.",
-        );
-      },
-      onMode: (mode) => {
-        const patch = modePatch(mode);
-        sync(api.patchCrew(crewId, patch));
-        apply((prev) => updateCrewSettings(prev, crewId, patch), "Autonomy updated.");
-      },
+      onStatus: (status) => saveSettings(crewId, { status }),
+      onMode: (mode) => saveSettings(crewId, modePatch(mode)),
       onNudge: (text) => {
         const isRunning = state.workingNow.some((w) => w.crewId === crewId);
-        sync(api.nudge(crewId, text));
+        sync(() => api.nudge(crewId, text));
         apply(
           (prev) => addNudge(prev, crewId, text),
           isRunning ? "Nudge sent — applies on next turn." : "Steering saved.",
         );
       },
       onClearNudge: (text) => {
-        sync(api.clearNudge(crewId, text));
+        sync(() => api.clearNudge(crewId, text));
         apply((prev) => removeNudge(prev, crewId, text));
       },
       onTarget: (metricId, target) => {
-        const next = updateMetricTarget(state, crewId, metricId, target);
-        const updated = next.crews.find((c) => c.id === crewId);
-        if (next !== state && updated) {
-          sync(api.patchCrew(crewId, { responsibilities: updated.responsibilities }));
-        }
-        apply((prev) => updateMetricTarget(prev, crewId, metricId, target), "Target updated.");
+        const responsibility = state.crews
+          .find((c) => c.id === crewId)
+          ?.responsibilities.find((r) => r.metrics.some((m) => m.id === metricId));
+        const metric = responsibility?.metrics.find((m) => m.id === metricId);
+        if (!responsibility || !metric || !target.trim() || metric.target === target.trim()) return;
+        void saveSettings(
+          crewId,
+          {
+            responsibilities: [
+              { ...responsibility, metrics: [{ ...metric, target: target.trim() }] },
+            ],
+          },
+          "Target updated.",
+        );
       },
       onAddGuardrail: (text) => {
         const next = addGuardrail(state, crewId, text);
         const updated = next.crews.find((c) => c.id === crewId);
         if (next !== state && updated) {
-          sync(
+          sync(() =>
             api.patchCrew(crewId, {
               guardrails: updated.guardrails ?? [],
               pausedGuardrails: updated.pausedGuardrails ?? [],
@@ -573,7 +614,7 @@ export function App() {
         const next = updateGuardrail(state, crewId, oldRule, nextText);
         const updated = next.crews.find((c) => c.id === crewId);
         if (next !== state && updated) {
-          sync(
+          sync(() =>
             api.patchCrew(crewId, {
               guardrails: updated.guardrails ?? [],
               pausedGuardrails: updated.pausedGuardrails ?? [],
@@ -586,7 +627,7 @@ export function App() {
         const next = toggleGuardrail(state, crewId, rule);
         const updated = next.crews.find((c) => c.id === crewId);
         if (next !== state && updated) {
-          sync(
+          sync(() =>
             api.patchCrew(crewId, {
               guardrails: updated.guardrails ?? [],
               pausedGuardrails: updated.pausedGuardrails ?? [],
@@ -599,7 +640,7 @@ export function App() {
         const next = removeGuardrail(state, crewId, rule);
         const updated = next.crews.find((c) => c.id === crewId);
         if (next !== state && updated) {
-          sync(
+          sync(() =>
             api.patchCrew(crewId, {
               guardrails: updated.guardrails ?? [],
               pausedGuardrails: updated.pausedGuardrails ?? [],
@@ -614,61 +655,40 @@ export function App() {
           (prev) => applyRefiningCorrection(prev, input),
           "Saved. The crew will handle it this way.",
         ),
-      onBudget: (usd) => {
-        sync(api.patchCrew(crewId, { dailyBudgetUsd: usd }));
-        apply(
-          (prev) => updateCrewSettings(prev, crewId, { dailyBudgetUsd: usd }),
-          "Daily cap updated.",
-        );
-      },
-      onModelTier: (modelTier) => {
-        sync(api.patchCrew(crewId, { modelTier }));
-        apply(
-          (prev) => updateCrewSettings(prev, crewId, { modelTier }),
-          "Fleet model tier updated.",
-        );
-      },
-      onOwner: (ownerId) => {
-        sync(api.patchCrew(crewId, { ownerId }));
-        apply((prev) => updateCrewSettings(prev, crewId, { ownerId }), "Crew owner updated.");
-      },
-      onCollaboratorIds: (collaboratorIds) => {
-        sync(api.patchCrew(crewId, { collaboratorIds }));
-        apply(
-          (prev) => updateCrewSettings(prev, crewId, { collaboratorIds }),
-          "Collaborators updated.",
-        );
-      },
-      onChannels: (channels) => {
-        sync(api.patchCrew(crewId, { channels }));
-        apply((prev) => updateCrewSettings(prev, crewId, { channels }), "Channels updated.");
-      },
-      onTeams: (teams) => {
-        sync(api.patchCrew(crewId, { sharedTeams: teams }));
-        apply((prev) => updateCrewSettings(prev, crewId, { sharedTeams: teams }));
-      },
-      onPrivacy: (keepPrivate) => {
-        const personalToSharedPolicy = keepPrivate ? "deny" : "redact-and-confirm";
-        sync(api.patchCrew(crewId, { personalToSharedPolicy }));
-        apply((prev) => updateCrewSettings(prev, crewId, { personalToSharedPolicy }));
-      },
+      onBudget: (dailyBudgetUsd) => saveSettings(crewId, { dailyBudgetUsd }),
+      onModelTier: (modelTier) => saveSettings(crewId, { modelTier }),
+      onOwner: (ownerId) => saveSettings(crewId, { ownerId }),
+      onCollaboratorIds: (collaboratorIds) => saveSettings(crewId, { collaboratorIds }),
+      onChannels: (channels) => saveSettings(crewId, { channels }),
+      onTeams: (sharedTeams) => saveSettings(crewId, { sharedTeams }),
+      onPrivacy: (keepPrivate) =>
+        saveSettings(crewId, {
+          personalToSharedPolicy: keepPrivate ? "deny" : "redact-and-confirm",
+        }),
       onToggleCollaborator: (peerId) => apply((prev) => toggleCollaborator(prev, crewId, peerId)),
       onAssignPool: (poolId) => handleAssign(crewId, poolId),
-      onDevEnvironment: (devEnvironment) => {
-        sync(api.patchCrew(crewId, { devEnvironment }));
-        apply(
-          (prev) => updateCrewSettings(prev, crewId, { devEnvironment }),
-          "Dev environment saved.",
-        );
+      onDevEnvironment: (devEnvironment) =>
+        saveSettings(crewId, { devEnvironment }, "Dev environment saved."),
+      onArchive: async () => {
+        if (await saveSettings(crewId, { archived: true }, "Crew archived.")) go({ kind: "home" });
       },
-      onArchive: () => {
-        sync(api.patchCrew(crewId, { archived: true }));
-        apply((prev) => archiveCrew(prev, crewId), "Crew archived.");
-        go({ kind: "home" });
-      },
-      onRollbackPatch: (proposalId) => {
-        sync(api.patchCrew(crewId, { rollbackProposalId: proposalId }));
-        apply((prev) => rollbackMetaPatch(prev, proposalId), "Rolled back.");
+      onRollbackPatch: async (proposalId) => {
+        if (!live) {
+          apply((prev) => rollbackMetaPatch(prev, proposalId), "Rolled back in the local preview.");
+          return;
+        }
+        const result = await api.patchCrew(crewId, { rollbackProposalId: proposalId });
+        if (!result.ok) {
+          notify(
+            result.message ??
+              (result.error === "conflict"
+                ? "Rollback unavailable for this version."
+                : "Couldn’t roll back this change."),
+          );
+          return;
+        }
+        const snapshot = await refreshState();
+        notify(snapshot ? "Rolled back." : "Rolled back. Reload to see the current version.");
       },
       onRollbackCanary: (canaryId) =>
         apply((prev) => rollbackCanary(prev, crewId, canaryId), "Rolled back."),
@@ -682,10 +702,7 @@ export function App() {
           notify("Couldn't start a run on the control plane.");
           return;
         }
-        const latest = await api.getState();
-        if (latest.ok) {
-          setState((prev) => mergeServerState(prev, latest.data));
-        }
+        await refreshState();
         notify("Run completed.");
       },
       onRunMetaLoop: async () => {
@@ -698,10 +715,7 @@ export function App() {
           notify("Couldn't run optimization on the control plane.");
           return;
         }
-        const latest = await api.getState();
-        if (latest.ok) {
-          setState((prev) => mergeServerState(prev, latest.data));
-        }
+        await refreshState();
         notify("Optimization cycle finished.");
       },
       onLoadSessions: async () => {
@@ -907,6 +921,7 @@ export function App() {
         setAuthenticatedRole(me.data.session.role);
         setAuthenticatedTeams(me.data.session.teams);
       }
+      setWorkspaceSession(server.ok ? api.getToken() : undefined);
       if (server.ok) {
         setState(server.data);
         if (me.ok && me.data.session.userId) {
@@ -935,9 +950,10 @@ export function App() {
       setAuthenticatedRole(session.role);
       setAuthenticatedTeams(session.teams ?? [session.team]);
     }
+    setWorkspaceSession(server?.ok ? api.getToken() : undefined);
     if (server?.ok) {
       setState(server.data);
-    } else {
+    } else if (!live) {
       setState((prev) => joinMember(prev, session, []));
     }
     setUserId(me?.ok ? me.data.session.userId : session.userId);
@@ -990,6 +1006,8 @@ export function App() {
     return planned.ok ? planned.data.plan : null;
   }
 
+  if (connection === "probing") return <main className="p-6">Loading workspace…</main>;
+
   if (route.kind === "setup") {
     return (
       <SetupWizard
@@ -1017,6 +1035,17 @@ export function App() {
         onTokenReady={saveSession}
         onJoined={handleJoined}
       />
+    );
+  }
+
+  if (live && (workspaceSession === undefined || workspaceSession !== api.getToken())) {
+    return (
+      <main className="p-6">
+        <p role="alert">Couldn’t load this workspace. Reload or open your invite link.</p>
+        <button type="button" className="mt-3 underline" onClick={() => location.reload()}>
+          Reload
+        </button>
+      </main>
     );
   }
 
@@ -1188,6 +1217,7 @@ export function App() {
               actions={crewActions(crew.id)}
               api={api}
               offline={!live}
+              canViewDesktop={authenticatedRole === "admin"}
               traceRevision={traceRevision}
             />
           ) : null}

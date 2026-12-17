@@ -4,6 +4,7 @@ import {
   type HarnessPatch,
   type ReplayVerdict,
   evaluatePromotionGate,
+  livePromotionPolicy,
   recordReplayVerdict,
 } from "./replay.js";
 
@@ -64,6 +65,28 @@ function makeVerdict(overrides: Partial<ReplayVerdict> = {}): ReplayVerdict {
 }
 
 describe("@horizon/core control-arm promotion gate & verdict transition", () => {
+  it("requires a paired improvement and a separate guard before a write expansion can ask for approval", () => {
+    const expansion = { ...SKILL_PATCH, expandsWritePermissions: true };
+    const verdict = makeVerdict();
+    const [target, guard] = verdict.cases;
+    if (!target || !guard) throw new Error("Missing paired cases");
+    const gate = (cases: ReplayVerdict["cases"]) =>
+      evaluatePromotionGate(expansion, { ...verdict, cases }, livePromotionPolicy).outcome;
+    expect(gate([target, guard])).toBe("route_to_inbox");
+    expect(gate([target])).toBe("revise");
+    expect(gate([target, { ...guard, caseId: target.caseId }])).toBe("revise");
+    expect(gate([target, { ...guard, controlRunsPassed: 0, runsPassed: 0 }])).toBe("revise");
+    expect(gate([target, { ...guard, counterMetricMax: 0.6 }])).toBe("revise");
+    const { holdout, ...unvalidated } = verdict;
+    expect(holdout).toBeDefined();
+    for (const invalid of [unvalidated, { ...verdict, runsPerCase: 5 }]) {
+      expect(evaluatePromotionGate(expansion, invalid, livePromotionPolicy).outcome).toBe("revise");
+    }
+    expect(gate([{ ...target, controlRunsTotal: 0 }, guard])).toBe("revise");
+    expect(gate([{ ...target, runsPassed: 0 }, guard])).toBe("revise");
+    expect(gate([target, { ...guard, runsPassed: 1 }])).toBe("revise");
+  });
+
   it("promotes when target is fixed and guard noise hits control and candidate equally", () => {
     const decision = evaluatePromotionGate(
       SKILL_PATCH,

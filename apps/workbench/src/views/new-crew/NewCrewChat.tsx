@@ -2,6 +2,7 @@ import {
   type CrewMode,
   type CrewModelTier,
   type CrewPlan,
+  type LaunchCrewInput,
   type OrgMember,
   addPlanChannel,
   addPlanGuardrail,
@@ -43,7 +44,7 @@ type NewEntry =
   | { readonly kind: "user" | "crew"; readonly text: string }
   | { readonly kind: "charter" };
 
-interface NewCrewChatProps {
+export interface NewCrewChatProps {
   readonly takenNames: readonly string[];
   readonly members?: readonly OrgMember[];
   readonly activeUserId?: string;
@@ -54,13 +55,9 @@ interface NewCrewChatProps {
   readonly offline?: boolean;
   readonly onOpenSettings?: () => void;
   readonly onPlanGoal?: (goal: string) => Promise<CrewPlan | null>;
-  readonly onLaunch: (input: {
-    readonly name: string;
-    readonly mode: CrewMode;
-    readonly plan: CrewPlan;
-    readonly modelTier?: CrewModelTier;
-    readonly dailyBudgetUsd?: number;
-  }) => void;
+  readonly onLaunch: (
+    input: Omit<LaunchCrewInput, "crewId" | "ownerId">,
+  ) => Promise<string | undefined>;
 }
 
 const SURFACE_NAMES = {
@@ -111,6 +108,7 @@ export function NewCrewChat({
   const [entries, setEntries] = useState<readonly Entry[]>([]);
   const [plan, setPlan] = useState<CrewPlan | null>(null);
   const [busy, setBusy] = useState(false);
+  const [launchError, setLaunchError] = useState<string>();
   const [draft, setDraft] = useState("");
   const [name, setName] = useState("");
   const [modelTier, setModelTier] = useState<CrewModelTier>("balanced");
@@ -323,15 +321,23 @@ export function NewCrewChat({
     void refineFromMessage(plan, message);
   }
 
-  function launchNow(mode: CrewMode) {
-    if (!plan) {
+  async function launchNow(mode: CrewMode) {
+    if (!plan || busy) {
       return;
     }
     const readyPlan = plan.scenarios.reduce(
       (acc, sc) => (sc.status === "pending" ? approvePlanScenario(acc, sc.id) : acc),
       plan,
     );
-    onLaunch({ name: name.trim(), mode, plan: readyPlan, modelTier, dailyBudgetUsd });
+    setBusy(true);
+    setLaunchError(undefined);
+    try {
+      setLaunchError(
+        await onLaunch({ name: name.trim(), mode, plan: readyPlan, modelTier, dailyBudgetUsd }),
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   const nameTaken = takenNames.some((t) => t.toLowerCase() === name.trim().toLowerCase());
@@ -407,7 +413,8 @@ export function NewCrewChat({
               <LaunchBar
                 name={name}
                 nameTaken={nameTaken}
-                pending={0}
+                busy={busy}
+                pending={plan.scenarios.filter((s) => s.status === "pending").length}
                 modelTier={modelTier}
                 dailyBudgetUsd={dailyBudgetUsd}
                 hideNameInput
@@ -416,6 +423,11 @@ export function NewCrewChat({
                 onDailyBudget={setDailyBudgetUsd}
                 onLaunch={launchNow}
               />
+              {launchError ? (
+                <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">
+                  {launchError}
+                </p>
+              ) : null}
             </CardBubble>
           ) : null}
           <div ref={endRef} className="scroll-mb-36" />

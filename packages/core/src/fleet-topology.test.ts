@@ -138,6 +138,23 @@ describe("@horizon/core persistent FleetTopology, deterministic routing & write-
     expect(validateFleetTopology(expanded).ok).toBe(true);
     const diffs = diffFleetTopologyWritePermissions(base, expanded);
     expect(diffs).toEqual(["analyst:slack.postMessage"]);
+    const elevated = {
+      ...base,
+      agents: base.agents.map((a) => ({ ...a, mode: "coder" as const, allowedTools: [] })),
+    };
+    expect(diffFleetTopologyWritePermissions(base, elevated)).toContain("analyst:default-coder");
+    const restricted = {
+      ...elevated,
+      agents: elevated.agents.map((a) => ({ ...a, allowedTools: ["workspace.readFile"] })),
+    };
+    expect(diffFleetTopologyWritePermissions(restricted, elevated)).toContain(
+      "analyst:default-coder",
+    );
+    const retired = {
+      ...elevated,
+      agents: elevated.agents.map((a) => ({ ...a, status: "retired" as const })),
+    };
+    expect(diffFleetTopologyWritePermissions(retired, elevated)).toContain("analyst:default-coder");
 
     const passingVerdict: ReplayVerdict = {
       proposalId: "prop_topo_1",

@@ -186,5 +186,31 @@ describe("Multi-dimensional outcome-grounded run scoring", () => {
     const scored = computeRunOutcomeScore(signals);
     expect(scored.score).toBeGreaterThanOrEqual(0.85);
     expect(scored.label).toBe("verified-delivery");
+    for (const change of [
+      { externalDeliverables: 0 },
+      { verifyPassCount: 0 },
+      { verifyFailCount: 1 },
+      { isReplay: true },
+      { toolErrorCount: 1 },
+    ]) {
+      expect(computeRunOutcomeScore({ ...signals, ...change }).label).not.toBe("verified-delivery");
+    }
+    // Transport success by itself says nothing about an MCP operation or a process.
+    for (const result of [
+      { isError: true },
+      { ok: false },
+      { exitCode: 1 },
+      { timedOut: true, exitCode: 0 },
+    ]) {
+      const failed = extractRunScoreSignalsFromEvents({
+        events: events.map((e) =>
+          e.kind === "tool_call" && e.tool === "github.createPullRequest" ? { ...e, result } : e,
+        ),
+        validFinal: true,
+        status: "progressed",
+        groundedKpiReadings: 0,
+      });
+      expect(failed).toMatchObject({ toolErrorCount: 1, externalDeliverables: 0 });
+    }
   });
 });

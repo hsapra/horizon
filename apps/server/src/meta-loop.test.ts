@@ -1,12 +1,18 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MetaProposal, SessionRecord } from "@horizon/core";
 import { createRuntimeStore } from "@horizon/runtime";
+import * as sandbox from "@horizon/sandbox";
 import { createOrgWiki } from "@horizon/wiki";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { hasNewLearningSignal } from "./crew-dispatch.js";
 import { executeCrewRun } from "./crew-runner.js";
-import { crewSlug } from "./daemon-helpers.js";
+import {
+  crewSlug,
+  materializePromotedHarnessPatch,
+  rollbackMaterializedHarnessPatch,
+} from "./daemon-helpers.js";
 import { buildForensicDigest } from "./meta-forensics.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
@@ -23,6 +29,100 @@ afterEach(async () => {
       await fn();
     }
   }
+});
+
+it("only proposes automating a repeated live connector read once per version and owner", () => {
+  const run: SessionRecord = {
+    crewId: "demo",
+    sessionId: "one",
+    activeAgentId: "owner",
+    configVersion: "v1",
+    mode: "live",
+    scope: "service",
+    startedAtMs: 0,
+    events: [
+      {
+        kind: "llm_turn",
+        seq: 1,
+        atMs: 0,
+        model: "fixture",
+        durationMs: 1,
+        inputTokens: 10,
+        outputTokens: 5,
+        costUsd: 0.01,
+        promptPreview: "",
+        responsePreview: "",
+      },
+      {
+        kind: "tool_call",
+        seq: 2,
+        atMs: 1,
+        tool: "github.listPullRequests",
+        scope: "service",
+        effect: "read",
+        args: { repo: "example/project" },
+        result: [],
+        provenance: [],
+      },
+    ],
+    outcome: { passed: true, primaryScore: 1, counterMetric: 0 },
+  };
+  const next = { ...run, sessionId: "two" };
+  expect(hasNewLearningSignal([run, next], 0)).toBe(true);
+  expect(hasNewLearningSignal([run, next, { ...run, sessionId: "three" }], 2)).toBe(false);
+  for (const variation of [
+    { scope: "personal" as const },
+    { mode: "replay" as const },
+    { activeAgentId: "other" },
+    { configVersion: "v2" },
+    { events: run.events.slice(1) },
+  ]) {
+    expect(hasNewLearningSignal([run, { ...next, ...variation }], 0)).toBe(false);
+  }
+});
+
+it("opens one investigation at three flat, sourced readings while the target remains unmet", () => {
+  const sessions: SessionRecord[] = ["a", "b", "c", "d"].map((sessionId) => ({
+    sessionId,
+    crewId: "demo",
+    mode: "live",
+    scope: "service",
+    startedAtMs: 0,
+    configVersion: "v1",
+    outcome: {
+      passed: true,
+      primaryScore: 1,
+      counterMetric: 0,
+      kpiReadings: { latency: { value: 12, evidence: "monitor" } },
+    },
+    events: [
+      {
+        seq: 1,
+        atMs: 0,
+        kind: "tool_call",
+        scope: "service",
+        effect: "read",
+        tool: "monitor.get",
+        args: {},
+        result: { latency: 12 },
+        provenance: [],
+      },
+    ],
+  }));
+  const metric = {
+    id: "latency",
+    label: "latency",
+    current: "12",
+    target: "≤10",
+    status: "watch" as const,
+    delta: "",
+    series: [12, 12, 12, 12],
+    seriesSessionIds: ["a", "b", "c", "d"],
+  };
+  expect(hasNewLearningSignal(sessions, 2, [metric])).toBe(true);
+  expect(hasNewLearningSignal(sessions, 3, [metric])).toBe(false);
+  expect(hasNewLearningSignal(sessions, 0, [{ ...metric, target: "≤12" }])).toBe(false);
+  expect(hasNewLearningSignal(sessions.slice(1), 0, [metric])).toBe(false);
 });
 
 function openAiResponse(
@@ -58,6 +158,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
 
     let synthesisCalls = 0;
     let tickCalls = 0;
+    let liveTurns = 0;
 
     const mockFetch: typeof fetch = async (_url, init) => {
       const msgs = parseChatMessages(init);
@@ -82,13 +183,21 @@ describe("Independent Full-Harness Meta-Loops", () => {
 
       // Replay arms: candidate includes the new skill, control does not.
       const isCandidate = sys.includes("skills/triage-discipline.md");
-      if (sys.includes("Autonomous Horizon crew") || sys.includes("autonomous Horizon crew lead")) {
+      if (sys.includes("DURABLE WORK-ITEM LIFECYCLE")) {
         tickCalls += 1;
+        const live = JSON.parse(String(init?.body)).tools;
+        if (live) liveTurns++;
+        if (msgs.length === 2) {
+          return openAiResponse(
+            init,
+            JSON.stringify({ type: "tool_call", tool: "workspace.listFiles", args: {} }),
+          );
+        }
         return openAiResponse(
           init,
           JSON.stringify({
             type: "final",
-            status: "progressed",
+            status: live && liveTurns === 4 ? "blocked" : "progressed",
             action: isCandidate ? "Applied triage checklist" : "Completed tick",
             summary: isCandidate
               ? "Followed triage checklist cleanly."
@@ -133,6 +242,9 @@ describe("Independent Full-Harness Meta-Loops", () => {
     });
     expect(cfgRes.status).toBe(200);
 
+    // An early manual review with no history must not pin a completed promise forever.
+    expect(await cp.daemon.runMetaLoop("crew/revenue")).toBeNull();
+
     // Tick 1 & 2: tick 2 triggers Meta-Loop asynchronously WITHOUT blocking tick 2's return!
     const s1 = await cp.daemon.tickCrew("crew/revenue");
     expect(s1).not.toBeNull();
@@ -163,7 +275,12 @@ describe("Independent Full-Harness Meta-Loops", () => {
 
     // CRITICAL: Concurrent tickCrew MUST complete while Meta-Loop is still blocked in-flight!
     const ticksBefore = tickCalls;
-    const s3 = await cp.daemon.tickCrew("crew/revenue");
+    const s3 = await cp.daemon.tickCrew("crew/revenue", {
+      topic: "queue.changed",
+      actor: "service",
+      triggerKind: "event",
+      payload: {},
+    });
     expect(s3).not.toBeNull();
     expect(tickCalls).toBeGreaterThan(ticksBefore);
     expect(cp.daemon.listSessions("crew/revenue")).toHaveLength(3);
@@ -189,47 +306,80 @@ describe("Independent Full-Harness Meta-Loops", () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-meta-cadence-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
-    // Process 1: metaLoopEveryNSessions = 3, run 2 ticks -> no Meta-Loop yet
-    const cp1 = createHorizonControlPlane({
-      dataDir: dir,
-      skipCliProbes: true,
-      allowLiveCli: false,
-      metaLoopEveryNSessions: 3,
-    });
-    await cp1.daemon.tickCrew("crew/revenue");
-    await cp1.daemon.tickCrew("crew/revenue");
-    await cp1.daemon.waitForIdleMetaLoops();
+    let cycle = 0;
+    const start = async () => {
+      const cp = createHorizonControlPlane({
+        dataDir: dir,
+        skipCliProbes: true,
+        allowLiveCli: false,
+        metaLoopEveryNSessions: 3,
+        fetchImpl: async (_url, init) => {
+          const req = JSON.parse(String(init?.body));
+          if (!req.tools)
+            return openAiResponse(init, JSON.stringify({ skip: true, reason: "No safe change" }));
+          if (req.messages.length === 2) {
+            cycle++;
+            return openAiResponse(
+              init,
+              JSON.stringify({
+                type: "tool_call",
+                tool: cycle === 7 ? "work.list" : "workspace.listFiles",
+                args: {},
+              }),
+            );
+          }
+          return openAiResponse(
+            init,
+            JSON.stringify({
+              type: "final",
+              status: [2, 5, 7].includes(cycle) ? "blocked" : "progressed",
+              summary: "Checked the queue.",
+            }),
+          );
+        },
+      });
+      const baseUrl = await cp.listen(0);
+      cp.secretVault.setNamed("llm:openai", "fixture");
+      await fetch(`${baseUrl}/api/models/config`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          provider: "openai",
+          mode: "api_key",
+          model: "gpt-4.1",
+          monthlyCapUsd: 200,
+        }),
+      });
+      return cp;
+    };
+    const event = {
+      triggerKind: "event",
+      topic: "queue.changed",
+      actor: "service",
+      payload: {},
+    } as const;
+    const cp1 = await start();
+    for (let i = 0; i < 2; i++) await cp1.daemon.tickCrew("crew/revenue", event);
     expect(cp1.daemon.status().totalMetaCycles).toBe(0);
-    expect(cp1.daemon.listSessions("crew/revenue")).toHaveLength(2);
     await cp1.close();
 
-    // Process 2 (simulated daemon restart on same dataDir): 1 more tick reaches 3 -> triggers Meta-Loop!
-    const cp2 = createHorizonControlPlane({
-      dataDir: dir,
-      skipCliProbes: true,
-      allowLiveCli: false,
-      metaLoopEveryNSessions: 3,
-    });
+    const cp2 = await start();
     cleanups.push(() => cp2.close());
-
-    await cp2.daemon.tickCrew("crew/revenue");
-    await cp2.daemon.waitForIdleMetaLoops();
+    const dispatch = async () => {
+      await cp2.daemon.tickCrew("crew/revenue", event);
+      await cp2.daemon.waitForIdleMetaLoops();
+    };
+    await dispatch();
     expect(cp2.daemon.listSessions("crew/revenue")).toHaveLength(3);
     expect(cp2.daemon.status().totalMetaCycles).toBe(1);
-
-    // Next 2 ticks (sessions 4 & 5) should NOT re-trigger yet
-    await cp2.daemon.tickCrew("crew/revenue");
-    await cp2.daemon.tickCrew("crew/revenue");
-    await cp2.daemon.waitForIdleMetaLoops();
+    for (let i = 0; i < 3; i++) await dispatch();
+    // The same failure at the same version is not a new experiment.
     expect(cp2.daemon.status().totalMetaCycles).toBe(1);
-
-    // 6th session reaches +3 since last evaluated (3) -> triggers 2nd Meta-Loop!
-    await cp2.daemon.tickCrew("crew/revenue");
-    await cp2.daemon.waitForIdleMetaLoops();
+    await dispatch();
     expect(cp2.daemon.status().totalMetaCycles).toBe(2);
   }, 15_000);
 
-  it("loads agents/lead.md, agents/verifier.md, specialist specs, skills, routines, scripts, and evals into live prompts and isolates Control vs Candidate replay arms", async () => {
+  it("loads assigned instructions, lists playbooks and keeps grading fixtures out of both replay arms", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-meta-harness-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -365,12 +515,12 @@ describe("Independent Full-Harness Meta-Loops", () => {
     const specialistPrompt =
       capturedSystemPrompts.find((p) => p.label === "specialist")?.prompt ?? "";
 
-    // Lead receives agents/lead.md, skills, routines, scripts, evals, and verifier awareness
     expect(leadPrompt).toContain("LEAD_MARKER: Always delegate in parallel.");
-    expect(leadPrompt).toContain("SKILL_MARKER: Keep PR diffs minimal and scoped.");
-    expect(leadPrompt).toContain("ROUTINE_MARKER: Step 1 lint, Step 2 test, Step 3 verify.");
-    expect(leadPrompt).toContain("SCRIPT_MARKER");
-    expect(leadPrompt).toContain("EVAL_MARKER");
+    expect(leadPrompt).toContain("skills/pr-hygiene.md");
+    expect(leadPrompt).toContain("routines/release-train.md");
+    for (const marker of ["SKILL_MARKER", "ROUTINE_MARKER", "SCRIPT_MARKER", "EVAL_MARKER"]) {
+      expect(leadPrompt).not.toContain(marker);
+    }
     expect(leadPrompt).toContain("agents/verifier.md");
 
     // Verifier receives agents/verifier.md even though delegated role was "Independent PR Verifier"
@@ -382,30 +532,11 @@ describe("Independent Full-Harness Meta-Loops", () => {
       "SPECIALIST_MARKER: Require expand-and-contract migrations.",
     );
 
-    // Now test Control vs Candidate arm isolation + executable evals/*.py verification in Meta-Loop!
-    const stagedWrites: { readonly path: string; readonly content: string }[] = [];
-    const executedEvalPaths: string[] = [];
+    // Even when a crew manager is available, replay cannot stage or run code there.
+    const liveFs = vi.fn();
+    const liveRunCode = vi.fn();
+    const mockSandbox = { fs: liveFs, runCode: liveRunCode } as unknown as SandboxManager;
     let failEvalNext = true;
-    const mockSandbox = {
-      fs: async (_crew: unknown, req: { op: string; path?: string; content?: string }) => {
-        if (req.op === "write" && req.path && req.content !== undefined) {
-          stagedWrites.push({ path: req.path, content: req.content });
-        }
-        return { ok: true };
-      },
-      runCode: async (_crew: unknown, req: { path: string }) => {
-        executedEvalPaths.push(req.path);
-        if (failEvalNext) {
-          return {
-            exitCode: 1,
-            stdout: "",
-            stderr: "AssertionError: missing guard check",
-            timedOut: false,
-          };
-        }
-        return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
-      },
-    } as unknown as SandboxManager;
 
     const sampleSession: SessionRecord = {
       sessionId: "sess_eval_1",
@@ -434,6 +565,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       ],
     };
 
+    const history = [{ ...sampleSession, sessionId: "sess_eval_guard", events: [] }, sampleSession];
     const armPrompts: { readonly hasCandidateEval: boolean }[] = [];
     const evalMetaFetch: typeof fetch = async (_url, init) => {
       const msgs = parseChatMessages(init);
@@ -447,7 +579,12 @@ describe("Independent Full-Harness Meta-Loops", () => {
             targetPath: "evals/check_invariants.py",
             title: "Add regression eval for crew invariants",
             rationale: "Ensure invariants hold before promotion.",
-            content: "import sys\n# CANDIDATE_EVAL_MARKER\nprint('ok')\nsys.exit(0)\n",
+            content: `import os
+# CANDIDATE_EVAL_MARKER
+assert len(open('/proc/net/route').read().splitlines()) == 1
+assert os.getcwd() == '/workspace'
+assert ${failEvalNext ? "False" : "True"}, 'missing guard check'
+`,
           }),
         );
       }
@@ -485,34 +622,44 @@ describe("Independent Full-Harness Meta-Loops", () => {
     expect(digest).toContain("Async Auditor [read_only, ad-hoc]");
     expect(digest).toContain("Prioritize P0 security bugs first");
 
-    // Run 1: Failing Python eval -> rejected before replay!
-    const rejectedEval = await runTraceReplayedMetaLoop({
-      getState: () => cp.getState(),
-      crew,
-      sessions: [sampleSession],
-      cycleNumber: 1,
-      dataDir: dir,
-      store,
-      wiki,
-      secretVault: vault,
-      sandboxManager: mockSandbox,
-      mcpServers: [],
-      orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 200 },
-      nowMs: 1_750_000_001_000,
-      fetchImpl: evalMetaFetch,
-      allowLiveCli: false,
-    });
+    const checkCandidate = () =>
+      runTraceReplayedMetaLoop({
+        getState: () => cp.getState(),
+        crew,
+        sessions: history,
+        cycleNumber: 1,
+        dataDir: dir,
+        store,
+        wiki,
+        secretVault: vault,
+        sandboxManager: mockSandbox,
+        mcpServers: [],
+        orgModel: { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 200 },
+        nowMs: 1_750_000_001_000,
+        fetchImpl: evalMetaFetch,
+        allowLiveCli: false,
+      });
+    const detection = vi.spyOn(sandbox, "detectLocalSandboxDriver").mockResolvedValueOnce(null);
+    try {
+      const unavailable = await checkCandidate();
+      expect(unavailable.outcome).toBe("revise");
+      expect(unavailable.reason).toContain("Isolated replay requires");
+      expect(armPrompts).toHaveLength(0);
+    } finally {
+      detection.mockRestore();
+    }
+    const rejectedEval = await checkCandidate();
     expect(rejectedEval.outcome).toBe("revise");
     expect(rejectedEval.reason).toContain("Sandbox eval-check failed");
-    expect(executedEvalPaths.length).toBe(1);
+    expect(rejectedEval.reason).toContain("missing guard check");
     expect(armPrompts).toHaveLength(0);
 
-    // Run 2: Passing Python eval -> runs Control (no candidate eval) vs Candidate (with candidate eval) & auto-promotes!
+    // A passing smoke test alone cannot improve behavior by disclosing the grading fixture.
     failEvalNext = false;
-    const promotedEval = await runTraceReplayedMetaLoop({
+    const unchanged = await runTraceReplayedMetaLoop({
       getState: () => cp.getState(),
       crew,
-      sessions: [sampleSession],
+      sessions: history,
       cycleNumber: 2,
       dataDir: dir,
       store,
@@ -525,20 +672,20 @@ describe("Independent Full-Harness Meta-Loops", () => {
       fetchImpl: evalMetaFetch,
       allowLiveCli: false,
     });
-    expect(promotedEval.outcome).toBe("promote");
-    expect(armPrompts.some((a) => !a.hasCandidateEval)).toBe(true);
-    expect(armPrompts.some((a) => a.hasCandidateEval)).toBe(true);
-    const evalDiskPath = join(dir, "crews", crewSlug(crew.id), "evals/check_invariants.py");
-    expect(existsSync(evalDiskPath)).toBe(true);
-    expect(readFileSync(evalDiskPath, "utf8")).toContain("CANDIDATE_EVAL_MARKER");
-    expect(
-      promotedEval.nextState.artifacts.some(
-        (a) => a.crewId === crew.id && a.kind === "eval" && a.path === "evals/check_invariants.py",
-      ),
-    ).toBe(true);
-    expect(stagedWrites.length).toBeGreaterThanOrEqual(2);
+    expect(unchanged.outcome).toBe("revise");
+    expect(armPrompts.length).toBeGreaterThanOrEqual(2);
+    expect(armPrompts.every((a) => !a.hasCandidateEval)).toBe(true);
+    expect(existsSync(join(dir, "crews", crewSlug(crew.id), "evals/check_invariants.py"))).toBe(
+      false,
+    );
+    expect(unchanged.nextState.artifacts.some((a) => a.path === "evals/check_invariants.py")).toBe(
+      false,
+    );
 
-    // Run 3: Existing guard evals/*.py is executed during candidate evaluation of a non-eval patch (`agents/verifier.md`)!
+    // An independently installed regression check still gates later proposals.
+    const evalDir = join(dir, "crews", crewSlug(crew.id), "evals");
+    mkdirSync(evalDir, { recursive: true });
+    writeFileSync(join(evalDir, "check_invariants.py"), "assert False, 'guard rejected patch'\n");
     const verifierMetaFetch: typeof fetch = async (_url, init) => {
       const msgs = parseChatMessages(init);
       const sys = msgs[0]?.content ?? "";
@@ -574,11 +721,10 @@ describe("Independent Full-Harness Meta-Loops", () => {
     };
 
     // Guard eval fails -> blocks candidate verifier patch before replay!
-    failEvalNext = true;
     const guardBlocked = await runTraceReplayedMetaLoop({
-      getState: () => promotedEval.nextState,
-      crew,
-      sessions: [sampleSession],
+      getState: () => unchanged.nextState,
+      crew: unchanged.nextState.crews.find((c) => c.id === crew.id) ?? crew,
+      sessions: history,
       cycleNumber: 3,
       dataDir: dir,
       store,
@@ -595,12 +741,13 @@ describe("Independent Full-Harness Meta-Loops", () => {
     expect(guardBlocked.reason).toContain("Regression eval evals/check_invariants.py failed");
 
     // Guard eval passes -> verifier patch promotes, persists agents/verifier.md to disk & artifacts, and does NOT duplicate into crew.fleet.agents!
-    failEvalNext = false;
+    expect(guardBlocked.reason).toContain("guard rejected patch");
+    writeFileSync(join(evalDir, "check_invariants.py"), "assert True\n");
     const verifierCountBefore = crew.fleet?.agents.length ?? 0;
     const promotedVerifier = await runTraceReplayedMetaLoop({
-      getState: () => promotedEval.nextState,
-      crew,
-      sessions: [sampleSession],
+      getState: () => unchanged.nextState,
+      crew: unchanged.nextState.crews.find((c) => c.id === crew.id) ?? crew,
+      sessions: history,
       cycleNumber: 4,
       dataDir: dir,
       store,
@@ -622,7 +769,9 @@ describe("Independent Full-Harness Meta-Loops", () => {
     ).toBe(true);
     const updatedCrewAfterVerifier = promotedVerifier.nextState.crews.find((c) => c.id === crew.id);
     expect(updatedCrewAfterVerifier?.fleet?.agents.length ?? 0).toBe(verifierCountBefore);
-  });
+    expect(liveFs).not.toHaveBeenCalled();
+    expect(liveRunCode).not.toHaveBeenCalled();
+  }, 30_000);
 
   it("materializes promoted harness files to disk, state.artifacts, and crew.fleet on BOTH Auto-Promote AND Human Inbox Approval (and handles Inbox rejection cleanly)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-meta-materialize-"));
@@ -652,6 +801,32 @@ describe("Independent Full-Harness Meta-Loops", () => {
       "---",
       "Reject any discount above 25% without VP Finance sign-off.",
     ].join("\n");
+    const reference = cp.getState().metaProposals.find((p) => p.replayVerdict)?.replayVerdict;
+    if (!reference) throw new Error("Missing paired replay");
+    function reviewed(proposalId: string, candidateVersion: string, pass = true) {
+      if (!reference) throw new Error("Missing paired replay");
+      const verdict = {
+        ...reference,
+        proposalId,
+        configVersion: candidateVersion,
+        targetPassRate: pass ? 1 : 0,
+        cases: reference.cases.map((c) =>
+          c.role === "target" && !pass ? { ...c, runsPassed: 0 } : c,
+        ),
+      };
+      return {
+        previousContent: null,
+        candidateVersion,
+        replayVerdict: verdict,
+        gateDecision: {
+          proposalId,
+          verdict,
+          outcome: "route_to_inbox" as const,
+          evaluatedAtMs: 123,
+          reason: "Permission required",
+        },
+      };
+    }
     const specialistProposal: MetaProposal = {
       id: "meta_inbox_specialist_1",
       crewId: crew.id,
@@ -668,7 +843,7 @@ describe("Independent Full-Harness Meta-Loops", () => {
       diffPreview: "+ Deal Desk Auditor",
       status: "needs_review",
       baseVersion: crew.harnessVersion,
-      candidateVersion: "v9.9.1",
+      ...reviewed("meta_inbox_specialist_1", "v9.9.1"),
     };
 
     // 2. Seed a script proposal routed to Inbox + a rejected proposal routed to Inbox
@@ -688,8 +863,8 @@ describe("Independent Full-Harness Meta-Loops", () => {
       metricImpact: "100% target · 100% guard · -$18.00/mo",
       diffPreview: "+ print('inbox_approved_script_ok')",
       status: "needs_review",
-      baseVersion: crew.harnessVersion,
-      candidateVersion: "v9.9.2",
+      baseVersion: "v9.9.1",
+      ...reviewed("meta_inbox_script_2", "v9.9.2"),
     };
     const rejectedProposal: MetaProposal = {
       id: "meta_inbox_reject_3",
@@ -705,6 +880,8 @@ describe("Independent Full-Harness Meta-Loops", () => {
       costDeltaMonthlyUsd: 0,
       metricImpact: "90% target",
       diffPreview: "+ relaxed",
+      baseVersion: "v9.9.2",
+      ...reviewed("meta_inbox_reject_3", "v9.9.3", false),
       status: "needs_review",
     };
 
@@ -826,6 +1003,60 @@ describe("Independent Full-Harness Meta-Loops", () => {
       updatedCrewAfterScript?.fleet?.scripts.some((s) => s.path === "scripts/deal_hygiene.py"),
     ).toBe(true);
 
+    // Replacing a program and rolling back must restore the exact dispatch binding with its bytes.
+    const previous = updatedCrewAfterScript?.fleet?.scripts.find(
+      (s) => s.path === scriptProposal.targetPath,
+    );
+    const update = {
+      ...scriptProposal,
+      id: "update_script",
+      baseVersion: "v9.9.2",
+      ...reviewed("update_script", "v9.9.3"),
+      previousContent: scriptContent,
+      proposedContent: "print('new version')\n",
+      programTriggers: [{ kind: "schedule" as const, intervalSec: 3600 }],
+      pinnedAllowedTools: ["github.listPullRequests"],
+    };
+    const options = {
+      proposalId: update.id,
+      dataDir: dir,
+      orgModel: {
+        provider: "openai" as const,
+        mode: "api_key" as const,
+        model: "gpt-4.1",
+        monthlyCapUsd: 100,
+      },
+    };
+    const applied = materializePromotedHarnessPatch({
+      ...options,
+      approval: "human",
+      state: { ...cp.getState(), metaProposals: [update] },
+    });
+    if (!applied) throw new Error("expected program update");
+    const installed = applied.nextState.crews
+      .find((c) => c.id === crew.id)
+      ?.fleet?.scripts.find((s) => s.path === update.targetPath);
+    expect(installed?.versionHash).not.toEqual(previous?.versionHash);
+    expect(installed?.triggers).toEqual(update.programTriggers);
+    const rolledBack = rollbackMaterializedHarnessPatch({ ...options, state: applied.nextState });
+    expect(
+      rolledBack.nextState.crews
+        .find((c) => c.id === crew.id)
+        ?.fleet?.scripts.find((s) => s.path === update.targetPath),
+    ).toEqual(previous);
+    expect(readFileSync(scriptDiskPath, "utf8")).toBe(scriptContent);
+
+    // A previously queued permission request cannot waive three failed target trials.
+    const blocked = await fetch(`${baseUrl}/api/inbox/inb_meta_reject_3/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(blocked.status).toBe(409);
+    expect(cp.getState().crews.find((c) => c.id === crew.id)?.harnessVersion).toBe("v9.9.2");
+    expect(existsSync(join(dir, "crews", crewSlug(crew.id), rejectedProposal.targetPath))).toBe(
+      false,
+    );
     // Reject policy proposal via Human Inbox API -> dismissed, NOT written to disk!
     const rejectRes = await fetch(`${baseUrl}/api/inbox/inb_meta_reject_3/resolve`, {
       method: "POST",

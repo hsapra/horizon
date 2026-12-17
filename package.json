@@ -10,6 +10,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "bench:fleet": "npm run build:libs && node scripts/bench-fleet.mjs",
     "dev": "npm --workspace @horizon/workbench run dev",
     "build:libs": "npm -w @horizon/core run build && npm -w @horizon/bus -w @horizon/proxy -w @horizon/wiki run build && npm -w @horizon/runtime -w @horizon/sandbox -w @horizon/meta run build && npm -w @horizon/server run build",
     "build": "npm run build:libs && npm -w @horizon/cli -w @horizon/desktop -w @horizon/workbench run build",

@@ -20,6 +20,7 @@ export interface SessionStoreOptions {
   readonly secretVault: EncryptedHostVault;
   readonly adminToken: string;
   readonly getAdminSession: () => AuthenticatedSession;
+  readonly onAccessChanged?: () => void;
   readonly nowMs?: () => number;
 }
 
@@ -175,6 +176,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         updated += 1;
       }
       if (updated > 0) {
+        options.onAccessChanged?.();
         flush();
       }
       return updated;
@@ -185,6 +187,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       for (const tok of sessions.keys()) {
         if (constantTimeEquals(candidate, tok)) {
           sessions.delete(tok);
+          options.onAccessChanged?.();
           flush();
           return true;
         }
@@ -201,6 +204,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         }
       }
       if (removed > 0) {
+        options.onAccessChanged?.();
         flush();
       }
       return removed;

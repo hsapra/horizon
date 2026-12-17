@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ToolEffect, ToolScope, TraceEvent } from "@horizon/core";
 import type { EntityMailbox } from "./mailbox.js";
-import type { OutboxStatus, RuntimeStore } from "./store.js";
+import type { OutboxRecord, OutboxStatus, RuntimeStore } from "./store.js";
 
 export interface OutboxActionInput<TResult = unknown> {
   readonly stepKey: string;
@@ -74,6 +74,37 @@ export function canonicalIdempotencyKey(parts: {
 }
 
 /**
+ * A pending send may already have reached the provider. Replaying it is safe only
+ * when both attempts use a provider-backed idempotency key. Older connector
+ * records incorrectly stamped transport failures retryable and idempotent.
+ */
+export function priorOutboxReceipt<T = unknown>(
+  record: OutboxRecord | undefined,
+  idempotent: boolean,
+): OutboxReceipt<T> | undefined {
+  if (!record) return undefined;
+  const { idempotencyKey, status } = record;
+  if (status === "sent") {
+    return { idempotencyKey, status, deduped: true, result: record.result as T };
+  }
+  if (
+    status === "uncertain_reconcile" ||
+    (status === "pending" && !(idempotent && record.idempotent)) ||
+    (status === "retryable" && record.idempotent && !idempotent)
+  ) {
+    return {
+      idempotencyKey,
+      status: "uncertain_reconcile",
+      deduped: true,
+      error:
+        record.error ??
+        "Delivery may already have occurred. Check the destination before retrying.",
+    };
+  }
+  return undefined;
+}
+
+/**
  * Executes a crew workflow inside its per-entity serialized mailbox with
  * persisted step checkpoints and a crash-safe transactional outbox.
  */
@@ -112,24 +143,8 @@ export function runDurable<T>(
           args: input.args,
         });
 
-        const existing = store.getOutbox(idempotencyKey);
-        if (existing?.status === "sent") {
-          return {
-            idempotencyKey,
-            status: "sent",
-            deduped: true,
-            result: existing.result as TOut,
-          };
-        }
-        // Never blindly resend a non-idempotent action whose prior attempt crashed mid-flight.
-        if (existing?.status === "uncertain_reconcile") {
-          return {
-            idempotencyKey,
-            status: "uncertain_reconcile",
-            deduped: true,
-            ...(existing.error !== undefined ? { error: existing.error } : {}),
-          };
-        }
+        const prior = priorOutboxReceipt<TOut>(store.getOutbox(idempotencyKey), input.idempotent);
+        if (prior) return prior;
 
         // Commit intent BEFORE touching the external API.
         store.saveOutbox({

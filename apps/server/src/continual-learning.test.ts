@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,12 @@ import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCodeModeBridge } from "./code-mode-bridge.js";
 import { maybeCompactCrewContext } from "./context-compactor.js";
-import { readBacklog, readOutcomeLog, upsertBacklogItem } from "./crew-backlog.js";
+import {
+  readBacklog,
+  readOutcomeLog,
+  recordSentDelivery,
+  upsertBacklogItem,
+} from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief, computeSteeringFingerprint } from "./crew-policy.js";
 import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
@@ -653,7 +659,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     cleanups.push(() => cp.close());
     const baseUrl = await cp.listen(0);
 
-    // Pick an existing fixture crew that has GitHub in serviceConnectors or add one via API
+    // Use a fixture crew subscribed to webhook events.
     const state0 = cp.getState();
     const targetCrew = state0.crews[0];
     if (!targetCrew) {
@@ -707,7 +713,7 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
       expect(resolveRes.status).toBe(200);
     }
 
-    // Ensure crew matches GitHub webhook by ensuring GitHub connector is listed
+    // Keep webhook delivery enabled for the fixture crew.
     const patchRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(targetCrew.id)}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -715,47 +721,63 @@ describe("Continual Learning, Authoritative Context, Backlog & Live Code-Mode", 
     });
     expect(patchRes.status).toBe(200);
 
-    // 3. GitHub merged-PR webhook -> records `pr_merged` into OUTCOMES.jsonl for GitHub-connected crews
-    const ghCrew = cp
-      .getState()
-      .crews.find((c) =>
-        c.access.serviceConnectors.some((s) => s.toLowerCase().includes("github")),
-      );
-    if (ghCrew) {
-      const ghCrewDir = join(dir, "crews", crewSlug(ghCrew.id));
-      upsertBacklogItem(
-        ghCrewDir,
-        {
-          title: "Stabilize webhook delivery retries",
-          status: "implementing",
-          prUrl: "https://github.com/acme/app/pull/88",
-        },
-        1_765_000_000_000,
-      );
-      const whRes = await fetch(`${baseUrl}/api/webhooks/github`, {
+    // The webhook alone and a backlog URL do not establish who shipped the PR.
+    const prUrl = "https://github.com/acme/app/pull/88";
+    const payload = JSON.stringify({
+      action: "closed",
+      repository: { full_name: "acme/app" },
+      sender: { login: "reviewer1" },
+      pull_request: {
+        number: 88,
+        title: "Stabilize webhook delivery retries",
+        merged: true,
+        html_url: prUrl,
+      },
+    });
+    cp.secretVault.setNamed("webhook:github", "fixture");
+    const sendMerge = () =>
+      fetch(`${baseUrl}/api/webhooks/github`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "x-github-event": "pull_request",
+          "x-hub-signature-256": `sha256=${createHmac("sha256", "fixture").update(payload).digest("hex")}`,
         },
-        body: JSON.stringify({
-          action: "closed",
-          repository: { full_name: "acme/app" },
-          sender: { login: "reviewer1" },
-          pull_request: {
-            number: 88,
-            title: "Stabilize webhook delivery retries",
-            merged: true,
-            html_url: "https://github.com/acme/app/pull/88",
-          },
-        }),
+        body: payload,
       });
-      expect(whRes.status).toBe(200);
-      const ghOutcomes = readOutcomeLog(ghCrewDir, 20);
-      expect(ghOutcomes.some((o) => o.kind === "pr_merged")).toBe(true);
-      const ghBacklog = readBacklog(ghCrewDir);
-      expect(ghBacklog.find((b) => b.prUrl?.includes("/pull/88"))?.status).toBe("delivered");
-    }
+    expect((await sendMerge()).status).toBe(200);
+    expect(readOutcomeLog(crewDir).some((o) => o.kind === "pr_merged")).toBe(false);
+
+    // The sent outbox binds an approved write to the original session and item.
+    const session = cp.daemon.listSessions(targetCrew.id).at(-1);
+    const item = readBacklog(crewDir).find((i) => i.prUrl === prUrl);
+    if (!session || !item) throw new Error("Missing webhook session or work item");
+    const result = { repo: "acme/app", pullNumber: 88, url: prUrl };
+    cp.store.saveOutbox({
+      idempotencyKey: "approved-pr",
+      runId: session.sessionId,
+      stepKey: "inbox",
+      actionType: "github.createPullRequest",
+      idempotent: false,
+      status: "sent",
+      result,
+      updatedAt: Date.now(),
+    });
+    recordSentDelivery(
+      crewDir,
+      item.id,
+      "github.createPullRequest",
+      { repo: result.repo },
+      result,
+      "approved-pr",
+      Date.now(),
+    );
+    expect((await sendMerge()).status).toBe(200);
+    expect((await sendMerge()).status).toBe(200);
+    expect(readOutcomeLog(crewDir).filter((o) => o.kind === "pr_merged")).toMatchObject([
+      { harnessVersion: session.configVersion, backlogItemId: item.id },
+    ]);
+    expect(readBacklog(crewDir).find((b) => b.id === item.id)?.status).toBe("delivered");
 
     const outcomes = readOutcomeLog(crewDir, 20);
     expect(outcomes.some((o) => o.kind === "steering_correction")).toBe(true);

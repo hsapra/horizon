@@ -44,6 +44,7 @@ describe("PR #33: 3-Axis Outcome Scoring, Full Meta-Harness Mining & Counterfact
         model: "gpt-4.1",
         status: "completed",
         verdict: "pass",
+        toolCalls: 1,
         summary: "All tests pass",
       },
       {
@@ -97,13 +98,24 @@ describe("PR #33: 3-Axis Outcome Scoring, Full Meta-Harness Mining & Counterfact
     expect(withOutcomes.axes.objectiveScore).toBe(0.75);
   });
 
-  it("quantifies idle wakeups, cross-session duplicate writes, unverified deliveries, and software graduation candidates on recorded sessions", () => {
+  it("separates scheduled check costs from observed delivery evidence", () => {
     const sessions: SessionRecord[] = [
-      // 3 idle polling sessions that burned LLM cost and got falsely scored 0.9
+      // Three scheduled checks are candidates for review, not proven savings.
       ...["s_idle_1", "s_idle_2", "s_idle_3"].map((sid) =>
         makeSession(
           sid,
           [
+            {
+              seq: 0,
+              atMs: 500,
+              kind: "inbound_trigger",
+              triggerKind: "schedule",
+              actor: "goal-reconciler",
+              topic: "crew.goal.tick",
+              payload: {},
+              scope: "service",
+              provenance: "recorded",
+            },
             {
               seq: 1,
               atMs: 1000,
@@ -183,6 +195,7 @@ describe("PR #33: 3-Axis Outcome Scoring, Full Meta-Harness Mining & Counterfact
           model: "sonnet",
           status: "completed",
           verdict: "pass",
+          toolCalls: 1,
         },
         {
           seq: 3,
@@ -199,19 +212,85 @@ describe("PR #33: 3-Axis Outcome Scoring, Full Meta-Harness Mining & Counterfact
     ];
 
     const patterns = mineRecurringToolPatterns(sessions);
-    expect(patterns.idleWakeupSessions).toBe(3);
+    expect(patterns.scheduledChecks).toBe(3);
     expect(patterns.duplicateExternalWrites).toBe(1);
     expect(patterns.unverifiedDeliverySessions).toBe(1);
     expect(patterns.softwareCandidates[0]?.tools).toEqual(["github.listPullRequests"]);
     expect(patterns.softwareCandidates[0]?.suggestedTrigger).toBe("schedule");
 
     const report = evaluateRecordedSessionsCounterfactual(sessions);
-    expect(report.legacy.idleWakeupSessions).toBe(3);
-    expect(report.legacy.falseHighScoreIdleSessions).toBe(3);
-    expect(report.treatment.idleWakeupsAvoided).toBe(3);
-    expect(report.treatment.projectedSavingsUsd).toBe(0.36);
-    expect(report.treatment.duplicateWritesBlockedByOutbox).toBe(1);
-    expect(report.treatment.unverifiedDeliveriesBlockedByGate).toBe(1);
-    expect(report.treatment.liveVerifiedDeliverySessions).toBe(1);
+    expect(report.observed).toMatchObject({
+      liveServiceSessions: 5,
+      totalCostUsd: 1.36,
+      duplicateExternalWrites: 1,
+      unverifiedDeliverySessions: 1,
+      sessionsWithPriorVerification: 1,
+      avgExecutionScore: null,
+    });
+    expect(report.candidates).toMatchObject({ scheduledChecks: 3, savingsUpperBoundUsd: 0.36 });
+  });
+
+  it("requires a completed verifier before the write and ignores unsent or simulated attempts", () => {
+    const write = {
+      seq: 2,
+      atMs: 200,
+      kind: "tool_call",
+      scope: "service",
+      effect: "write",
+      tool: "slack.postMessage",
+      args: { channel: "ops", text: "Update" },
+      result: { ts: "123.456" },
+      provenance: [{ path: "/", kind: "recorded" }],
+    } as const;
+    const pass = {
+      seq: 1,
+      atMs: 100,
+      kind: "worker_status",
+      workerId: "w",
+      parentId: "lead",
+      role: "Reviewer",
+      mode: "verify",
+      depth: 1,
+      model: "test",
+      status: "completed",
+      verdict: "pass",
+      toolCalls: 1,
+    } as const;
+    const attempts = [
+      {},
+      null,
+      { ok: false },
+      { error: "failed" },
+      { status: "queued_for_inbox" },
+      { status: "deduped_already_executed" },
+      { status: "uncertain_reconcile" },
+      { status: "dry_run_drafted" },
+    ];
+    const report = evaluateRecordedSessionsCounterfactual([
+      ...attempts.map((result, i) => makeSession(String(i), [pass, { ...write, result }])),
+      makeSession("replay", [pass, write], { mode: "replay" }),
+      { ...makeSession("personal", [pass, write]), scope: "personal" },
+      makeSession("overlay", [pass, { ...write, provenance: [{ path: "/", kind: "overlay" }] }]),
+      makeSession("late", [
+        {
+          ...write,
+          seq: 1,
+          atMs: 100,
+          tool: "fleet.delegate",
+          effect: "read",
+          args: { specialists: [{ mode: "verify" }] },
+          result: { started: true },
+        },
+        write,
+        { ...pass, seq: 3, atMs: 300 },
+      ]),
+      { ...makeSession("no-check", [{ ...pass, toolCalls: 0 }, write]), crewId: "other" },
+    ]);
+    expect(report.observed).toMatchObject({
+      duplicateExternalWrites: 0,
+      unverifiedDeliverySessions: 2,
+      sessionsWithPriorVerification: 0,
+    });
+    expect(report.candidates.scheduledChecks).toBe(0);
   });
 });

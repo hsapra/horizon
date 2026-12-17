@@ -23,6 +23,7 @@ import {
   normalizeCollaboratorIds,
   removeNudge,
   updateCrewSettings,
+  updateMetricTarget,
 } from "@horizon/core";
 import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
 import { recordOutcomeEntry } from "../crew-backlog.js";
@@ -213,7 +214,9 @@ async function sendThreadChatMessage(
     state: ctx.getState(),
     thread: existingThread,
     userMessage: opts.text,
-    ...(opts.steer !== undefined ? { steerRequested: opts.steer } : {}),
+    ...(existingThread.scope === "personal" || opts.steer !== undefined
+      ? { steerRequested: opts.steer === true }
+      : {}),
     dataDir: ctx.dataDir,
     nowMs: ctx.nowMs,
     wiki: ctx.wiki,
@@ -372,7 +375,13 @@ export async function handleMutatingCrewRoutes(
       (ctx.allowLiveCli && /github\.com\//i.test(goal)
         ? ((await ctx.readGitHubCliToken()) ?? undefined)
         : undefined);
-    const planned = await planCrewWithModel(goal, ctx.getOrgModel(), {
+    const orgModel = ctx.getOrgModel();
+    const apiKey =
+      orgModel.mode === "api_key"
+        ? ctx.secretVault.getNamed(`llm:${orgModel.provider}`)
+        : undefined;
+    const planned = await planCrewWithModel(goal, orgModel, {
+      ...(apiKey ? { apiKey } : {}),
       orgName: ctx.getOrgMeta().orgName || ctx.getState().orgName,
       connectedConnectors,
       ...(githubToken ? { githubToken } : {}),
@@ -437,6 +446,14 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const state = ctx.getState();
+    const workspaceId = crewSlug(rawCrew.id).toLowerCase();
+    if (state.crews.some((c) => crewSlug(c.id).toLowerCase() === workspaceId)) {
+      sendJson(res, 409, {
+        error: "crew_already_exists",
+        message: "This crew already exists. Reload before trying another name.",
+      });
+      return true;
+    }
     const validPoolId = state.sandboxPools.some((p) => p.id === rawCrew.sandboxPoolId)
       ? rawCrew.sandboxPoolId
       : state.defaultSandboxPoolId;
@@ -483,7 +500,6 @@ export async function handleMutatingCrewRoutes(
     const crewDir = join(ctx.dataDir, "crews", crewSlug(baseCrew.id));
     const topology = ensureCrewFleetTopology(crewDir, baseCrew);
     const crew = syncCrewFleetFromTopology(baseCrew, topology, ctx.getOrgModel());
-    const exists = state.crews.some((c) => c.id === crew.id);
     const incomingArtifacts = Array.isArray(body.artifacts)
       ? (body.artifacts as HorizonWorkbenchState["artifacts"])
       : [];
@@ -494,16 +510,12 @@ export async function handleMutatingCrewRoutes(
     const existingScIds = new Set(state.refiningScenarios.map((s) => s.id));
     ctx.setState({
       ...state,
-      crews: exists
-        ? state.crews.map((c) => (c.id === crew.id ? crew : c))
-        : [...state.crews, crew],
-      sandboxPools: exists
-        ? state.sandboxPools
-        : state.sandboxPools.map((p) =>
-            p.id === validPoolId
-              ? { ...p, capacityUsed: Math.min(p.capacityMax, p.capacityUsed + 1) }
-              : p,
-          ),
+      crews: [...state.crews, crew],
+      sandboxPools: state.sandboxPools.map((p) =>
+        p.id === validPoolId
+          ? { ...p, capacityUsed: Math.min(p.capacityMax, p.capacityUsed + 1) }
+          : p,
+      ),
       artifacts: [
         ...incomingArtifacts.filter((a) => !existingArtIds.has(a.id)),
         ...state.artifacts,
@@ -521,7 +533,12 @@ export async function handleMutatingCrewRoutes(
       payload: { name: crew.name, status: crew.status ?? "active" },
     });
     if (ctx.autoStartDaemon && ctx.getOrgMeta().initialized && crew.status !== "paused") {
-      void ctx.daemon.tickCrew(crew.id);
+      void ctx.daemon.tickCrew(crew.id, {
+        triggerKind: "event",
+        actor: `user/${caller.userId}`,
+        topic: "crew.created",
+        payload: {},
+      });
     }
     sendJson(res, 201, { ok: true, crew });
     return true;
@@ -534,13 +551,13 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const crewId = decodeURIComponent(patchMatch[1]);
+    const body = await readJson(req);
     let state = ctx.getState();
     const existing = state.crews.find((c) => c.id === crewId);
     if (!existing) {
       sendJson(res, 404, { error: "crew_not_found" });
       return true;
     }
-    const body = await readJson(req);
 
     if (body.archived === true) {
       revokeCrewRuns(ctx, crewId);
@@ -611,12 +628,22 @@ export async function handleMutatingCrewRoutes(
       state = assignCrewToSandbox(state, crewId, body.sandboxPoolId.trim());
     }
     if (typeof body.rollbackProposalId === "string" && body.rollbackProposalId.trim()) {
-      state = rollbackMaterializedHarnessPatch({
+      const proposalId = body.rollbackProposalId.trim();
+      if (!state.metaProposals.some((p) => p.id === proposalId && p.crewId === crewId)) {
+        sendJson(res, 404, { error: "proposal_not_found" });
+        return true;
+      }
+      const rolled = rollbackMaterializedHarnessPatch({
         state,
-        proposalId: body.rollbackProposalId.trim(),
+        proposalId,
         dataDir: ctx.dataDir,
         orgModel: ctx.getOrgModel(),
-      }).nextState;
+      });
+      if (rolled.nextState === state) {
+        sendJson(res, 409, { error: "rollback_unavailable" });
+        return true;
+      }
+      state = rolled.nextState;
     }
 
     const guardrails = extractStringArray(body.guardrails);
@@ -625,12 +652,16 @@ export async function handleMutatingCrewRoutes(
     const responsibilities = Array.isArray(body.responsibilities)
       ? (body.responsibilities as readonly Responsibility[])
       : undefined;
-    if (
-      guardrails !== undefined ||
-      pausedGuardrails !== undefined ||
-      nudges !== undefined ||
-      responsibilities !== undefined
-    ) {
+    // A target edit can arrive from an older view. Preserve newer observations,
+    // evidence and assignments held by the server.
+    for (const r of responsibilities ?? []) {
+      if (!Array.isArray(r?.metrics)) continue;
+      for (const m of r.metrics) {
+        if (typeof m?.id === "string" && typeof m.target === "string")
+          state = updateMetricTarget(state, crewId, m.id, m.target);
+      }
+    }
+    if (guardrails !== undefined || pausedGuardrails !== undefined || nudges !== undefined) {
       state = {
         ...state,
         crews: state.crews.map((c) =>
@@ -640,7 +671,6 @@ export async function handleMutatingCrewRoutes(
                 ...(guardrails !== undefined ? { guardrails } : {}),
                 ...(pausedGuardrails !== undefined ? { pausedGuardrails } : {}),
                 ...(nudges !== undefined ? { nudges } : {}),
-                ...(responsibilities !== undefined ? { responsibilities } : {}),
               }
             : c,
         ),
@@ -680,6 +710,7 @@ export async function handleMutatingCrewRoutes(
 
     ctx.setState(state);
     ctx.persist();
+    if (status === "paused") await ctx.sandboxManager.pauseIdle(crewId);
     const updatedCrew = state.crews.find((c) => c.id === crewId);
     if (budgetRaised && updatedCrew && (updatedCrew.status ?? "active") !== "paused") {
       ctx.daemon.wake(crewId);
@@ -708,7 +739,12 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const crewId = decodeURIComponent(tickMatch[1]);
-    const session = await ctx.daemon.tickCrew(crewId);
+    const session = await ctx.daemon.tickCrew(crewId, {
+      triggerKind: "event",
+      actor: "user",
+      topic: "crew.run.triggered",
+      payload: {},
+    });
     if (!session) {
       const current = ctx.getState().crews.find((c) => c.id === crewId);
       const dailyCap = current?.dailyBudgetUsd ?? 25;
@@ -760,6 +796,7 @@ export async function handleMutatingCrewRoutes(
     ctx.setState(updateCrewSettings(ctx.getState(), crewId, { status }));
     ctx.persist();
     const revokedCount = status === "paused" ? revokeCrewRuns(ctx, crewId) : 0;
+    if (status === "paused") await ctx.sandboxManager.pauseIdle(crewId);
     await ctx.bus.publish({
       topic: "crew.status.changed",
       sourcePrincipal: `user/${caller.userId}`,
@@ -953,7 +990,10 @@ export async function handleMutatingCrewRoutes(
             (t.scope === "shared" || t.ownerId === ownerId),
         )
       : state.threads.find(
-          (t) => t.crewId === crewId && (t.scope === "shared" || t.ownerId === ownerId),
+          (t) =>
+            t.crewId === crewId &&
+            t.scope === scope &&
+            (scope === "shared" || t.ownerId === ownerId),
         );
     const thread =
       existing ??
@@ -989,10 +1029,19 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const body = await readJson(req);
+    const active = state.metaProposals.find(
+      (p) =>
+        p.crewId === crewId &&
+        p.status === "promoted" &&
+        p.candidateVersion === crew.harnessVersion,
+    );
+    const sessionId =
+      typeof body.failingSessionId === "string" ? body.failingSessionId : `live_${ctx.nowMs()}`;
     const verdict = checkRealityWatchdog(
       {
         activeVersion: crew.harnessVersion,
-        previousVersion: typeof body.previousVersion === "string" ? body.previousVersion : "v1.0.0",
+        previousVersion: active?.baseVersion ?? crew.harnessVersion,
+        failingSession: { sessionId },
         observedPrimaryScore: Number(body.observedPrimaryScore ?? 1),
         observedCounterMetric: Number(body.observedCounterMetric ?? 0),
       },
@@ -1003,35 +1052,35 @@ export async function handleMutatingCrewRoutes(
     );
 
     if (verdict.status === "rollback") {
-      const latestPromoted = state.metaProposals.find(
-        (p) => p.crewId === crewId && p.status === "promoted",
-      );
-      if (latestPromoted) {
-        state = rollbackMaterializedHarnessPatch({
+      const rolled =
+        active &&
+        rollbackMaterializedHarnessPatch({
           state,
-          proposalId: latestPromoted.id,
+          proposalId: active.id,
           dataDir: ctx.dataDir,
           orgModel: ctx.getOrgModel(),
-        }).nextState;
+        });
+      if (!rolled || rolled.nextState === state) {
+        sendJson(res, 409, { error: "rollback_unavailable" });
+        return true;
       }
       const goldenCase: ReplayCase = {
         id: verdict.newGoldenCaseId,
         crewId,
         role: "target",
         title: `Live rollback from ${crew.harnessVersion}`,
-        sourceSessionId:
-          typeof body.failingSessionId === "string" ? body.failingSessionId : `live_${ctx.nowMs()}`,
+        sourceSessionId: sessionId,
         forkEventSeq: 0,
         origin: "watchdog_rollback",
         expectedOutcome: verdict.reason,
         baselinePassed: false,
       };
       state = {
-        ...state,
-        crews: state.crews.map((c) =>
-          c.id === crewId ? { ...c, harnessVersion: verdict.revertToVersion } : c,
-        ),
-        replayCases: [goldenCase, ...(state.replayCases ?? [])],
+        ...rolled.nextState,
+        replayCases: [
+          goldenCase,
+          ...(state.replayCases ?? []).filter((c) => c.id !== goldenCase.id),
+        ],
       };
       ctx.setState(state);
       ctx.persist();

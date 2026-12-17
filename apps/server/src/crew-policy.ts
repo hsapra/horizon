@@ -63,50 +63,27 @@ export function buildAuthoritativeCrewBrief(input: AuthoritativeBriefInput): str
     ? boundHeadTail(input.currentMemory, maxCtx, "MEMORY.md")
     : "";
 
-  const budgetLine = (() => {
-    const cap = input.liveBudget?.dailyCapUsd ?? input.crew.dailyBudgetUsd ?? 25;
-    const spent = input.liveBudget?.spentTodayUsd ?? input.crew.spentTodayUsd ?? 0;
-    if (cap <= 0) {
-      return `Live Control Plane budget: Unlimited ($${spent.toFixed(2)} spent today) — sole source of truth for spend limits; ignore any stale budget-cap or pause notes in PLAN.md/MEMORY.md and never self-pause for budget.`;
-    }
-    const rem = input.liveBudget?.remainingUsd ?? Math.max(0, cap - spent);
-    return `Live Control Plane budget: $${cap.toFixed(2)}/day ($${spent.toFixed(2)} spent today · $${rem.toFixed(2)} remaining) — sole source of truth for spend limits; supersedes any older budget-cap or pause notes in PLAN.md, MEMORY.md, or guardrails. Never self-pause for budget (the Control Plane enforces caps automatically).`;
-  })();
-
-  const sections: string[] = [
-    `# Authoritative Operating Brief — ${input.crew.name} (${input.crew.harnessVersion})`,
-    "",
-    "### 1. Hard Safety Guardrails & Live Control Plane Budget (Non-Negotiable)",
-    `Autonomy mode: ${input.autonomyMode}`,
-    budgetLine,
-    ...(activeGuardrails.length > 0
-      ? activeGuardrails.map((g, idx) => `${idx + 1}. ${g}`)
-      : ["- Standard Horizon safety policy applies."]),
-    "",
-    "### 2. Active Human Steering & Learned Inbox Rulings (HIGHEST PRIORITY OPERATIONAL OVERRIDE)",
-    "These supersede any conflicting older statements, thresholds, metrics, or constraints in `PLAN.md`, `MEMORY.md`, KPI descriptions, or `agents/*.md`. Reconcile stale files rather than obeying outdated rules.",
-    ...(activeNudges.length > 0
-      ? ["Active human steering nudges:", ...activeNudges.map((n, idx) => `${idx + 1}. ${n}`)]
-      : ["Active human steering nudges: None"]),
-    ...(learnedRules.length > 0
+  const cap = input.liveBudget?.dailyCapUsd ?? input.crew.dailyBudgetUsd ?? 25;
+  const spent = input.liveBudget?.spentTodayUsd ?? input.crew.spentTodayUsd ?? 0;
+  const remaining = input.liveBudget?.remainingUsd ?? Math.max(0, cap - spent);
+  const budget =
+    cap > 0
+      ? `$${cap.toFixed(2)}/day ($${spent.toFixed(2)} spent today · $${remaining.toFixed(2)} remaining)`
+      : "Unlimited";
+  const sections = [
+    `${input.crew.name} · ${input.autonomyMode} · Goal: ${input.goalHeadline}`,
+    `Live Control Plane budget: ${budget}. Never self-pause for budget.`,
+    ...activeGuardrails,
+    ...(activeNudges.length || learnedRules.length
       ? [
-          "Learned rules & human Inbox rulings:",
-          ...learnedRules.map((r, idx) => `${idx + 1}. ${r}`),
+          "Human steering and rulings (HIGHEST PRIORITY OPERATIONAL OVERRIDE over older notes)",
+          ...activeNudges,
+          ...learnedRules,
         ]
       : []),
-    "",
-    "### 3. Current Goal & KPI Targets",
-    `Goal: ${input.goalHeadline}`,
-    ...(kpiLines.length > 0 ? ["Tracked KPIs:", ...kpiLines] : []),
+    ...kpiLines,
+    ...(backlogSummary ? ["Current work (BACKLOG.json)", backlogSummary] : []),
   ];
-
-  sections.push(
-    "",
-    "### 4. Durable Work Queue (Authoritative State — BACKLOG.json)",
-    "The Durable Work Queue is the authoritative record of work items, tried approaches, verification receipts, and delivery receipts across sessions. `PLAN.md` and `MEMORY.md` below are secondary readable summaries.",
-    backlogSummary ||
-      "No work items recorded yet (queue is empty — no need to call `work.list` on Turn 1).",
-  );
 
   const section5Parts: string[] = [];
   if (repoSkills.length > 0) {
@@ -122,7 +99,7 @@ export function buildAuthoritativeCrewBrief(input: AuthoritativeBriefInput): str
     section5Parts.push(`Current MEMORY.md (persistent workspace scratchpad):\n${memoryText}`);
   }
   if (section5Parts.length > 0) {
-    sections.push("", "### 5. Discovered Repo Skills & Workspace Memory", ...section5Parts);
+    sections.push(...section5Parts);
   }
 
   return sections.join("\n");

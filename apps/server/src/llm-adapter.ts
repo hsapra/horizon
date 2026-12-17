@@ -266,12 +266,11 @@ export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
     args: { type: "object" },
     reason: { type: "string" },
     status: { type: "string", enum: ["progressed", "waiting", "needs_human_input", "blocked"] },
+    verdict: { type: "string", enum: ["pass", "fail"], description: "Independent verifier only." },
     action: { type: "string" },
     summary: { type: "string" },
     overallProgress: { type: "string" },
     nextMilestone: { type: "string" },
-    planUpdate: { type: "string" },
-    memoryUpdate: { type: "string" },
     nextCheckSeconds: { type: "number" },
     inboxQuestion: { type: "string" },
     kpiReadings: {

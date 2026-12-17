@@ -23,6 +23,10 @@
     "@horizon/proxy": "*",
     "@horizon/runtime": "*",
     "@horizon/sandbox": "*",
-    "@horizon/wiki": "*"
+    "@horizon/wiki": "*",
+    "ws": "^8.23.3"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
   }
 }

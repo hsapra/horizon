@@ -190,6 +190,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
     }
     expect(exhaustedEnd?.kind).toBe("worker_status");
     if (exhaustedEnd?.kind === "worker_status") {
+      expect(exhaustedEnd.status).toBe("failed");
       expect(exhaustedEnd.completionStatus).toBe("exhausted");
     }
   });
@@ -513,7 +514,10 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
     const runA1 = await runTraceReplayedMetaLoop({
       getState: () => createInitialWorkbenchState(),
       crew,
-      sessions: [recordedSession],
+      sessions: [
+        { ...recordedSession, sessionId: "sess_guard", events: recordedSession.events.slice(0, 1) },
+        recordedSession,
+      ],
       cycleNumber: 7,
       dataDir: dir,
       store,
@@ -528,7 +532,10 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
     const runA2 = await runTraceReplayedMetaLoop({
       getState: () => createInitialWorkbenchState(),
       crew,
-      sessions: [recordedSession],
+      sessions: [
+        { ...recordedSession, sessionId: "sess_guard", events: recordedSession.events.slice(0, 1) },
+        recordedSession,
+      ],
       cycleNumber: 7,
       dataDir: dir,
       store,
@@ -595,7 +602,10 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
     const runStopWork = await runTraceReplayedMetaLoop({
       getState: () => createInitialWorkbenchState(),
       crew,
-      sessions: [recordedSession],
+      sessions: [
+        { ...recordedSession, sessionId: "sess_guard", events: recordedSession.events.slice(0, 1) },
+        recordedSession,
+      ],
       cycleNumber: 8,
       dataDir: dir,
       store,

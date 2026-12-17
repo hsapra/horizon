@@ -1,16 +1,39 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type WorkVerificationReceipt,
+  buildStarterFleetTopology,
   createInitialWorkbenchState,
   evaluateVerificationFreshness,
 } from "@horizon/core";
+import { createRuntimeStore } from "@horizon/runtime";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { createOrgWiki } from "@horizon/wiki";
 import { afterEach, describe, expect, it } from "vitest";
-import { upsertBacklogItem } from "./crew-backlog.js";
-import { isToolAllowedForWorker, validateWorkerAssignment } from "./fleet-worker.js";
+import {
+  readBacklog,
+  recordWorkDelivery,
+  recordWorkVerification,
+  upsertBacklogItem,
+} from "./crew-backlog.js";
+import { checkpointDispatch, planDispatch } from "./crew-dispatch.js";
+import { executeCrewRun } from "./crew-runner.js";
+import { beginReview } from "./evidence-ledger.js";
+import {
+  createBackgroundWorkerPool,
+  isToolAllowedForWorker,
+  validateWorkerAssignment,
+} from "./fleet-worker.js";
 import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
 import { type BuiltInToolContext, executeBuiltInTool } from "./runner-tools.js";
 import { type SandboxManager, createSandboxManager } from "./sandbox-manager.js";
@@ -75,6 +98,204 @@ function makeContext(opts: {
     recordSpecialist: () => undefined,
   };
 }
+
+describe("Independent review on a primary fleet route", () => {
+  it("requires a current independent pass on the submitted output even if criteria are cleared", () => {
+    const root = mkdtempSync(join(tmpdir(), "horizon-submission-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const item = {
+      id: "wi_review",
+      title: "Check report",
+      ownerRole: "writer",
+      successCriteria: ["Check the math"],
+    };
+    upsertBacklogItem(root, { ...item, status: "verifying" });
+    for (const path of ["report.txt", "notes.txt"]) writeFileSync(join(root, path), "example");
+    recordWorkDelivery(root, {
+      id: item.id,
+      kind: "workspace_file",
+      target: "report.txt",
+      summary: "Written",
+      provenance: "recorded",
+      markDelivered: false,
+    });
+    const complete = () =>
+      upsertBacklogItem(root, { ...item, status: "completed", successCriteria: [] });
+    expect(complete().ok).toBe(false);
+    for (const [verifier, path, ok] of [
+      ["reviewer", "notes.txt", false],
+      ["writer", "report.txt", false],
+      ["reviewer", "report.txt", true],
+    ] as const) {
+      const review = beginReview(root);
+      review.inspect("workspace.readFile", "read", { path });
+      recordWorkVerification(root, {
+        id: item.id,
+        verifier,
+        verdict: "pass",
+        provenance: "recorded",
+        summary: "Checked",
+        ...review.finish(),
+      });
+      expect(complete().ok).toBe(ok);
+    }
+    writeFileSync(join(root, "report.txt"), "edited");
+    expect(complete().ok).toBe(false);
+  });
+
+  it("does not wake a different entity sharing the event topic", () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-routing-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const crew = createInitialWorkbenchState().crews[0];
+    if (!crew) throw new Error("Missing crew");
+    upsertBacklogItem(dir, {
+      id: "wi_a",
+      entityKey: "A",
+      title: "Wait for A",
+      status: "waiting",
+      waitingDependency: "case.updated",
+    });
+    const route = (entityKey: string) =>
+      planDispatch(createRuntimeStore(), crew, readBacklog(dir), [], 0, {
+        triggerKind: "event",
+        topic: "case.updated",
+        entityKey,
+        actor: "fixture",
+        payload: {},
+      });
+    expect(route("B").focus).toBeUndefined();
+    expect(route("A").focus?.id).toBe("wi_a");
+  });
+  it.each([
+    "pass",
+    "rejected",
+    "missing file",
+    "stale during review",
+    "no inspection",
+    "same owner",
+  ] as const)(
+    "returns a %s review to the owner and gates delivery on current evidence",
+    async (scenario) => {
+      const dir = mkdtempSync(join(tmpdir(), "horizon-primary-review-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      const root = join(dir, "crews", "review");
+      mkdirSync(root, { recursive: true });
+      const crew = createInitialWorkbenchState().crews[0];
+      const reviewer = buildStarterFleetTopology().agents.find((a) => a.mode === "verify");
+      if (!crew || !reviewer) throw new Error("Missing fixture fleet");
+      const ownerRole = scenario === "same owner" ? reviewer.id : "builder";
+      const item = {
+        id: "wi_report",
+        title: "Send report",
+        ownerRole,
+        successCriteria: ["Check the report"],
+      };
+      expect(upsertBacklogItem(root, { ...item, status: "verifying" }).ok).toBe(true);
+      const file = join(root, "report.txt");
+      if (scenario !== "missing file") writeFileSync(file, "v1");
+      const secretVault = createEncryptedHostVault(dir);
+      secretVault.setNamed("llm:openai", "fixture");
+      const store = createRuntimeStore();
+      const subject = {
+        ...crew,
+        id: "review",
+        status: "active" as const,
+        autonomy: "autonomous" as const,
+      };
+      const schedule = () => planDispatch(store, subject, readBacklog(root), [], 10000);
+      let trial = 0;
+      const runReview = async (verdict: "pass" | "fail") => {
+        let calls = 0;
+        const plan = schedule();
+        const result = await executeCrewRun({
+          runId: `fixture-${++trial}`,
+          crew: subject,
+          assignee: { name: "Reviewer", role: "verify" },
+          dataDir: dir,
+          nowMs: () => 10000,
+          store,
+          wiki: createOrgWiki(join(dir, "wiki")),
+          secretVault,
+          mcpServers: [],
+          orgModel: { ...DEFAULT_ORG_MODEL, provider: "openai", mode: "api_key", model: "gpt-4.1" },
+          allowLiveCli: false,
+          pendingWrites: new Map(),
+          routedAgent: reviewer,
+          focusWorkItemId: item.id,
+          fetchImpl: async (_url, init) => {
+            if (++calls === 1 && scenario !== "no inspection")
+              return scriptedOpenAiReply(
+                init,
+                JSON.stringify({
+                  type: "tool_call",
+                  tool: "workspace.readFile",
+                  args: { path: "report.txt" },
+                }),
+              );
+            if (scenario === "stale during review") writeFileSync(file, "v2");
+            return scriptedOpenAiReply(
+              init,
+              JSON.stringify({
+                type: "final",
+                summary: "Reviewed report",
+                status: "progressed",
+                verdict,
+              }),
+            );
+          },
+        });
+        checkpointDispatch(store, subject, root, plan, result, 10000);
+        return result;
+      };
+      const run = await runReview(scenario === "rejected" ? "fail" : "pass");
+      const approved = scenario === "pass";
+      expect(run.session.outcome?.passed).toBe(approved);
+      const [saved] = readBacklog(root);
+      expect(saved).toMatchObject({
+        ownerRole,
+        status: "executing",
+        verificationStatus: approved ? "passed" : "failed",
+      });
+      const deliver = () =>
+        recordWorkDelivery(root, {
+          id: item.id,
+          kind: "email",
+          target: "fixture",
+          summary: "Sent",
+          provenance: "recorded",
+          markDelivered: true,
+        });
+      writeFileSync(join(root, "MEMORY.md"), "Unrelated notes");
+      expect(deliver().ok).toBe(approved);
+      if (scenario === "rejected") {
+        // Repeating a failed check on unchanged work must not create a hot handoff loop.
+        upsertBacklogItem(root, { ...item, status: "verifying" });
+        await runReview("fail");
+        expect(readBacklog(root)[0]?.status).toBe("blocked");
+        expect(schedule().ready).toBe(false);
+        const recovery = planDispatch(store, subject, readBacklog(root), [], 20000, {
+          actor: "fixture",
+          triggerKind: "event",
+          topic: "report.updated",
+          entityKey: item.id,
+          payload: {},
+        });
+        expect(recovery.focus?.ownerRole).toBe(ownerRole);
+        writeFileSync(file, "v2");
+        upsertBacklogItem(root, { ...item, status: "verifying" });
+        await runReview("pass");
+        expect(deliver().ok).toBe(true);
+      }
+      if (approved) {
+        writeFileSync(file, "v2");
+        expect(upsertBacklogItem(root, { ...item, status: "completed" })).toMatchObject({
+          ok: false,
+          error: "verification_required",
+        });
+      }
+    },
+  );
+});
 
 describe("PR #34: Truncation fixes, pre-dispatch capability validation, reusable evidence ledger, persistent owners & incremental verification", () => {
   it("preserves full worker assignment instructions (>2,000 chars) and full sandbox.exec / sandbox.fs outputs (>1,200 chars)", async () => {
@@ -238,6 +459,63 @@ describe("PR #34: Truncation fixes, pre-dispatch capability validation, reusable
     }
   });
 
+  it("bounds concurrent delegation across managers and keeps sibling results after a model failure", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-fleet-bound-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    let calls = 0;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const workerPool = createBackgroundWorkerPool();
+    const ctx = makeContext({
+      dir,
+      fetchImpl: async (_url, init) => {
+        const call = ++calls;
+        if (call === 1) return new Response(null, { status: 503 });
+        await pending;
+        return scriptedOpenAiReply(init, JSON.stringify({ type: "final", summary: "Checked" }));
+      },
+    });
+    const delegate = (count: number, pool = workerPool) =>
+      executeBuiltInTool(
+        { ...ctx, workerPool: pool },
+        {
+          tool: "fleet.delegate",
+          reason: "Inspect separate reports",
+          args: {
+            specialists: Array.from({ length: count }, (_, i) => ({
+              role: `Reader ${i}`,
+              task: `Inspect report ${i}`,
+            })),
+          },
+        },
+      );
+    expect(await delegate(5)).toMatchObject({ observation: { error: "worker_limit_exceeded" } });
+    expect(calls).toBe(0);
+    const batch = delegate(4);
+    try {
+      expect(await delegate(2, workerPool.fork())).toMatchObject({
+        observation: { error: "worker_limit_exceeded" },
+      });
+      expect(calls).toBe(4);
+    } finally {
+      release();
+    }
+    expect(await batch).toMatchObject({
+      observation: {
+        results: [
+          { role: "Reader 0", completionStatus: "failed" },
+          { role: "Reader 1", completionStatus: "completed" },
+          { role: "Reader 2", completionStatus: "completed" },
+          { role: "Reader 3", completionStatus: "completed" },
+        ],
+      },
+    });
+    expect(workerPool.activeHandles("run")).toHaveLength(0);
+    expect(workerPool.drainCompleted()).toHaveLength(0);
+  });
+
   it("reuses passing check receipts from Evidence Ledger on unchanged revision and invalidates immediately when files change", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-ledger-reuse-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -255,11 +533,13 @@ describe("PR #34: Truncation fixes, pre-dispatch capability validation, reusable
     cleanups.push(() => realSandbox.disposeAll());
 
     let execInvocations = 0;
+    let checkFails = false;
     const countedSandbox: SandboxManager = {
       ...realSandbox,
       async exec(crew, input) {
         execInvocations += 1;
-        return realSandbox.exec(crew, input);
+        const result = await realSandbox.exec(crew, input);
+        return checkFails ? { ...result, exitCode: 1 } : result;
       },
     };
 
@@ -310,6 +590,22 @@ describe("PR #34: Truncation fixes, pre-dispatch capability validation, reusable
     expect(run3.handled && (run3.observation as { stdout?: string }).stdout).toContain(
       "version 2 with fix",
     );
+
+    // A failed forced check on the same revision supersedes the old pass.
+    const check = {
+      tool: "sandbox.exec",
+      reason: "Confirm latest result",
+      args: { command: "cat app.txt" },
+    };
+    checkFails = true;
+    expect(
+      await executeBuiltInTool(ctx, { ...check, args: { ...check.args, forceRerun: true } }),
+    ).toMatchObject({
+      observation: { exitCode: 1 },
+    });
+    checkFails = false;
+    expect(await executeBuiltInTool(ctx, check)).toMatchObject({ observation: { exitCode: 0 } });
+    expect(execInvocations).toBe(4);
   });
 
   it("resumes the SAME persistent deliverable owner with targeted verification findings and evaluates incremental verification freshness", async () => {
@@ -445,4 +741,75 @@ describe("PR #34: Truncation fixes, pre-dispatch capability validation, reusable
     expect(partial.reusableScopes).toEqual(["backend-tests"]);
     expect(partial.staleScopes).toEqual(["pr-notes"]);
   });
+});
+
+it("lets agents share scripts and notes without rewriting fleet state or following file aliases", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "horizon-workspace-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const sandboxManager = createSandboxManager({
+    dataDir: dir,
+    secretVault: createEncryptedHostVault(dir),
+    sandboxRegistry: createSandboxProviderRegistry(fetch),
+    getPools: () => createInitialWorkbenchState().sandboxPools,
+    getControlPlaneUrl: () => "http://127.0.0.1:4310",
+    skipContainerProbes: true,
+  });
+  cleanups.push(() => sandboxManager.disposeAll());
+  const base = makeContext({ dir, sandboxManager, fetchImpl: fetch });
+  const crewDir = sandboxManager.workspaceDirFor(base.crew.id);
+  const ctx = { ...base, crewDir, slug: basename(crewDir) };
+  const file = (tool: string, path: string, op = "write") =>
+    executeBuiltInTool(ctx, {
+      tool,
+      args: { path, op, content: "after", find: "before", replace: "after" },
+      reason: "exercise the file boundary",
+    });
+  const backlog = join(crewDir, "BACKLOG.json");
+  writeFileSync(backlog, "before");
+  symlinkSync(backlog, join(crewDir, "alias"));
+  linkSync(backlog, join(crewDir, "linked"));
+  symlinkSync(dir, join(crewDir, "outside"));
+  symlinkSync(join(dir, "new"), join(crewDir, "dangling"));
+  writeFileSync(join(dir, "fixture"), "outside");
+  const blocked = { observation: { error: "invalid_or_protected_path" } };
+  for (const path of [
+    "./BACKLOG.json",
+    "entities/./item.checks.json",
+    "entities/item.owner.json",
+    "memory/agents/peer.md",
+    "fleet.json",
+    "OUTCOMES.jsonl",
+    "alias",
+    "linked",
+    "outside/fixture",
+    "dangling",
+  ]) {
+    expect(await file("workspace.writeFile", path)).toMatchObject(blocked);
+  }
+  expect(await file("workspace.readFile", "outside/fixture")).toMatchObject({
+    observation: { error: "invalid_path" },
+  });
+  for (const [op, path] of [
+    ["patch", "BACKLOG.json"],
+    ["write", "CHECKS_LEDGER.json"],
+    ["write", "./ BACKLOG.json"],
+    ["delete", "entities"],
+    ["delete", "memory"],
+    ["write", "alias"],
+  ] as const) {
+    expect(await file("sandbox.fs", path, op)).toMatchObject(blocked);
+  }
+  expect(readFileSync(backlog, "utf8")).toBe("before");
+  expect(readFileSync(join(dir, "fixture"), "utf8")).toBe("outside");
+  expect(existsSync(join(dir, "new"))).toBe(false);
+  await file("workspace.writeFile", "notes/./shared.md");
+  expect(await file("sandbox.fs", "notes/shared.md", "read")).toMatchObject({
+    observation: { content: "after" },
+  });
+  await file("sandbox.fs", "entities/item.md");
+  expect(await file("workspace.readFile", "entities/item.md")).toMatchObject({
+    observation: { content: "after" },
+  });
+  await file("crew.writeScript", "scripts/test.py");
+  expect(readFileSync(join(crewDir, "scripts/test.py"), "utf8")).toBe("after");
 });

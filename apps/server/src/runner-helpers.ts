@@ -7,6 +7,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
+import {
+  type TraceEvent,
+  isExternalWriteTool as isExternalTool,
+  toolResultFailed,
+} from "@horizon/core";
 
 export const DEFAULT_CHECKPOINT_STEPS = 15;
 const COMPACT_RECENT_MESSAGES = 14;
@@ -30,6 +35,46 @@ export type KpiReadingEntry = {
   readonly evidence: string;
 };
 
+// A final answer may cite a measurement, but cannot manufacture it by
+// reading an unrelated file. Keep the original event reference in evidence.
+export function measuredReadings(
+  events: readonly TraceEvent[],
+  reported?: Readonly<Record<string, KpiReadingEntry>>,
+) {
+  if (!reported) return;
+  const observed: Record<string, KpiReadingEntry> = Object.create(null);
+  const reads = events.filter(
+    (e) =>
+      e.kind === "tool_call" &&
+      e.scope === "service" &&
+      e.effect === "read" &&
+      e.provenance.some((p) => p.kind === "recorded") &&
+      !toolResultFailed(e.result) &&
+      (e.tool === "sandbox.runCode" || e.tool === "sandbox.exec" || isExternalTool(e.tool)),
+  );
+  for (const e of reads) {
+    if (e.kind !== "tool_call") continue;
+    let data = e.result;
+    if (e.tool.startsWith("sandbox.")) {
+      try {
+        data = JSON.parse((data as { stdout: string }).stdout);
+      } catch {
+        continue;
+      }
+    }
+    const rows = Array.isArray(data) ? data : [data];
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      for (const [label, reading] of Object.entries(reported)) {
+        if (row[label] === reading.value || (row.label === label && row.value === reading.value)) {
+          observed[label] = { ...reading, evidence: `${e.tool} #${e.seq} · ${reading.evidence}` };
+        }
+      }
+    }
+  }
+  return Object.keys(observed).length ? observed : undefined;
+}
+
 export type RunnerStep =
   | {
       readonly type: "tool_call";
@@ -39,13 +84,12 @@ export type RunnerStep =
     }
   | {
       readonly type: "final";
+      readonly verdict?: "pass" | "fail";
       readonly status: "progressed" | "needs_human_input" | "waiting" | "blocked";
       readonly action: string;
       readonly summary: string;
       readonly overallProgress?: string;
       readonly nextMilestone?: string;
-      readonly planUpdate?: string;
-      readonly memoryUpdate?: string;
       readonly nextCheckSeconds: number;
       readonly inboxQuestion?: string;
       readonly kpiReadings?: Readonly<Record<string, KpiReadingEntry>>;
@@ -563,17 +607,12 @@ export function parseRunnerStep(raw: string): RunnerStep {
         typeof parsed.nextMilestone === "string" && parsed.nextMilestone.trim()
           ? trimClean(parsed.nextMilestone, 110)
           : undefined;
-      const planUpdate =
-        typeof parsed.planUpdate === "string" && parsed.planUpdate.trim()
-          ? parsed.planUpdate.trim()
-          : undefined;
-      const memoryUpdate =
-        typeof parsed.memoryUpdate === "string" && parsed.memoryUpdate.trim()
-          ? parsed.memoryUpdate.trim()
-          : undefined;
       return {
         type: "final",
         status,
+        ...(parsed.verdict === "pass" || parsed.verdict === "fail"
+          ? { verdict: parsed.verdict }
+          : {}),
         action:
           typeof parsed.action === "string" && parsed.action.trim()
             ? parsed.action.trim()
@@ -584,9 +623,7 @@ export function parseRunnerStep(raw: string): RunnerStep {
             : "Completed crew cycle.",
         ...(overallProgress ? { overallProgress } : {}),
         ...(nextMilestone ? { nextMilestone } : {}),
-        ...(planUpdate ? { planUpdate } : {}),
-        ...(memoryUpdate ? { memoryUpdate } : {}),
-        nextCheckSeconds: Math.max(5, Math.min(600, Math.round(rawNext))),
+        nextCheckSeconds: Math.max(5, Math.min(86_400, Math.round(rawNext))),
         ...(inboxQuestion ? { inboxQuestion } : {}),
         ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
       };

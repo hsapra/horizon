@@ -6,11 +6,13 @@ import type {
   FleetStageRoute,
   PersistentAgentMode,
   PersistentAgentNode,
+  SessionRecord,
   WorkItemStatus,
 } from "@horizon/core";
 import { ChevronDown, Code2, Sparkles } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
+import { type AgentTraceFilter, isRunning, sessionTask } from "./FleetGraph";
 
 const MODE_LABELS: Record<PersistentAgentMode, string> = {
   read_only: "Read-only",
@@ -99,7 +101,6 @@ export interface AutonomousProgramRow {
   readonly isAutonomous: boolean;
   readonly triggerLabels: readonly string[];
   readonly shortHash?: string;
-  readonly totalRuns: number;
   readonly escalations: number;
   readonly hasError: boolean;
   readonly lastError?: string;
@@ -153,7 +154,6 @@ export function buildPersistentFleetViewModel(crew: Crew): PersistentFleetViewMo
       isAutonomous,
       triggerLabels,
       ...(program.versionHash ? { shortHash: program.versionHash.slice(0, 8) } : {}),
-      totalRuns: program.health?.totalRuns ?? program.runsLast7d,
       escalations: program.health?.totalEscalations ?? 0,
       hasError: program.health?.lastStatus === "error",
       ...(program.health?.lastError ? { lastError: program.health.lastError } : {}),
@@ -170,14 +170,38 @@ export function buildPersistentFleetViewModel(crew: Crew): PersistentFleetViewMo
   };
 }
 
+export interface TraceTarget {
+  readonly sessionId: string;
+  readonly filter?: AgentTraceFilter;
+}
+
 interface PersistentFleetPanelProps {
+  readonly sessions: readonly SessionRecord[];
+  readonly onInspect: (target: TraceTarget) => void;
+  readonly desktopAction?: (agentId: string) => ReactNode;
   readonly crew: Crew;
   readonly onOpenFile?: (path: string) => void;
 }
 
-export function PersistentFleetPanel({ crew, onOpenFile }: PersistentFleetPanelProps) {
+export function PersistentFleetPanel({
+  crew,
+  onOpenFile,
+  desktopAction,
+  sessions,
+  onInspect,
+}: PersistentFleetPanelProps) {
   const [showRetired, setShowRetired] = useState(false);
   const model = buildPersistentFleetViewModel(crew);
+  const latest = new Map<string, { session: SessionRecord; filter?: AgentTraceFilter }>();
+  for (const session of sessions) {
+    if (session.mode !== "live" || session.crewId !== crew.id) continue;
+    if (session.activeAgentId) latest.set(session.activeAgentId, { session });
+    for (const e of session.events) {
+      if (e.kind === "worker_status" && e.agentId && e.agentId !== session.activeAgentId) {
+        latest.set(e.agentId, { session, filter: { id: e.workerId, role: e.role, mode: e.mode } });
+      }
+    }
+  }
 
   if (!model.hasTopology && model.programs.length === 0) {
     return null;
@@ -207,71 +231,87 @@ export function PersistentFleetPanel({ crew, onOpenFile }: PersistentFleetPanelP
               </button>
             ) : null}
           </div>
-          <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-            {model.strictRoster
-              ? "Named agents persisted across runs with deterministic stage routing. Meta-Loops add, split, re-tier, or retire roles from recorded traces."
-              : "Persistent agents available to this crew across runs."}
-          </p>
-
           <ul className="mt-3 divide-y divide-[var(--border)] border-y border-[var(--border)]">
-            {model.activeAgents.map((row) => (
-              <li key={row.agent.id} className="py-2.5">
-                <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <Sparkles
-                        aria-hidden="true"
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]"
-                      />
-                      <span className="text-[13px] font-medium text-[var(--ink)]">
-                        {row.agent.name}
-                      </span>
-                      <span className="text-[12px] text-[var(--muted)]">
-                        agent · {row.modeLabel} · {row.tierLabel}
-                      </span>
-                    </div>
-                    <div className="mt-1">
-                      <ExpandableText
-                        text={row.agent.role}
-                        maxLines={2}
-                        className="text-[12.5px] leading-snug text-[var(--ink-secondary)]"
-                      />
-                    </div>
-                    <div className="tabular-nums mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
-                      {row.routeLabels.length > 0 ? (
-                        <span>Routes: {row.routeLabels.join(", ")}</span>
-                      ) : null}
-                      {row.agent.boundSkills.length > 0 ? (
-                        <span>
-                          {row.agent.boundSkills.length}{" "}
-                          {row.agent.boundSkills.length === 1 ? "skill" : "skills"}
+            {model.activeAgents.map((row) => {
+              const run = latest.get(row.agent.id);
+              return (
+                <li key={row.agent.id} className="py-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <Sparkles
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]"
+                        />
+                        <span className="text-[13px] font-medium text-[var(--ink)]">
+                          {row.agent.name}
                         </span>
-                      ) : null}
-                      {row.agent.allowedTools.length > 0 ? (
-                        <span>
-                          {row.agent.allowedTools.length}{" "}
-                          {row.agent.allowedTools.length === 1 ? "tool" : "tools"}
+                        <span className="text-[12px] text-[var(--muted)]">
+                          agent · {row.modeLabel} · {row.tierLabel}
                         </span>
-                      ) : null}
-                      <span>Max {row.agent.maxSteps} steps</span>
+                      </div>
+                      <div className="mt-1">
+                        <ExpandableText
+                          text={row.agent.role}
+                          maxLines={2}
+                          className="text-[12.5px] leading-snug text-[var(--ink-secondary)]"
+                        />
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {desktopAction?.(row.agent.id)}
+                        {run ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onInspect({
+                                sessionId: run.session.sessionId,
+                                ...(run.filter ? { filter: run.filter } : {}),
+                              })
+                            }
+                            className="truncate text-left text-[12px] font-medium text-[var(--ink-secondary)] hover:underline"
+                            aria-label={`View latest trace for ${row.agent.name}`}
+                          >
+                            {isRunning(run.session) ? "View live trace" : "View latest trace"}
+                            {sessionTask(run.session) ? ` · ${sessionTask(run.session)}` : ""}
+                          </button>
+                        ) : null}
+                      </div>
+                      <div className="tabular-nums mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
+                        {row.routeLabels.length > 0 ? (
+                          <span>Routes: {row.routeLabels.join(", ")}</span>
+                        ) : null}
+                        {row.agent.boundSkills.length > 0 ? (
+                          <span>
+                            {row.agent.boundSkills.length}{" "}
+                            {row.agent.boundSkills.length === 1 ? "skill" : "skills"}
+                          </span>
+                        ) : null}
+                        {row.agent.allowedTools.length > 0 ? (
+                          <span>
+                            {row.agent.allowedTools.length}{" "}
+                            {row.agent.allowedTools.length === 1 ? "tool" : "tools"}
+                          </span>
+                        ) : null}
+                        <span>Max {row.agent.maxSteps} steps</span>
+                      </div>
                     </div>
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFile(row.agent.specPath)}
+                        className="font-mono-code shrink-0 text-[11.5px] text-[var(--muted)] transition-colors duration-150 hover:text-[var(--ink)] hover:underline"
+                      >
+                        {row.agent.specPath}
+                      </button>
+                    ) : (
+                      <span className="font-mono-code shrink-0 text-[11.5px] text-[var(--muted)]">
+                        {row.agent.specPath}
+                      </span>
+                    )}
                   </div>
-                  {onOpenFile ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenFile(row.agent.specPath)}
-                      className="font-mono-code shrink-0 text-[11.5px] text-[var(--muted)] transition-colors duration-150 hover:text-[var(--ink)] hover:underline"
-                    >
-                      {row.agent.specPath}
-                    </button>
-                  ) : (
-                    <span className="font-mono-code shrink-0 text-[11.5px] text-[var(--muted)]">
-                      {row.agent.specPath}
-                    </span>
-                  )}
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
 
           {model.retiredAgents.length > 0 ? (
@@ -366,9 +406,12 @@ export function PersistentFleetPanel({ crew, onOpenFile }: PersistentFleetPanelP
                     ) : null}
                     <div className="tabular-nums mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
                       <span>{row.triggerLabels.join(" · ")}</span>
-                      <span>
-                        {row.totalRuns.toLocaleString()} {row.totalRuns === 1 ? "run" : "runs"}
-                      </span>
+                      {row.program.health ? (
+                        <span>
+                          {row.program.health.totalRuns.toLocaleString()} automatic{" "}
+                          {row.program.health.totalRuns === 1 ? "run" : "runs"}
+                        </span>
+                      ) : null}
                       {row.escalations > 0 ? (
                         <span>
                           {row.escalations} {row.escalations === 1 ? "escalation" : "escalations"}

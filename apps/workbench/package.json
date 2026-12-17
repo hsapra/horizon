@@ -14,6 +14,7 @@
     "@horizon/core": "*",
     "@horizon/desktop": "*",
     "@lobehub/icons-static-svg": "1.107.0",
+    "@novnc/novnc": "^1.7.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -21,6 +22,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
+    "@types/novnc__novnc": "^1.7.0",
     "@types/react": "^19.0.6",
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",

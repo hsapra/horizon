@@ -32,6 +32,21 @@ afterEach(async () => {
   }
 });
 
+function passingGuard(session: SessionRecord): SessionRecord {
+  return {
+    ...session,
+    sessionId: `guard_history_${session.sessionId}`,
+    startedAtMs: session.startedAtMs - 86_400_000,
+    events: session.events.filter((e) => e.kind === "tool_call"),
+    outcome: {
+      passed: true,
+      primaryScore: 0.85,
+      counterMetric: 0,
+      summary: "Previous successful run",
+    },
+  };
+}
+
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -429,6 +444,7 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
       }
 
       // Day 1 multi-step flow: persist BACKLOG.json, PLAN.md, MEMORY.md, then open PR!
+      if (msgs.length === 2) armStepCounter[arm] = 0;
       armStepCounter[arm] += 1;
       const step = armStepCounter[arm];
       const tag = arm.toUpperCase();
@@ -447,7 +463,20 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
           }),
         );
       }
-      if (step === 2) {
+      if (step === 2 || step === 3) {
+        return openAiJson(
+          JSON.stringify({
+            type: "tool_call",
+            tool: step === 2 ? "crew.updatePlan" : "crew.updateMemory",
+            args:
+              step === 2
+                ? { plan: `# Replay Plan\n- DAY1_PLAN_${tag}\n` }
+                : { content: `# Replay Memory\n- DAY1_MEMORY_${tag}\n` },
+            reason: "Record work in the isolated workspace",
+          }),
+        );
+      }
+      if (step === 4) {
         return openAiJson(
           JSON.stringify({
             type: "tool_call",
@@ -463,8 +492,6 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
           status: "progressed",
           action: "Opened PR #19 on Day 1",
           summary: "Opened PR #19 and persisted Day-1 state.",
-          planUpdate: `# Replay Plan\n- DAY1_PLAN_${tag}\n`,
-          memoryUpdate: `# Replay Memory\n- DAY1_MEMORY_${tag}\n`,
           nextCheckSeconds: 60,
         }),
         {
@@ -477,7 +504,7 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     const res = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [recordedSession],
+      sessions: [passingGuard(recordedSession), recordedSession],
       cycleNumber: 1,
       dataDir: dir,
       store,
@@ -493,12 +520,12 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
       maxTrajectoryCycles: 3,
     });
 
-    expect(res.outcome).toBe("promote");
+    expect(res.outcome, res.reason).toBe("promote");
 
     const proposal = res.nextState.metaProposals.find((p) => p.id === res.proposalId);
     expect(proposal?.replayVerdict?.trajectorySummary).toEqual({
       simulatedDays: 2.5,
-      totalCycles: 3,
+      totalCycles: 4,
       clockJumps: 2,
       scheduledEventsFired: 2,
       programRunsAtZeroCost: 0,
@@ -574,7 +601,17 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     };
 
     const programSource = [
-      "import json, horizon_rpc",
+      "import os, json, horizon_rpc, pathlib",
+      "assert len(open('/proc/net/route').read().splitlines()) == 1",
+      "assert os.statvfs(__file__).f_flag & os.ST_RDONLY",
+      "assert os.environ['HORIZON_PROXY_SOCKET'] == '/run/horizon/proxy.sock'",
+      "assert not os.environ.get('HORIZON_PROXY_URL')",
+      "state = pathlib.Path(os.environ['HORIZON_STATE_DIR'])",
+      "state.mkdir(exist_ok=True)",
+      "marker = state / 'last-cycle'",
+      "cycle = json.loads(os.environ['HORIZON_INPUT_JSON'])['trigger'].get('cycle', 1)",
+      "assert (int(marker.read_text()) if marker.exists() else 0) == cycle - 1",
+      "marker.write_text(str(cycle))",
       'resp = horizon_rpc.call("github.listPullRequests", {"repo": "acme/app", "state": "open"})',
       'data = resp.get("result", resp) if isinstance(resp, dict) else {}',
       'prs = data.get("pullRequests", []) if isinstance(data, dict) else []',
@@ -623,7 +660,7 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     const res = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [quietSession],
+      sessions: [passingGuard(quietSession), quietSession],
       cycleNumber: 2,
       dataDir: dir,
       store,
@@ -654,7 +691,7 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     expect(existsSync(join(dir, "crews", crewSlug(crew.id), "software/daily_pr_watcher.py"))).toBe(
       true,
     );
-  }, 15_000);
+  }, 45_000);
 
   it("shares identical exogenous ambient events across Control & Candidate, caps Guard cases to 1 cycle, and seeds MEMORY.md + memory/agents/*.md without mutating live dataDir", async () => {
     const dir = makeTempDir("horizon-multiday-fairness-");
@@ -1003,7 +1040,7 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     const noopRes = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [pollSession],
+      sessions: [passingGuard(pollSession), pollSession],
       cycleNumber: 4,
       dataDir: dir,
       store,
@@ -1074,7 +1111,7 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     const hourlyRes = await runTraceReplayedMetaLoop({
       getState: () => initState,
       crew,
-      sessions: [pollSession],
+      sessions: [passingGuard(pollSession), pollSession],
       cycleNumber: 5,
       dataDir: dir,
       store,
@@ -1095,10 +1132,10 @@ describe("Multi-Day Director-Agent Trajectory Simulation (End-to-End)", () => {
     // Hourly program spread across 3-day horizon (quietStepMs = max(1h, 3d/3) = 1d) => simulatedDays === 2!
     expect(hourlyProp?.replayVerdict?.trajectorySummary).toEqual({
       simulatedDays: 2,
-      totalCycles: 3,
+      totalCycles: 4,
       clockJumps: 2,
       scheduledEventsFired: 2,
-      programRunsAtZeroCost: 3,
+      programRunsAtZeroCost: 4,
     });
-  }, 15_000);
+  }, 45_000);
 });

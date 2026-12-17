@@ -1,3 +1,4 @@
+import { isRecordedExternalWrite } from "@horizon/core";
 import type {
   Clock,
   FieldProvenanceEntry,
@@ -174,6 +175,20 @@ export function createCounterfactualWorld(
     allowPersonal,
   );
 
+  // Only the original live case can supply a receipt, once per recorded action.
+  // An identical request in a different session is not evidence that this one succeeded.
+  const source = options.recordedSessions?.find(
+    (s) =>
+      s.sessionId === options.fork?.forkedFromSessionId &&
+      s.mode === "live" &&
+      !s.fork &&
+      s.scope === "service",
+  );
+  const receipts =
+    source?.events.flatMap((e) =>
+      e.kind === "tool_call" && e.scope === "service" && isRecordedExternalWrite(e) ? [e] : [],
+    ) ?? [];
+
   let totalFields = 0;
   let inferredFields = 0;
   let seqCounter = 0;
@@ -312,13 +327,14 @@ export function createCounterfactualWorld(
       });
     }
 
-    const exact = exactIndex.get(key);
     const rawKey = `${tool}:${JSON.stringify(args)}`;
     const exactCassetteHit = Object.prototype.hasOwnProperty.call(cassettes, rawKey)
       ? cassettes[rawKey]
       : Object.prototype.hasOwnProperty.call(cassettes, key)
         ? cassettes[key]
         : undefined;
+    // The task's own recording wins over later sessions with the same arguments.
+    const exact = exactCassetteHit === undefined ? exactIndex.get(key) : undefined;
     const cached = readCache.get(key);
 
     // Stateful Day 2+ reads: once counterfactual writes or exogenous world events have evolved
@@ -438,30 +454,8 @@ export function createCounterfactualWorld(
       });
     }
 
-    // Tier 3: Evidence search over service-scope recorded history (written back to overlay)
+    // A related document is context for inference, never the result of this call.
     const evidence = searchHistoryEvidence(allowedHistory, tool, args);
-    if (evidence.length > 0) {
-      const top = evidence[0] as Record<string, unknown>;
-      const val = top.result ?? top.payload ?? top;
-      const seq = typeof top.seq === "number" ? top.seq : undefined;
-      return finishRead({
-        tool,
-        scope,
-        args,
-        source: "evidence_search",
-        tier: "evidence_search",
-        value: val,
-        provenance: buildFieldProvenance(
-          val,
-          "recorded",
-          seq !== undefined ? { sourceEventSeq: seq } : undefined,
-        ),
-        cacheKey: key,
-        ...(entityKey ? { entityKey } : {}),
-        writeBack: true,
-      });
-    }
-
     // Tier 4: Inference fallback (written back to overlay so later reads agree)
     if (options.toolMock?.inferRead) {
       const inferred = await options.toolMock.inferRead({
@@ -541,7 +535,16 @@ export function createCounterfactualWorld(
     };
     let resolutionTier: MockResolutionTier = "overlay";
 
-    if (options.toolMock?.handleWrite) {
+    const recordedIndex = receipts.findIndex(
+      (e) =>
+        e.scope === scope &&
+        stableToolKey(e.tool, e.args) === stableToolKey(input.tool, input.args),
+    );
+    const recorded = recordedIndex === -1 ? undefined : receipts.splice(recordedIndex, 1)[0];
+    if (recorded) {
+      receipt = { ...structuredClone(recorded.result as Record<string, unknown>), dryRun: true };
+      resolutionTier = "exact_recorded";
+    } else if (options.toolMock?.handleWrite) {
       const res = await options.toolMock.handleWrite({
         nowMs: clockMs,
         tool: input.tool,
@@ -568,7 +571,12 @@ export function createCounterfactualWorld(
       }
     }
 
-    const writeProv = buildFieldProvenance(receipt, "overlay");
+    const writeProv = buildFieldProvenance(
+      receipt,
+      resolutionTier === "exact_recorded" ? "recorded" : resolutionTier,
+    );
+    totalFields += writeProv.length;
+    if (resolutionTier === "inferred") inferredFields += writeProv.length;
     const mockAnswer: MockAnswer = {
       value: receipt,
       resolutionTier,

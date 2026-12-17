@@ -37,6 +37,17 @@ export interface RpcToolContext {
   readonly args: Record<string, unknown>;
 }
 
+/** The adapter knows this operation did not take effect. Transport failures are ambiguous. */
+export class ConnectorWriteRejected extends Error {}
+
+/** Use only for a single write request, never after a multi-step operation has started. */
+export function connectorWriteError(operation: string, status: number): Error {
+  const message = `${operation} failed (HTTP ${status})`;
+  return [400, 401, 403, 404, 422, 429].includes(status)
+    ? new ConnectorWriteRejected(message)
+    : new Error(message);
+}
+
 export interface RpcToolDefinition {
   readonly name: string;
   readonly connector: string;

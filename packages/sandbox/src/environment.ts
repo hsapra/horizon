@@ -426,6 +426,9 @@ export async function probeSandboxCapabilities(
   ].join("; ");
 
   const res = await driver.exec(handle, ["sh", "-c", probe], 8_000);
+  if (res.exitCode !== 0 || res.timedOut) {
+    throw new Error("Sandbox capability probe failed. Check the provider and image.");
+  }
   const [node, python, git, pw, xv] = res.stdout.split("\n").map((s) => s.trim());
   return {
     isolation,
@@ -875,7 +878,7 @@ finally:
 print(json.dumps(result))
 `;
 
-const BROWSER_HARNESS_MJS = `
+export const BROWSER_HARNESS_MJS = `
 import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -886,6 +889,8 @@ const rawSpec = readFileSync(0, "utf8");
 const spec = JSON.parse(rawSpec);
 const serverLogPath = join(spec.workspace, ".sandbox-env", "browser-server.log");
 let serverProc = null;
+let browser;
+let temporaryContext;
 
 function waitPort(port, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -970,16 +975,12 @@ try {
       throw new Error("Loaded Playwright module does not expose chromium");
     }
     const sysBrowser = spec.systemBrowserBinary;
-    let browser;
-    try {
-      browser = await chromium.launch({ headless: true });
-    } catch (launchErr) {
-      if (sysBrowser && existsSync(sysBrowser)) {
-        browser = await chromium.launch({ headless: true, executablePath: sysBrowser });
-      } else {
-        throw launchErr;
-      }
-    }
+    browser = spec.desktop
+      ? await chromium.connectOverCDP("http://127.0.0.1:9222", { timeout: 8000 })
+      : await chromium.launch({ headless: true }).catch((err) => {
+          if (!sysBrowser || !existsSync(sysBrowser)) throw err;
+          return chromium.launch({ headless: true, executablePath: sysBrowser });
+        });
 
     const vp = spec.viewport || { width: 1280, height: 800 };
     const captureNetwork = spec.captureNetwork !== false;
@@ -991,8 +992,17 @@ try {
     if (storageStatePath && existsSync(storageStatePath)) {
       ctxOpts.storageState = storageStatePath;
     }
-    const context = await browser.newContext(ctxOpts);
-    const page = await context.newPage();
+    // The desktop's regular tab stays visible between actions. An explicitly
+    // named profile has separate storage and never borrows the default cookies.
+    const reuse = spec.desktop && !storageStatePath;
+    const context = reuse ? browser.contexts()[0] : await browser.newContext(ctxOpts);
+    if (!reuse) temporaryContext = context;
+    const page = (reuse && context.pages()[0]) || await context.newPage();
+    if (reuse) {
+      if (spec.viewport) await page.setViewportSize(vp);
+      await page.setExtraHTTPHeaders(spec.headers || {});
+      await page.bringToFront();
+    }
     const reqTimes = new WeakMap();
     const pendingBodyReads = [];
 
@@ -1127,12 +1137,15 @@ try {
       await page.screenshot({ path: spec.screenshotPath, fullPage: false });
       result.screenshotPath = spec.screenshotRelPath;
     }
-    await browser.close();
     result.ok = !assertionFailed && !result.error && result.pageErrors.length === 0;
   }
 } catch (exc) {
   result.error = exc instanceof Error ? exc.message : String(exc);
 } finally {
+  // Disconnect from a live desktop on failure too. Otherwise the open CDP
+  // socket keeps Node running until the outer command timeout.
+  if (temporaryContext) await temporaryContext.close().catch(() => {});
+  if (browser) await browser.close().catch(() => {});
   if (serverProc && serverProc.pid) {
     try {
       process.kill(-serverProc.pid, "SIGTERM");

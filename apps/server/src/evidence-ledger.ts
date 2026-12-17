@@ -1,7 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve, sep } from "node:path";
+import { type WorkVerificationReceipt, toolResultFailed } from "@horizon/core";
 import { sanitizeEntityKey } from "./runner-helpers.js";
 
 export interface ExecutionCheckReceipt {
@@ -22,6 +31,95 @@ export interface ExecutionCheckReceipt {
   readonly recordedAt: string;
 }
 
+// Updating a receipt, scratchpad or agent memory does not change the deliverable.
+const ignoredReviewPaths = [
+  "BACKLOG.json",
+  "BACKLOG.md",
+  "CHECKS_LEDGER.json",
+  "PLAN.md",
+  "MEMORY.md",
+  "OUTCOMES.jsonl",
+  "memory",
+  "entities",
+  ".sandbox-env",
+];
+
+function fileDigest(root: string, path: string) {
+  try {
+    const file = realpathSync(resolve(root, path));
+    if (!file.startsWith(realpathSync(root) + sep) || !statSync(file).isFile()) return undefined;
+    return createHash("sha256").update(readFileSync(file)).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+function fileRevision(files: Map<string, string>) {
+  return `files:${createHash("sha256")
+    .update(JSON.stringify([...files]))
+    .digest("hex")}`;
+}
+
+export function currentReviewRevision(
+  dir: string,
+  prior?: Pick<WorkVerificationReceipt, "revisionFingerprint" | "verifiedScopes">,
+) {
+  if (prior?.revisionFingerprint?.startsWith("files:")) {
+    const files = new Map<string, string>();
+    for (const path of prior.verifiedScopes ?? []) {
+      const digest = fileDigest(dir, path);
+      if (!digest) return "missing";
+      files.set(path, digest);
+    }
+    return files.size ? fileRevision(files) : "missing";
+  }
+  return `workspace:${computeWorkspaceFingerprint(dir, true)}`;
+}
+
+// Primary and delegated verifiers must inspect the work before signing off.
+// Scope file checks to what the verifier actually opened, not its self-report.
+export function beginReview(dir: string) {
+  const files = new Map<string, string>();
+  const start = currentReviewRevision(dir);
+  let inspected = false;
+  let failed = false;
+  return {
+    inspect(tool: string, effect: string, result: unknown) {
+      const r = result && typeof result === "object" ? (result as Record<string, unknown>) : {};
+      if (toolResultFailed(r)) {
+        failed = true;
+        return;
+      }
+      if (tool === "workspace.readFile" && typeof r.path === "string") {
+        const digest = fileDigest(dir, r.path);
+        if (!digest || files.size >= 20) failed = true;
+        else files.set(r.path, digest);
+      }
+      if (
+        effect === "read" &&
+        !tool.startsWith("fleet.") &&
+        tool !== "sandbox.status" &&
+        tool !== "work.list"
+      )
+        inspected = true;
+    },
+    finish() {
+      const revisionFingerprint = files.size ? fileRevision(files) : start;
+      const verifiedScopes = [...files.keys()];
+      const stale =
+        revisionFingerprint !== currentReviewRevision(dir, { revisionFingerprint, verifiedScopes });
+      const error = failed
+        ? "A verification check failed."
+        : !inspected
+          ? "No successful inspection."
+          : stale
+            ? "The reviewed work changed during verification."
+            : undefined;
+      return { error, revisionFingerprint, verifiedScopes };
+    },
+  };
+}
+
 const MAX_LEDGER_ENTRIES = 80;
 const MAX_OUTPUT_TAIL_CHARS = 6_000;
 
@@ -39,28 +137,34 @@ function ledgerPath(crewDir: string, entityKey?: string): string {
  *   + dirty diff hash so any tracked or untracked change immediately invalidates cached checks.
  * - Outside git (non-engineering workspaces): hashes relative file paths + size + mtimeMs (depth <= 3).
  */
-export function computeWorkspaceFingerprint(targetDir: string): string {
+export function computeWorkspaceFingerprint(targetDir: string, review = false): string {
   if (!existsSync(targetDir)) {
     return "missing";
   }
   const abs = resolve(targetDir);
   try {
+    if (review && !existsSync(join(abs, ".git"))) throw new Error("Use local workspace");
+    const paths = review ? ["--", ".", ...ignoredReviewPaths.map((p) => `:(exclude)${p}`)] : [];
     const head = execFileSync("git", ["rev-parse", "HEAD"], {
       cwd: abs,
       encoding: "utf8",
       timeout: 2_000,
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    const status = execFileSync("git", ["status", "--porcelain=v1"], {
-      cwd: abs,
-      encoding: "utf8",
-      timeout: 2_000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    const status = execFileSync(
+      "git",
+      ["status", "--porcelain=v1", "--untracked-files=all", ...paths],
+      {
+        cwd: abs,
+        encoding: "utf8",
+        timeout: 2_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
     const hash = createHash("sha256").update(`git:${head}\n${status}`);
     if (status.trim().length > 0) {
       try {
-        const diff = execFileSync("git", ["diff", "HEAD"], {
+        const diff = execFileSync("git", ["diff", "HEAD", ...paths], {
           cwd: abs,
           encoding: "utf8",
           timeout: 2_000,
@@ -101,6 +205,7 @@ export function computeWorkspaceFingerprint(targetDir: string): string {
       }
       for (const name of entries) {
         if (
+          (review && !prefix && ignoredReviewPaths.includes(name)) ||
           name === "node_modules" ||
           name === ".git" ||
           name === ".sandbox-env" ||
@@ -208,23 +313,15 @@ export function findReusableCheckReceipt(
   if (!query.revisionFingerprint || query.revisionFingerprint === "missing") {
     return undefined;
   }
-  const sources = [
-    ...(query.entityKey ? readEvidenceLedger(crewDir, query.entityKey) : []),
-    ...readEvidenceLedger(crewDir),
-  ];
-  for (let i = sources.length - 1; i >= 0; i -= 1) {
-    const r = sources[i];
-    if (
-      r?.pureReadOnly &&
-      r.passed &&
-      r.command === query.command &&
+  // Every run is appended to the crew ledger. Only its latest matching result
+  // can authorize reuse, even when the entity index still contains an older pass.
+  const latest = readEvidenceLedger(crewDir).findLast(
+    (r) =>
+      r?.command === query.command &&
       r.cwd === query.cwd &&
-      r.revisionFingerprint === query.revisionFingerprint
-    ) {
-      return r;
-    }
-  }
-  return undefined;
+      r.revisionFingerprint === query.revisionFingerprint,
+  );
+  return latest?.pureReadOnly && latest.passed ? latest : undefined;
 }
 
 /** Formats recent recorded check receipts for injection into owner/verifier prompts. */

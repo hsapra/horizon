@@ -8,16 +8,25 @@ import {
   Minimize2,
   RefreshCw,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { ExpandableCodeBlock, ExpandableText } from "../../components/ExpandableText";
-import { type AgentTraceFilter, FleetGraph, eventMatchesAgent } from "./FleetGraph";
+import {
+  type AgentTraceFilter,
+  FleetGraph,
+  eventMatchesAgent,
+  isRunning,
+  resolveRootRoleLabel,
+  sessionTask,
+} from "./FleetGraph";
+import type { TraceTarget } from "./PersistentFleetPanel";
 
 interface TraceViewerProps {
   readonly sessions: readonly SessionRecord[];
   readonly loading: boolean;
   readonly onRefresh: () => void;
   readonly fleetTopology?: FleetTopology;
-  readonly initialSessionId?: string;
+  readonly desktopAction: (agentId: string) => ReactNode;
+  readonly traceTarget?: TraceTarget;
 }
 
 type Selection =
@@ -143,9 +152,16 @@ export function TraceViewer({
   loading,
   onRefresh,
   fleetTopology,
-  initialSessionId,
+  traceTarget,
+  desktopAction,
 }: TraceViewerProps) {
-  const ordered = useMemo(() => [...sessions].reverse().slice(0, 20), [sessions]);
+  // Keep explicit links accessible even when newer sessions have pushed them
+  // outside the recent window. A live refresh mustn't clear the inspector.
+  const ordered = useMemo(() => {
+    const target = traceTarget && sessions.find((s) => s.sessionId === traceTarget.sessionId);
+    const recent = sessions.slice(-20).reverse();
+    return target ? [target, ...recent.filter((s) => s !== target)] : recent;
+  }, [sessions, traceTarget]);
   const [expanded, setExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [selection, setSelection] = useState<Selection | null>(null);
   const [agentFilter, setAgentFilter] = useState<AgentTraceFilter | null>(null);
@@ -153,46 +169,32 @@ export function TraceViewer({
   const [inspectorExpanded, setInspectorExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const firstSessionId = ordered[0]?.sessionId;
   useEffect(() => {
-    if (initialSessionId && ordered.some((s) => s.sessionId === initialSessionId)) {
-      setExpanded((prev) => ({ ...prev, [initialSessionId]: true }));
-      setSelection({ kind: "session", sessionId: initialSessionId });
-      return;
-    }
-    if (!firstSessionId) {
-      return;
-    }
-    setExpanded((prev) => (Object.keys(prev).length > 0 ? prev : { [firstSessionId]: true }));
-    setSelection((prev) =>
-      prev && ordered.some((s) => s.sessionId === prev.sessionId)
-        ? prev
-        : { kind: "session", sessionId: firstSessionId },
-    );
-  }, [firstSessionId, initialSessionId, ordered]);
+    if (!traceTarget) return;
+    setExpanded({ [traceTarget.sessionId]: true });
+    setAgentFilter(traceTarget.filter ?? null);
+    setSelection({ kind: "session", sessionId: traceTarget.sessionId });
+  }, [traceTarget]);
 
   const selectedSession = ordered.find((s) => s.sessionId === selection?.sessionId) ?? ordered[0];
+  const currentFilter = selectedSession?.sessionId === selection?.sessionId ? agentFilter : null;
   const selectedEvent =
-    selection?.kind === "event"
-      ? selectedSession?.events.find((e) => e.seq === selection.seq)
-      : undefined;
+    selection?.kind === "event" && selection.sessionId === selectedSession?.sessionId
+      ? selectedSession.events.find((e) => e.seq === selection.seq)
+      : currentFilter &&
+        selectedSession?.events.findLast(
+          (e) => e.kind !== "clock_advance" && eventMatchesAgent(e, currentFilter),
+        );
 
   function handleSelectAgent(filter: AgentTraceFilter | null) {
     setAgentFilter(filter);
-    if (!filter || !selectedSession) {
-      return;
-    }
+    if (!selectedSession) return;
     setExpanded((prev) => ({ ...prev, [selectedSession.sessionId]: true }));
-    const firstMatch = selectedSession.events.find(
-      (e) => e.kind !== "clock_advance" && eventMatchesAgent(e, filter),
-    );
-    if (firstMatch) {
-      setSelection({ kind: "event", sessionId: selectedSession.sessionId, seq: firstMatch.seq });
-    }
+    setSelection({ kind: "session", sessionId: selectedSession.sessionId });
   }
 
-  function toggleExpand(sessionId: string) {
-    setExpanded((prev) => ({ ...prev, [sessionId]: !prev[sessionId] }));
+  function toggleExpand(sessionId: string, open: boolean) {
+    setExpanded((prev) => ({ ...prev, [sessionId]: !open }));
   }
 
   function copyJson() {
@@ -227,14 +229,16 @@ export function TraceViewer({
   const rawPayload = selectedEvent ?? selectedSession;
   const inspectorHeading = selectedEvent
     ? spanLabel(selectedEvent)
-    : (selectedSession?.outcome?.summary ?? selectedSession?.sessionId ?? "");
+    : (selectedSession?.outcome?.summary ?? "Run in progress");
 
   return (
     <div className="space-y-4">
       <FleetGraph
+        key={selectedSession?.sessionId}
         session={selectedSession ?? null}
+        desktopAction={desktopAction}
         {...(fleetTopology ? { fleetTopology } : {})}
-        selectedFilter={agentFilter}
+        selectedFilter={currentFilter}
         onSelectFilter={handleSelectAgent}
       />
       <div className="overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--bg)]">
@@ -268,16 +272,23 @@ export function TraceViewer({
               <div className="max-h-[480px] min-h-0 flex-1 divide-y divide-[var(--border)] overflow-y-auto lg:max-h-none">
                 {ordered.map((session) => {
                   const bounds = sessionBounds(session);
-                  const isOpen = Boolean(expanded[session.sessionId]);
-                  const isSelected =
-                    selection?.kind === "session" && selection.sessionId === session.sessionId;
+                  const isOpen = expanded[session.sessionId] ?? session === ordered[0];
+                  const isSelected = selection?.kind !== "event" && selectedSession === session;
                   const isActiveGraphSession = selectedSession?.sessionId === session.sessionId;
                   const visibleEvents = session.events.filter(
                     (e) =>
                       e.kind !== "clock_advance" &&
-                      (!agentFilter || !isActiveGraphSession || eventMatchesAgent(e, agentFilter)),
+                      (!currentFilter ||
+                        !isActiveGraphSession ||
+                        eventMatchesAgent(e, currentFilter)),
                   );
-                  const runTitle = session.outcome?.summary ?? session.sessionId;
+                  const runTitle = [
+                    resolveRootRoleLabel(session, fleetTopology),
+                    sessionTask(session),
+                    isRunning(session) ? "Running" : session.outcome?.summary,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
                   return (
                     <div key={session.sessionId}>
                       <div
@@ -292,7 +303,7 @@ export function TraceViewer({
                           type="button"
                           aria-label={isOpen ? "Collapse run spans" : "Expand run spans"}
                           aria-expanded={isOpen}
-                          onClick={() => toggleExpand(session.sessionId)}
+                          onClick={() => toggleExpand(session.sessionId, isOpen)}
                           className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--muted)] hover:text-[var(--ink)]"
                         >
                           {isOpen ? (
@@ -314,7 +325,11 @@ export function TraceViewer({
                         >
                           <span
                             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              session.outcome?.passed ? "bg-[var(--live)]" : "bg-[var(--danger)]"
+                              isRunning(session)
+                                ? "bg-[var(--live)]"
+                                : session.outcome?.passed === false
+                                  ? "bg-[var(--danger)]"
+                                  : "bg-[var(--muted)]"
                             }`}
                           />
                           <span className="tabular-nums w-[30px] shrink-0 rounded border border-[var(--border)] px-1 text-center text-[10.5px] text-[var(--muted)]">
@@ -344,10 +359,7 @@ export function TraceViewer({
                               100 - offsetPct,
                               Math.max(3, (dur / bounds.totalMs) * 100),
                             );
-                            const active =
-                              selection?.kind === "event" &&
-                              selection.sessionId === session.sessionId &&
-                              selection.seq === evt.seq;
+                            const active = selectedEvent === evt;
                             const errored = hasToolError(evt);
                             const label = spanLabel(evt);
                             const barColor = errored
@@ -366,13 +378,14 @@ export function TraceViewer({
                                 <button
                                   type="button"
                                   title={label}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    if (!isActiveGraphSession) setAgentFilter(null);
                                     setSelection({
                                       kind: "event",
                                       sessionId: session.sessionId,
                                       seq: evt.seq,
-                                    })
-                                  }
+                                    });
+                                  }}
                                   className={`flex w-full items-center gap-2 py-1.5 pr-2.5 pl-3 text-left text-[12px] transition-colors duration-150 ${
                                     active
                                       ? "bg-[var(--accent-soft)]"

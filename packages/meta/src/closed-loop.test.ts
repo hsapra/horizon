@@ -291,7 +291,7 @@ describe("@horizon/meta full 5-phase closed loop (Create -> Sim -> Launch -> Imp
     bandit.recordReward("concise-tech", 0.9);
     expect(bandit.selectArm()).toBe("concise-tech");
 
-    // PHASE 4C: Safety Floor — hard_policy edits NEVER auto-promote, always route to Inbox
+    // PHASE 4C: A policy change with measured improvement still requires approval.
     const policyAttempt = decidePromotion(
       {
         id: "patch_bad_policy",
@@ -302,7 +302,7 @@ describe("@horizon/meta full 5-phase closed loop (Create -> Sim -> Launch -> Imp
       },
       simV103,
       {
-        avgPrimaryScore: simV103.avgPrimaryScore,
+        avgPrimaryScore: simV102.avgPrimaryScore,
         maxAllowedCounterMetric: 0.02,
         avgCostUsd: simV103.avgCostUsd,
       },

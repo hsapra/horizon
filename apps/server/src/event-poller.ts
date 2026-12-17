@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { GlobalEventBus } from "@horizon/bus";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
+import type { RuntimeStore } from "@horizon/runtime";
 import type { InboundCrewTrigger } from "./crew-runner.js";
 import type { CrewDaemon } from "./daemon.js";
 import type { EncryptedHostVault } from "./vault.js";
@@ -34,6 +36,7 @@ const NON_REPO_PREFIXES = new Set([
 
 export interface EventPollerOptions {
   readonly dataDir: string;
+  readonly store: RuntimeStore;
   readonly bus: GlobalEventBus;
   readonly daemon: CrewDaemon;
   readonly secretVault: EncryptedHostVault;
@@ -67,16 +70,21 @@ export interface ConnectorEventPoller {
   status(): EventPollerStatus;
 }
 
+// Ignore unsupported event types (null). A malformed supported event
+// (undefined) must leave the page retryable.
 function normalizeGitHubEvent(
   repo: string,
   raw: Record<string, unknown>,
-): {
-  readonly event: string;
-  readonly action?: string;
-  readonly actor: string;
-  readonly entityKey: string;
-  readonly feedbackText?: string;
-} | null {
+):
+  | {
+      readonly event: string;
+      readonly action?: string;
+      readonly actor: string;
+      readonly entityKey: string;
+      readonly feedbackText?: string;
+    }
+  | null
+  | undefined {
   const type = typeof raw.type === "string" ? raw.type : "";
   const actor =
     typeof (raw.actor as Record<string, unknown> | undefined)?.login === "string"
@@ -94,7 +102,7 @@ function normalizeGitHubEvent(
     const action = rawAction === "closed" && pr?.merged === true ? "merged" : rawAction;
     const title = typeof pr?.title === "string" ? pr.title : undefined;
     if (typeof num !== "number") {
-      return null;
+      return undefined;
     }
     return {
       event: "pull_request",
@@ -109,7 +117,7 @@ function normalizeGitHubEvent(
     const pr = payload.pull_request as Record<string, unknown> | undefined;
     const num = typeof pr?.number === "number" ? pr.number : undefined;
     if (typeof num !== "number") {
-      return null;
+      return undefined;
     }
     const body =
       typeof (payload.review as Record<string, unknown> | undefined)?.body === "string"
@@ -135,7 +143,7 @@ function normalizeGitHubEvent(
     const issue = payload.issue as Record<string, unknown> | undefined;
     const num = typeof issue?.number === "number" ? issue.number : undefined;
     if (typeof num !== "number") {
-      return null;
+      return undefined;
     }
     const isPr = Boolean(issue?.pull_request);
     const body =
@@ -155,7 +163,7 @@ function normalizeGitHubEvent(
     const issue = payload.issue as Record<string, unknown> | undefined;
     const num = typeof issue?.number === "number" ? issue.number : undefined;
     if (typeof num !== "number") {
-      return null;
+      return undefined;
     }
     const title = typeof issue?.title === "string" ? issue.title : undefined;
     return {
@@ -287,8 +295,6 @@ export function createConnectorEventPoller(options: EventPollerOptions): Connect
   const intervalMs = Math.max(5_000, options.pollIntervalMs ?? 60_000);
   const extraRepos = options.extraRepos ?? [];
 
-  const etags = new Map<string, string>();
-  const lastEventIds = new Map<string, string>();
   const liveWebhookAt = new Map<string, number>();
 
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -317,7 +323,9 @@ export function createConnectorEventPoller(options: EventPollerOptions): Connect
       let newEvents = 0;
       let notModified = 0;
 
-      for (const repo of repos) {
+      // A new credential may see a different event stream. Never store the token.
+      const account = createHash("sha256").update(ghToken).digest("hex");
+      reposLoop: for (const repo of repos) {
         const lastLive = liveWebhookAt.get(repo.toLowerCase());
         if (lastLive !== undefined && nowMs() - lastLive < LIVE_WEBHOOK_SUPPRESS_MS) {
           continue;
@@ -328,77 +336,56 @@ export function createConnectorEventPoller(options: EventPollerOptions): Connect
           authorization: `Bearer ${ghToken}`,
           "user-agent": "horizon-control-plane",
         };
-        const prevEtag = etags.get(repo);
-        if (prevEtag) {
-          headers["if-none-match"] = prevEtag;
-        }
+        const key = `${account}/${repo.toLowerCase()}`;
+        const previous = options.store.getStep("github-events", key).value as
+          | { id: string | null; etag: string | null }
+          | undefined;
 
-        let res: Response;
-        try {
-          res = await fetchImpl(`https://api.github.com/repos/${repo}/events?per_page=20`, {
-            headers,
-            signal: AbortSignal.timeout(10_000),
-          });
-        } catch {
-          continue;
-        }
-
-        if (res.status === 304) {
-          notModified += 1;
-          continue;
-        }
-        if (!res.ok) {
-          continue;
-        }
-        const nextEtag = res.headers.get("etag");
-        if (nextEtag) {
-          etags.set(repo, nextEtag);
-        }
-
-        let items: Record<string, unknown>[] = [];
-        try {
-          const parsed: unknown = await res.json();
-          if (Array.isArray(parsed)) {
-            items = parsed.filter((x): x is Record<string, unknown> =>
-              Boolean(x && typeof x === "object"),
-            );
+        const fresh = new Map<string, ReturnType<typeof normalizeGitHubEvent>>();
+        let etag: string | null = null;
+        let newest = previous?.id ?? null;
+        for (let page = 1; ; page++) {
+          const res = await fetchImpl(
+            `https://api.github.com/repos/${repo}/events?per_page=100&page=${page}`,
+            {
+              headers:
+                page === 1 && previous?.etag
+                  ? { ...headers, "if-none-match": previous.etag }
+                  : headers,
+              signal: AbortSignal.timeout(10_000),
+            },
+          ).catch(() => null);
+          if (!res?.ok) {
+            if (page === 1 && res?.status === 304) notModified += 1;
+            continue reposLoop;
           }
-        } catch {
-          continue;
-        }
-        if (items.length === 0) {
-          continue;
-        }
-
-        const newestId = typeof items[0]?.id === "string" ? items[0].id : undefined;
-        const prevId = lastEventIds.get(repo);
-        if (!prevId) {
-          // Baseline watermark on first observation so restarts never replay historical noise.
-          if (newestId) {
-            lastEventIds.set(repo, newestId);
+          const items: unknown = await res.json().catch(() => null);
+          if (
+            !Array.isArray(items) ||
+            items.some((e) => typeof e?.id !== "string" || !e.id || typeof e.type !== "string")
+          )
+            continue reposLoop;
+          if (page === 1) {
+            etag = res.headers.get("etag");
+            newest = items[0]?.id ?? newest;
           }
-          continue;
-        }
-        if (newestId) {
-          lastEventIds.set(repo, newestId);
-        }
-
-        const fresh: Record<string, unknown>[] = [];
-        for (const item of items) {
-          if (typeof item.id === "string" && item.id === prevId) {
+          // A valid empty feed establishes a baseline too. The next event is new.
+          const prior = items.findIndex((e) => e.id === previous?.id);
+          const before = fresh.size;
+          for (const item of prior === -1 ? items : items.slice(0, prior)) {
+            const normalized = normalizeGitHubEvent(repo, item);
+            if (normalized === undefined) continue reposLoop;
+            if (previous) fresh.set(item.id, normalized);
+          }
+          if (!previous) break;
+          if (prior === -1 && items.length && fresh.size === before) continue reposLoop;
+          if (prior !== -1 || !items.length || !res.headers.get("link")?.includes('rel="next"'))
             break;
-          }
-          fresh.push(item);
-          if (fresh.length >= 10) {
-            break;
-          }
         }
 
         // Emit oldest -> newest so timeline order stays monotonic.
-        fresh.reverse();
         const matchedCrews = matchGitHubCrews(options.getState());
-        for (const rawEvt of fresh) {
-          const norm = normalizeGitHubEvent(repo, rawEvt);
+        for (const norm of [...fresh.values()].reverse()) {
           if (!norm) {
             continue;
           }
@@ -440,6 +427,9 @@ export function createConnectorEventPoller(options: EventPollerOptions): Connect
             );
           }
         }
+        // Commit the validator and position together, only after delivering valid pages.
+        if (!previous || newest !== previous.id || etag !== previous.etag)
+          options.store.saveStep("github-events", key, { id: newest, etag });
       }
 
       return { polledRepos, newEvents, notModified };

@@ -110,6 +110,31 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
           { status: 200 },
         );
       }
+      if (url.includes("/repos/acme/horizon/pulls?state=closed")) {
+        const page = Number(new URL(url).searchParams.get("page") ?? 1);
+        const number = page === 1 ? 20 : 19;
+        return Response.json(
+          [
+            {
+              number,
+              title: "Fix",
+              state: "closed",
+              user: { login: "author[bot]" },
+              merged_at: "2026-04-01T00:00:00Z",
+              ...(page === 2 ? { merged_by: { login: "reviewer" } } : {}),
+              html_url: `https://github.com/acme/horizon/pull/${number}`,
+            },
+          ],
+          {
+            headers: {
+              link:
+                page === 1
+                  ? '<https://api.github.com/repos/acme/horizon/pulls?page=2>; rel="next"'
+                  : '<https://api.github.com/repos/acme/horizon/pulls?page=1>; rel="prev"',
+            },
+          },
+        );
+      }
       if (url.includes("/repos/acme/horizon/pulls")) {
         return new Response(
           JSON.stringify([
@@ -211,17 +236,25 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
 
       const prs = await client.callTool<{
         repo: string;
+        page: number;
+        limit: number;
+        nextPage: number | null;
         pullRequests: {
           number: number;
           title: string;
           state: string;
           draft: boolean;
           user: string;
+          mergedAt: string | null;
+          mergedBy: string | null;
           url: string;
         }[];
-      }>("github.listPullRequests", { repo: "acme/horizon", state: "open", limit: 10 });
+      }>("github.listPullRequests", { repo: "acme/horizon", state: "open", limit: 50 });
       expect(prs.result).toEqual({
         repo: "acme/horizon",
+        page: 1,
+        limit: 30,
+        nextPage: null,
         pullRequests: [
           {
             number: 18,
@@ -229,10 +262,35 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
             state: "open",
             draft: false,
             user: "alice",
+            mergedAt: null,
+            mergedBy: null,
             url: "https://github.com/acme/horizon/pull/18",
           },
         ],
       });
+
+      const closed = { repo: "acme/horizon", state: "closed", limit: 1 };
+      const first = await client.callTool<typeof prs.result>("github.listPullRequests", closed);
+      expect(first.result.nextPage).toBe(2);
+      expect(first.result.pullRequests[0]).toMatchObject({
+        number: 20,
+        user: "author[bot]",
+        mergedBy: null,
+        mergedAt: "2026-04-01T00:00:00Z",
+      });
+      const second = await client.callTool<typeof prs.result>("github.listPullRequests", {
+        ...closed,
+        page: first.result.nextPage,
+      });
+      expect(second.result.nextPage).toBeNull();
+      expect(second.result.pullRequests[0]).toMatchObject({
+        number: 19,
+        user: "author[bot]",
+        mergedBy: "reviewer",
+      });
+      await expect(
+        client.callTool("github.listPullRequests", { ...closed, page: 0 }),
+      ).rejects.toThrow("positive integer page");
 
       const issue = await client.callTool<{
         repo: string;
@@ -258,11 +316,13 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
 
       expect(requestedUrls).toEqual([
         "https://api.github.com/user/repos?sort=updated&per_page=5",
-        "https://api.github.com/repos/acme/horizon/pulls?state=open&per_page=10",
+        "https://api.github.com/repos/acme/horizon/pulls?state=open&per_page=30",
+        "https://api.github.com/repos/acme/horizon/pulls?state=closed&per_page=1",
+        "https://api.github.com/repos/acme/horizon/pulls?state=closed&per_page=1&page=2",
         "https://api.github.com/repos/acme/horizon/issues/42",
         "https://slack.com/api/conversations.history?channel=C999&limit=15",
       ]);
-      expect(recorded).toHaveLength(4);
+      expect(recorded).toHaveLength(6);
       expect(recorded.every((e) => e.kind === "tool_call" && e.effect === "read")).toBe(true);
     } finally {
       await server.close();
@@ -583,9 +643,12 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
           JSON.stringify({
             number: 42,
             title: "Fix checks",
-            state: "open",
+            state: "closed",
             draft: false,
-            merged: false,
+            merged: true,
+            user: { login: "author[bot]" },
+            merged_by: { login: "maintainer" },
+            merged_at: "2026-04-01T00:00:00Z",
             mergeable: true,
             mergeable_state: "clean",
             html_url: "https://github.com/acme/app/pull/42",
@@ -666,10 +729,17 @@ describe("Real GitHub & Slack proxy connectors with host secret injection & Trac
       expect(putFiles).toEqual(["changed.ts"]);
 
       const status = await client.callTool<{
+        mergedBy: string | null;
+        mergedAt: string | null;
         mergeableState: string;
         checks: { name: string; conclusion: string | null }[];
         reviews: { state: string }[];
       }>("github.getPullRequestStatus", { repo: "acme/app", pullNumber: 42 });
+      expect(status.result).toMatchObject({
+        state: "merged",
+        mergedBy: "maintainer",
+        mergedAt: "2026-04-01T00:00:00Z",
+      });
       expect(status.result.mergeableState).toBe("clean");
       expect(status.result.checks[0]).toEqual({
         name: "make check",

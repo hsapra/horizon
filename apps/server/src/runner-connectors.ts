@@ -1,16 +1,20 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { Crew, TraceEvent } from "@horizon/core";
+import { type Crew, type TraceEvent, toolResultFailed } from "@horizon/core";
 import {
   type CapabilityClaims,
   type ConnectedMcpServer,
+  ConnectorWriteRejected,
   DEFAULT_CONNECTOR_REGISTRY,
   type RpcToolDefinition,
   createMcpProxyTools,
 } from "@horizon/proxy";
-import type { RuntimeStore } from "@horizon/runtime";
+import { type OutboxReceipt, type RuntimeStore, priorOutboxReceipt } from "@horizon/runtime";
+import { recordSentDelivery } from "./crew-backlog.js";
 import { crewSlug } from "./daemon-helpers.js";
+import { boundJsonValue } from "./llm-adapter.js";
 import { teamSlug } from "./sessions.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -39,6 +43,7 @@ export function resolveScopedConnectorSecret(
 }
 
 export interface PendingToolWrite {
+  readonly workItemId?: string;
   readonly itemId: string;
   readonly idempotencyKey: string;
   readonly runId: string;
@@ -134,7 +139,8 @@ export async function invokeLiveTool(params: {
   readonly nowSec: number;
   readonly teamIds?: readonly string[];
 }): Promise<
-  { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly error: string }
+  | { readonly ok: true; readonly result: unknown }
+  | { readonly ok: false; readonly error: string; readonly uncertain?: true }
 > {
   const effectiveTeams = params.teamIds ?? params.crew?.access.sharedTeams;
   const secret =
@@ -152,95 +158,195 @@ export async function invokeLiveTool(params: {
   );
   try {
     const result = await params.def.handler({ claims, injectedSecret: secret, args: params.args });
+    if (
+      toolResultFailed(result) ||
+      (result as { status?: string } | null)?.status === "paused_for_inbox"
+    ) {
+      // An MCP tool can report an error after a partial write. Only a preflight pause
+      // proves the call never left this process.
+      const paused = (result as { status?: string }).status === "paused_for_inbox";
+      return {
+        ok: false,
+        ...(paused ? {} : { uncertain: true }),
+        error: `${params.def.name}: ${paused ? "approval required" : "tool returned a failure"}`,
+      };
+    }
     return { ok: true, result };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    return {
+      ok: false,
+      ...(err instanceof ConnectorWriteRejected ? {} : { uncertain: true }),
+      error: (err instanceof Error ? err.message : String(err)).replaceAll(secret, "[redacted]"),
+    };
   }
+}
+
+/** Claim synchronously before the first await, for both direct sends and Inbox approvals. */
+export async function executeLiveWrite(
+  params: Omit<Parameters<typeof invokeLiveTool>[0], "nowSec"> & {
+    readonly store: RuntimeStore;
+    readonly idempotencyKey: string;
+    readonly stepKey: string;
+    readonly nowMs: () => number;
+  },
+): Promise<OutboxReceipt> {
+  const { store, idempotencyKey, stepKey, nowMs } = params;
+  const prior = priorOutboxReceipt(store.getOutbox(idempotencyKey), false);
+  if (prior) return prior;
+
+  // A local dedupe key alone gives no retry guarantee at the destination.
+  const intent = {
+    idempotencyKey,
+    runId: params.runId,
+    stepKey,
+    actionType: params.def.name,
+    idempotent: false,
+  };
+  store.saveOutbox({ ...intent, status: "pending", updatedAt: nowMs() });
+  const invoked = await invokeLiveTool({ ...params, nowSec: Math.floor(nowMs() / 1000) });
+  const outcome = invoked.ok
+    ? { status: "sent" as const, result: boundJsonValue(invoked.result, 40, 6_000) }
+    : !invoked.uncertain
+      ? { status: "retryable" as const, error: invoked.error }
+      : {
+          status: "uncertain_reconcile" as const,
+          error: "Delivery could not be confirmed. Check the destination before retrying.",
+        };
+  store.saveOutbox({ ...intent, ...outcome, updatedAt: nowMs() });
+  return { ...outcome, idempotencyKey, deduped: false };
 }
 
 const MAX_HYDRATED_PR_FILES = 25;
 const MAX_HYDRATED_FILE_BYTES = 256_000;
 
-/**
- * When a crew commits verified edits to a local branch in `repos/<repo>` and calls
- * `github.createPullRequest` without inlining `files`, read the committed A/M files
- * host-side from git so the proxy can push the branch via GitHub API without ever
- * putting credentials inside the sandbox.
- */
+const PR_DIFF = [
+  "diff",
+  "--raw",
+  "-z",
+  "--no-abbrev",
+  "--no-renames",
+  "--no-ext-diff",
+  "--ignore-submodules=none",
+  "--end-of-options",
+];
+
+function prSource(args: Record<string, unknown>) {
+  if (
+    typeof args._hydrationError === "string" ||
+    (Array.isArray(args.files) && args.files.length > 0) ||
+    (typeof args.path === "string" && typeof args.content === "string")
+  )
+    return;
+  const repoName = typeof args.repo === "string" ? args.repo.split("/")[1]?.trim() : "";
+  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
+  if (
+    !repoName ||
+    repoName === "." ||
+    repoName === ".." ||
+    !branch ||
+    branch === "main" ||
+    branch === "master"
+  )
+    return;
+  const base = typeof args.base === "string" && args.base.trim() ? args.base.trim() : "main";
+  return { repoName, branch, base };
+}
+
+// -z keeps paths exact. --no-renames exposes every rename as a deletion plus an
+// addition, so a connector that can only upsert files cannot publish half of it.
+function prChanges(diff: string | null) {
+  if (diff === null || (diff && !diff.endsWith("\0")) || diff.includes("\uFFFD")) {
+    return "Could not read the complete Git diff.";
+  }
+  const fields = diff.split("\0");
+  fields.pop();
+  if (fields.length > MAX_HYDRATED_PR_FILES * 2)
+    return `PR exceeds the ${MAX_HYDRATED_PR_FILES}-file limit.`;
+  const changes: { path: string; oid: string }[] = [];
+  for (let i = 0; i < fields.length; i += 2) {
+    const path = fields[i + 1];
+    const match = /^:(\d{6}) (\d{6}) [a-f0-9]+ ([a-f0-9]{40}|[a-f0-9]{64}) ([AM])$/.exec(
+      fields[i] ?? "",
+    );
+    const oid = match?.[3];
+    if (
+      !match ||
+      !oid ||
+      !path ||
+      path !== path.trim() ||
+      path.includes("..") ||
+      /[?#%]/.test(path) ||
+      !(
+        (match[2] === "100644" && (match[1] === "000000" || match[1] === "100644")) ||
+        (match[1] === "100755" && match[2] === "100755")
+      )
+    ) {
+      return "Cannot export the complete diff. Only added or modified regular files with supported paths and modes can be published.";
+    }
+    changes.push({ path, oid });
+  }
+  return changes;
+}
+
+// Pin reads to the diff's blob IDs and verify the bytes. This also catches an
+// apparently successful sandbox response with missing or silently clipped output.
+function completeBlob(oid: string, content: string | null): content is string {
+  if (typeof content !== "string" || content.includes("\0")) return false;
+  const size = Buffer.byteLength(content);
+  return (
+    size <= MAX_HYDRATED_FILE_BYTES &&
+    createHash(oid.length === 40 ? "sha1" : "sha256")
+      .update(`blob ${size}\0`)
+      .update(content)
+      .digest("hex") === oid
+  );
+}
+
 export function hydratePrFilesFromSandbox(
   dataDir: string,
   crewId: string,
   args: Record<string, unknown>,
 ): Record<string, unknown> {
-  const hasInlineFiles =
-    (Array.isArray(args.files) && args.files.length > 0) ||
-    (typeof args.path === "string" && typeof args.content === "string");
-  if (hasInlineFiles) {
-    return args;
-  }
-  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
-  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
-  const base = typeof args.base === "string" && args.base.trim() ? args.base.trim() : "main";
-  const repoName = repo.split("/")[1]?.trim();
-  if (!repoName || !branch || branch === "main" || branch === "master") {
-    return args;
-  }
+  const source = prSource(args);
+  if (!source) return args;
+  const { repoName, base, branch } = source;
   const repoDir = join(dataDir, "crews", crewSlug(crewId), "repos", repoName);
-  if (!existsSync(join(repoDir, ".git"))) {
-    return args;
-  }
-  const runGit = (gitArgs: readonly string[], maxBuffer = 2_000_000): string | null => {
+  if (!existsSync(join(repoDir, ".git"))) return args;
+  const runGit = (gitArgs: readonly string[]): string | null => {
     try {
       return execFileSync("git", [...gitArgs], {
         cwd: repoDir,
         encoding: "utf8",
         timeout: 10_000,
-        maxBuffer,
+        maxBuffer: MAX_HYDRATED_FILE_BYTES,
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
       return null;
     }
   };
-  const diffList =
-    runGit(["diff", "--name-only", "--diff-filter=AM", `${base}..${branch}`]) ??
-    runGit(["diff", "--name-only", "--diff-filter=AM", `origin/${base}..${branch}`]);
-  if (!diffList) {
-    return args;
+  // Fall back only when resolving the base, never after a failed or oversized diff.
+  const localBase = runGit([
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    "--end-of-options",
+    `${base}^{commit}`,
+  ]);
+  const ref = localBase ? base : `origin/${base}`;
+  const changes = prChanges(runGit([...PR_DIFF, `${ref}..${branch}`, "--"]));
+  if (typeof changes === "string") return { ...args, _hydrationError: changes };
+  const files = [];
+  for (const { path, oid } of changes) {
+    const content = runGit(["cat-file", "blob", oid]);
+    if (!completeBlob(oid, content))
+      return {
+        ...args,
+        _hydrationError: `Cannot export complete text for "${path}" within the file size limit.`,
+      };
+    files.push({ path, content });
   }
-  const paths = diffList
-    .split(/\r?\n/)
-    .map((p) => p.trim())
-    .filter((p) => p && !p.includes(".."))
-    .slice(0, MAX_HYDRATED_PR_FILES);
-  if (paths.length === 0) {
-    return args;
-  }
-  const files: { readonly path: string; readonly content: string }[] = [];
-  for (const filePath of paths) {
-    const content = runGit(["show", `${branch}:${filePath}`], MAX_HYDRATED_FILE_BYTES + 1024);
-    if (content === null || Buffer.byteLength(content, "utf8") > MAX_HYDRATED_FILE_BYTES) {
-      continue;
-    }
-    if (content.includes("\u0000")) {
-      continue;
-    }
-    files.push({ path: filePath, content });
-  }
-  return files.length > 0 ? { ...args, files } : args;
-}
-
-/**
- * Fallback PR file hydration for remote cloud sandboxes (Modal / E2B / Daytona / HTTP MicroVM)
- * where `repos/<repo>` lives inside the remote container rather than on Control Plane host disk.
- */
-function containsTruncationMarker(text: string): boolean {
-  return (
-    text.includes("...[truncated") ||
-    text.includes("... [truncated") ||
-    /\[\d+\s+chars?\s+truncated\]/i.test(text) ||
-    /… \(\d+ chars omitted\)/.test(text)
-  );
+  return files.length ? { ...args, files } : args;
 }
 
 export async function hydratePrFilesFromRemoteSandbox(
@@ -254,59 +360,55 @@ export async function hydratePrFilesFromRemoteSandbox(
       readonly timeoutSec?: number;
       readonly maxStdoutChars?: number;
     },
-  ) => Promise<{ readonly exitCode: number; readonly stdout: string }>,
+  ) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly timedOut?: boolean }>,
 ): Promise<Record<string, unknown>> {
-  const hasInlineFiles =
-    (Array.isArray(args.files) && args.files.length > 0) ||
-    (typeof args.path === "string" && typeof args.content === "string");
-  if (hasInlineFiles) {
-    return args;
-  }
-  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
-  const branch = typeof args.branch === "string" ? args.branch.trim() : "";
-  const base = typeof args.base === "string" && args.base.trim() ? args.base.trim() : "main";
-  const repoName = repo.split("/")[1]?.trim();
-  if (!repoName || !branch || branch === "main" || branch === "master") {
-    return args;
-  }
+  const source = prSource(args);
+  if (!source) return args;
+  const { repoName, base, branch } = source;
   const q = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-  const diffRes = await execInSandbox(crew, {
-    command: `git diff --name-only --diff-filter=AM ${q(`${base}..${branch}`)} 2>/dev/null || git diff --name-only --diff-filter=AM ${q(`origin/${base}..${branch}`)} 2>/dev/null || true`,
-    cwd: `repos/${repoName}`,
+  const cwd = `repos/${repoName}`;
+  const diff = `git ${PR_DIFF.join(" ")}`;
+  // Missing checkout or successful empty diff can mean an already pushed branch.
+  // A failed command or missing end marker cannot establish that.
+  const result = await execInSandbox(crew, {
+    command: `if [ ! -e ${q(`${cwd}/.git`)} ]; then printf END; else
+      cd ${q(cwd)} || exit 1
+      if git rev-parse --verify --quiet --end-of-options ${q(`${base}^{commit}`)} >/dev/null; then
+        ${diff} ${q(`${base}..${branch}`)} --
+      else
+        ${diff} ${q(`origin/${base}..${branch}`)} --
+      fi && printf END
+    fi`,
     timeoutSec: 15,
     maxStdoutChars: 64_000,
-  }).catch(() => ({ exitCode: 1, stdout: "" }));
-  const paths = diffRes.stdout
-    .split(/\r?\n/)
-    .map((p) => p.trim())
-    .filter((p) => p && !p.includes(".."))
-    .slice(0, MAX_HYDRATED_PR_FILES);
-  if (paths.length === 0) {
-    return args;
-  }
-  const files: { readonly path: string; readonly content: string }[] = [];
-  for (const filePath of paths) {
-    const showRes = await execInSandbox(crew, {
-      command: `git show ${q(`${branch}:${filePath}`)}`,
-      cwd: `repos/${repoName}`,
+  }).catch(() => null);
+  const changes = prChanges(
+    result &&
+      !result.timedOut &&
+      result.exitCode === 0 &&
+      result.stdout?.endsWith("END") &&
+      !/\[truncated|\[\d+\s+chars?\s+truncated\]|… \(\d+ chars omitted\)/i.test(result.stdout)
+      ? result.stdout.slice(0, -3)
+      : null,
+  );
+  if (typeof changes === "string") return { ...args, _hydrationError: changes };
+  const files = [];
+  for (const { path, oid } of changes) {
+    const blob = await execInSandbox(crew, {
+      command: `git cat-file blob ${oid}`,
+      cwd,
       timeoutSec: 15,
-      maxStdoutChars: MAX_HYDRATED_FILE_BYTES + 4_096,
-    }).catch(() => ({ exitCode: 1, stdout: "" }));
-    if (showRes.exitCode !== 0 || showRes.stdout.includes("\u0000")) {
-      continue;
-    }
-    if (
-      containsTruncationMarker(showRes.stdout) ||
-      Buffer.byteLength(showRes.stdout, "utf8") > MAX_HYDRATED_FILE_BYTES
-    ) {
+      maxStdoutChars: MAX_HYDRATED_FILE_BYTES + 4096,
+    }).catch(() => null);
+    if (!blob || blob.timedOut || blob.exitCode !== 0 || !completeBlob(oid, blob.stdout)) {
       return {
         ...args,
-        _hydrationError: `Refused to publish truncated/oversized remote file "${filePath}" (${Buffer.byteLength(showRes.stdout, "utf8")} bytes). Export complete source cleanly before opening PR.`,
+        _hydrationError: `Cannot export complete text for "${path}" within the file size limit.`,
       };
     }
-    files.push({ path: filePath, content: showRes.stdout });
+    files.push({ path, content: blob.stdout });
   }
-  return files.length > 0 ? { ...args, files } : args;
+  return files.length ? { ...args, files } : args;
 }
 
 /**
@@ -395,11 +497,6 @@ export async function executeApprovedWrite(params: {
   if (!pending) {
     return null;
   }
-  const existing = params.store.getOutbox(pending.idempotencyKey);
-  if (existing?.status === "sent") {
-    params.pendingWrites.delete(params.itemId);
-    return { tool: pending.tool, result: existing.result, alreadyExecuted: true };
-  }
   const crewTeamIds = params.crew?.access.sharedTeams;
   const tools = buildLiveConnectorTools({
     secretVault: params.secretVault,
@@ -412,33 +509,35 @@ export async function executeApprovedWrite(params: {
   if (!entry) {
     throw new Error(`Approved write tool "${pending.tool}" is not connected`);
   }
-  const resolvedArgs =
-    pending.tool === "github.createPullRequest" && params.dataDir
-      ? hydratePrFilesFromSandbox(params.dataDir, pending.crewId, pending.args)
-      : pending.args;
-  const invoked = await invokeLiveTool({
+  const receipt = await executeLiveWrite({
     def: entry.def,
     runId: pending.runId,
     crew: params.crew,
     crewId: pending.crewId,
-    args: resolvedArgs,
+    args: pending.args,
     secretVault: params.secretVault,
-    nowSec: Math.floor(params.nowMs() / 1000),
+    store: params.store,
+    idempotencyKey: pending.idempotencyKey,
+    stepKey: pending.itemId,
+    nowMs: params.nowMs,
     ...(crewTeamIds ? { teamIds: crewTeamIds } : {}),
   });
-  if (!invoked.ok) {
-    throw new Error(invoked.error);
+  if (receipt.status !== "sent") {
+    throw new Error(receipt.error);
   }
-  params.store.saveOutbox({
-    idempotencyKey: pending.idempotencyKey,
-    runId: pending.runId,
-    stepKey: pending.itemId,
-    actionType: pending.tool,
-    idempotent: true,
-    status: "sent",
-    result: invoked.result,
-    updatedAt: params.nowMs(),
-  });
-  params.pendingWrites.delete(params.itemId);
-  return { tool: pending.tool, result: invoked.result, alreadyExecuted: false };
+  if (pending.workItemId && params.dataDir) {
+    recordSentDelivery(
+      join(params.dataDir, "crews", crewSlug(pending.crewId)),
+      pending.workItemId,
+      pending.tool,
+      pending.args,
+      receipt.result,
+      pending.idempotencyKey,
+      params.nowMs(),
+    );
+  }
+  if (params.pendingWrites.get(params.itemId) === pending) {
+    params.pendingWrites.delete(params.itemId);
+  }
+  return { tool: pending.tool, result: receipt.result, alreadyExecuted: receipt.deduped };
 }

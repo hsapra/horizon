@@ -464,7 +464,8 @@ export function decidePromotion(
   const verdict: ReplayVerdict = {
     proposalId: patch.id,
     configVersion: patch.version,
-    runsPerCase: candidate.k,
+    // Each observation here is a task that passed all k trials, not an individual trial.
+    runsPerCase: candidate.totalTasks,
     cases: [
       {
         caseId: "suite_aggregate",

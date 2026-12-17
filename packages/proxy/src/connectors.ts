@@ -1,4 +1,4 @@
-import type { RpcToolDefinition } from "./types.js";
+import { ConnectorWriteRejected, type RpcToolDefinition, connectorWriteError } from "./types.js";
 
 export interface ConnectorOptions {
   readonly fetchImpl?: typeof fetch;
@@ -65,14 +65,22 @@ export function createGitHubConnectorTools(
       connector: "github",
       scope: "service",
       effect: "read",
-      description: "List pull requests for a repository",
-      inputSchema: '{ repo: "owner/name", state?: "open"|"closed"|"all", limit?: number }',
+      description:
+        "List PRs. Start at page 1, keep limit fixed (default 20, max 30), and follow nextPage until null. user is the author. For a missing mergedBy, check github.getPullRequestStatus.",
+      inputSchema:
+        '{ repo: "owner/name", state?: "open"|"closed"|"all", page?: number, limit?: number }',
       async handler({ injectedSecret, args }) {
         const repo = requireRepo(args.repo);
         const state = args.state === "closed" || args.state === "all" ? args.state : "open";
-        const limit = clampInt(args.limit, 1, 50, 20);
+        const page = args.page === undefined ? 1 : args.page;
+        if (typeof page !== "number" || !Number.isSafeInteger(page) || page <= 0) {
+          throw new Error("github.listPullRequests requires a positive integer page");
+        }
+        // The agent sees at most 30 array entries. Larger REST pages would
+        // silently skip the hidden tail when the caller follows nextPage.
+        const limit = clampInt(args.limit, 1, 30, 20);
         const res = await fetchFn(
-          `${baseUrl}/repos/${repo}/pulls?state=${state}&per_page=${limit}`,
+          `${baseUrl}/repos/${repo}/pulls?state=${state}&per_page=${limit}${page === 1 ? "" : `&page=${page}`}`,
           { headers: ghHeaders(injectedSecret) },
         );
         if (!res.ok) {
@@ -84,16 +92,23 @@ export function createGitHubConnectorTools(
           state: string;
           draft?: boolean;
           user?: { login?: string } | null;
+          merged_at?: string | null;
+          merged_by?: { login?: string } | null;
           html_url: string;
         }[];
         return {
           repo,
+          page,
+          limit,
+          nextPage: /;\s*rel="next"/i.test(res.headers.get("link") ?? "") ? page + 1 : null,
           pullRequests: items.map((pr) => ({
             number: pr.number,
             title: pr.title,
             state: pr.state,
             draft: Boolean(pr.draft),
             user: pr.user?.login ?? "",
+            mergedAt: pr.merged_at ?? null,
+            mergedBy: pr.merged_by?.login ?? null,
             url: pr.html_url,
           })),
         };
@@ -196,7 +211,7 @@ export function createGitHubConnectorTools(
           body: JSON.stringify({ body }),
         });
         if (!res.ok) {
-          throw new Error(`GitHub commentIssue failed (HTTP ${res.status})`);
+          throw connectorWriteError("GitHub commentIssue", res.status);
         }
         const data = (await res.json()) as { id?: number; html_url?: string };
         return { commentId: data.id, url: data.html_url };
@@ -319,7 +334,7 @@ export function createGitHubConnectorTools(
       scope: "service",
       effect: "read",
       description:
-        "Inspect a pull request's mergeability, CI check runs, and review status in one call",
+        "Inspect PR status, mergeability, CI and reviews. mergedBy is GitHub's merger login, null if unknown. mergedAt is the merge timestamp.",
       inputSchema: '{ repo: "owner/name", pullNumber: number }',
       async handler({ injectedSecret, args }) {
         const repo = requireRepo(args.repo);
@@ -341,6 +356,8 @@ export function createGitHubConnectorTools(
           state?: string;
           draft?: boolean;
           merged?: boolean;
+          merged_at?: string | null;
+          merged_by?: { login?: string } | null;
           mergeable?: boolean | null;
           mergeable_state?: string;
           html_url?: string;
@@ -375,6 +392,8 @@ export function createGitHubConnectorTools(
           pullNumber: prData.number ?? pr,
           title: prData.title ?? "",
           state: prData.merged ? "merged" : (prData.state ?? "open"),
+          mergedAt: prData.merged_at ?? null,
+          mergedBy: prData.merged_by?.login ?? null,
           draft: Boolean(prData.draft),
           mergeable: prData.mergeable ?? null,
           mergeableState: prData.mergeable_state ?? "unknown",
@@ -728,7 +747,7 @@ export function createSlackConnectorTools(
         const text = typeof args.text === "string" ? args.text.trim() : "";
         const threadTs = typeof args.threadTs === "string" ? args.threadTs : undefined;
         if (!channel || !text) {
-          throw new Error("slack.postMessage requires channel and text");
+          throw new ConnectorWriteRejected("slack.postMessage requires channel and text");
         }
         const res = await fetchFn(`${baseUrl}/chat.postMessage`, {
           method: "POST",
@@ -743,7 +762,7 @@ export function createSlackConnectorTools(
           }),
         });
         if (!res.ok) {
-          throw new Error(`Slack postMessage failed (HTTP ${res.status})`);
+          throw connectorWriteError("Slack postMessage", res.status);
         }
         const data = (await res.json()) as {
           ok?: boolean;
@@ -752,7 +771,25 @@ export function createSlackConnectorTools(
           channel?: string;
         };
         if (!data.ok) {
-          throw new Error(`Slack API error: ${data.error ?? "unknown"}`);
+          const message = `Slack API error: ${data.error ?? "unknown"}`;
+          if (
+            data.ok === false &&
+            data.error &&
+            [
+              "invalid_auth",
+              "not_authed",
+              "missing_scope",
+              "channel_not_found",
+              "not_in_channel",
+              "is_archived",
+              "no_text",
+              "msg_too_long",
+              "ratelimited",
+            ].includes(data.error)
+          ) {
+            throw new ConnectorWriteRejected(message);
+          }
+          throw new Error(message);
         }
         return { ts: data.ts, channel: data.channel };
       },

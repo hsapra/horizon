@@ -1,7 +1,14 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
-import { type OrgMember, memberTeams, promoteMetaPatch, resolveInboxItem } from "@horizon/core";
+import {
+  type OrgMember,
+  crewMode,
+  crewStatus,
+  findUniqueMetaProposal,
+  memberTeams,
+  resolveInboxItem,
+} from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
 import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
 import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
@@ -147,10 +154,33 @@ export async function resolveInboxItemServerSide(
 
   let state = ctx.getState();
   const item = state.inbox.find((i) => i.id === input.itemId);
-  const crew = item ? state.crews.find((c) => c.id === item.crewId) : undefined;
+  if (!item) return { ok: false, status: 404, error: "inbox_item_not_found" };
+  const crew = state.crews.find((c) => c.id === item.crewId);
+
+  const pending = ctx.pendingWrites.get(input.itemId);
+  // The Inbox row survives a restart. The approved connector arguments deliberately do not.
+  if (pending || (item?.category === "approval" && item.sourceEventSeq !== undefined)) {
+    if (item.status !== "open" || !decision) {
+      return { ok: false, status: 409, error: "write_approval_unavailable" };
+    }
+    if (decision === "approve" && (!crew || !pending || pending.crewId !== crew.id)) {
+      return {
+        ok: false,
+        status: 409,
+        error: "write_approval_unavailable",
+        message:
+          "The original write is unavailable. Check the destination, then reject this request and ask the crew for a fresh proposal if needed.",
+      };
+    }
+    if (pending && ctx.store.getOutbox(pending.idempotencyKey)?.status === "pending") {
+      return { ok: false, status: 409, error: "write_in_progress" };
+    }
+  }
 
   let executedWrite: ExecutedWriteOutcome | null = null;
-  if (decision === "approve" && ctx.pendingWrites.has(input.itemId)) {
+  if (decision === "approve" && pending) {
+    if (!crew || crewStatus(crew) !== "active" || crewMode(crew) === "dry_run")
+      return { ok: false, status: 409, error: "crew_writes_disabled" };
     try {
       executedWrite = await executeApprovedWrite({
         itemId: input.itemId,
@@ -163,6 +193,15 @@ export async function resolveInboxItemServerSide(
         fetchImpl: ctx.fetchImpl,
         nowMs: ctx.nowMs,
       });
+      state = ctx.getState();
+      if (ctx.pendingWrites.has(input.itemId)) {
+        return {
+          ok: false,
+          status: 409,
+          error: "write_proposal_changed",
+          message: "The earlier write was sent. Review the new proposal before deciding.",
+        };
+      }
     } catch (err) {
       return {
         ok: false,
@@ -171,40 +210,50 @@ export async function resolveInboxItemServerSide(
         message: err instanceof Error ? err.message : String(err),
       };
     }
-  } else if (decision === "reject" && ctx.pendingWrites.has(input.itemId)) {
+  } else if (decision === "reject" && pending) {
     ctx.pendingWrites.delete(input.itemId);
   }
 
   if (decision === "approve" && item?.category === "meta_proposal" && item.proposalId) {
-    state = promoteMetaPatch(state, item.proposalId);
-    const promotedProposal = state.metaProposals.find((p) => p.id === item.proposalId);
-    if (promotedProposal) {
-      const materialized = await materializePromotedHarnessPatch({
+    const proposal = findUniqueMetaProposal(state, item.proposalId);
+    const materialized =
+      proposal &&
+      proposal.crewId === item.crewId &&
+      item.status === "open" &&
+      materializePromotedHarnessPatch({
         state,
-        proposal: promotedProposal,
+        proposalId: proposal.id,
         dataDir: ctx.dataDir,
         orgModel: ctx.getOrgModel(),
-        allowSandboxExec: ctx.allowLiveCli,
+        approval: "human",
       });
-      state = materialized.nextState;
-      if (materialized.artifact) {
-        const slug = crewSlug(promotedProposal.crewId);
-        ctx.wiki.writePage(`playbooks/meta-${slug}-${promotedProposal.id}`, {
-          title: `Approved ${promotedProposal.candidateVersion ?? ""} (${item.crewName}) — ${promotedProposal.metaAgentName}`,
-          visibility: "org-shared",
-          ownerCrew: promotedProposal.crewId,
-          body: `${promotedProposal.title}\n\n${promotedProposal.rationale}\n\nApproved via ${sourceLabel}: ${resolutionNote}`,
-          reason: `Approved meta-proposal in ${sourceLabel}`,
-        });
-      }
+    if (!proposal || !materialized) {
+      return {
+        ok: false,
+        status: 409,
+        error: "replay_required",
+        message:
+          "This proposal needs a passing replay against the current harness before approval.",
+      };
     }
+    state = materialized.nextState;
+    const slug = crewSlug(proposal.crewId);
+    ctx.wiki.writePage(`playbooks/meta-${slug}-${proposal.id}`, {
+      title: `Approved ${proposal.candidateVersion ?? ""} (${item.crewName}) — ${proposal.metaAgentName}`,
+      visibility: "org-shared",
+      ownerCrew: proposal.crewId,
+      body: `${proposal.title}\n\n${proposal.rationale}\n\nApproved via ${sourceLabel}: ${resolutionNote}`,
+      reason: `Approved meta-proposal in ${sourceLabel}`,
+    });
   } else if (decision === "reject" && item?.category === "meta_proposal" && item.proposalId) {
+    const proposal = findUniqueMetaProposal(state, item.proposalId);
+    if (!proposal || proposal.crewId !== item.crewId || item.status !== "open") {
+      return { ok: false, status: 409, error: "proposal_unavailable" };
+    }
     state = {
       ...state,
       metaProposals: state.metaProposals.map((p) =>
-        p.id === item.proposalId && p.status !== "promoted"
-          ? { ...p, status: "dismissed" as const }
-          : p,
+        p === proposal && p.status !== "promoted" ? { ...p, status: "dismissed" as const } : p,
       ),
     };
   }

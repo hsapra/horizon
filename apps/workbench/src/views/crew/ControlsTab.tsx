@@ -304,7 +304,7 @@ export function ControlsTab({
         </SettingRow>
         <SettingRow title="Daily spend cap" detail="Proactive work pauses when it's hit.">
           <BudgetField
-            value={crew.dailyBudgetUsd ?? 0}
+            value={crew.dailyBudgetUsd ?? 25}
             spent={crew.spentTodayUsd ?? 0}
             onSave={actions.onBudget}
           />
@@ -617,17 +617,12 @@ function BudgetField({
   const remaining = value > 0 ? Math.max(0, value - spent) : null;
 
   function commit() {
-    if (dirty) {
-      onSave(parsed);
-    } else if (!valid) {
-      setDraft(String(value));
-    }
+    setDraft(String(value));
+    if (dirty) onSave(parsed);
   }
 
   function addHeadroom(delta: number) {
-    const nextCap = Math.ceil(Math.max(value, spent)) + delta;
-    setDraft(String(nextCap));
-    onSave(nextCap);
+    onSave(Math.ceil(Math.max(value, spent)) + delta);
   }
 
   return (

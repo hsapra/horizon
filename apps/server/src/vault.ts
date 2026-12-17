@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readOptionalFile, writeAtomicFile } from "./persistence.js";
 
 interface VaultPayload {
   readonly byName: Record<string, string>;
@@ -15,23 +16,29 @@ export interface EncryptedHostVault {
   listSecretIds(): readonly string[];
 }
 
-function loadOrCreateMasterKey(dataDir: string): Buffer {
+function loadOrCreateMasterKey(dataDir: string, hasVault: boolean): Buffer {
   mkdirSync(dataDir, { recursive: true });
   const keyPath = join(dataDir, "vault.key");
-  if (existsSync(keyPath)) {
-    const raw = Buffer.from(readFileSync(keyPath, "utf8").trim(), "hex");
-    if (raw.byteLength === 32) {
-      return raw;
-    }
+  const raw = readOptionalFile(keyPath)?.trim();
+  if (raw !== undefined) {
+    if (!/^[a-f0-9]{64}$/i.test(raw))
+      throw new Error("Invalid vault.key. Restore the original key before restarting.");
+    return Buffer.from(raw, "hex");
   }
+  if (hasVault)
+    throw new Error("Missing vault.key for vault.enc. Restore the original key before restarting.");
   const key = randomBytes(32);
-  writeFileSync(keyPath, key.toString("hex"), { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(keyPath, 0o600);
-  } catch {
-    // Ignore on platforms that do not support POSIX chmod.
-  }
+  writeFileSync(keyPath, key.toString("hex"), { mode: 0o600, flag: "wx" });
   return key;
+}
+
+function isSecretMap(value: unknown): value is Record<string, string> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.values(value).every((secret) => typeof secret === "string")
+  );
 }
 
 /**
@@ -40,17 +47,24 @@ function loadOrCreateMasterKey(dataDir: string): Buffer {
  * survives Mac mini restarts, and never exposes raw credentials to sandboxes or browsers.
  */
 export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
-  const key = loadOrCreateMasterKey(dataDir);
   const encPath = join(dataDir, "vault.enc");
+  const contents = readOptionalFile(encPath);
+  const key = loadOrCreateMasterKey(dataDir, contents !== undefined);
 
   let payload: VaultPayload = { byName: {}, byId: {} };
-  if (existsSync(encPath)) {
+  if (contents !== undefined) {
     try {
-      const raw = JSON.parse(readFileSync(encPath, "utf8")) as {
+      const raw = JSON.parse(contents) as {
         iv: string;
         tag: string;
         data: string;
       };
+      if (
+        !/^[a-f0-9]{24}$/i.test(raw.iv) ||
+        !/^[a-f0-9]{32}$/i.test(raw.tag) ||
+        !/^(?:[a-f0-9]{2})+$/i.test(raw.data)
+      )
+        throw new Error("Invalid vault envelope");
       const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(raw.iv, "hex"));
       decipher.setAuthTag(Buffer.from(raw.tag, "hex"));
       const plain = Buffer.concat([
@@ -58,31 +72,28 @@ export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
         decipher.final(),
       ]).toString("utf8");
       const parsed = JSON.parse(plain) as Partial<VaultPayload>;
-      payload = {
-        byName: parsed.byName ?? {},
-        byId: parsed.byId ?? {},
-      };
+      if (!isSecretMap(parsed.byName) || !isSecretMap(parsed.byId))
+        throw new Error("Invalid vault entries");
+      payload = { byName: parsed.byName, byId: parsed.byId };
     } catch {
-      payload = { byName: {}, byId: {} };
+      throw new Error(
+        "Cannot decrypt or validate vault.enc. Restore the matching vault and key before restarting.",
+      );
     }
   }
 
-  function flush(): void {
+  function flush(next: VaultPayload): void {
     mkdirSync(dataDir, { recursive: true });
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", key, iv);
-    const encrypted = Buffer.concat([
-      cipher.update(JSON.stringify(payload), "utf8"),
-      cipher.final(),
-    ]);
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(next), "utf8"), cipher.final()]);
     const envelope = JSON.stringify({
       iv: iv.toString("hex"),
       tag: cipher.getAuthTag().toString("hex"),
       data: encrypted.toString("hex"),
     });
-    const tmpPath = `${encPath}.${process.pid}.tmp`;
-    writeFileSync(tmpPath, envelope, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmpPath, encPath);
+    writeAtomicFile(encPath, envelope);
+    payload = next;
   }
 
   return {
@@ -93,11 +104,10 @@ export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
           .replace(/[^a-z0-9]+/g, "_")
           .slice(0, 16) || "key";
       const secretId = `sec_${slug}_${randomBytes(6).toString("hex")}`;
-      payload = {
+      flush({
         byName: { ...payload.byName, [name]: secret },
         byId: { ...payload.byId, [secretId]: secret },
-      };
-      flush();
+      });
       return secretId;
     },
     getNamed: (name) => payload.byName[name],
@@ -107,8 +117,7 @@ export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
       }
       const nextByName = { ...payload.byName };
       delete nextByName[name];
-      payload = { ...payload, byName: nextByName };
-      flush();
+      flush({ ...payload, byName: nextByName });
       return true;
     },
     getById: (id) => payload.byId[id],

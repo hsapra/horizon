@@ -626,14 +626,52 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     });
     expect(unmappedRes.status).toBe(403);
 
+    const comment = JSON.stringify({
+      type: "event_callback",
+      event: {
+        type: "message",
+        user: "U_PRIYA",
+        channel: approvalItem?.slackChannelId,
+        thread_ts: approvalItem?.slackMessageTs,
+        ts: "1750000001.0001",
+        text: "Please stop.",
+      },
+    });
+    const beforeComment = slackCalls.length;
+    const commentRes = await fetch(`${baseUrl}/api/webhooks/slack`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...signSlack("slack_signing_secret", Math.floor(fixedNowMs / 1000), comment),
+      },
+      body: comment,
+    });
+    expect(commentRes.status).toBe(200);
+    expect(cp.getState().inbox.find((i) => i.id === approvalItem?.id)?.status).toBe("open");
+    expect(slackCalls).toHaveLength(beforeComment);
+
     // 5. Valid signed Block Kit approval by Priya resolves Inbox, executes pending write, and calls chat.update!
     const approveBody = new URLSearchParams({
       payload: JSON.stringify({
         type: "block_actions",
         user: { id: "U_PRIYA", name: "Priya Sharma" },
+        container: {
+          channel_id: approvalItem?.slackChannelId,
+          message_ts: approvalItem?.slackMessageTs,
+        },
         actions: [{ action_id: "horizon_inbox_approve", value: approvalItem?.id }],
       }),
     }).toString();
+    const wrongCard = approveBody.replace("C_LEADS", "C_OTHER");
+    const wrongCardRes = await fetch(`${baseUrl}/api/webhooks/slack`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        ...signSlack("slack_signing_secret", Math.floor(fixedNowMs / 1000), wrongCard),
+      },
+      body: wrongCard,
+    });
+    expect(wrongCardRes.status).toBe(403);
     const approveRes = await fetch(`${baseUrl}/api/webhooks/slack`, {
       method: "POST",
       headers: {
@@ -739,6 +777,37 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     const proactivePost = postMessages.at(-1);
     expect(proactivePost?.body.channel).toBe("C_LEADS");
     expect(String(proactivePost?.body.text)).toContain("Enriched 12 inbound leads");
+  });
+
+  it("uses the saved provider key for initial planning and previews offline without it", async () => {
+    const requests: (string | null)[] = [];
+    const { cp, baseUrl } = await bootServer({
+      fetchImpl: async (_input, init) => {
+        requests.push(new Headers(init?.headers).get("authorization"));
+        return scriptedOpenAiReply(init, JSON.stringify({ name: "Invoice Review" }));
+      },
+    });
+    const headers = authHeaders(cp.adminToken);
+    await fetch(`${baseUrl}/api/models/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4.1" }),
+    });
+    const plan = async () => {
+      const res = await fetch(`${baseUrl}/api/crews/plan`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ goal: "Review invoices for missing purchase orders" }),
+      });
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+    expect(await plan()).toMatchObject({ source: "fallback" });
+    expect(requests).toEqual([]);
+
+    cp.secretVault.setNamed("llm:openai", "test-planner");
+    expect(await plan()).toMatchObject({ source: "llm", plan: { name: "Invoice Review" } });
+    expect(requests).toEqual(["Bearer test-planner"]);
   });
 
   it("refines a crew charter semantically via POST /api/crews/plan/refine with roster validation and zero regex parsing", async () => {

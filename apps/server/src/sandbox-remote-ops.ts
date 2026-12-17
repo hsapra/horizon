@@ -1,15 +1,12 @@
-import { extname, join, posix } from "node:path";
+import { randomUUID } from "node:crypto";
+import { extname, posix } from "node:path";
 import {
   type SandboxDriver,
   type SandboxFsRequest,
   type SandboxHandle,
   boundOutput,
 } from "@horizon/sandbox";
-import type {
-  SandboxRepoSyncInput,
-  SandboxRunCodeInput,
-  SandboxWorktreeInput,
-} from "./sandbox-manager.js";
+import type { SandboxRunCodeInput, SandboxWorktreeInput } from "./sandbox-manager.js";
 
 const REMOTE_WORKSPACE = "/workspace";
 
@@ -164,65 +161,6 @@ export async function runRemoteFs(
   }
 }
 
-export async function runRemoteRepoSync(
-  driver: SandboxDriver,
-  handle: SandboxHandle,
-  input: SandboxRepoSyncInput,
-  ghToken?: string,
-): Promise<Record<string, unknown>> {
-  const owner = input.owner.trim();
-  const repo = input.repo.trim();
-  if (!owner || !repo || /[^a-zA-Z0-9._-]/.test(owner) || /[^a-zA-Z0-9._-]/.test(repo)) {
-    return { error: "Invalid GitHub owner or repo name" };
-  }
-  const repoFolder = (input.dir?.trim() || repo).replace(/[^a-zA-Z0-9._-]+/g, "-");
-  const relPath = posix.join("repos", repoFolder);
-  const targetDir = posix.join(REMOTE_WORKSPACE, relPath);
-  const cleanUrl = `https://github.com/${owner}/${repo}.git`;
-  const authHeader = ghToken
-    ? `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${ghToken}`).toString("base64")}`
-    : "";
-  const authFlag = authHeader ? `-c ${shellQuote(`http.extraheader=${authHeader}`)}` : "";
-  const branchArg = input.branch?.trim() ? shellQuote(input.branch.trim()) : "";
-
-  const script = [
-    "set -e",
-    `mkdir -p ${shellQuote(posix.dirname(targetDir))}`,
-    `if [ -d ${shellQuote(`${targetDir}/.git`)} ]; then`,
-    `  git -C ${shellQuote(targetDir)} ${authFlag} fetch --depth 1 origin ${branchArg}`,
-    branchArg
-      ? `  git -C ${shellQuote(targetDir)} checkout -B ${branchArg} FETCH_HEAD`
-      : `  git -C ${shellQuote(targetDir)} reset --hard FETCH_HEAD`,
-    "else",
-    `  git ${authFlag} clone --depth 1 ${branchArg ? `--branch ${branchArg}` : ""} ${shellQuote(cleanUrl)} ${shellQuote(targetDir)}`,
-    "fi",
-    `SHA=$(git -C ${shellQuote(targetDir)} rev-parse --short HEAD)`,
-    `BR=$(git -C ${shellQuote(targetDir)} rev-parse --abbrev-ref HEAD)`,
-    `printf '%s\\n%s\\n' "$BR" "$SHA"`,
-    `ls -1 ${shellQuote(targetDir)} | head -n 40`,
-  ].join("\n");
-
-  const res = await driver.exec(handle, ["sh", "-c", script], 90_000);
-  if (res.exitCode !== 0) {
-    const scrubbedErr = (res.stderr || res.stdout).replace(
-      /basic\s+[A-Za-z0-9+/=]+/gi,
-      "basic ***",
-    );
-    return {
-      error: `Failed to sync ${owner}/${repo} in remote sandbox: ${boundOutput(scrubbedErr, 500)}`,
-    };
-  }
-  const lines = res.stdout.trim().split("\n");
-  return {
-    ok: true,
-    path: relPath,
-    repo: `${owner}/${repo}`,
-    branch: lines[0]?.trim() || input.branch || "main",
-    commit: lines[1]?.trim() || "",
-    topLevel: lines.slice(2).filter((n) => n && n !== ".git"),
-  };
-}
-
 export async function runRemoteWorktree(
   driver: SandboxDriver,
   handle: SandboxHandle,
@@ -307,6 +245,38 @@ export async function runRemoteWorktree(
   };
 }
 
+// Verify in the execution environment. Keep the snapshot beside the original for
+// relative imports and preserve the extension for Node's module loader.
+export function buildCodeCommand(
+  target: string,
+  runner: string,
+  input: SandboxRunCodeInput,
+  stdin: string,
+): string {
+  const args = (input.args ?? []).map((arg) => ` ${shellQuote(arg)}`).join("");
+  if (input.expectedVersionHash === undefined)
+    return `${runner} ${shellQuote(target)}${args}${stdin}`;
+  const snapshot = posix.join(posix.dirname(target), `.horizon-${randomUUID()}${extname(target)}`);
+  return `(
+    set -e
+    sourcePath=${shellQuote(target)}
+    snapshot=${shellQuote(snapshot)}
+    test -f "$sourcePath" && test ! -L "$sourcePath" || { echo "Missing or unsafe program file" >&2; exit 1; }
+    (umask 077; set -C; cat "$sourcePath" > "$snapshot")
+    trap 'rm -f "$snapshot"' EXIT
+    if command -v sha256sum >/dev/null; then
+      digest=$(sha256sum < "$snapshot")
+    else
+      digest=$(shasum -a 256 < "$snapshot")
+    fi
+    if [ "\${digest%% *}" != ${shellQuote(input.expectedVersionHash)} ]; then
+      echo program_version_hash_mismatch >&2
+      exit 1
+    fi
+    ${runner} "$snapshot"${args}${stdin}
+  )`;
+}
+
 export async function runRemoteCode(
   driver: SandboxDriver,
   handle: SandboxHandle,
@@ -328,16 +298,14 @@ export async function runRemoteCode(
       error: `Unsupported runnable file extension "${ext}" (use .py, .js, .mjs, or .sh)`,
     };
   }
-  const cliArgs = (input.args ?? []).map(shellQuote).join(" ");
-  let prep = "";
-  let stdinRedir = "";
-  if (input.input !== undefined) {
-    const b64 = Buffer.from(JSON.stringify(input.input), "utf8").toString("base64");
-    const inputPath = join(REMOTE_WORKSPACE, ".sandbox-env", "code-input.json");
-    prep = `mkdir -p ${shellQuote(posix.dirname(inputPath))} && printf %s ${shellQuote(b64)} | base64 -d > ${shellQuote(inputPath)} && `;
-    stdinRedir = ` < ${shellQuote(inputPath)}`;
+  if (input.expectedVersionHash !== undefined && input.pinnedAllowedTools?.length) {
+    return { error: "program_requires_code_mode_bridge", path: rel };
   }
-  const cmd = `${prep}cd ${shellQuote(REMOTE_WORKSPACE)} && ${runner} ${shellQuote(target)}${cliArgs ? ` ${cliArgs}` : ""}${stdinRedir}`;
+  const stdin =
+    input.input === undefined
+      ? ""
+      : `printf %s ${shellQuote(Buffer.from(JSON.stringify(input.input)).toString("base64"))} | base64 -d | `;
+  const cmd = `cd ${shellQuote(REMOTE_WORKSPACE)} && ${stdin}${buildCodeCommand(target, runner, input, "")}`;
   const timeoutMs = Math.min(180_000, Math.max(5_000, (input.timeoutSec ?? 60) * 1000));
   const t0 = Date.now();
   const res = await driver.exec(handle, ["sh", "-c", cmd], timeoutMs);

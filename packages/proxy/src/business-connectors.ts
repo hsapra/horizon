@@ -1,5 +1,5 @@
 import type { ConnectorOptions } from "./connectors.js";
-import type { RpcToolDefinition } from "./types.js";
+import { type RpcToolDefinition, connectorWriteError } from "./types.js";
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value);
@@ -130,7 +130,7 @@ export function createNotionConnectorTools(
           }),
         });
         if (!res.ok) {
-          throw new Error(`Notion createPage failed (HTTP ${res.status})`);
+          throw connectorWriteError("Notion createPage", res.status);
         }
         const created = (await res.json()) as { id: string; url?: string };
         return { id: created.id, url: created.url ?? "" };
@@ -213,7 +213,7 @@ export function createAirtableConnectorTools(
           body: JSON.stringify({ fields }),
         });
         if (!res.ok) {
-          throw new Error(`Airtable createRecord failed (HTTP ${res.status})`);
+          throw connectorWriteError("Airtable createRecord", res.status);
         }
         const created = (await res.json()) as { id: string; fields: Record<string, unknown> };
         return { id: created.id, fields: created.fields };
@@ -304,7 +304,7 @@ export function createHubSpotConnectorTools(
           }),
         });
         if (!res.ok) {
-          throw new Error(`HubSpot createNote failed (HTTP ${res.status})`);
+          throw connectorWriteError("HubSpot createNote", res.status);
         }
         const created = (await res.json()) as { id: string };
         return { id: created.id };
@@ -491,7 +491,7 @@ export function createResendConnectorTools(
           body: JSON.stringify({ from, to: [to], subject, text }),
         });
         if (!res.ok) {
-          throw new Error(`Resend sendEmail failed (HTTP ${res.status})`);
+          throw connectorWriteError("Resend sendEmail", res.status);
         }
         const sent = (await res.json()) as { id: string };
         return { id: sent.id, to, subject };

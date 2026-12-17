@@ -496,7 +496,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     }
     const body: unknown = await res.json().catch(() => null);
     if (res.ok) {
-      return { ok: true, data: body as T };
+      return body === null ? { ok: false, error: "server_error" } : { ok: true, data: body as T };
     }
     const errBody = body as { error?: string; message?: string; detail?: string } | null;
     const code = errBody?.error;
@@ -540,6 +540,11 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       token = next;
     },
     getToken: () => token,
+    openDesktop: (crewId: string, agentId: string) =>
+      post<{ ticket: string }>(
+        crewPath(crewId, `agents/${encodeURIComponent(agentId)}/desktop`),
+        {},
+      ),
     async probe(timeoutMs = 1200): Promise<Health | null> {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -982,68 +987,17 @@ export function mergeServerState(
   local: HorizonWorkbenchState,
   server: HorizonWorkbenchState,
 ): HorizonWorkbenchState {
-  const localIds = new Set(local.crews.map((c) => c.id));
-  const mergedCrews = local.crews.map((c) => {
-    const remote = server.crews.find((s) => s.id === c.id);
-    return remote
-      ? {
-          ...c,
-          status: remote.status,
-          modelTier: remote.modelTier ?? c.modelTier,
-          responsibilities: remote.responsibilities,
-          goal: remote.goal,
-          evalPassRate: remote.evalPassRate,
-          spentTodayUsd: remote.spentTodayUsd,
-          ...(remote.spentDate !== undefined ? { spentDate: remote.spentDate } : {}),
-          harnessVersion: remote.harnessVersion,
-          codeShareHistory: remote.codeShareHistory,
-          codeShareTimestamps: remote.codeShareTimestamps,
-          fleet: remote.fleet ?? c.fleet,
-          access: remote.access,
-          ...(remote.ownerId !== undefined
-            ? { ownerId: remote.ownerId }
-            : c.ownerId !== undefined
-              ? { ownerId: c.ownerId }
-              : {}),
-          ...(remote.collaboratorIds !== undefined
-            ? { collaboratorIds: remote.collaboratorIds }
-            : c.collaboratorIds !== undefined
-              ? { collaboratorIds: c.collaboratorIds }
-              : {}),
-          ...(remote.channels !== undefined
-            ? { channels: remote.channels }
-            : c.channels !== undefined
-              ? { channels: c.channels }
-              : {}),
-          ...(remote.devEnvironment !== undefined
-            ? { devEnvironment: remote.devEnvironment }
-            : c.devEnvironment !== undefined
-              ? { devEnvironment: c.devEnvironment }
-              : {}),
-          ...(remote.nudges !== undefined ? { nudges: remote.nudges } : {}),
-        }
-      : c;
-  });
-  const addedCrews = server.crews.filter((s) => !localIds.has(s.id));
+  // Only the event stream and a message awaiting its reply are held in this tab.
+  // The server owns the full crew roster, including removals and cleared settings.
   const mergedThreads = server.threads.map((st) => {
     const lt = local.threads.find((t) => t.id === st.id);
     return lt && lt.messages.length > st.messages.length ? lt : st;
   });
   return {
-    ...local,
-    hostAppliance: server.hostAppliance,
-    crews: [...mergedCrews, ...addedCrews],
-    artifacts: server.artifacts,
-    workingNow: server.workingNow,
-    metaProposals: server.metaProposals,
-    sandboxPools: server.sandboxPools,
-    defaultSandboxPoolId: server.defaultSandboxPoolId,
-    modelRoutes: server.modelRoutes,
-    inbox: server.inbox,
-    orgMembers: server.orgMembers,
+    ...server,
+    busEvents: local.busEvents,
     threads: mergedThreads,
-    proceduralMemory: server.proceduralMemory,
-    decisionLedger: server.decisionLedger,
+    replayCases: server.replayCases ?? [],
   };
 }
 

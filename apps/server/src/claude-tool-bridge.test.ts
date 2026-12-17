@@ -11,7 +11,7 @@ import { LEAD_STEP_JSON_SCHEMA } from "./llm-adapter.js";
 import { buildNativeTools } from "./native-tools.js";
 import { createEncryptedHostVault } from "./vault.js";
 
-it("binds requests to one turn, rejects ambiguous dispatch and closes the endpoint", async () => {
+it("acknowledges one request, rejects a second without losing the accepted action and closes the endpoint", async () => {
   const tools = buildNativeTools(
     [{ name: "sandbox.status", description: "Inspect sandbox" }],
     LEAD_STEP_JSON_SCHEMA,
@@ -38,8 +38,9 @@ it("binds requests to one turn, rejects ambiguous dispatch and closes the endpoi
     expect(bridge.action()).toBeUndefined();
     await call({ authorization });
     expect(JSON.parse(bridge.action() ?? "{}")).toMatchObject({ tool: "sandbox.status" });
-    await call({ authorization });
-    expect(bridge.action()).toBeUndefined();
+    const second = await call({ authorization });
+    expect(await second.json()).toMatchObject({ result: { isError: true } });
+    expect(JSON.parse(bridge.action() ?? "{}")).toMatchObject({ tool: "sandbox.status" });
   } finally {
     bridge.close();
   }

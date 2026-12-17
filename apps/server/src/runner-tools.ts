@@ -13,11 +13,13 @@ import type {
 } from "@horizon/core";
 import {
   canonicalHarnessPath,
+  crewMode,
   evaluateVerificationFreshness,
   isValidWorkItemStatus,
   parseAgentHarnessSpec,
   resolveStrictRosterHandoff,
 } from "@horizon/core";
+import type { RuntimeStore } from "@horizon/runtime";
 import type {
   DevServiceSpec,
   SandboxBrowserRequest,
@@ -191,6 +193,14 @@ export interface BuiltInToolContext {
   readonly wiki: OrgWiki;
   readonly wikiCaller: { readonly teamIds: string[] };
   readonly wikiLibrarian?: WikiLibrarian;
+  readonly store?: RuntimeStore;
+  /** Host-attested live external writes executed during this run (for verifying `work.recordDelivery`). */
+  readonly attestedWriteReceipts?: readonly {
+    readonly idempotencyKey: string;
+    readonly tool: string;
+    readonly url?: string;
+    readonly recordedAtMs: number;
+  }[];
   readonly sandboxManager?: SandboxManager;
   readonly replayTransport?: ToolTransport;
   readonly readOnlyConnectors?: {
@@ -1046,6 +1056,20 @@ export async function executeBuiltInTool(
         },
       };
     }
+    if (
+      crewMode(ctx.crew) === "dry_run" &&
+      (status === "delivered" || status === "completed" || status === "shipped")
+    ) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "dry_run_delivery_rejected",
+          message: "Dry-run/shadow mode cannot mark work items as delivered or completed.",
+        },
+      };
+    }
     const strArr = (v: unknown): readonly string[] | undefined =>
       Array.isArray(v)
         ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -1113,6 +1137,12 @@ export async function executeBuiltInTool(
           : {}),
         ...(typeof args.measuredOutcome === "string"
           ? { measuredOutcome: args.measuredOutcome }
+          : {}),
+        ...(typeof args.requiresObservation === "boolean"
+          ? { requiresObservation: args.requiresObservation }
+          : {}),
+        ...(typeof args.currentRevisionFingerprint === "string"
+          ? { currentRevisionFingerprint: args.currentRevisionFingerprint }
           : {}),
         ...(typeof args.prUrl === "string" ? { prUrl: args.prUrl } : {}),
         ...(strArr(args.humanFeedback) ? { humanFeedback: strArr(args.humanFeedback) } : {}),
@@ -1204,8 +1234,7 @@ export async function executeBuiltInTool(
       };
     }
     // Provenance is ALWAYS enforced by the runtime (never trusted from LLM args):
-    // simulated/replayed runs cannot forge live delivery receipts.
-    const provenance = ctx.isReplay ? "replayed" : "recorded";
+    // simulated/replayed runs and dry-run/shadow mode cannot forge live delivery receipts.
     if (ctx.isReplay) {
       return {
         handled: true,
@@ -1218,6 +1247,90 @@ export async function executeBuiltInTool(
         },
       };
     }
+    if (crewMode(ctx.crew) === "dry_run") {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "dry_run_delivery_rejected",
+          message: "Dry-run/shadow mode cannot establish live delivery receipts.",
+        },
+      };
+    }
+
+    // Only the host can attest a live effect: require a matching host-executed `"sent"` outbox
+    // or session write receipt backing this claim.
+    const requestedOutboxKey =
+      typeof args.outboxKey === "string" && args.outboxKey.trim()
+        ? args.outboxKey.trim()
+        : typeof args.idempotencyKey === "string" && args.idempotencyKey.trim()
+          ? args.idempotencyKey.trim()
+          : undefined;
+
+    const extractUrl = (res: unknown): string | undefined => {
+      if (res && typeof res === "object" && !Array.isArray(res)) {
+        const u = (res as Record<string, unknown>).url;
+        if (typeof u === "string" && u.trim()) {
+          return u.trim();
+        }
+      }
+      return undefined;
+    };
+
+    const sessionReceipt = (ctx.attestedWriteReceipts ?? []).find((r) => {
+      if (requestedOutboxKey) {
+        return r.idempotencyKey === requestedOutboxKey;
+      }
+      if (url && r.url && r.url === url) {
+        return true;
+      }
+      if (r.tool === kind) {
+        return !url || !r.url || r.url === url;
+      }
+      // Allow a session-executed external write to back a matching delivery receipt when URL matches or isn't mismatched.
+      return !url || !r.url || r.url === url;
+    });
+
+    const outboxReceipt = !sessionReceipt
+      ? (ctx.store?.listOutbox() ?? []).find((o) => {
+          if (o.status !== "sent" || o.hostAttested === false) {
+            return false;
+          }
+          if (o.crewId && o.crewId !== ctx.crew.id) {
+            return false;
+          }
+          if (!o.crewId && o.runId !== ctx.runId) {
+            return false;
+          }
+          if (requestedOutboxKey) {
+            return o.idempotencyKey === requestedOutboxKey;
+          }
+          const outUrl = extractUrl(o.result);
+          if (url && outUrl && outUrl === url) {
+            return true;
+          }
+          if (o.actionType === kind) {
+            return !url || !outUrl || outUrl === url;
+          }
+          return false;
+        })
+      : undefined;
+
+    const matchedKey = sessionReceipt?.idempotencyKey ?? outboxReceipt?.idempotencyKey;
+    if (!matchedKey) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "host_attestation_required",
+          message:
+            "Only host-executed external writes can establish a live delivery receipt. Execute the external action through Horizon first (no matching host-attested outbox receipt found).",
+        },
+      };
+    }
+
     const recorded = recordWorkDelivery(
       ctx.crewDir,
       {
@@ -1226,9 +1339,13 @@ export async function executeBuiltInTool(
         target: target || kind,
         summary,
         ...(url ? { url } : {}),
-        provenance,
-        ...(typeof args.confirmedBy === "string" ? { confirmedBy: args.confirmedBy } : {}),
+        provenance: "recorded",
+        confirmedBy: "host_outbox",
+        hostAttested: true,
+        outboxKey: matchedKey,
+        ...(outboxReceipt?.payloadDigest ? { attestationDigest: outboxReceipt.payloadDigest } : {}),
         markDelivered: args.markDelivered !== false,
+        policy: { requireHostAttestation: true },
       },
       ctx.nowMs(),
     );
@@ -1239,7 +1356,11 @@ export async function executeBuiltInTool(
     return {
       handled: true,
       effect: "write",
-      observation: boundJsonValue(recorded, 30, 4_000),
+      observation: boundJsonValue(
+        recorded.ok ? { ...recorded, hostAttested: true, outboxKey: matchedKey } : recorded,
+        30,
+        4_000,
+      ),
     };
   }
 
@@ -1256,6 +1377,20 @@ export async function executeBuiltInTool(
       typeof args.status === "string" && isValidWorkItemStatus(args.status)
         ? args.status
         : undefined;
+    if (
+      crewMode(ctx.crew) === "dry_run" &&
+      (status === "delivered" || status === "completed" || status === "shipped")
+    ) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: {
+          ok: false,
+          error: "dry_run_delivery_rejected",
+          message: "Dry-run/shadow mode cannot mark work items as delivered or completed.",
+        },
+      };
+    }
     const prUrl = typeof args.prUrl === "string" ? args.prUrl.trim() : undefined;
     const measuredOutcome =
       typeof args.measuredOutcome === "string" ? args.measuredOutcome.trim() : undefined;

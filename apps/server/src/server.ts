@@ -47,6 +47,7 @@ import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oau
 import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
+import { type ReconcileWriteHook, hydratePendingWritesFromStore } from "./runner-connectors.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import {
   type AuthenticatedSession,
@@ -78,6 +79,7 @@ export interface ControlPlaneOptions {
   readonly eventPollIntervalMs?: number;
   readonly allowLiveCli?: boolean;
   readonly readGitHubCliToken?: () => Promise<string | null>;
+  readonly reconcileWrite?: ReconcileWriteHook;
 }
 
 export interface HorizonControlPlane {
@@ -215,6 +217,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     skipContainerProbes: options.skipCliProbes ?? false,
   });
   const pendingWrites = new Map<string, PendingToolWrite>();
+  hydratePendingWritesFromStore(store, pendingWrites);
   const proxy = createHorizonProxyServer({
     credentials: {
       getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
@@ -392,6 +395,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     sandboxManager,
     activeRunsByCrew,
     pendingWrites,
+    ...(options.reconcileWrite ? { reconcileWrite: options.reconcileWrite } : {}),
     sessionStore,
     validSessionTokens,
     usedInvites,

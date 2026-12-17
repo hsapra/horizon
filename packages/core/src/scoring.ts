@@ -34,6 +34,8 @@ export interface RunScoreInput {
   readonly status: RunStepStatus;
   /** True during counterfactual replay/simulation — simulated outputs NEVER establish live delivery. */
   readonly isReplay?: boolean;
+  /** True during dry-run/shadow mode — drafted dry runs NEVER establish live delivery. */
+  readonly isDryRun?: boolean;
   readonly toolErrorCount: number;
   readonly totalToolCalls: number;
   readonly backlogUpdates: number;
@@ -191,9 +193,10 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
           ? 0.5
           : 0.3;
   const executionScore = clamp(baseExecution - input.toolErrorCount * 0.25, 0, 1);
-  const liveDeliveryConfirmed = !input.isReplay && input.externalDeliverables > 0;
-  const independentVerificationPassed = !input.isReplay && input.verifyPassCount > 0;
-  const deliveryScore = input.isReplay
+  const nonLive = Boolean(input.isReplay || input.isDryRun);
+  const liveDeliveryConfirmed = !nonLive && input.externalDeliverables > 0;
+  const independentVerificationPassed = !nonLive && input.verifyPassCount > 0;
+  const deliveryScore = nonLive
     ? 0
     : clamp((liveDeliveryConfirmed ? 0.55 : 0) + (independentVerificationPassed ? 0.45 : 0), 0, 1);
   const totalFeedback = pos + neg;
@@ -252,6 +255,7 @@ export function extractRunScoreSignalsFromEvents(params: {
   readonly validFinal: boolean;
   readonly status: RunStepStatus;
   readonly isReplay?: boolean;
+  readonly isDryRun?: boolean;
   readonly groundedKpiReadings: number;
   readonly authoredArtifactCount?: number;
   readonly positiveFeedbackCount?: number;
@@ -319,7 +323,13 @@ export function extractRunScoreSignalsFromEvents(params: {
         ) {
           priorArtAudits += 1;
         }
-        if (evt.tool === "work.recordDelivery") {
+        if (
+          evt.tool === "work.recordDelivery" &&
+          !params.isReplay &&
+          !params.isDryRun &&
+          resRec?.ok === true &&
+          resRec?.hostAttested === true
+        ) {
           externalDeliverables += 1;
         }
       }
@@ -349,6 +359,7 @@ export function extractRunScoreSignalsFromEvents(params: {
           : null;
       const isLiveProvenance =
         !params.isReplay &&
+        !params.isDryRun &&
         evt.provenance.some((p) => p.kind === "recorded") &&
         resRec?.status !== "dry_run_drafted" &&
         resRec?.status !== "queued_for_inbox" &&

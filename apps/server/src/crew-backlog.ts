@@ -39,6 +39,8 @@ export interface UpsertBacklogItemInput {
   readonly reopenRequires?: string;
   readonly estimatedImpact?: string;
   readonly measuredOutcome?: string;
+  readonly requiresObservation?: boolean;
+  readonly currentRevisionFingerprint?: string;
   readonly prUrl?: string;
   readonly humanFeedback?: readonly string[];
   readonly entityKey?: string;
@@ -94,6 +96,7 @@ export interface RecordWorkVerificationInput {
   readonly provenance: EvidenceProvenance;
   readonly revisionFingerprint?: string;
   readonly verifiedScopes?: readonly string[];
+  readonly verifiedCriteria?: readonly string[];
 }
 
 export interface RecordWorkDeliveryInput {
@@ -104,7 +107,11 @@ export interface RecordWorkDeliveryInput {
   readonly url?: string;
   readonly provenance: EvidenceProvenance;
   readonly confirmedBy?: string;
-  /** When true, also attempts to advance status to `delivered` subject to runtime completion policy. */
+  readonly hostAttested?: boolean;
+  readonly outboxKey?: string;
+  readonly attestationDigest?: string;
+  readonly subjectRevisionFingerprint?: string;
+  /** When true, also attempts to advance status to `delivered` (or `measuring` when requiresObservation is true). */
   readonly markDelivered?: boolean;
   readonly policy?: WorkCompletionPolicy;
 }
@@ -253,6 +260,16 @@ function parseDeliveryReceipts(raw: unknown): readonly WorkDeliveryReceipt[] {
       ...(typeof r.confirmedBy === "string" && r.confirmedBy.trim()
         ? { confirmedBy: r.confirmedBy.trim().slice(0, 120) }
         : {}),
+      ...(typeof r.hostAttested === "boolean" ? { hostAttested: r.hostAttested } : {}),
+      ...(typeof r.outboxKey === "string" && r.outboxKey.trim()
+        ? { outboxKey: r.outboxKey.trim().slice(0, 128) }
+        : {}),
+      ...(typeof r.attestationDigest === "string" && r.attestationDigest.trim()
+        ? { attestationDigest: r.attestationDigest.trim().slice(0, 128) }
+        : {}),
+      ...(typeof r.subjectRevisionFingerprint === "string" && r.subjectRevisionFingerprint.trim()
+        ? { subjectRevisionFingerprint: r.subjectRevisionFingerprint.trim().slice(0, 120) }
+        : {}),
     });
   }
   return out.slice(-20);
@@ -290,6 +307,14 @@ function parseVerificationReceipts(raw: unknown): readonly WorkVerificationRecei
       ...(Array.isArray(r.verifiedScopes) && r.verifiedScopes.length > 0
         ? {
             verifiedScopes: r.verifiedScopes
+              .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+              .map((x) => x.trim())
+              .slice(0, 20),
+          }
+        : {}),
+      ...(Array.isArray(r.verifiedCriteria) && r.verifiedCriteria.length > 0
+        ? {
+            verifiedCriteria: r.verifiedCriteria
               .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
               .map((x) => x.trim())
               .slice(0, 20),
@@ -421,6 +446,10 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
           : {}),
         ...(typeof r.measuredOutcome === "string" && r.measuredOutcome.trim()
           ? { measuredOutcome: r.measuredOutcome.trim() }
+          : {}),
+        ...(r.requiresObservation === true ? { requiresObservation: true } : {}),
+        ...(typeof r.currentRevisionFingerprint === "string" && r.currentRevisionFingerprint.trim()
+          ? { currentRevisionFingerprint: r.currentRevisionFingerprint.trim() }
           : {}),
         ...(typeof r.prUrl === "string" && r.prUrl.trim() ? { prUrl: r.prUrl.trim() } : {}),
         ...(Array.isArray(r.humanFeedback) && r.humanFeedback.length > 0
@@ -619,6 +648,12 @@ export function upsertBacklogItem(
       : (existing?.successCriteria ?? []);
   const nextPrUrl = input.prUrl?.trim() || input.deliveryReceipt?.url?.trim() || existing?.prUrl;
   const nextMeasured = input.measuredOutcome?.trim() || existing?.measuredOutcome;
+  const nextRequiresObservation =
+    input.requiresObservation !== undefined
+      ? input.requiresObservation
+      : existing?.requiresObservation;
+  const nextCurrentRevisionFingerprint =
+    input.currentRevisionFingerprint?.trim() || existing?.currentRevisionFingerprint;
 
   // Enforce runtime transition rules (optimistic revision, anti-reopen, exhausted study, live-only delivery receipt, verification gate).
   const check = validateWorkItemTransition({
@@ -631,6 +666,9 @@ export function upsertBacklogItem(
     ...(input.deliveryReceipt ? { incomingDeliveries: [input.deliveryReceipt] } : {}),
     ...(input.verificationReceipt ? { incomingVerifications: [input.verificationReceipt] } : {}),
     nextSuccessCriteria,
+    ...(nextCurrentRevisionFingerprint
+      ? { currentRevisionFingerprint: nextCurrentRevisionFingerprint }
+      : {}),
     ...(nextMeasured ? { nextMeasuredOutcome: nextMeasured } : {}),
     ...(nextPrUrl ? { nextPrUrl } : {}),
     ...(policy ? { policy } : {}),
@@ -748,6 +786,10 @@ export function upsertBacklogItem(
     ...(nextReopenRequires ? { reopenRequires: nextReopenRequires.slice(0, 400) } : {}),
     ...(nextImpact ? { estimatedImpact: nextImpact.slice(0, 300) } : {}),
     ...(nextMeasured ? { measuredOutcome: nextMeasured.slice(0, 500) } : {}),
+    ...(nextRequiresObservation ? { requiresObservation: true } : {}),
+    ...(nextCurrentRevisionFingerprint
+      ? { currentRevisionFingerprint: nextCurrentRevisionFingerprint.slice(0, 120) }
+      : {}),
     ...(nextPrUrl ? { prUrl: nextPrUrl.slice(0, 300) } : {}),
     ...(mergedFeedback.length > 0 ? { humanFeedback: mergedFeedback } : {}),
     ...(nextEntityKey ? { entityKey: nextEntityKey.slice(0, 140) } : {}),
@@ -858,6 +900,14 @@ export function recordWorkVerification(
             .slice(0, 20),
         }
       : {}),
+    ...(input.verifiedCriteria && input.verifiedCriteria.length > 0
+      ? {
+          verifiedCriteria: input.verifiedCriteria
+            .map((c) => c.trim())
+            .filter(Boolean)
+            .slice(0, 20),
+        }
+      : {}),
   };
   const nextReceipts = [...existing.verificationReceipts, receipt].slice(-20);
   const updated: WorkItem = {
@@ -898,6 +948,14 @@ export function recordWorkDelivery(
     provenance: input.provenance,
     recordedAt: new Date(nowMs).toISOString(),
     ...(input.confirmedBy?.trim() ? { confirmedBy: input.confirmedBy.trim().slice(0, 120) } : {}),
+    ...(typeof input.hostAttested === "boolean" ? { hostAttested: input.hostAttested } : {}),
+    ...(input.outboxKey?.trim() ? { outboxKey: input.outboxKey.trim().slice(0, 128) } : {}),
+    ...(input.attestationDigest?.trim()
+      ? { attestationDigest: input.attestationDigest.trim().slice(0, 128) }
+      : {}),
+    ...(input.subjectRevisionFingerprint?.trim()
+      ? { subjectRevisionFingerprint: input.subjectRevisionFingerprint.trim().slice(0, 120) }
+      : {}),
   };
 
   let nextStatus = existing.status;
@@ -906,13 +964,17 @@ export function recordWorkDelivery(
       existing,
       nextStatus: "delivered",
       incomingDeliveries: [receipt],
+      ...(existing.currentRevisionFingerprint
+        ? { currentRevisionFingerprint: existing.currentRevisionFingerprint }
+        : {}),
       ...(receipt.url ? { nextPrUrl: receipt.url } : {}),
       ...(input.policy ? { policy: input.policy } : {}),
     });
     if (!check.ok) {
       return { ok: false, error: check.message };
     }
-    nextStatus = "delivered";
+    // Delivered items requiring downstream observation stay visibly measurable in `measuring`.
+    nextStatus = existing.requiresObservation ? "measuring" : "delivered";
   }
 
   const updated: WorkItem = {

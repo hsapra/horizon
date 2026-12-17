@@ -3,9 +3,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { type OrgMember, memberTeams, promoteMetaPatch, resolveInboxItem } from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
-import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
+import {
+  attachFeedbackToMatchingBacklogItem,
+  recordOutcomeEntry,
+  recordWorkDelivery,
+} from "../crew-backlog.js";
 import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
 import { crewSlug, materializePromotedHarnessPatch } from "../daemon-helpers.js";
+import { ApprovalExecutionError } from "../runner-connectors.js";
 import { type SessionRole, teamSlug } from "../sessions.js";
 import { fetchSlackDirectory, updateSlackInboxMessage } from "../slack-bridge.js";
 import {
@@ -108,8 +113,11 @@ export interface ServerInboxResolveInput {
   readonly resolutionNote?: string;
   readonly crystallizeToMemory?: boolean;
   readonly addToEvalSuite?: boolean;
+  readonly expectedPayloadDigest?: string;
   readonly actorUserId: string;
   readonly actorName: string;
+  readonly actorRole?: "admin" | "builder" | "member";
+  readonly actorTeams?: readonly string[];
   readonly source?: "workbench" | "slack";
 }
 
@@ -150,7 +158,12 @@ export async function resolveInboxItemServerSide(
   const crew = item ? state.crews.find((c) => c.id === item.crewId) : undefined;
 
   let executedWrite: ExecutedWriteOutcome | null = null;
-  if (decision === "approve" && ctx.pendingWrites.has(input.itemId)) {
+  const persistedApproval = ctx.store.getApprovalRequest(input.itemId);
+  const hasApprovalRecord = Boolean(persistedApproval || ctx.pendingWrites.has(input.itemId));
+  const requiresWriteExecution =
+    decision === "approve" && (hasApprovalRecord || item?.category === "approval");
+
+  if (requiresWriteExecution) {
     try {
       executedWrite = await executeApprovedWrite({
         itemId: input.itemId,
@@ -162,8 +175,31 @@ export async function resolveInboxItemServerSide(
         mcpServers: ctx.getMcpServers(),
         fetchImpl: ctx.fetchImpl,
         nowMs: ctx.nowMs,
+        requirePersistedPayload: item?.category === "approval",
+        ...(input.expectedPayloadDigest
+          ? { expectedPayloadDigest: input.expectedPayloadDigest }
+          : {}),
+        ...(input.actorRole
+          ? {
+              caller: {
+                userId: input.actorUserId,
+                name: input.actorName,
+                role: input.actorRole,
+                ...(input.actorTeams ? { teams: input.actorTeams } : {}),
+              },
+            }
+          : {}),
+        ...(ctx.reconcileWrite ? { reconcileWrite: ctx.reconcileWrite } : {}),
       });
     } catch (err) {
+      if (err instanceof ApprovalExecutionError) {
+        return {
+          ok: false,
+          status: err.httpStatus,
+          error: err.code,
+          message: err.message,
+        };
+      }
       return {
         ok: false,
         status: 422,
@@ -171,7 +207,12 @@ export async function resolveInboxItemServerSide(
         message: err instanceof Error ? err.message : String(err),
       };
     }
-  } else if (decision === "reject" && ctx.pendingWrites.has(input.itemId)) {
+  } else if (decision === "reject" && hasApprovalRecord) {
+    ctx.store.updateApprovalStatus(input.itemId, {
+      status: "rejected",
+      resolvedAtMs: ctx.nowMs(),
+      resolvedByActorId: input.actorUserId,
+    });
     ctx.pendingWrites.delete(input.itemId);
   }
 
@@ -271,6 +312,33 @@ export async function resolveInboxItemServerSide(
       `[${outcomeKind}] ${finalResolutionNote}`,
       ctx.nowMs(),
     );
+    // Attach host-attested delivery receipt onto the bound WorkItem after confirmed execution.
+    if (executedWrite?.hostAttested && executedWrite.workItemId) {
+      const resultRec =
+        executedWrite.result &&
+        typeof executedWrite.result === "object" &&
+        !Array.isArray(executedWrite.result)
+          ? (executedWrite.result as Record<string, unknown>)
+          : undefined;
+      const receiptUrl = typeof resultRec?.url === "string" ? resultRec.url : undefined;
+      recordWorkDelivery(
+        crewDir,
+        {
+          id: executedWrite.workItemId,
+          kind: executedWrite.tool,
+          target: item.contextEntity,
+          summary: executedSummary ?? `Executed ${executedWrite.tool}`,
+          ...(receiptUrl ? { url: receiptUrl } : {}),
+          provenance: "recorded",
+          confirmedBy: "host_outbox",
+          hostAttested: true,
+          ...(executedWrite.idempotencyKey ? { outboxKey: executedWrite.idempotencyKey } : {}),
+          markDelivered: true,
+          policy: { requireHostAttestation: true, requireIndependentVerification: false },
+        },
+        ctx.nowMs(),
+      );
+    }
   }
 
   if (crystallizeToMemory && resolutionNote) {
@@ -516,14 +584,21 @@ export async function handleMutatingOrgRoutes(
     const decision =
       body.decision === "approve" || body.decision === "reject" ? body.decision : undefined;
     const rawNote = typeof body.resolutionNote === "string" ? body.resolutionNote.trim() : "";
+    const expectedPayloadDigest =
+      typeof body.expectedPayloadDigest === "string" && body.expectedPayloadDigest.trim()
+        ? body.expectedPayloadDigest.trim()
+        : undefined;
     const resolved = await resolveInboxItemServerSide(ctx, {
       itemId,
       ...(decision ? { decision } : {}),
       ...(rawNote ? { resolutionNote: rawNote } : {}),
+      ...(expectedPayloadDigest ? { expectedPayloadDigest } : {}),
       crystallizeToMemory: Boolean(body.crystallizeToMemory),
       addToEvalSuite: Boolean(body.addToEvalSuite),
       actorUserId: caller.userId,
       actorName: caller.name,
+      actorRole: caller.role,
+      actorTeams: caller.teams,
       source: "workbench",
     });
     if (!resolved.ok) {
@@ -538,6 +613,32 @@ export async function handleMutatingOrgRoutes(
       ...(resolved.executedWrite ? { executedWrite: resolved.executedWrite } : {}),
       ...(resolved.executedSummary ? { executedSummary: resolved.executedSummary } : {}),
     });
+    return true;
+  }
+
+  const revokeMatch = /^\/api\/inbox\/([^/]+)\/revoke$/.exec(path);
+  if (method === "POST" && revokeMatch?.[1]) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
+    if (!caller) {
+      return true;
+    }
+    const itemId = decodeURIComponent(revokeMatch[1]);
+    const existing = ctx.store.getApprovalRequest(itemId);
+    if (!existing) {
+      sendJson(res, 404, { error: "approval_not_found" });
+      return true;
+    }
+    if (existing.status === "executed") {
+      sendJson(res, 409, { error: "approval_already_executed" });
+      return true;
+    }
+    ctx.store.updateApprovalStatus(itemId, {
+      status: "revoked",
+      resolvedAtMs: ctx.nowMs(),
+      resolvedByActorId: caller.userId,
+    });
+    ctx.pendingWrites.delete(itemId);
+    sendJson(res, 200, { ok: true, itemId, status: "revoked" });
     return true;
   }
 

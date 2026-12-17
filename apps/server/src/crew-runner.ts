@@ -53,10 +53,12 @@ import {
   type ResolvedToolEntry,
   buildLiveConnectorTools,
   collectRecentVerificationEvidence,
+  createPersistedApprovalRequest,
   executeApprovedWrite,
   hydratePrFilesFromRemoteSandbox,
   hydratePrFilesFromSandbox,
   invokeLiveTool,
+  sanitizeApprovalArgs,
 } from "./runner-connectors.js";
 
 export {
@@ -695,6 +697,12 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
   const authoredArtifacts: HarnessArtifact[] = [];
   const registeredPrograms: FleetProgram[] = [];
   const createdInboxItems: InboxItem[] = [];
+  const attestedWriteReceipts: {
+    readonly idempotencyKey: string;
+    readonly tool: string;
+    readonly url?: string;
+    readonly recordedAtMs: number;
+  }[] = [];
   const spawnedSpecialists: {
     readonly role: string;
     readonly model: string;
@@ -1016,6 +1024,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
         wiki: input.wiki,
         wikiCaller,
         ...(input.wikiLibrarian ? { wikiLibrarian: input.wikiLibrarian } : {}),
+        store: input.store,
+        attestedWriteReceipts,
         ...(input.sandboxManager ? { sandboxManager: input.sandboxManager } : {}),
         ...(input.replayTransport ? { replayTransport: input.replayTransport } : {}),
         ...(readOnlyConnectors ? { readOnlyConnectors } : {}),
@@ -1137,12 +1147,17 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               tool: entry.def.name,
               cachedResult: priorOutbox.result,
             };
-          } else if (priorOutbox?.status === "uncertain_reconcile") {
+          } else if (
+            priorOutbox?.status === "uncertain_reconcile" ||
+            (priorOutbox?.status === "pending" && priorOutbox.executionStartedAtMs !== undefined)
+          ) {
             observation = {
               status: "uncertain_reconcile",
               idempotencyKey: crossSessionIdempotencyKey,
               tool: entry.def.name,
-              error: priorOutbox.error ?? "Prior attempt had uncertain delivery status",
+              error:
+                priorOutbox.error ??
+                "Prior write attempt had uncertain delivery status; reconcile before retrying.",
             };
           } else {
             let pausedBy: string | null = null;
@@ -1176,24 +1191,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             if (pausedBy) {
               const itemId = `inb_write_${slug}_${stepAtMs}_${stepIdx}`;
               const idempotencyKey = crossSessionIdempotencyKey;
-              input.pendingWrites.set(itemId, {
-                itemId,
-                idempotencyKey,
-                runId: input.runId,
-                crewId: input.crew.id,
-                tool: entry.def.name,
-                args: writeArgs,
-                createdAtMs: stepAtMs,
-              });
-              input.store.saveOutbox({
-                idempotencyKey,
-                runId: input.runId,
-                stepKey: itemId,
-                actionType: entry.def.name,
-                idempotent: true,
-                status: "pending",
-                updatedAt: stepAtMs,
-              });
               const lowerRule = pausedBy.toLowerCase();
               const taggedOwner = (input.orgMembers ?? []).find((m) => {
                 const full = m.name.trim().toLowerCase();
@@ -1204,6 +1201,53 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 );
               });
               const targetAssignee = taggedOwner ?? input.assignee;
+              const explicitWorkItemId =
+                typeof writeArgs.workItemId === "string" && writeArgs.workItemId.trim()
+                  ? writeArgs.workItemId.trim()
+                  : input.trigger?.entityKey;
+              const matchedWorkItem =
+                canUseWorkspaceDisk && explicitWorkItemId
+                  ? readBacklog(crewDir).find(
+                      (w) => w.id === explicitWorkItemId || w.entityKey === explicitWorkItemId,
+                    )
+                  : undefined;
+
+              // Persist the immutable, HMAC-protected approval request BEFORE offering approval in Inbox.
+              const persistedApproval = createPersistedApprovalRequest({
+                store: input.store,
+                secretVault: input.secretVault,
+                pendingWrites: input.pendingWrites,
+                itemId,
+                idempotencyKey,
+                runId: input.runId,
+                crewId: input.crew.id,
+                tool: entry.def.name,
+                args: writeArgs,
+                requestedByActor: activeAgentNode?.name ?? input.crew.name,
+                assignedApproverName: targetAssignee.name,
+                allowedRoles: ["admin", "builder"],
+                ...(input.crew.access.sharedTeams.length > 0
+                  ? { allowedTeams: input.crew.access.sharedTeams }
+                  : {}),
+                scope: "service",
+                ...(matchedWorkItem
+                  ? { workItemId: matchedWorkItem.id, workItemRevision: matchedWorkItem.revision }
+                  : {}),
+                idempotent: false,
+                createdAtMs: stepAtMs,
+                expiresAtMs: stepAtMs + 24 * 60 * 60 * 1000,
+              });
+              input.store.saveOutbox({
+                idempotencyKey,
+                runId: input.runId,
+                stepKey: itemId,
+                crewId: input.crew.id,
+                actionType: entry.def.name,
+                idempotent: false,
+                status: "pending",
+                payloadDigest: persistedApproval.payloadDigest,
+                updatedAt: stepAtMs,
+              });
               const target = describeWriteTarget(entry.def.name, writeArgs);
               const brief = await composeInboxBrief({
                 category: "approval",
@@ -1237,10 +1281,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 sourceEventSeq: eventSeq,
                 ...(brief.previewDiff ? { previewDiff: brief.previewDiff } : {}),
               });
-              deliveryTelemetry.externalDeliveries += 1;
+              // Queuing for human approval is NOT an executed delivery.
               observation = {
                 status: "queued_for_inbox",
                 inboxItemId: itemId,
+                payloadDigest: persistedApproval.payloadDigest,
                 tool: entry.def.name,
                 pausedBy,
               };
@@ -1254,9 +1299,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 idempotencyKey: crossSessionIdempotencyKey,
                 runId: input.runId,
                 stepKey: `step_${stepIdx}`,
+                crewId: input.crew.id,
                 actionType: entry.def.name,
-                idempotent: true,
+                idempotent: false,
                 status: "pending",
+                executionStartedAtMs: stepAtMs,
                 updatedAt: stepAtMs,
               });
               const invoked = await invokeLiveTool({
@@ -1272,25 +1319,43 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               if (invoked.ok) {
                 deliveryTelemetry.externalDeliveries += 1;
                 observation = boundJsonValue(invoked.result, 40, 6_000);
+                const resultUrl =
+                  invoked.result &&
+                  typeof invoked.result === "object" &&
+                  typeof (invoked.result as Record<string, unknown>).url === "string"
+                    ? ((invoked.result as Record<string, unknown>).url as string)
+                    : undefined;
+                attestedWriteReceipts.push({
+                  idempotencyKey: crossSessionIdempotencyKey,
+                  tool: entry.def.name,
+                  ...(resultUrl ? { url: resultUrl } : {}),
+                  recordedAtMs: stepAtMs,
+                });
                 input.store.saveOutbox({
                   idempotencyKey: crossSessionIdempotencyKey,
                   runId: input.runId,
                   stepKey: `step_${stepIdx}`,
+                  crewId: input.crew.id,
                   actionType: entry.def.name,
-                  idempotent: true,
+                  idempotent: false,
                   status: "sent",
+                  hostAttested: true,
+                  executionStartedAtMs: stepAtMs,
                   result: observation,
                   updatedAt: stepAtMs,
                 });
               } else {
                 observation = { error: invoked.error };
+                const definitiveClientErr = /\b4(?:00|01|03|04|09|22)\b/.test(invoked.error);
                 input.store.saveOutbox({
                   idempotencyKey: crossSessionIdempotencyKey,
                   runId: input.runId,
                   stepKey: `step_${stepIdx}`,
+                  crewId: input.crew.id,
                   actionType: entry.def.name,
-                  idempotent: true,
-                  status: "retryable",
+                  idempotent: false,
+                  status: definitiveClientErr ? "retryable" : "uncertain_reconcile",
+                  executionStartedAtMs: stepAtMs,
                   error: invoked.error,
                   updatedAt: stepAtMs,
                 });
@@ -1310,7 +1375,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
       tool: step.tool,
       effect,
       scope: "service",
-      args: step.args,
+      args: sanitizeApprovalArgs(step.args),
       result: observation,
       durationMs: Math.max(0, toolFinishedAt - stepAtMs),
       provenance: [{ path: "/", kind: "recorded" }],
@@ -1648,6 +1713,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     validFinal: Boolean(finalStep && !finalStep.parseFailed),
     status,
     isReplay,
+    isDryRun,
     groundedKpiReadings: groundedReadings ? Object.keys(groundedReadings).length : 0,
     authoredArtifactCount: authoredArtifacts.length,
     positiveFeedbackCount,

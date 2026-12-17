@@ -7,12 +7,59 @@ export interface OutboxRecord {
   readonly idempotencyKey: string;
   readonly runId: string;
   readonly stepKey: string;
+  readonly crewId?: string;
   readonly actionType: string;
   readonly idempotent: boolean;
   readonly status: OutboxStatus;
+  readonly hostAttested?: boolean;
+  readonly payloadDigest?: string;
+  readonly externalReceiptId?: string;
+  /** Epoch ms when the host began an external connector call (distinguishes queued vs crashed mid-flight). */
+  readonly executionStartedAtMs?: number;
+  readonly reconciledAtMs?: number;
   readonly result?: unknown;
   readonly error?: string;
   readonly updatedAt: number;
+}
+
+export type ApprovalRequestStatus =
+  | "open"
+  | "executing"
+  | "executed"
+  | "rejected"
+  | "revoked"
+  | "expired"
+  | "uncertain_reconcile";
+
+export interface PendingApprovalRecord {
+  readonly itemId: string;
+  readonly idempotencyKey: string;
+  readonly runId: string;
+  readonly crewId: string;
+  readonly tool: string;
+  /** Frozen, secret-free payload snapshot approved by a human. */
+  readonly args: Record<string, unknown>;
+  /** SHA-256 hex digest over canonical `{ crewId, tool, args, scope, workItemId, workItemRevision }`. */
+  readonly payloadDigest: string;
+  readonly requestedByActor: string;
+  readonly assignedApproverId?: string;
+  readonly assignedApproverName?: string;
+  readonly allowedRoles: readonly ("admin" | "builder" | "member")[];
+  readonly allowedTeams?: readonly string[];
+  readonly scope: "service" | "personal";
+  readonly scopedUserId?: string;
+  readonly workItemId?: string;
+  readonly workItemRevision?: number;
+  readonly idempotent: boolean;
+  readonly createdAtMs: number;
+  readonly expiresAtMs?: number;
+  readonly status: ApprovalRequestStatus;
+  readonly resolvedAtMs?: number;
+  readonly resolvedByActorId?: string;
+  readonly receipt?: unknown;
+  readonly error?: string;
+  /** Host-keyed HMAC-SHA256 integrity tag covering immutable approval fields. */
+  readonly integrityMac?: string;
 }
 
 export interface SpendRecord {
@@ -40,7 +87,24 @@ export interface RuntimeStore {
   getStep(runId: string, stepKey: string): { readonly found: boolean; readonly value?: unknown };
   saveStep(runId: string, stepKey: string, value: unknown): void;
   getOutbox(idempotencyKey: string): OutboxRecord | undefined;
+  listOutbox(): readonly OutboxRecord[];
   saveOutbox(record: OutboxRecord): void;
+  saveApprovalRequest(record: PendingApprovalRecord): void;
+  getApprovalRequest(itemId: string): PendingApprovalRecord | undefined;
+  listApprovalRequests(filter?: {
+    readonly crewId?: string;
+    readonly status?: ApprovalRequestStatus;
+  }): readonly PendingApprovalRecord[];
+  updateApprovalStatus(
+    itemId: string,
+    patch: {
+      readonly status: ApprovalRequestStatus;
+      readonly resolvedAtMs?: number;
+      readonly resolvedByActorId?: string;
+      readonly receipt?: unknown;
+      readonly error?: string;
+    },
+  ): PendingApprovalRecord | undefined;
   recordSpend(crewId: string, amountUsd: number, timestampMs: number, source?: string): void;
   spentSince(crewId: string, sinceMs: number): number;
   /** Authoritative total spend across ALL crews and background work since `sinceMs`. */
@@ -68,6 +132,7 @@ interface PersistedState {
   spend: SpendRecord[];
   wakeStates: Record<string, CrewWakeState>;
   consumedWakes: Record<string, number>;
+  approvals: Record<string, PendingApprovalRecord>;
 }
 
 /**
@@ -102,9 +167,52 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
     getOutbox(idempotencyKey) {
       return state.outbox[idempotencyKey];
     },
+    listOutbox() {
+      return Object.values(state.outbox);
+    },
     saveOutbox(record) {
       state.outbox[record.idempotencyKey] = record;
       flush();
+    },
+    saveApprovalRequest(record) {
+      const existing = state.approvals[record.itemId];
+      // Immutable once persisted: never silently overwrite an existing approval's payload/digest/scope.
+      if (existing && existing.status !== "open") {
+        return;
+      }
+      state.approvals[record.itemId] = record;
+      flush();
+    },
+    getApprovalRequest(itemId) {
+      return state.approvals[itemId];
+    },
+    listApprovalRequests(filter) {
+      return Object.values(state.approvals).filter((r) => {
+        if (filter?.crewId && r.crewId !== filter.crewId) {
+          return false;
+        }
+        if (filter?.status && r.status !== filter.status) {
+          return false;
+        }
+        return true;
+      });
+    },
+    updateApprovalStatus(itemId, patch) {
+      const existing = state.approvals[itemId];
+      if (!existing) {
+        return undefined;
+      }
+      const next: PendingApprovalRecord = {
+        ...existing,
+        status: patch.status,
+        ...(patch.resolvedAtMs !== undefined ? { resolvedAtMs: patch.resolvedAtMs } : {}),
+        ...(patch.resolvedByActorId ? { resolvedByActorId: patch.resolvedByActorId } : {}),
+        ...(patch.receipt !== undefined ? { receipt: patch.receipt } : {}),
+        ...(patch.error !== undefined ? { error: patch.error } : {}),
+      };
+      state.approvals[itemId] = next;
+      flush();
+      return next;
     },
     recordSpend(crewId, amountUsd, timestampMs, source) {
       if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
@@ -178,7 +286,8 @@ function loadInitial(filePath?: string): PersistedState {
       spend: raw.spend ?? [],
       wakeStates: raw.wakeStates ?? {},
       consumedWakes: raw.consumedWakes ?? {},
+      approvals: raw.approvals ?? {},
     };
   }
-  return { steps: {}, outbox: {}, spend: [], wakeStates: {}, consumedWakes: {} };
+  return { steps: {}, outbox: {}, spend: [], wakeStates: {}, consumedWakes: {}, approvals: {} };
 }

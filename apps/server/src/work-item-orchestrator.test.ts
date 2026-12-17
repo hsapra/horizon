@@ -138,6 +138,7 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
     const crew = makeNonEngineeringCrew();
     const vault = createEncryptedHostVault(dir);
     vault.setNamed("llm:openai", "sk-test-workitems");
+    vault.setNamed("slack", "xoxb-test-legal");
     const store = createRuntimeStore(join(dir, "runtime.json"));
     const wiki = createOrgWiki(join(dir, "org-wiki"));
 
@@ -147,7 +148,10 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
     let verifierTurn = 0;
     let workItemId = "";
 
-    const mockFetch: typeof fetch = async (_url, init) => {
+    const mockFetch: typeof fetch = async (url, init) => {
+      if (String(url).includes("slack.com/api/chat.postMessage")) {
+        return Response.json({ ok: true, channel: "C123", ts: "1765000001.000100" });
+      }
       const msgs = parseMessages(init);
       const sys = msgs[0]?.content ?? "";
 
@@ -259,14 +263,30 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
       }
 
       if (leadTurn === 5) {
+        // Execute real external delivery through the host proxy BEFORE calling work.recordDelivery
+        return openAiJson(
+          JSON.stringify({
+            type: "tool_call",
+            tool: "slack.postMessage",
+            reason: "Publish verified regulatory digest to #legal-updates",
+            args: {
+              channel: "C123",
+              text: "Weekly FDA AI guidance digest (verified)",
+            },
+          }),
+        );
+      }
+
+      if (leadTurn === 6) {
         return openAiJson(
           JSON.stringify({
             type: "tool_call",
             tool: "work.recordDelivery",
-            reason: "Record live delivery receipt after independent verification passed",
+            reason:
+              "Record host-attested live delivery receipt after independent verification passed",
             args: {
               id: workItemId,
-              kind: "message",
+              kind: "slack.postMessage",
               target: "#legal-updates",
               summary: "Delivered verified weekly FDA AI guidance digest",
               url: "https://acme.slack.com/archives/C123/p1765000001",
@@ -392,7 +412,10 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
     const wiki = createOrgWiki(join(dir, "org-wiki"));
 
     let capturedSys = "";
-    const mockFetch: typeof fetch = async (_url, init) => {
+    const mockFetch: typeof fetch = async (url, init) => {
+      if (String(url).includes("slack.com/api/chat.postMessage")) {
+        return Response.json({ ok: true, channel: "C123", ts: "1765000001.000100" });
+      }
       const msgs = parseMessages(init);
       if (!capturedSys) {
         capturedSys = msgs[0]?.content ?? "";

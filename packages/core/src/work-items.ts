@@ -76,6 +76,14 @@ export interface WorkDeliveryReceipt {
   readonly provenance: EvidenceProvenance;
   readonly recordedAt: string;
   readonly confirmedBy?: string;
+  /** True only when attested by host execution (outbox/connector receipt), never raw model claims. */
+  readonly hostAttested?: boolean;
+  /** Authoritative RuntimeStore outbox idempotency key that backed this live delivery. */
+  readonly outboxKey?: string;
+  /** Digest binding the delivery receipt to the approved/executed payload. */
+  readonly attestationDigest?: string;
+  /** Subject revision fingerprint at the time of delivery. */
+  readonly subjectRevisionFingerprint?: string;
 }
 
 export interface WorkVerificationReceipt {
@@ -88,6 +96,8 @@ export interface WorkVerificationReceipt {
   readonly revisionFingerprint?: string;
   /** Specific scopes/components verified (e.g. paths, check names, brief sections). */
   readonly verifiedScopes?: readonly string[];
+  /** Specific acceptance criteria verified by this receipt. */
+  readonly verifiedCriteria?: readonly string[];
 }
 
 export interface WorkItem {
@@ -136,6 +146,10 @@ export interface WorkItem {
   readonly estimatedImpact?: string;
   /** What actually happened after delivery? */
   readonly measuredOutcome?: string;
+  /** When true, delivered work remains in `measuring` until real-world outcome is recorded. */
+  readonly requiresObservation?: boolean;
+  /** Latest subject revision fingerprint (git SHA/tree hash or workspace content digest). */
+  readonly currentRevisionFingerprint?: string;
   /** Optional deliverable URL (e.g. PR, report link, ticket URL). */
   readonly prUrl?: string;
   readonly humanFeedback?: readonly string[];
@@ -151,6 +165,8 @@ export interface WorkItem {
 export interface WorkCompletionPolicy {
   /** Require a live (`provenance: "recorded"`) delivery receipt before marking `delivered`/`completed`. */
   readonly requireLiveDeliveryReceipt?: boolean;
+  /** Require `hostAttested: true` on the live delivery receipt (never trusting model claims alone). */
+  readonly requireHostAttestation?: boolean;
   /** Require an independent live (`provenance: "recorded"`) verification pass before `delivered`/`completed`. */
   readonly requireIndependentVerification?: boolean;
   /** Require a recorded `measuredOutcome` before marking `completed`. */
@@ -167,6 +183,8 @@ export interface WorkTransitionValidationInput {
   readonly incomingDeliveries?: readonly WorkDeliveryReceipt[];
   readonly incomingVerifications?: readonly WorkVerificationReceipt[];
   readonly nextSuccessCriteria?: readonly string[];
+  readonly currentRevisionFingerprint?: string;
+  readonly requiredCriteria?: readonly string[];
   readonly nextMeasuredOutcome?: string;
   readonly nextPrUrl?: string;
   readonly policy?: WorkCompletionPolicy;
@@ -179,6 +197,7 @@ export type WorkTransitionErrorCode =
   | "simulated_delivery_rejected"
   | "delivery_receipt_required"
   | "verification_required"
+  | "stale_verification_evidence"
   | "outcome_required_for_completion";
 
 export type WorkTransitionResult =
@@ -217,19 +236,20 @@ function normalizeForCompare(text: string): string {
 export function hasLiveDeliveryReceipt(
   item: Pick<WorkItem, "deliveryReceipts" | "prUrl">,
   incoming?: readonly WorkDeliveryReceipt[],
-  incomingPrUrl?: string,
+  _incomingPrUrl?: string,
+  options?: { readonly requireHostAttestation?: boolean },
 ): { readonly hasLive: boolean; readonly hasOnlySimulated: boolean } {
+  // Bare URLs (prUrl) NEVER establish live delivery — a recorded WorkDeliveryReceipt is required.
   const all = [...item.deliveryReceipts, ...(incoming ?? [])];
-  const liveCount = all.filter((r) => r.provenance === "recorded").length;
-  const simulatedCount = all.filter((r) => r.provenance === "replayed").length;
-  const hasExplicitUrl = Boolean((incomingPrUrl ?? item.prUrl)?.trim());
+  const liveCount = all.filter(
+    (r) =>
+      r.provenance === "recorded" &&
+      (options?.requireHostAttestation ? r.hostAttested === true : r.hostAttested !== false),
+  ).length;
+  const simulatedCount = all.filter(
+    (r) => r.provenance === "replayed" || r.hostAttested === false,
+  ).length;
   if (liveCount > 0) {
-    return { hasLive: true, hasOnlySimulated: false };
-  }
-  if (simulatedCount > 0 && !hasExplicitUrl) {
-    return { hasLive: false, hasOnlySimulated: true };
-  }
-  if (hasExplicitUrl && simulatedCount === 0) {
     return { hasLive: true, hasOnlySimulated: false };
   }
   return { hasLive: false, hasOnlySimulated: simulatedCount > 0 };
@@ -238,11 +258,55 @@ export function hasLiveDeliveryReceipt(
 export function hasLiveVerificationPass(
   receipts: readonly WorkVerificationReceipt[],
   incoming?: readonly WorkVerificationReceipt[],
+  options?: {
+    readonly currentRevisionFingerprint?: string;
+    readonly requiredCriteria?: readonly string[];
+  },
 ): boolean {
   const all = [...receipts, ...(incoming ?? [])];
   const liveReceipts = all.filter((r) => r.provenance === "recorded");
   const latest = liveReceipts.at(-1);
-  return latest?.verdict === "pass";
+  if (latest?.verdict !== "pass") {
+    return false;
+  }
+  if (options?.currentRevisionFingerprint) {
+    if (
+      !latest.revisionFingerprint ||
+      latest.revisionFingerprint !== options.currentRevisionFingerprint
+    ) {
+      return false;
+    }
+  }
+  if (options?.requiredCriteria && options.requiredCriteria.length > 0) {
+    const matchingPasses = liveReceipts.filter(
+      (r) =>
+        r.verdict === "pass" &&
+        (!options.currentRevisionFingerprint ||
+          r.revisionFingerprint === options.currentRevisionFingerprint),
+    );
+    const hasExplicitCriteria = matchingPasses.some(
+      (r) =>
+        (r.verifiedCriteria && r.verifiedCriteria.length > 0) ||
+        (r.verifiedScopes && r.verifiedScopes.length > 0),
+    );
+    if (hasExplicitCriteria) {
+      const covered = new Set<string>();
+      for (const r of matchingPasses) {
+        for (const c of r.verifiedCriteria ?? []) {
+          covered.add(normalizeForCompare(c));
+        }
+        for (const s of r.verifiedScopes ?? []) {
+          covered.add(normalizeForCompare(s));
+        }
+      }
+      for (const req of options.requiredCriteria) {
+        if (!covered.has(normalizeForCompare(req))) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 /**
@@ -328,6 +392,7 @@ export function validateWorkItemTransition(
       },
       input.incomingDeliveries,
       input.nextPrUrl,
+      policy.requireHostAttestation ? { requireHostAttestation: true } : undefined,
     );
 
     if (deliveryCheck.hasOnlySimulated) {
@@ -350,20 +415,44 @@ export function validateWorkItemTransition(
     const requireVerify =
       policy.requireIndependentVerification === true ||
       (policy.requireIndependentVerification !== false && criteria.length > 0);
-    if (
-      requireVerify &&
-      !hasLiveVerificationPass(existing?.verificationReceipts ?? [], input.incomingVerifications)
-    ) {
-      return {
-        ok: false,
-        error: "verification_required",
-        message: `Cannot transition to "${nextStatus}" without a live independent verification pass (run a fresh verify check or record a live passing verification receipt first).`,
-      };
+    if (requireVerify) {
+      const currentRev = input.currentRevisionFingerprint ?? existing?.currentRevisionFingerprint;
+      const hasAnyLivePass = hasLiveVerificationPass(
+        existing?.verificationReceipts ?? [],
+        input.incomingVerifications,
+      );
+      if (!hasAnyLivePass) {
+        return {
+          ok: false,
+          error: "verification_required",
+          message: `Cannot transition to "${nextStatus}" without a live independent verification pass (run a fresh verify check or record a live passing verification receipt first).`,
+        };
+      }
+      if (
+        currentRev &&
+        !hasLiveVerificationPass(
+          existing?.verificationReceipts ?? [],
+          input.incomingVerifications,
+          {
+            currentRevisionFingerprint: currentRev,
+            ...(input.requiredCriteria ? { requiredCriteria: input.requiredCriteria } : {}),
+          },
+        )
+      ) {
+        return {
+          ok: false,
+          error: "stale_verification_evidence",
+          message: `Cannot transition to "${nextStatus}" using stale verification evidence; revalidate against current revision ${currentRev.slice(0, 16)}.`,
+        };
+      }
     }
   }
 
-  // 3. Objective Outcome Gate for `completed` when explicitly required by crew policy.
-  if (nextStatus === "completed" && input.policy?.requireOutcomeForCompletion) {
+  // 3. Objective Outcome Gate for `completed` when required by crew policy or item observation requirement.
+  if (
+    nextStatus === "completed" &&
+    (input.policy?.requireOutcomeForCompletion || existing?.requiresObservation)
+  ) {
     const outcome = (input.nextMeasuredOutcome ?? existing?.measuredOutcome ?? "").trim();
     if (!outcome) {
       return {

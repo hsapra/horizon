@@ -47,6 +47,7 @@ import {
 } from "./llm-adapter.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
 import { executeFleetProgram, selectDuePrograms } from "./program-runner.js";
+import { createPersistedApprovalRequest } from "./runner-connectors.js";
 import { DEFAULT_CHECKPOINT_STEPS } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import { postCrewUpdateToSlack, postInboxItemToSlack } from "./slack-bridge.js";
@@ -1354,9 +1355,55 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                     : item,
                 );
                 const pending = options.pendingWrites.get(candidate.id);
-                if (pending) {
+                const candidateApproval = options.store.getApprovalRequest(candidate.id);
+                if (pending || candidateApproval) {
                   options.pendingWrites.delete(candidate.id);
-                  options.pendingWrites.set(existing.id, { ...pending, itemId: existing.id });
+                  if (candidateApproval) {
+                    options.store.updateApprovalStatus(candidate.id, {
+                      status: "revoked",
+                      resolvedAtMs: finishedAt,
+                      error: `Superseded by deduplicated Inbox item ${existing.id}`,
+                    });
+                    createPersistedApprovalRequest({
+                      store: options.store,
+                      secretVault: options.secretVault,
+                      pendingWrites: options.pendingWrites,
+                      itemId: existing.id,
+                      idempotencyKey: candidateApproval.idempotencyKey,
+                      runId: candidateApproval.runId,
+                      crewId: candidateApproval.crewId,
+                      tool: candidateApproval.tool,
+                      args: candidateApproval.args,
+                      requestedByActor: candidateApproval.requestedByActor,
+                      ...(candidateApproval.assignedApproverId
+                        ? { assignedApproverId: candidateApproval.assignedApproverId }
+                        : {}),
+                      ...(candidateApproval.assignedApproverName
+                        ? { assignedApproverName: candidateApproval.assignedApproverName }
+                        : {}),
+                      allowedRoles: candidateApproval.allowedRoles,
+                      ...(candidateApproval.allowedTeams
+                        ? { allowedTeams: candidateApproval.allowedTeams }
+                        : {}),
+                      scope: candidateApproval.scope,
+                      ...(candidateApproval.scopedUserId
+                        ? { scopedUserId: candidateApproval.scopedUserId }
+                        : {}),
+                      ...(candidateApproval.workItemId
+                        ? { workItemId: candidateApproval.workItemId }
+                        : {}),
+                      ...(candidateApproval.workItemRevision !== undefined
+                        ? { workItemRevision: candidateApproval.workItemRevision }
+                        : {}),
+                      idempotent: candidateApproval.idempotent,
+                      createdAtMs: candidateApproval.createdAtMs,
+                      ...(candidateApproval.expiresAtMs !== undefined
+                        ? { expiresAtMs: candidateApproval.expiresAtMs }
+                        : {}),
+                    });
+                  } else if (pending) {
+                    options.pendingWrites.set(existing.id, { ...pending, itemId: existing.id });
+                  }
                 }
               }
               continue;

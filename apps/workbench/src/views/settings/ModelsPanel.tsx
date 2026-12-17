@@ -83,7 +83,6 @@ export function ModelsPanel({
     setSaving(false);
     if (res.ok) {
       onModelSaved(res.data.orgModel);
-      setOpenPicker(null);
     }
   }
 

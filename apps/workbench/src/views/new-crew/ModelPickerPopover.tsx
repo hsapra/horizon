@@ -265,6 +265,14 @@ export function findFamilyMatch(
   };
 }
 
+function matchEffort(fam: ModelFamily, desired: ReasoningEffort) {
+  return (
+    fam.efforts.find((e) => e.effort === desired) ??
+    fam.efforts.find((e) => e.effort === "medium") ??
+    fam.efforts[0]
+  );
+}
+
 const FAV_STORAGE_KEY = "horizon.favoriteModels";
 
 function loadFavorites(): readonly string[] {
@@ -375,8 +383,7 @@ export function ModelPickerPopover({
           const prov = providers.find((p) => p.id === fam.providerId);
           if (prov?.connected) {
             e.preventDefault();
-            const eff =
-              fam.efforts.find((opt) => opt.effort === activeMatch.effort) ?? fam.efforts[0];
+            const eff = matchEffort(fam, activeMatch.effort);
             void onSelect(prov, eff?.modelId ?? fam.defaultModelId, eff?.effort, currentSpeed);
           }
         }
@@ -409,10 +416,7 @@ export function ModelPickerPopover({
         const prov = fam ? providers.find((p) => p.id === fam.providerId) : null;
         if (fam && prov?.connected) {
           e.preventDefault();
-          const matched =
-            fam.efforts.find((opt) => opt.effort === activeMatch.effort) ??
-            fam.efforts.find((opt) => opt.effort === "medium") ??
-            fam.efforts[0];
+          const matched = matchEffort(fam, activeMatch.effort);
           void onSelect(
             prov,
             matched?.modelId ?? fam.defaultModelId,
@@ -431,11 +435,7 @@ export function ModelPickerPopover({
     if (!prov?.connected) {
       return;
     }
-    const desiredEffort = effortOverride ?? activeMatch.effort;
-    const matched =
-      fam.efforts.find((e) => e.effort === desiredEffort) ??
-      fam.efforts.find((e) => e.effort === "medium") ??
-      fam.efforts[0];
+    const matched = matchEffort(fam, effortOverride ?? activeMatch.effort);
     void onSelect(prov, matched?.modelId ?? fam.defaultModelId, matched?.effort, currentSpeed);
   }
 

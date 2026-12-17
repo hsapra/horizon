@@ -181,13 +181,6 @@ export function resolveFleetModels(
   if (config.provider === "openai") {
     if (config.mode === "cli") {
       const selected = config.model?.trim();
-      if (tier === "frontier") {
-        return {
-          lead: selected || "gpt-6.3-astra",
-          specialist: selected || "gpt-6.2-sol",
-          fast: "gpt-6-luna",
-        };
-      }
       if (tier === "economy") {
         return {
           lead: selected || "gpt-6-luna",
@@ -619,18 +612,15 @@ export async function invokeOrgModel(
       options?.modelOverride ||
       config.model ||
       (request.model !== "default" ? request.model : undefined);
-    const effort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
+    const rawEffort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
+    const effort = rawEffort && REASONING_EFFORTS.includes(rawEffort) ? rawEffort : undefined;
     const args = [
       "exec",
       "--skip-git-repo-check",
       "--ephemeral",
-      "--ignore-user-config",
-      "--ignore-rules",
       "--sandbox",
       "read-only",
       "--json",
-      "-c",
-      'approval_policy="never"',
       ...(model ? ["-m", model] : []),
       ...(effort ? ["-c", `model_reasoning_effort="${effort}"`] : []),
       "-",

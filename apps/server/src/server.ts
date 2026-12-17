@@ -365,6 +365,12 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     return pending;
   };
 
+  const invalidateDoctor = () => {
+    doctorGeneration += 1;
+    doctorCache = null;
+    doctorInflight = null;
+  };
+
   const getDoctor = (refresh = false): Promise<HostDoctorReport> => {
     if (!refresh && doctorCache) {
       if (nowMs() - doctorCache.fetchedAtMs >= DOCTOR_CACHE_TTL_MS) {
@@ -373,17 +379,9 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       return Promise.resolve(doctorCache.report);
     }
     if (refresh) {
-      doctorGeneration += 1;
-      doctorCache = null;
-      doctorInflight = null;
+      invalidateDoctor();
     }
     return refreshDoctor();
-  };
-
-  const invalidateDoctor = () => {
-    doctorGeneration += 1;
-    doctorCache = null;
-    doctorInflight = null;
   };
 
   bus.subscribe("*", (evt) => {

@@ -67,7 +67,7 @@ export function SetupWizard(props: SetupWizardProps) {
     loadSamples: false,
   });
   const [orgUrl, setOrgUrl] = useState(props.controlPlaneUrl);
-  const host = useHostInfo(api, connection);
+  const host = useHostInfo(api, connection, exists || Boolean(api.getToken()));
   const live = connection === "live";
   const step = SETUP_STEPS[index]?.id ?? "org";
   const [title, subtitle] = TITLES[step];

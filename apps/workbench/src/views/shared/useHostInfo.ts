@@ -7,7 +7,7 @@ import type {
 } from "../../api/controlPlane";
 import { type Connection, FALLBACK_PROVIDERS, modelRows } from "../onboarding/setupFlow";
 
-export function useHostInfo(api: ControlPlane, connection: Connection) {
+export function useHostInfo(api: ControlPlane, connection: Connection, canFetchProviders = true) {
   const [doctor, setDoctor] = useState<Doctor | null>(null);
   const [providers, setProviders] =
     useState<readonly SandboxProviderManifest[]>(FALLBACK_PROVIDERS);
@@ -22,10 +22,13 @@ export function useHostInfo(api: ControlPlane, connection: Connection) {
 
   useEffect(() => {
     recheck();
-    if (live) {
+  }, [recheck]);
+
+  useEffect(() => {
+    if (live && canFetchProviders) {
       void api.listSandboxProviders().then((r) => r.ok && setProviders(r.data.providers));
     }
-  }, [api, live, recheck]);
+  }, [api, live, canFetchProviders]);
 
   return {
     doctor,

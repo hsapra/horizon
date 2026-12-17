@@ -8,6 +8,7 @@ import type {
   SpeedMode,
 } from "../../api/controlPlane";
 import { type ProviderLogoId, ProviderMark } from "../../components/ProviderLogo";
+import { useDismiss } from "../../components/useDismiss";
 import {
   ModelPickerPopover,
   type ResolvedProvider,
@@ -60,7 +61,11 @@ export function ComposerBar({
   const [modelStatus, setModelStatus] = useState<OrgModelStatus | null>(null);
   const [popover, setPopover] = useState<"models" | "tools" | null>(null);
   const [savingModel, setSavingModel] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const toolsRef = useRef<HTMLElement>(null);
+  const toolsTriggerRef = useRef<HTMLButtonElement>(null);
+  const modelsTriggerRef = useRef<HTMLButtonElement>(null);
+  const closePopover = () => setPopover(null);
+  useDismiss([toolsRef, toolsTriggerRef], popover === "tools", closePopover);
 
   useEffect(() => {
     if (!api || offline) {
@@ -82,28 +87,6 @@ export function ComposerBar({
       cancelled = true;
     };
   }, [api, offline]);
-
-  useEffect(() => {
-    if (!popover) {
-      return;
-    }
-    function onDocClick(event: MouseEvent) {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
-        setPopover(null);
-      }
-    }
-    function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setPopover(null);
-      }
-    }
-    document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [popover]);
 
   const providers = useMemo(
     () => resolveModelProviders(doctor, modelStatus),
@@ -145,20 +128,22 @@ export function ComposerBar({
   const unconnectedSurfaces = ALL_SURFACES.filter((s) => !connectedIds.has(s.id));
 
   return (
-    <div ref={wrapRef} className="sticky bottom-0 pt-2 pb-6">
+    <div className="sticky bottom-0 pt-2 pb-6">
       {popover === "models" ? (
         <ModelPickerPopover
           providers={providers}
           active={modelStatus?.orgModel ?? null}
           saving={savingModel}
+          anchorRef={modelsTriggerRef}
           onSelect={pickModel}
-          onClose={() => setPopover(null)}
+          onClose={closePopover}
           onOpenSettings={onOpenSettings}
         />
       ) : null}
 
       {popover === "tools" ? (
         <section
+          ref={toolsRef}
           aria-label="Connected tools"
           className="fade-in absolute bottom-full left-0 z-[var(--z-dropdown)] mb-2 w-[min(360px,100%)] overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--bg)] shadow-[var(--shadow-pop)]"
         >
@@ -251,6 +236,7 @@ export function ComposerBar({
 
         <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-2">
           <button
+            ref={toolsTriggerRef}
             type="button"
             aria-expanded={popover === "tools"}
             onClick={() => setPopover(popover === "tools" ? null : "tools")}
@@ -286,6 +272,7 @@ export function ComposerBar({
 
           <div className="flex items-center gap-1.5">
             <button
+              ref={modelsTriggerRef}
               type="button"
               aria-expanded={popover === "models"}
               onClick={() => setPopover(popover === "models" ? null : "models")}

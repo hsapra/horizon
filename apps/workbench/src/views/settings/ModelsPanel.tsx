@@ -37,7 +37,8 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
   const [modelStatus, setModelStatus] = useState<OrgModelStatus | null>(null);
   const [openPicker, setOpenPicker] = useState<PickerTarget>(null);
   const [saving, setSaving] = useState(false);
-  const pickerAreaRef = useRef<HTMLDivElement>(null);
+  const orgTriggerRef = useRef<HTMLButtonElement>(null);
+  const wikiTriggerRef = useRef<HTMLButtonElement>(null);
 
   const loadStatus = useCallback(async () => {
     if (offline) {
@@ -52,28 +53,6 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
-
-  useEffect(() => {
-    if (!openPicker) {
-      return;
-    }
-    function onDocClick(e: MouseEvent) {
-      if (pickerAreaRef.current && !pickerAreaRef.current.contains(e.target as Node)) {
-        setOpenPicker(null);
-      }
-    }
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        setOpenPicker(null);
-      }
-    }
-    document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [openPicker]);
 
   const providers = useMemo(
     () => resolveModelProviders(doctor, modelStatus),
@@ -126,92 +105,94 @@ export function ModelsPanel({ routes, ...rest }: ModelsPanelProps) {
 
   return (
     <div className="border-t border-[var(--border)]">
-      <div ref={pickerAreaRef}>
-        <Band title="Model routing">
-          <div className="relative">
-            <Row
-              icon={<Sparkles className="h-4 w-4" />}
-              name="Default crew model"
-              detail={
-                <span className="inline-flex items-center gap-1.5">
-                  <ProviderMark id={orgMatch.providerId} size={13} />
-                  <span>{orgMatch.pillLabel}</span>
-                </span>
+      <Band title="Model routing">
+        <div className="relative">
+          <Row
+            icon={<Sparkles className="h-4 w-4" />}
+            name="Default crew model"
+            detail={
+              <span className="inline-flex items-center gap-1.5">
+                <ProviderMark id={orgMatch.providerId} size={13} />
+                <span>{orgMatch.pillLabel}</span>
+              </span>
+            }
+            trailing={
+              <RowButton
+                ref={orgTriggerRef}
+                disabled={offline}
+                aria-expanded={openPicker === "org"}
+                onClick={() => setOpenPicker((v) => (v === "org" ? null : "org"))}
+              >
+                Choose model
+              </RowButton>
+            }
+          />
+          {openPicker === "org" ? (
+            <ModelPickerPopover
+              providers={providers}
+              active={modelStatus?.orgModel ?? null}
+              saving={saving}
+              placement="down"
+              anchorRef={orgTriggerRef}
+              onSelect={(prov, modelId, effort, speed) =>
+                handleSelect("org", prov, modelId, effort, speed)
               }
-              trailing={
+              onClose={() => setOpenPicker(null)}
+            />
+          ) : null}
+        </div>
+        <div className="relative">
+          <Row
+            icon={<BookOpen className="h-4 w-4" />}
+            name="Company Knowledge wiki"
+            detail={
+              wikiSelection ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <ProviderMark id={wikiMatch.providerId} size={13} />
+                  <span>{wikiMatch.pillLabel}</span>
+                </span>
+              ) : (
+                `Follows default crew model · ${orgMatch.pillLabel}`
+              )
+            }
+            trailing={
+              <div className="flex items-center gap-2">
+                {wikiSelection ? (
+                  <button
+                    type="button"
+                    disabled={offline || saving}
+                    onClick={() => void handleResetWikiModel()}
+                    className="text-[12.5px] text-[var(--muted)] hover:text-[var(--ink)] hover:underline disabled:opacity-50"
+                  >
+                    Use default
+                  </button>
+                ) : null}
                 <RowButton
+                  ref={wikiTriggerRef}
                   disabled={offline}
-                  aria-expanded={openPicker === "org"}
-                  onClick={() => setOpenPicker((v) => (v === "org" ? null : "org"))}
+                  aria-expanded={openPicker === "wiki"}
+                  onClick={() => setOpenPicker((v) => (v === "wiki" ? null : "wiki"))}
                 >
                   Choose model
                 </RowButton>
+              </div>
+            }
+          />
+          {openPicker === "wiki" ? (
+            <ModelPickerPopover
+              providers={providers}
+              active={wikiSelection ?? modelStatus?.orgModel ?? null}
+              saving={saving}
+              placement="down"
+              anchorRef={wikiTriggerRef}
+              onSelect={(prov, modelId, effort, speed) =>
+                handleSelect("wiki", prov, modelId, effort, speed)
               }
+              onClose={() => setOpenPicker(null)}
             />
-            {openPicker === "org" ? (
-              <ModelPickerPopover
-                providers={providers}
-                active={modelStatus?.orgModel ?? null}
-                saving={saving}
-                placement="down"
-                onSelect={(prov, modelId, effort, speed) =>
-                  handleSelect("org", prov, modelId, effort, speed)
-                }
-                onClose={() => setOpenPicker(null)}
-              />
-            ) : null}
-          </div>
-          <div className="relative">
-            <Row
-              icon={<BookOpen className="h-4 w-4" />}
-              name="Company Knowledge wiki"
-              detail={
-                wikiSelection ? (
-                  <span className="inline-flex items-center gap-1.5">
-                    <ProviderMark id={wikiMatch.providerId} size={13} />
-                    <span>{wikiMatch.pillLabel}</span>
-                  </span>
-                ) : (
-                  `Follows default crew model · ${orgMatch.pillLabel}`
-                )
-              }
-              trailing={
-                <div className="flex items-center gap-2">
-                  {wikiSelection ? (
-                    <button
-                      type="button"
-                      disabled={offline || saving}
-                      onClick={() => void handleResetWikiModel()}
-                      className="text-[12.5px] text-[var(--muted)] hover:text-[var(--ink)] hover:underline disabled:opacity-50"
-                    >
-                      Use default
-                    </button>
-                  ) : null}
-                  <RowButton
-                    disabled={offline}
-                    aria-expanded={openPicker === "wiki"}
-                    onClick={() => setOpenPicker((v) => (v === "wiki" ? null : "wiki"))}
-                  >
-                    Choose model
-                  </RowButton>
-                </div>
-              }
-            />
-            {openPicker === "wiki" ? (
-              <ModelPickerPopover
-                providers={providers}
-                active={wikiSelection ?? modelStatus?.orgModel ?? null}
-                saving={saving}
-                placement="down"
-                onSelect={(prov, modelId, effort, speed) =>
-                  handleSelect("wiki", prov, modelId, effort, speed)
-                }
-                onClose={() => setOpenPicker(null)}
-              />
-            ) : null}
-          </div>
-        </Band>
-      </div>
+          ) : null}
+        </div>
+      </Band>
       <ModelsConfigPanel
         {...rest}
         initialMonthlyCapUsd={modelStatus?.orgModel.monthlyCapUsd}

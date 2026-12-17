@@ -1,12 +1,17 @@
 import { type RefObject, useEffect } from "react";
 
-export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, onClose: () => void) {
+export function useDismiss(
+  ref: RefObject<HTMLElement | null> | readonly RefObject<HTMLElement | null>[],
+  open: boolean,
+  onClose: () => void,
+) {
   useEffect(() => {
     if (!open) {
       return;
     }
     function handlePointer(event: PointerEvent) {
-      if (ref.current && !ref.current.contains(event.target as Node)) {
+      const refs = Array.isArray(ref) ? ref : [ref];
+      if (!refs.some((r) => r.current?.contains(event.target as Node))) {
         onClose();
       }
     }

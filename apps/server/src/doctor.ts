@@ -5,12 +5,15 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { DEFAULT_CONNECTOR_REGISTRY, type OrgConnectorId } from "@horizon/proxy";
 import { detectLocalSandboxDriver } from "@horizon/sandbox";
+import { REASONING_EFFORTS, type ReasoningEffort } from "./llm-adapter.js";
 
 const execFileAsync = promisify(execFile);
 
+/** Each effort's `modelId` is the `--model` value that runs it; agy gives each effort its own id. */
 export interface DetectedCliModel {
   readonly id: string;
   readonly label: string;
+  readonly efforts: readonly { readonly effort: ReasoningEffort; readonly modelId: string }[];
 }
 
 export interface DetectedCliStatus {
@@ -39,23 +42,151 @@ export interface HostDoctorReport {
   readonly githubCli?: GitHubCliStatus;
 }
 
+function asEffort(value: string): ReasoningEffort | null {
+  return REASONING_EFFORTS.find((e) => e === value.toLowerCase()) ?? null;
+}
+
+function uniformEfforts(id: string, efforts: readonly string[]): DetectedCliModel["efforts"] {
+  return efforts.flatMap((e) => {
+    const effort = asEffort(e);
+    return effort ? [{ effort, modelId: id }] : [];
+  });
+}
+
+/** `agy models` prints `<id>\t<label>`, one row per effort variant (`gemini-4-neon-high`). */
+function parseAgyModels(output: string): readonly DetectedCliModel[] {
+  const byBase = new Map<
+    string,
+    { label: string; efforts: DetectedCliModel["efforts"][number][] }
+  >();
+  for (const rawLine of output.split("\n")) {
+    const [id = "", label = ""] = rawLine
+      .trim()
+      .split("\t")
+      .map((part) => part.trim());
+    if (!id || !label || id.includes(" ")) {
+      continue;
+    }
+    const suffix = /^(.*)-([a-z]+)$/.exec(id);
+    const effort = suffix?.[2] ? asEffort(suffix[2]) : null;
+    const baseId = effort && suffix?.[1] ? suffix[1] : id;
+    const entry = byBase.get(baseId) ?? {
+      label: effort ? label.replace(/\s*\([^)]*\)$/, "") : label,
+      efforts: [],
+    };
+    if (effort) {
+      entry.efforts.push({ effort, modelId: id });
+    }
+    byBase.set(baseId, entry);
+  }
+  return [...byBase].map(([id, entry]) => ({
+    id,
+    label: entry.label,
+    efforts: REASONING_EFFORTS.flatMap((e) => entry.efforts.filter((v) => v.effort === e)),
+  }));
+}
+
+/** Claude Code answers an `initialize` control request with every model it can run. */
+function parseClaudeModels(output: string): readonly DetectedCliModel[] {
+  for (const line of output.split("\n")) {
+    if (!line.includes('"control_response"')) {
+      continue;
+    }
+    const parsed = JSON.parse(line) as {
+      response?: {
+        response?: {
+          models?: {
+            value: string;
+            displayName?: string;
+            supportsEffort?: boolean;
+            supportedEffortLevels?: string[];
+          }[];
+        };
+      };
+    };
+    // `default` is a pointer at another listed model, not a model of its own.
+    return (parsed.response?.response?.models ?? [])
+      .filter((m) => m.value && m.value !== "default")
+      .map((m) => ({
+        id: m.value,
+        label: m.displayName?.trim() || m.value,
+        efforts: m.supportsEffort ? uniformEfforts(m.value, m.supportedEffortLevels ?? []) : [],
+      }));
+  }
+  return [];
+}
+
+function parseCodexModels(output: string): readonly DetectedCliModel[] {
+  const parsed = JSON.parse(output) as {
+    models?: {
+      slug: string;
+      display_name?: string;
+      visibility?: string;
+      supported_reasoning_levels?: { effort: string }[];
+    }[];
+  };
+  return (parsed.models ?? [])
+    .filter((m) => m.visibility === "list")
+    .map((m) => ({
+      id: m.slug,
+      label: m.display_name?.trim() || m.slug,
+      efforts: uniformEfforts(
+        m.slug,
+        (m.supported_reasoning_levels ?? []).map((l) => l.effort),
+      ),
+    }));
+}
+
+async function listClaudeModels(): Promise<readonly DetectedCliModel[]> {
+  const run = execFileAsync(
+    resolveCliExecutable("claude"),
+    [
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--setting-sources",
+      "",
+      "--no-session-persistence",
+    ],
+    { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  run.child.stdin?.end(
+    `${JSON.stringify({ type: "control_request", request_id: "models", request: { subtype: "initialize" } })}\n`,
+  );
+  return parseClaudeModels((await run).stdout);
+}
+
+async function listCodexModels(): Promise<readonly DetectedCliModel[]> {
+  const { stdout } = await execFileAsync(resolveCliExecutable("codex"), ["debug", "models"], {
+    timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return parseCodexModels(stdout);
+}
+
 const CLI_SPECS: readonly {
   readonly id: DetectedCliStatus["id"];
   readonly binary: DetectedCliStatus["binary"];
   readonly authArgs: readonly string[];
   readonly loginCommand: string;
+  readonly listModels?: () => Promise<readonly DetectedCliModel[]>;
 }[] = [
   {
     id: "anthropic",
     binary: "claude",
     authArgs: ["auth", "status"],
     loginCommand: "claude auth login",
+    listModels: listClaudeModels,
   },
   {
     id: "openai",
     binary: "codex",
     authArgs: ["login", "status"],
     loginCommand: "codex login",
+    listModels: listCodexModels,
   },
   {
     id: "gemini",
@@ -64,23 +195,6 @@ const CLI_SPECS: readonly {
     loginCommand: "agy login",
   },
 ];
-
-function parseAgyModels(output: string): readonly DetectedCliModel[] {
-  const models: DetectedCliModel[] = [];
-  for (const rawLine of output.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("Fetching ")) {
-      continue;
-    }
-    const parts = line.split("\t");
-    const id = parts[0]?.trim();
-    const label = parts[1]?.trim();
-    if (id && label && !id.includes(" ")) {
-      models.push({ id, label });
-    }
-  }
-  return models;
-}
 
 export function resolveCliExecutable(binary: string): string {
   const home = homedir();
@@ -235,12 +349,17 @@ export async function runHostDoctor(
           }
           const auth = await probeCommand(spec.binary, spec.authArgs);
           const loggedOut = /not logged in|unauthenticated|login required/i.test(auth.out);
+          const authenticated = auth.ok && !loggedOut;
+          // An unreadable model list leaves the picker on its static list.
+          const models =
+            authenticated && spec.listModels ? await spec.listModels().catch(() => []) : [];
           return {
             id: spec.id,
             binary: spec.binary,
             installed: true,
-            authenticated: auth.ok && !loggedOut,
+            authenticated,
             loginCommand: spec.loginCommand,
+            ...(models.length > 0 ? { models } : {}),
           };
         }),
       );

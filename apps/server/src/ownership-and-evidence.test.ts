@@ -14,6 +14,7 @@ import { isToolAllowedForWorker, validateWorkerAssignment } from "./fleet-worker
 import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
 import { type BuiltInToolContext, executeBuiltInTool } from "./runner-tools.js";
 import { type SandboxManager, createSandboxManager } from "./sandbox-manager.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -98,19 +99,14 @@ describe("PR #34: Truncation fixes, pre-dispatch capability validation, reusable
         messages?: { role: string; content: string }[];
       };
       capturedWorkerPrompts.push(body.messages?.[1]?.content ?? "");
-      return Response.json({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: "final",
-                summary: "Received full assignment including commit instructions.",
-                findings: ["CRITICAL_TAIL_COMMIT_STEP confirmed"],
-              }),
-            },
-          },
-        ],
-      });
+      return scriptedOpenAiReply(
+        init,
+        JSON.stringify({
+          type: "final",
+          summary: "Received full assignment including commit instructions.",
+          findings: ["CRITICAL_TAIL_COMMIT_STEP confirmed"],
+        }),
+      );
     };
 
     const ctx = makeContext({ dir, fetchImpl: mockFetch, sandboxManager });
@@ -329,49 +325,34 @@ describe("PR #34: Truncation fixes, pre-dispatch capability validation, reusable
       prompts.push(body.messages?.[1]?.content ?? "");
       callIdx += 1;
       if (callIdx === 1) {
-        return Response.json({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  type: "final",
-                  summary: "Implemented initial retry queue handler in src/retry.ts",
-                  findings: ["src/retry.ts updated"],
-                }),
-              },
-            },
-          ],
-        });
+        return scriptedOpenAiReply(
+          init,
+          JSON.stringify({
+            type: "final",
+            summary: "Implemented initial retry queue handler in src/retry.ts",
+            findings: ["src/retry.ts updated"],
+          }),
+        );
       }
       if (callIdx === 2) {
-        return Response.json({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  type: "final",
-                  verdict: "fail",
-                  summary: "Missing jitter backoff on retry attempt 3 in src/retry.ts:44",
-                  findings: ["Add bounded jitter in src/retry.ts:44"],
-                }),
-              },
-            },
-          ],
-        });
+        return scriptedOpenAiReply(
+          init,
+          JSON.stringify({
+            type: "final",
+            verdict: "fail",
+            summary: "Missing jitter backoff on retry attempt 3 in src/retry.ts:44",
+            findings: ["Add bounded jitter in src/retry.ts:44"],
+          }),
+        );
       }
-      return Response.json({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: "final",
-                summary: "Resolved jitter backoff finding in src/retry.ts:44",
-                findings: ["Jitter added and verified"],
-              }),
-            },
-          },
-        ],
-      });
+      return scriptedOpenAiReply(
+        init,
+        JSON.stringify({
+          type: "final",
+          summary: "Resolved jitter backoff finding in src/retry.ts:44",
+          findings: ["Jitter added and verified"],
+        }),
+      );
     };
 
     const ctx = makeContext({ dir, fetchImpl: mockFetch });

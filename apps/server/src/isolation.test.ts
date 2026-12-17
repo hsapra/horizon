@@ -1270,49 +1270,43 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       const url = String(input);
       if (url.includes("api.anthropic.com/v1/messages")) {
         const bodyStr = String(init?.body ?? "");
-        // Guardrail/inbox-writer helper calls vs main runner step
-        if (bodyStr.includes("queued_for_inbox")) {
-          return new Response(
-            JSON.stringify({
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    type: "final",
-                    status: "progressed",
-                    action: "Queued comment",
-                    summary: "Waiting on approval for issue #7.",
-                    nextCheckSeconds: 60,
-                  }),
-                },
-              ],
-              usage: { input_tokens: 10, output_tokens: 10 },
-            }),
-            { status: 200 },
-          );
-        }
-        tickCall += 1;
-        return new Response(
-          JSON.stringify({
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({
-                  type: "tool_call",
-                  tool: "github.commentIssue",
-                  args: {
-                    repo: "acme/app",
-                    issueNumber: 7,
-                    body: `Shipped fix attempt #${tickCall}`,
-                  },
-                  reason: `Attempt #${tickCall} to comment on acme/app#7`,
-                }),
+        const request = JSON.parse(bodyStr) as { tools?: unknown[] };
+        const queued = bodyStr.includes("queued_for_inbox");
+        if (!queued) tickCall += 1;
+        const input = queued
+          ? {
+              status: "progressed",
+              action: "Queued comment",
+              summary: "Waiting on approval for issue #7.",
+              nextCheckSeconds: 60,
+            }
+          : {
+              args: {
+                repo: "acme/app",
+                issueNumber: 7,
+                body: `Shipped fix attempt #${tickCall}`,
               },
-            ],
-            usage: { input_tokens: 10, output_tokens: 10 },
-          }),
-          { status: 200 },
-        );
+              reason: `Attempt #${tickCall} to comment on acme/app#7`,
+            };
+        const block = request.tools?.length
+          ? {
+              type: "tool_use",
+              id: "toolu_fixture",
+              name: queued ? "finish" : "github__commentIssue",
+              input,
+            }
+          : {
+              type: "text",
+              text: JSON.stringify(
+                queued
+                  ? { type: "final", ...input }
+                  : { type: "tool_call", tool: "github.commentIssue", ...input },
+              ),
+            };
+        return Response.json({
+          content: [block],
+          usage: { input_tokens: 10, output_tokens: 10 },
+        });
       }
       if (url.includes("api.github.com")) {
         if (init?.method === "POST") {

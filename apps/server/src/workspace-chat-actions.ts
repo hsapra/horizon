@@ -8,7 +8,7 @@ import {
 } from "@horizon/core";
 import { utcDayStartMs } from "@horizon/runtime";
 import { rollbackMaterializedHarnessPatch } from "./daemon-helpers.js";
-import type { OrgModelConfig, ReasoningEffort } from "./llm-adapter.js";
+import { type OrgModelConfig, REASONING_EFFORTS, type ReasoningEffort } from "./llm-adapter.js";
 import { type RouteContext, canMutateCrew } from "./routes/context.js";
 import { applyLiveSteeringNudge, createOwnerSteeringSuggestion } from "./routes/crews.js";
 import { resolveInboxItemServerSide } from "./routes/org.js";
@@ -22,7 +22,7 @@ import {
 } from "./workspace-chat-types.js";
 
 const VALID_AUTONOMY = new Set<AutonomyTier>(["shadow", "propose", "guarded", "autonomous"]);
-const VALID_EFFORT = new Set<ReasoningEffort>(["low", "medium", "high", "xhigh", "max"]);
+const VALID_EFFORT = new Set<ReasoningEffort>(REASONING_EFFORTS);
 const VALID_SPEED = new Set<"standard" | "fast">(["standard", "fast"]);
 
 function failReceipt(

@@ -1,5 +1,5 @@
 import { Check } from "lucide-react";
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 
 export const INPUT =
   "h-8 min-w-0 rounded-[7px] border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[13px] outline-none transition-[border-color] duration-150 placeholder:text-[var(--muted)] focus:border-[var(--accent)]";
@@ -50,7 +50,7 @@ export function Checking() {
 export function RowButton({
   children,
   ...rest
-}: ButtonHTMLAttributes<HTMLButtonElement> & { readonly children: ReactNode }) {
+}: ComponentProps<"button"> & { readonly children: ReactNode }) {
   return (
     <button
       type="button"

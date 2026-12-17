@@ -31,7 +31,7 @@ export interface RunOutcomeAxes {
 
 export interface RunScoreInput {
   readonly validFinal: boolean;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: "progressed" | "needs_human_input" | "waiting" | "blocked";
   /** True during counterfactual replay/simulation — simulated outputs NEVER establish live delivery. */
   readonly isReplay?: boolean;
   readonly toolErrorCount: number;
@@ -239,7 +239,7 @@ function isErrorObject(val: unknown): boolean {
 export function extractRunScoreSignalsFromEvents(params: {
   readonly events: readonly TraceEvent[];
   readonly validFinal: boolean;
-  readonly status: "progressed" | "needs_human_input";
+  readonly status: RunScoreInput["status"];
   readonly isReplay?: boolean;
   readonly groundedKpiReadings: number;
   readonly authoredArtifactCount?: number;

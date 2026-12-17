@@ -1,6 +1,7 @@
 import { Check, Plus, Search, Star, Zap } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  CliModel,
   Doctor,
   ModelMode,
   ModelProvider,
@@ -10,6 +11,7 @@ import type {
   SpeedMode,
 } from "../../api/controlPlane";
 import { ProviderMark } from "../../components/ProviderLogo";
+import { useDismiss } from "../../components/useDismiss";
 
 export interface ModelFamily {
   readonly key: string;
@@ -41,7 +43,6 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   max: "Max",
 };
 
-const EFFORT_ORDER: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const FULL_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const STANDARD_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high"];
 
@@ -51,119 +52,37 @@ function makeUniformFamily(
   label: string,
   efforts: readonly ReasoningEffort[],
 ): ModelFamily {
-  const shortLabel = label.replace(/^(Claude|Gemini|OpenAI)\s+/i, "");
-  return {
-    key: `${providerId}:${id}`,
-    providerId,
+  return toFamily(providerId, {
+    id,
     label,
-    shortLabel,
-    defaultModelId: id,
-    efforts: efforts.map((effort) => ({ effort, label: EFFORT_LABELS[effort], modelId: id })),
+    efforts: efforts.map((effort) => ({ effort, modelId: id })),
+  });
+}
+
+function toFamily(providerId: ModelProvider, model: CliModel): ModelFamily {
+  return {
+    key: `${providerId}:${model.id}`,
+    providerId,
+    label: model.label,
+    shortLabel: model.label.replace(/^(Claude|Gemini|OpenAI)\s+/i, ""),
+    defaultModelId:
+      model.efforts.find((e) => e.effort === "medium")?.modelId ??
+      model.efforts[0]?.modelId ??
+      model.id,
+    efforts: model.efforts.map((e) => ({ ...e, label: EFFORT_LABELS[e.effort] })),
   };
-}
-
-function parseEffortSuffix(
-  id: string,
-  label: string,
-): {
-  readonly baseId: string;
-  readonly baseLabel: string;
-  readonly effort: ReasoningEffort;
-} | null {
-  const idMatch = id.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
-  if (!idMatch?.[1] || !idMatch[2]) {
-    return null;
-  }
-  const effort = idMatch[2].toLowerCase() as ReasoningEffort;
-  const baseLabel = label.replace(/\s*\((Low|Medium|High|XHigh|Extra High|Max)\)\s*$/i, "").trim();
-  return { baseId: idMatch[1], baseLabel: baseLabel || idMatch[1], effort };
-}
-
-function groupCliModels(
-  providerId: ModelProvider,
-  rawModels: readonly { readonly id: string; readonly label: string }[],
-): readonly ModelFamily[] {
-  const map = new Map<
-    string,
-    {
-      label: string;
-      variants: Map<ReasoningEffort, string>;
-      standaloneId?: string;
-    }
-  >();
-
-  for (const m of rawModels) {
-    const parsed = parseEffortSuffix(m.id, m.label);
-    if (parsed) {
-      const existing = map.get(parsed.baseId) ?? {
-        label: parsed.baseLabel,
-        variants: new Map<ReasoningEffort, string>(),
-      };
-      existing.variants.set(parsed.effort, m.id);
-      map.set(parsed.baseId, existing);
-    } else {
-      map.set(m.id, {
-        label: m.label,
-        variants: new Map(),
-        standaloneId: m.id,
-      });
-    }
-  }
-
-  const out: ModelFamily[] = [];
-  for (const [baseId, entry] of map.entries()) {
-    const shortLabel = entry.label.replace(/^(Claude|Gemini)\s+/i, "");
-    if (entry.variants.size > 0) {
-      const efforts = EFFORT_ORDER.filter((e) => entry.variants.has(e)).map((effort) => ({
-        effort,
-        label: EFFORT_LABELS[effort],
-        modelId: entry.variants.get(effort) ?? baseId,
-      }));
-      const defaultModelId =
-        entry.variants.get("medium") ?? entry.variants.get("high") ?? efforts[0]?.modelId ?? baseId;
-      out.push({
-        key: `${providerId}:${baseId}`,
-        providerId,
-        label: entry.label,
-        shortLabel,
-        defaultModelId,
-        efforts,
-      });
-    } else {
-      const id = entry.standaloneId ?? baseId;
-      out.push({
-        key: `${providerId}:${id}`,
-        providerId,
-        label: entry.label,
-        shortLabel,
-        defaultModelId: id,
-        efforts: STANDARD_EFFORTS.map((effort) => ({
-          effort,
-          label: EFFORT_LABELS[effort],
-          modelId: id,
-        })),
-      });
-    }
-  }
-  return out;
 }
 
 const STATIC_CATALOG: readonly {
   readonly id: ModelProvider;
   readonly name: string;
   readonly defaultMode: ModelMode;
-  readonly cliFamilies?: readonly ModelFamily[];
   readonly families: readonly ModelFamily[];
 }[] = [
   {
     id: "anthropic",
     name: "Anthropic",
     defaultMode: "cli",
-    cliFamilies: [
-      makeUniformFamily("anthropic", "opus", "Claude Opus", FULL_EFFORTS),
-      makeUniformFamily("anthropic", "sonnet", "Claude Sonnet", FULL_EFFORTS),
-      makeUniformFamily("anthropic", "haiku", "Claude Haiku", STANDARD_EFFORTS),
-    ],
     families: [
       makeUniformFamily("anthropic", "claude-opus-4-6", "Claude Opus 4.6", FULL_EFFORTS),
       makeUniformFamily("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6", FULL_EFFORTS),
@@ -252,13 +171,10 @@ export function resolveModelProviders(
         : cli?.installed
           ? `Run ${cli.loginCommand} to sign in`
           : "Not connected";
-    const dynamicCliFamilies =
-      mode === "cli" && cli?.models && cli.models.length > 0
-        ? groupCliModels(entry.id, cli.models)
-        : null;
     const families =
-      dynamicCliFamilies ??
-      (mode === "cli" && entry.cliFamilies ? entry.cliFamilies : entry.families);
+      mode === "cli" && cli?.models?.length
+        ? cli.models.map((m) => toFamily(entry.id, m))
+        : entry.families;
     return { id: entry.id, name: entry.name, connected, mode, statusLabel, families };
   });
 }
@@ -323,6 +239,8 @@ interface ModelPickerPopoverProps {
   readonly active: ModelSelection | null;
   readonly saving: boolean;
   readonly placement?: "up" | "down";
+  /** The button that opens the picker; it toggles the picker itself, so clicks on it don't dismiss. */
+  readonly anchorRef: RefObject<HTMLElement | null>;
   readonly onSelect: (
     provider: ResolvedProvider,
     modelId: string,
@@ -338,6 +256,7 @@ export function ModelPickerPopover({
   active,
   saving,
   placement = "up",
+  anchorRef,
   onSelect,
   onClose,
   onOpenSettings,
@@ -345,6 +264,8 @@ export function ModelPickerPopover({
   const connectedProviders = providers.filter((p) => p.connected);
   const disconnectedProviders = providers.filter((p) => !p.connected);
   const activeMatch = findFamilyMatch(providers, active);
+  const sectionRef = useRef<HTMLElement>(null);
+  useDismiss([sectionRef, anchorRef], true, onClose);
 
   const [railTab, setRailTab] = useState<"favorites" | ModelProvider>(activeMatch.providerId);
   const [query, setQuery] = useState("");
@@ -457,6 +378,7 @@ export function ModelPickerPopover({
 
   return (
     <section
+      ref={sectionRef}
       aria-label="Choose model and reasoning effort"
       className={`fade-in absolute right-0 z-[var(--z-dropdown)] overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--bg)] shadow-[var(--shadow-pop)] ${
         placement === "down"
@@ -464,7 +386,7 @@ export function ModelPickerPopover({
           : "bottom-full mb-2 w-[min(560px,100%)]"
       }`}
     >
-      <div className="flex min-h-[280px]">
+      <div className="flex h-[320px]">
         {/* Far-left vertical provider rail */}
         <div className="flex w-11 shrink-0 flex-col items-center gap-1 border-r border-[var(--border)] bg-[var(--sidebar)] py-2">
           <button
@@ -563,7 +485,7 @@ export function ModelPickerPopover({
         </div>
 
         {/* Middle pane: searchable model families */}
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex items-center gap-2 border-b border-[var(--border)] px-3 py-2 focus-within:border-[var(--accent)]">
             <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
             <input
@@ -575,7 +497,7 @@ export function ModelPickerPopover({
             />
           </div>
 
-          <div className="max-h-[268px] flex-1 overflow-y-auto p-1.5">
+          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
             {railTab !== "favorites" && selectedProvider && !selectedProvider.connected ? (
               <div className="space-y-2 p-3 text-[12.5px]">
                 <div className="font-medium text-[var(--ink)]">
@@ -663,7 +585,7 @@ export function ModelPickerPopover({
               <span className="font-medium text-[var(--muted)]">Reasoning</span>
               <span className="truncate text-[var(--faint)]">{focusedFamily.shortLabel}</span>
             </div>
-            <div className="flex-1 p-1.5">
+            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
               {focusedFamily.efforts.length > 0 ? (
                 <ul className="space-y-0.5">
                   {focusedFamily.efforts.map((opt) => {

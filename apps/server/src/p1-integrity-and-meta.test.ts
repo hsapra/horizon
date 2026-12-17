@@ -10,6 +10,7 @@ import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { invokeOrgModel } from "./llm-adapter.js";
 import { runTraceReplayedMetaLoop } from "./meta-runner.js";
+import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
 
 const cleanups: (() => void)[] = [];
@@ -26,14 +27,8 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function openAiJson(content: string): Response {
-  return new Response(
-    JSON.stringify({
-      choices: [{ message: { content } }],
-      usage: { prompt_tokens: 200, completion_tokens: 80 },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+function openAiJson(init: RequestInit | undefined, content: string): Response {
+  return scriptedOpenAiReply(init, content, { prompt_tokens: 200, completion_tokens: 80 });
 }
 
 describe("P1 structural fixes: structured outputs, fresh delegation context, workspace notes, and trustworthy Meta-Loops", () => {
@@ -57,7 +52,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
           headers: { "content-type": "application/json" },
         });
       }
-      return openAiJson('{"type":"final"}');
+      return openAiJson(init, '{"type":"final"}');
     };
 
     const req = {
@@ -111,10 +106,11 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       const sys = body.messages?.[0]?.content ?? "";
 
       if (sys.includes('You are "Malformed Analyst"')) {
-        return openAiJson("Not JSON at all <invoke name='bad'>broken</invoke>");
+        return openAiJson(init, "Not JSON at all <invoke name='bad'>broken</invoke>");
       }
       if (sys.includes('You are "Exhausted Researcher"')) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "workspace.listFiles",
@@ -127,6 +123,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       leadStep += 1;
       if (leadStep === 1) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -151,6 +148,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
         );
       }
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -217,6 +215,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       if (sys.includes('You are "Late Spawned Specialist"')) {
         workerUserPrompt = body.messages?.[1]?.content ?? "";
         return openAiJson(
+          init,
           JSON.stringify({
             type: "final",
             summary: "Saw fresh mid-run backlog, plan, and memory.",
@@ -226,6 +225,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       leadStep += 1;
       if (leadStep === 1) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "work.upsert",
@@ -241,6 +241,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       }
       if (leadStep === 2) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "crew.updatePlan",
@@ -251,6 +252,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       }
       if (leadStep === 3) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "crew.updateMemory",
@@ -261,6 +263,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       }
       if (leadStep === 4) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "fleet.delegate",
@@ -278,6 +281,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
         );
       }
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -322,10 +326,11 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
     const wiki = createOrgWiki(join(dir, "org-wiki"));
 
     let step = 0;
-    const mockFetch: typeof fetch = async () => {
+    const mockFetch: typeof fetch = async (_url, init) => {
       step += 1;
       if (step === 1) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "workspace.writeFile",
@@ -339,6 +344,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       }
       if (step === 2) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "workspace.writeFile",
@@ -351,6 +357,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
         );
       }
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -480,6 +487,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       const sys = body.messages?.[0]?.content ?? "";
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "skill",
@@ -491,6 +499,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
         );
       }
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",
@@ -546,6 +555,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       const turns = body.messages?.slice(1) ?? [];
       if (sys.includes("serving as a Horizon Meta-Agent")) {
         return openAiJson(
+          init,
           JSON.stringify({
             skip: false,
             targetKind: "routine",
@@ -559,6 +569,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
       const isCandidate = sys.includes("STOP_WORK_MARKER");
       if (!isCandidate && turns.length === 1) {
         return openAiJson(
+          init,
           JSON.stringify({
             type: "tool_call",
             tool: "crm.lookup",
@@ -568,6 +579,7 @@ describe("P1 structural fixes: structured outputs, fresh delegation context, wor
         );
       }
       return openAiJson(
+        init,
         JSON.stringify({
           type: "final",
           status: "progressed",

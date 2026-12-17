@@ -5,18 +5,25 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { CrewModelTier } from "@horizon/core";
 import type { LlmChatRequest, LlmChatResponse } from "@horizon/proxy";
+import { openClaudeToolBridge } from "./claude-tool-bridge.js";
+import { apiToolOptions, readApiToolCall } from "./native-api-tools.js";
+import type { NativeTool } from "./native-tools.js";
 
 const execFileAsync = promisify(execFile);
 
-function runCliWithStdin(
+function runClaudeCli(
   bin: string,
   args: readonly string[],
   stdinText: string,
   timeoutMs: number,
+  turnEnv?: NodeJS.ProcessEnv,
   maxBytes = 2 * 1024 * 1024,
-): Promise<string> {
+): Promise<ClaudeCliJson> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, args, {
+      ...(turnEnv ? { env: { ...process.env, ...turnEnv } } : {}),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     let totalOut = 0;
@@ -49,12 +56,32 @@ function runCliWithStdin(
     child.on("close", (code) => {
       const stdout = Buffer.concat(outChunks).toString("utf8");
       const stderr = Buffer.concat(errChunks).toString("utf8").trim();
-      if (code === 0) {
-        done(() => resolve(stdout));
-      } else {
-        done(() => reject(new Error(stderr || `CLI exited with code ${code ?? "unknown"}`)));
+      // A one-step MCP turn ends after tool_use, before the CLI can start its
+      // own follow-up. Claude reports this boundary with exit 1 and usage.
+      try {
+        const parsed = JSON.parse(stdout) as ClaudeCliJson;
+        const turnLimit =
+          turnEnv &&
+          code === 1 &&
+          parsed.subtype === "error_max_turns" &&
+          parsed.stop_reason === "tool_use";
+        if ((code === 0 && !parsed.is_error) || turnLimit) {
+          done(() => resolve(parsed));
+          return;
+        }
+      } catch {
+        // Never include model output or the temporary bearer in diagnostics.
       }
+      done(() =>
+        reject(
+          new Error(
+            (!turnEnv && stderr) ||
+              `Claude CLI returned no usable result (exit ${code ?? "unknown"})`,
+          ),
+        ),
+      );
     });
+    child.stdin.on("error", (err) => done(() => reject(err)));
     child.stdin.end(stdinText, "utf8");
   });
 }
@@ -82,7 +109,8 @@ export class LiveModelUnavailableError extends Error {
   }
 }
 
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export const REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface ModelSelection {
   readonly provider: "anthropic" | "openai" | "gemini" | "ollama" | "openrouter";
@@ -216,6 +244,9 @@ interface AgyCliJson {
 }
 
 interface ClaudeCliJson {
+  readonly subtype?: string;
+  readonly stop_reason?: string;
+  readonly is_error?: boolean;
   readonly result?: string;
   readonly structured_output?: unknown;
   readonly total_cost_usd?: number;
@@ -239,9 +270,23 @@ export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
     summary: { type: "string" },
     overallProgress: { type: "string" },
     nextMilestone: { type: "string" },
+    planUpdate: { type: "string" },
+    memoryUpdate: { type: "string" },
     nextCheckSeconds: { type: "number" },
     inboxQuestion: { type: "string" },
-    kpiReadings: { type: "object" },
+    kpiReadings: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["label", "value", "evidence"],
+        properties: {
+          label: { type: "string" },
+          value: { type: "number" },
+          evidence: { type: "string" },
+          display: { type: "string" },
+        },
+      },
+    },
   },
 };
 
@@ -355,6 +400,7 @@ export async function invokeOrgModel(
     readonly modelOverride?: string;
     readonly expectJson?: boolean;
     readonly jsonSchema?: Readonly<Record<string, unknown>>;
+    readonly nativeTools?: readonly NativeTool[];
   },
 ): Promise<LlmChatResponse> {
   const fetchImpl = options?.fetchImpl ?? fetch;
@@ -389,7 +435,24 @@ export async function invokeOrgModel(
     }
   }
 
+  const tools = options?.nativeTools;
+  if (config.mode === "api_key" && tools?.length && !options?.apiKey) {
+    throw new LiveModelUnavailableError(`Missing API key for ${config.provider} tool turn`);
+  }
   if (config.mode === "api_key" && options?.apiKey) {
+    const toolOptions = apiToolOptions(config.provider, tools);
+    const jsonMode = wantJson && !tools?.length;
+    // Native turns must never reinterpret prose as a command. The runner
+    // meters a malformed reply and applies its existing bounded parse retry.
+    const action = (body: unknown): string | undefined => {
+      if (!tools?.length) return undefined;
+      try {
+        return readApiToolCall(config.provider, body, tools) ?? "{}";
+      } catch {
+        return "{}";
+      }
+    };
+    let httpStatus: number | undefined;
     try {
       if (config.provider === "anthropic") {
         const res = await fetchImpl("https://api.anthropic.com/v1/messages", {
@@ -403,6 +466,7 @@ export async function invokeOrgModel(
             model: options?.modelOverride || config.model || "claude-haiku-4-5",
             max_tokens: 2048,
             system,
+            ...toolOptions,
             messages: turns.map((m) => ({
               role: m.role === "assistant" ? "assistant" : "user",
               content: m.content,
@@ -410,15 +474,18 @@ export async function invokeOrgModel(
           }),
           signal: AbortSignal.timeout(60_000),
         });
+        httpStatus = res.status;
         if (res.ok) {
           const body = (await res.json()) as {
             content?: { type?: string; text?: string }[];
             usage?: { input_tokens?: number; output_tokens?: number };
           };
-          const text = (body.content ?? [])
-            .filter((b) => b.type === "text" && typeof b.text === "string")
-            .map((b) => b.text)
-            .join("\n");
+          const text =
+            action(body) ??
+            (body.content ?? [])
+              .filter((b) => b.type === "text" && typeof b.text === "string")
+              .map((b) => b.text)
+              .join("\n");
           const inputTokens = body.usage?.input_tokens ?? 0;
           const outputTokens = body.usage?.output_tokens ?? 0;
           return {
@@ -440,19 +507,23 @@ export async function invokeOrgModel(
               role: m.role === "assistant" ? "model" : "user",
               parts: [{ text: m.content }],
             })),
-            ...(wantJson ? { generationConfig: { responseMimeType: "application/json" } } : {}),
+            ...toolOptions,
+            ...(jsonMode ? { generationConfig: { responseMimeType: "application/json" } } : {}),
           }),
           signal: AbortSignal.timeout(60_000),
         });
+        httpStatus = res.status;
         if (res.ok) {
           const body = (await res.json()) as {
             candidates?: { content?: { parts?: { text?: string }[] } }[];
             usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
           };
-          const text = (body.candidates?.[0]?.content?.parts ?? [])
-            .map((p) => p.text ?? "")
-            .join("\n")
-            .trim();
+          const text =
+            action(body) ??
+            (body.candidates?.[0]?.content?.parts ?? [])
+              .map((p) => p.text ?? "")
+              .join("\n")
+              .trim();
           const inputTokens = body.usageMetadata?.promptTokenCount ?? 0;
           const outputTokens = body.usageMetadata?.candidatesTokenCount ?? 0;
           return {
@@ -481,10 +552,12 @@ export async function invokeOrgModel(
               config.model ||
               (config.provider === "openrouter" ? "anthropic/claude-haiku-4-5" : "gpt-4o-mini"),
             messages: [{ role: "system", content: system }, ...turns],
-            ...(wantJson ? { response_format: { type: "json_object" } } : {}),
+            ...toolOptions,
+            ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
           }),
           signal: AbortSignal.timeout(60_000),
         });
+        httpStatus = res.status;
         if (res.ok) {
           const body = (await res.json()) as {
             choices?: { message?: { content?: string } }[];
@@ -493,7 +566,7 @@ export async function invokeOrgModel(
           const inputTokens = body.usage?.prompt_tokens ?? 0;
           const outputTokens = body.usage?.completion_tokens ?? 0;
           return {
-            content: (body.choices?.[0]?.message?.content ?? "").trim(),
+            content: action(body) ?? (body.choices?.[0]?.message?.content ?? "").trim(),
             actualCostUsd: Number(((inputTokens * 1 + outputTokens * 4) / 1_000_000).toFixed(5)),
             inputTokens,
             outputTokens,
@@ -501,7 +574,12 @@ export async function invokeOrgModel(
         }
       }
     } catch {
-      // Fall through cleanly.
+      // Keep provider headers, credentials and response payloads out of errors.
+    }
+    if (tools?.length) {
+      throw new LiveModelUnavailableError(
+        `No usable ${config.provider} tool response${httpStatus ? ` (HTTP ${httpStatus})` : ""}`,
+      );
     }
   }
 
@@ -561,6 +639,7 @@ export async function invokeOrgModel(
       "--no-session-persistence",
       "--setting-sources",
       "",
+      "--strict-mcp-config",
       "--tools",
       "",
       "--system-prompt",
@@ -568,21 +647,30 @@ export async function invokeOrgModel(
       "--model",
       model,
       ...(effort ? ["--effort", effort] : []),
-      ...(options?.jsonSchema ? ["--json-schema", JSON.stringify(options.jsonSchema)] : []),
+      ...(!tools?.length && options?.jsonSchema
+        ? ["--json-schema", JSON.stringify(options.jsonSchema)]
+        : []),
     ];
     const timeoutMs =
       model.includes("opus") || effort === "high" || effort === "xhigh" || effort === "max"
         ? 300_000
         : 120_000;
+    const bridge = tools?.length ? await openClaudeToolBridge(tools) : undefined;
     try {
-      const stdout = await runCliWithStdin(resolveCliBin("claude"), args, prompt, timeoutMs);
-      const parsed = JSON.parse(stdout) as ClaudeCliJson;
+      if (bridge) args.push(...bridge.args);
+      const parsed = await runClaudeCli(
+        resolveCliBin("claude"),
+        args,
+        prompt,
+        timeoutMs,
+        bridge?.env,
+      );
       const structured =
         parsed.structured_output && typeof parsed.structured_output === "object"
           ? JSON.stringify(parsed.structured_output)
           : "";
       return {
-        content: structured || (parsed.result ?? "").trim(),
+        content: bridge ? (bridge.action() ?? "{}") : structured || (parsed.result ?? "").trim(),
         actualCostUsd: typeof parsed.total_cost_usd === "number" ? parsed.total_cost_usd : 0.01,
         inputTokens: parsed.usage?.input_tokens ?? 0,
         outputTokens: parsed.usage?.output_tokens ?? 0,
@@ -590,6 +678,8 @@ export async function invokeOrgModel(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new LiveModelUnavailableError(`Claude CLI call failed: ${msg}`);
+    } finally {
+      bridge?.close();
     }
   }
 

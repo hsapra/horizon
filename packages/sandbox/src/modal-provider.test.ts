@@ -1,5 +1,6 @@
+import { NotFoundError } from "modal";
 import { describe, expect, it } from "vitest";
-import { createModalProvider } from "./modal-provider.js";
+import { type ModalSdkSandboxLike, createModalProvider } from "./modal-provider.js";
 
 describe("modal provider baseUrl validation", () => {
   const modal = createModalProvider(fetch);
@@ -35,4 +36,62 @@ describe("modal provider baseUrl validation", () => {
       expect(modal.validateConfig({ ...secret, baseUrl })).toEqual([]);
     }
   });
+});
+
+it("reattaches an active named sandbox and reuses its isolated volume after expiry", async () => {
+  const running = new Map<string, ModalSdkSandboxLike>();
+  const mounts: string[] = [];
+  const plugin = createModalProvider(fetch, () => ({
+    apps: { fromName: async () => ({}) },
+    images: { fromRegistry: () => ({}) },
+    volumes: {
+      async fromName(name) {
+        mounts.push(name);
+        return {};
+      },
+    },
+    sandboxes: {
+      async fromName(_app, name) {
+        const sandbox = running.get(name);
+        if (!sandbox) throw new NotFoundError("absent");
+        return sandbox;
+      },
+      async create(_app, _image, params) {
+        const name = params?.name;
+        if (!name) throw new Error("Named sandbox required");
+        const sandbox: ModalSdkSandboxLike = {
+          sandboxId: `sb_${mounts.length}`,
+          poll: async () => (running.has(name) ? null : 0),
+          exec: async () => {
+            throw new Error("Unexpected command");
+          },
+          terminate: async () => {
+            running.delete(name);
+          },
+        };
+        running.set(name, sandbox);
+        return sandbox;
+      },
+    },
+    close() {},
+  }));
+  const config = { tokenId: "fake", tokenSecret: "fake", volumeName: "a-long-prefix-".repeat(8) };
+  const opts = {
+    sandboxId: "crew-test-one",
+    workspaceDir: "/tmp",
+    sdkDir: "/tmp",
+    accessToken: "",
+    refreshToken: "",
+  };
+  const first = await (await plugin.createDriver(config)).start(opts);
+  const restarted = await plugin.createDriver(config);
+  const second = await restarted.start(opts);
+  expect(first.containerName).toBe(second.containerName);
+  expect(mounts).toHaveLength(1);
+  running.clear();
+  expect(await restarted.isAlive?.(second)).toBe(false);
+  await restarted.start(opts);
+  await restarted.start({ ...opts, sandboxId: "crew-test-two" });
+  expect(mounts[0]).toBe(mounts[1]);
+  expect(mounts[1]).not.toBe(mounts[2]);
 });

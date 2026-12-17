@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGlobalEventBus } from "@horizon/bus";
@@ -13,7 +13,11 @@ import { executeCrewRun } from "./crew-runner.js";
 import { crewSlug } from "./daemon-helpers.js";
 import { createCrewDaemon } from "./daemon.js";
 import { DEFAULT_ORG_MODEL } from "./llm-adapter.js";
-import { computeProgramVersionHash, executeFleetProgram } from "./program-runner.js";
+import {
+  computeProgramVersionHash,
+  executeFleetProgram,
+  verifyProgramVersionHash,
+} from "./program-runner.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
@@ -65,6 +69,29 @@ function makeTestCrew(overrides: Partial<Crew> = {}): Crew {
 }
 
 describe("PR #32: Durable Runtime Dispatcher, Autonomous $0 FleetPrograms & Cross-Session Idempotency", () => {
+  it("rejects traversal and replaced program paths even when the pinned bytes match", () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-program-path-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const crewDir = join(dir, "crew");
+    mkdirSync(join(crewDir, "scripts"), { recursive: true });
+    const source = "print(123)";
+    writeFileSync(join(dir, "other.py"), source);
+    writeFileSync(join(crewDir, "scripts", "local.py"), source);
+    symlinkSync(join(dir, "other.py"), join(crewDir, "scripts", "alias.py"));
+    symlinkSync(dir, join(crewDir, "scripts", "nested"));
+    const check = (path: string) =>
+      verifyProgramVersionHash(crewDir, {
+        id: "test",
+        path,
+        runsLast7d: 0,
+        versionHash: computeProgramVersionHash(source),
+      }).ok;
+    expect(check("scripts/local.py")).toBe(true);
+    expect(check("scripts/../../other.py")).toBe(false);
+    expect(check("scripts/alias.py")).toBe(false);
+    expect(check("scripts/nested/other.py")).toBe(false);
+  });
+
   it("executes scheduled FleetPrograms at $0 LLM cost, fails closed on hash tamper, and escalates needs_judgment into durable WorkItems", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-fleet-prog-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));

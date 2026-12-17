@@ -1,3 +1,4 @@
+import { findUniqueMetaProposal } from "./replay.js";
 import {
   type AutonomyTier,
   type Crew,
@@ -421,6 +422,32 @@ export function updateGuardrail(
   );
 }
 
+/** Only simple quantitative targets have a defensible progress fraction.
+ * Never infer attainment from free text, model activity or a rounded ratio. */
+export function metricProgress(target: string, value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 0;
+  const match =
+    /^\s*(<=|>=|≤|≥|<|>|=)?\s*[$€£]?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:%|[a-zA-Z]+(?:\/[a-zA-Z]+)?)?\s*$/.exec(
+      target,
+    );
+  if (!match) return 0;
+  const limit = Number(match[2]?.replaceAll(",", ""));
+  if (!Number.isFinite(limit)) return 0;
+  const op = match[1];
+  const lower = op === "<" || op === "<=" || op === "≤";
+  if (op === "=") return value === limit ? 1 : 0;
+  const reached = lower
+    ? op === "<"
+      ? value < limit
+      : value <= limit
+    : op === ">"
+      ? value > limit
+      : value >= limit;
+  if (reached) return 1;
+  if (limit <= 0 || value <= 0) return 0;
+  return Math.min(0.99, lower ? limit / value : value / limit);
+}
+
 export function updateMetricTarget(
   state: HorizonWorkbenchState,
   crewId: string,
@@ -438,11 +465,32 @@ export function updateMetricTarget(
       if (!value || !exists) {
         return crew;
       }
+      const primary = crew.responsibilities[0]?.metrics[0];
       return {
         ...crew,
+        ...(crew.goal && primary?.id === metricId
+          ? {
+              goal: {
+                ...crew.goal,
+                targetLabel: value,
+                progress: metricProgress(value, primary.series?.at(-1)),
+              },
+            }
+          : {}),
         responsibilities: crew.responsibilities.map((r) => ({
           ...r,
-          metrics: r.metrics.map((m) => (m.id === metricId ? { ...m, target: value } : m)),
+          metrics: r.metrics.map((m) =>
+            m.id === metricId
+              ? {
+                  ...m,
+                  target: value,
+                  status:
+                    metricProgress(value, m.series?.at(-1)) === 1
+                      ? ("on_track" as const)
+                      : ("watch" as const),
+                }
+              : m,
+          ),
         })),
       };
     },
@@ -504,7 +552,7 @@ export function rollbackMetaPatch(
   state: HorizonWorkbenchState,
   proposalId: string,
 ): HorizonWorkbenchState {
-  const proposal = state.metaProposals.find((p) => p.id === proposalId);
+  const proposal = findUniqueMetaProposal(state, proposalId);
   if (!proposal || proposal.status !== "promoted") {
     return state;
   }

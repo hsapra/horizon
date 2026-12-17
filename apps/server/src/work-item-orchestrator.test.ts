@@ -133,9 +133,10 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
     const dir = mkdtempSync(join(tmpdir(), "horizon-noneng-workitem-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
-    const crew = makeNonEngineeringCrew();
+    const crew = { ...makeNonEngineeringCrew(), autonomy: "autonomous" as const };
     const vault = createEncryptedHostVault(dir);
     vault.setNamed("llm:openai", "sk-test-workitems");
+    vault.setNamed("slack", "fixture-token");
     const store = createRuntimeStore(join(dir, "runtime.json"));
     const wiki = createOrgWiki(join(dir, "org-wiki"));
 
@@ -146,6 +147,9 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
     let workItemId = "";
 
     const mockFetch: typeof fetch = async (_url, init) => {
+      if (String(_url).endsWith("/chat.postMessage")) {
+        return Response.json({ ok: true, channel: "#legal-updates", ts: "1765000001.100" });
+      }
       const msgs = parseMessages(init);
       const sys = msgs[0]?.content ?? "";
 
@@ -263,6 +267,17 @@ describe("Domain-agnostic orchestrator, Composable CapabilityRegistry & runtime-
       }
 
       if (leadTurn === 5) {
+        return openAiJson(
+          init,
+          JSON.stringify({
+            type: "tool_call",
+            tool: "slack.postMessage",
+            reason: "Deliver approved brief",
+            args: { channel: "#legal-updates", text: "Verified weekly digest" },
+          }),
+        );
+      }
+      if (leadTurn === 6) {
         return openAiJson(
           init,
           JSON.stringify({

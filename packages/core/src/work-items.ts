@@ -111,6 +111,10 @@ export interface WorkItem {
   /** What is preventing progress? */
   readonly blocker?: string;
   readonly waitingOn?: string;
+  /** Exact event topic or entity key. Prose in waitingOn is for people only. */
+  readonly waitingDependency?: string;
+  /** Absolute deadline for a deliberate retry. Omit for event-only waits. */
+  readonly wakeAtMs?: number;
   /** What should happen next? */
   readonly nextAction?: string;
   /** Independent verification state (runtime-enforced, live receipts only). */
@@ -201,22 +205,13 @@ function normalizeForCompare(text: string): string {
 export function hasLiveDeliveryReceipt(
   item: Pick<WorkItem, "deliveryReceipts" | "prUrl">,
   incoming?: readonly WorkDeliveryReceipt[],
-  incomingPrUrl?: string,
+  _incomingPrUrl?: string,
 ): { readonly hasLive: boolean; readonly hasOnlySimulated: boolean } {
   const all = [...item.deliveryReceipts, ...(incoming ?? [])];
   const liveCount = all.filter((r) => r.provenance === "recorded").length;
   const simulatedCount = all.filter((r) => r.provenance === "replayed").length;
-  const hasExplicitUrl = Boolean((incomingPrUrl ?? item.prUrl)?.trim());
-  if (liveCount > 0) {
-    return { hasLive: true, hasOnlySimulated: false };
-  }
-  if (simulatedCount > 0 && !hasExplicitUrl) {
-    return { hasLive: false, hasOnlySimulated: true };
-  }
-  if (hasExplicitUrl && simulatedCount === 0) {
-    return { hasLive: true, hasOnlySimulated: false };
-  }
-  return { hasLive: false, hasOnlySimulated: simulatedCount > 0 };
+  // URLs are references. Only recorded execution receipts attest delivery.
+  return { hasLive: liveCount > 0, hasOnlySimulated: liveCount === 0 && simulatedCount > 0 };
 }
 
 export function hasLiveVerificationPass(

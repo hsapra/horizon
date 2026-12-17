@@ -252,6 +252,8 @@ export interface MetaProposal {
   readonly proposedContent?: string;
   /** Exact prior content on disk before promotion (`null` if newly created) for true disk rollback. */
   readonly previousContent?: string | null;
+  /** File bytes cannot reconstruct the prior hash, trigger schedule or tool grants. */
+  readonly previousProgram?: FleetProgram | null;
   /** Companion files applied atomically with this patch (e.g. `agents/<id>.md` alongside `fleet.json`). */
   readonly companionFiles?: readonly {
     readonly path: string;

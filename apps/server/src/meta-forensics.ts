@@ -9,11 +9,15 @@ import {
   type MetaAgentKind,
   type SessionRecord,
   isExternalWriteTool,
+  isRecordedExternalWrite,
+  toolResultFailed,
 } from "@horizon/core";
 import type { FeedbackMatchInput } from "@horizon/meta";
 import { type ConnectedMcpServer, DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
+import { canonicalIdempotencyKey } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { formatBacklogDigest, readBacklog, readOutcomeLog } from "./crew-backlog.js";
+import { stalledReading } from "./crew-dispatch.js";
 import { crewSlug, loadCrewHarnessFiles } from "./daemon-helpers.js";
 import { readFleetTopology } from "./fleet-topology-store.js";
 import { deriveExternalWriteIdentity } from "./runner-helpers.js";
@@ -71,12 +75,7 @@ export function collectSignals(input: MetaForensicsContext): {
             expectedOutcome: text,
           });
         }
-      } else if (
-        evt.kind === "tool_call" &&
-        evt.result &&
-        typeof evt.result === "object" &&
-        "error" in evt.result
-      ) {
+      } else if (evt.kind === "tool_call" && toolResultFailed(evt.result)) {
         toolErrors += 1;
         errorTools.add(evt.tool);
       }
@@ -89,7 +88,10 @@ export function collectSignals(input: MetaForensicsContext): {
       ? "eval-synthesizer"
       : toolErrors >= 2 || (toolErrors >= 1 && input.sessions.length <= 2)
         ? "model-bias-calibrator"
-        : input.sessions.length >= 2 && recentFailed >= 2
+        : recentFailed >= 2 ||
+            input.crew.responsibilities.some((r) =>
+              r.metrics.some((m) => stalledReading(m, input.sessions)),
+            )
           ? "entropy-explorer"
           : "cost-compressor";
   return { feedback, kind, errorTools: [...errorTools] };
@@ -165,100 +167,134 @@ export interface MinedSoftwareCandidate {
 
 export interface TracePatternReport {
   readonly totalSessions: number;
-  readonly idleWakeupSessions: number;
+  readonly scheduledChecks: number;
+  readonly scheduledCheckCostUsd: number;
   readonly duplicateExternalWrites: number;
   readonly unverifiedDeliverySessions: number;
+  readonly sessionsWithPriorVerification: number;
   readonly softwareCandidates: readonly MinedSoftwareCandidate[];
 }
 
-/**
- * Pure deterministic trace-pattern miner (zero NL heuristics):
- * inspects typed `TraceEvent` tool calls across sessions to detect idle LLM polling wakeups,
- * cross-session duplicate external writes, unverified deliveries, and recurring read-only
- * tool patterns eligible for graduation into $0 autonomous `FleetProgram`s.
+export function isLiveServiceSession(s: SessionRecord): boolean {
+  return (
+    s.mode === "live" &&
+    s.scope === "service" &&
+    !s.fork &&
+    !s.events.some(
+      (e) =>
+        (e.kind === "inbound_trigger" && e.payload.mode === "dry_run") ||
+        ("scope" in e && e.scope === "personal"),
+    )
+  );
+}
+
+/** A typed schedule distinguishes polling candidates from user and webhook requests.
+ * A worker pass only describes the trace before a write. It cannot establish that
+ * the reviewer checked the same artifact or that a downstream outcome occurred.
  */
 export function mineRecurringToolPatterns(sessions: readonly SessionRecord[]): TracePatternReport {
-  let idleWakeupSessions = 0;
+  let totalSessions = 0;
+  let scheduledChecks = 0;
+  let scheduledCheckCostUsd = 0;
   let duplicateExternalWrites = 0;
   let unverifiedDeliverySessions = 0;
-
+  let sessionsWithPriorVerification = 0;
   const seenExternalWriteKeys = new Set<string>();
-  const toolSessionCounts = new Map<string, number>();
-  const toolTotalCalls = new Map<string, number>();
+  const reads = new Map<string, { sessions: number; calls: number; scheduled: number }>();
 
   for (const s of sessions) {
-    const toolEvents = s.events.filter(
-      (e): e is Extract<typeof e, { kind: "tool_call" }> => e.kind === "tool_call",
-    );
-    const writes = toolEvents.filter((e) => e.effect === "write");
+    if (!isLiveServiceSession(s)) continue;
+    totalSessions++;
+    const triggers = s.events.filter((e) => e.kind === "inbound_trigger");
+    const scheduled =
+      triggers.length === 1 &&
+      triggers[0]?.triggerKind === "schedule" &&
+      triggers[0].provenance === "recorded";
     const readToolsInSession = new Set<string>();
+    let toolCalls = 0;
     let hasExternalWrite = false;
-    let hasVerifyPass = false;
-
+    let unverified = false;
+    let verified = false;
     for (const evt of s.events) {
-      if (evt.kind === "worker_status" && evt.mode === "verify" && evt.verdict === "pass") {
-        hasVerifyPass = true;
+      if (evt.kind === "worker_status" && evt.mode === "verify") {
+        verified =
+          evt.status === "completed" &&
+          (!evt.completionStatus || evt.completionStatus === "completed") &&
+          evt.verdict === "pass" &&
+          (evt.toolCalls ?? 0) > 0;
       }
-      if (evt.kind !== "tool_call") {
-        continue;
-      }
-      if (evt.tool === "fleet.delegate" && Array.isArray(evt.args.specialists)) {
-        const list = evt.args.specialists as { mode?: unknown }[];
-        if (list.some((sp) => sp?.mode === "verify")) {
-          hasVerifyPass = true;
-        }
-      }
-      if (evt.effect === "read") {
-        const isInternalControl =
-          evt.tool.startsWith("fleet.") ||
-          evt.tool.startsWith("work.") ||
-          evt.tool.startsWith("backlog.") ||
-          evt.tool.startsWith("workspace.") ||
-          evt.tool === "sandbox.status";
-        if (!isInternalControl) {
-          readToolsInSession.add(evt.tool);
-          toolTotalCalls.set(evt.tool, (toolTotalCalls.get(evt.tool) ?? 0) + 1);
-        }
-      } else if (evt.effect === "write" && isExternalWriteTool(evt.tool)) {
-        hasExternalWrite = true;
-        const { logicalOpKey, identityArgs } = deriveExternalWriteIdentity(evt.tool, evt.args);
-        const key = `${evt.tool}::${logicalOpKey}::${JSON.stringify(identityArgs)}`;
-        if (seenExternalWriteKeys.has(key)) {
-          duplicateExternalWrites += 1;
-        } else {
+      if (evt.kind !== "tool_call") continue;
+      toolCalls++;
+      if (evt.effect === "write") {
+        if (isRecordedExternalWrite(evt)) {
+          hasExternalWrite = true;
+          if (!verified) unverified = true;
+          const { logicalOpKey, identityArgs } = deriveExternalWriteIdentity(evt.tool, evt.args);
+          const key = canonicalIdempotencyKey({
+            crewId: s.crewId,
+            logicalOpKey,
+            actionType: evt.tool,
+            args: identityArgs,
+          });
+          if (seenExternalWriteKeys.has(key)) duplicateExternalWrites++;
           seenExternalWriteKeys.add(key);
         }
+        // A prior check cannot attest to work that has since changed.
+        verified = false;
+        continue;
+      }
+      if (
+        !isExternalWriteTool(evt.tool) ||
+        evt.tool.startsWith("program:") ||
+        !evt.provenance.some((p) => p.kind === "recorded") ||
+        toolResultFailed(evt.result)
+      )
+        continue;
+      const counts = reads.get(evt.tool) ?? { sessions: 0, calls: 0, scheduled: 0 };
+      counts.calls++;
+      if (!readToolsInSession.has(evt.tool)) {
+        counts.sessions++;
+        if (scheduled) counts.scheduled++;
+        readToolsInSession.add(evt.tool);
+      }
+      reads.set(evt.tool, counts);
+    }
+    if (unverified) unverifiedDeliverySessions++;
+    else if (hasExternalWrite) sessionsWithPriorVerification++;
+
+    if (
+      scheduled &&
+      s.outcome?.passed &&
+      !s.workItemId &&
+      !Object.keys(s.outcome.kpiReadings ?? {}).length &&
+      toolCalls <= 1 &&
+      readToolsInSession.size === toolCalls &&
+      !s.events.some((e) => e.kind === "worker_status") &&
+      s.events.some((e) => e.kind === "llm_turn")
+    ) {
+      scheduledChecks++;
+      for (const e of s.events) {
+        if (e.kind === "llm_turn") scheduledCheckCostUsd += e.costUsd;
       }
     }
-
-    for (const t of readToolsInSession) {
-      toolSessionCounts.set(t, (toolSessionCounts.get(t) ?? 0) + 1);
-    }
-
-    if (writes.length === 0 && toolEvents.length <= 1) {
-      idleWakeupSessions += 1;
-    }
-    if (hasExternalWrite && !hasVerifyPass) {
-      unverifiedDeliverySessions += 1;
-    }
   }
-
-  const softwareCandidates: MinedSoftwareCandidate[] = [...toolSessionCounts.entries()]
-    .filter(([, count]) => count >= 3)
-    .sort((a, b) => (toolTotalCalls.get(b[0]) ?? 0) - (toolTotalCalls.get(a[0]) ?? 0))
+  const softwareCandidates: MinedSoftwareCandidate[] = [...reads]
+    .filter(([, counts]) => counts.sessions >= 3)
+    .sort((a, b) => b[1].calls - a[1].calls)
     .slice(0, 5)
-    .map(([tool, sessionCount]) => ({
+    .map(([tool, counts]) => ({
       tools: [tool],
-      sessionCount,
-      totalCalls: toolTotalCalls.get(tool) ?? sessionCount,
-      suggestedTrigger: idleWakeupSessions >= 3 ? "schedule" : "event",
+      sessionCount: counts.sessions,
+      totalCalls: counts.calls,
+      suggestedTrigger: counts.scheduled >= 3 ? "schedule" : "event",
     }));
-
   return {
-    totalSessions: sessions.length,
-    idleWakeupSessions,
+    totalSessions,
+    scheduledChecks,
+    scheduledCheckCostUsd,
     duplicateExternalWrites,
     unverifiedDeliverySessions,
+    sessionsWithPriorVerification,
     softwareCandidates,
   };
 }
@@ -300,12 +336,27 @@ export function buildForensicDigest(
   const backlogDigest = backlogItems.length > 0 ? formatBacklogDigest(backlogItems, 2_400) : "";
   const outcomeEntries = readOutcomeLog(crewDir, 50);
   const fleetTopology = readFleetTopology(crewDir) ?? input.crew.fleet?.topology ?? null;
-  const topologyAgentLines = fleetTopology
-    ? fleetTopology.agents.map(
-        (a) =>
-          `- [${a.status}] ${a.id} (${a.name}) mode=${a.mode} tier=${a.modelTier} spec=${a.specPath} skills=[${a.boundSkills.join(", ")}] tools=[${a.allowedTools.join(", ") || "default"}]`,
-      )
-    : [];
+  const current = input.sessions.filter(
+    (s) =>
+      s.configVersion === input.crew.harnessVersion &&
+      s.scope === "service" &&
+      s.mode === "live" &&
+      !s.fork,
+  );
+  const topologyAgentLines =
+    fleetTopology?.agents.map((a) => {
+      const owned = current.filter((s) => s.activeAgentId === a.id).length;
+      const finished = current.flatMap((s) =>
+        s.events.flatMap((e) =>
+          e.kind === "worker_status" && e.agentId === a.id && e.status !== "running" ? [e] : [],
+        ),
+      );
+      const failed = finished.filter((w) => w.status === "failed" || w.verdict === "fail").length;
+      const reviews = finished.filter(
+        (w) => w.verdict === "pass" && w.status === "completed",
+      ).length;
+      return `- [${a.status}] ${a.id} (${a.name}) mode=${a.mode} tier=${a.modelTier} spec=${a.specPath} skills=[${a.boundSkills.join(", ")}] tools=[${a.allowedTools.join(", ") || "default"}] this version: primary=${owned}, delegated=${finished.length}, failed delegates=${failed}, passing reviews=${reviews}`;
+    }) ?? [];
   const topologyRouteLines = fleetTopology
     ? fleetTopology.routes.map((r) => {
         const trig =
@@ -395,8 +446,8 @@ export function buildForensicDigest(
     }
   }
   for (const o of outcomeEntries) {
-    const isPos =
-      o.kind === "pr_merged" || o.kind === "inbox_approved" || o.kind === "measured_outcome";
+    // Approval grants permission. A measurement may show a regression.
+    const isPos = o.kind === "pr_merged";
     const isNeg =
       o.kind === "pr_closed_unmerged" ||
       o.kind === "inbox_rejected" ||
@@ -636,7 +687,12 @@ export function buildForensicDigest(
 
   const kpiLines = input.crew.responsibilities
     .flatMap((r) => r.metrics)
-    .map((m) => `- ${m.label}: current=${m.current} (target ${m.target})`);
+    .map((m) => {
+      const recent = (m.series ?? [])
+        .map((v, i) => `${v}@${m.seriesSessionIds?.[i] ?? "unknown"}`)
+        .slice(-3);
+      return `- ${m.label}: current=${m.current} (target ${m.target}), readings=${recent.join(", ") || "unmeasured"}${stalledReading(m, input.sessions) ? " (flat, target not established)" : ""}`;
+    });
 
   return [
     `Crew: ${input.crew.name} (${input.crew.harnessVersion})`,
@@ -700,20 +756,20 @@ export function buildForensicDigest(
       : []),
     "",
     `Tool frequency across ${input.sessions.length} runs: ${topTools.join(", ") || "none"}`,
-    ...(patternReport.idleWakeupSessions >= 3 ||
+    ...(patternReport.scheduledChecks >= 3 ||
     patternReport.softwareCandidates.length > 0 ||
     patternReport.unverifiedDeliverySessions > 0
       ? [
           "",
           "Mined Meta-Harness Opportunities (evolve BOTH Intelligence AND Autonomous $0 Software):",
-          ...(patternReport.idleWakeupSessions >= 3
+          ...(patternReport.scheduledChecks >= 3
             ? [
-                `- Idle LLM wakeups detected: ${patternReport.idleWakeupSessions}/${patternReport.totalSessions} sessions performed <=1 read call and 0 writes. Convert recurring polling checks into an autonomous $0 FleetProgram under software/ that prints {"status": "complete"} when quiet and {"status": "needs_judgment", "workItem": {...}} when action is needed.`,
+                `- Review ${patternReport.scheduledChecks} of ${patternReport.totalSessions} runs for repeated polling. These scheduled checks recorded no writes, assigned work or KPI readings. Verify that skipping a check preserves its outcome before recommending automation.`,
               ]
             : []),
           ...(patternReport.unverifiedDeliverySessions > 0
             ? [
-                `- Unverified deliveries detected: ${patternReport.unverifiedDeliverySessions} session(s) executed external writes without a passing independent verifier. Harden agents/verifier.md or agents/lead.md.`,
+                `- Unverified deliveries detected: ${patternReport.unverifiedDeliverySessions} session(s) recorded external writes without a preceding verifier pass in the same session. Check the work item for independent review in a separate session.`,
               ]
             : []),
           ...patternReport.softwareCandidates.map(

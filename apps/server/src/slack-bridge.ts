@@ -333,17 +333,17 @@ export async function postInboxItemToSlack(params: {
         },
       ],
     });
+  } else {
+    blocks.push({
+      type: "context",
+      elements: [
+        {
+          type: "mrkdwn",
+          text: "Reply in this thread to answer",
+        },
+      ],
+    });
   }
-
-  blocks.push({
-    type: "context",
-    elements: [
-      {
-        type: "mrkdwn",
-        text: "Reply in this thread to answer or steer",
-      },
-    ],
-  });
 
   const posted = await slackPost(
     params.botToken,
@@ -374,7 +374,14 @@ export async function updateSlackInboxMessage(params: {
   readonly fetchImpl?: typeof fetch;
 }): Promise<boolean> {
   const fetchImpl = params.fetchImpl ?? fetch;
-  const verb = params.decision === "approve" ? "Approved" : "Declined";
+  const verb =
+    params.decision === "reject"
+      ? "Declined"
+      : params.item.category === "known_unknown"
+        ? "Answered"
+        : params.item.category === "concern"
+          ? "Resolved"
+          : "Approved";
   const statusLine = `${verb} by ${params.resolvedBy}${params.outcomeText ? ` — ${params.outcomeText}` : ""}`;
   const blocks = [
     {

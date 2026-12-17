@@ -1,5 +1,5 @@
 import type { ConnectorOptions } from "./connectors.js";
-import type { RpcToolDefinition } from "./types.js";
+import { type RpcToolDefinition, connectorWriteError } from "./types.js";
 
 const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -605,7 +605,7 @@ export function createGmailConnectorTools(
           account,
         );
         if (!res.ok) {
-          throw new Error(`Gmail createDraft failed (HTTP ${res.status})`);
+          throw connectorWriteError("Gmail createDraft", res.status);
         }
         const data = (await res.json()) as {
           id?: string;
@@ -660,7 +660,7 @@ export function createGmailConnectorTools(
           account,
         );
         if (!res.ok) {
-          throw new Error(`Gmail sendMessage failed (HTTP ${res.status})`);
+          throw connectorWriteError("Gmail sendMessage", res.status);
         }
         const data = (await res.json()) as { id?: string; threadId?: string };
         return {
@@ -701,7 +701,7 @@ export function createGmailConnectorTools(
           account,
         );
         if (!res.ok) {
-          throw new Error(`Gmail modifyLabels failed (HTTP ${res.status})`);
+          throw connectorWriteError("Gmail modifyLabels", res.status);
         }
         const data = (await res.json()) as { id?: string; labelIds?: readonly string[] };
         return {

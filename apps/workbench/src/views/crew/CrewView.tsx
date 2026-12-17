@@ -43,6 +43,7 @@ interface CrewViewProps {
   readonly actions: CrewActions;
   readonly api?: ControlPlane;
   readonly offline?: boolean;
+  readonly canViewDesktop: boolean;
   readonly traceRevision?: number;
 }
 
@@ -55,6 +56,7 @@ export function CrewView({
   actions,
   api,
   offline = false,
+  canViewDesktop,
   traceRevision = 0,
 }: CrewViewProps) {
   const [focusSessionId, setFocusSessionId] = useState<string | null>(null);
@@ -148,6 +150,7 @@ export function CrewView({
           ) : null}
           {tab === "runs" ? (
             <HowItRunsTab
+              {...(api && !offline && canViewDesktop ? { api } : {})}
               crew={crew}
               artifacts={state.artifacts.filter((a) => a.crewId === crew.id)}
               proposals={state.metaProposals.filter((p) => p.crewId === crew.id)}

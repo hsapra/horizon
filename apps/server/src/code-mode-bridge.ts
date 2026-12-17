@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { type Crew, type HorizonWorkbenchState, crewMode } from "@horizon/core";
+import { type Crew, type HorizonWorkbenchState, crewMode, crewStatus } from "@horizon/core";
 import {
   type CapabilityClaims,
   type ConnectedMcpServer,
@@ -28,6 +28,8 @@ export interface CodeModeBridge {
     input: {
       readonly relPath: string;
       readonly timeoutSec: number;
+      /** The autonomous dispatcher runs deterministic programs at zero model cost. */
+      readonly deterministic?: boolean;
       /** Optional explicit permission pin for a version-hashed FleetProgram. */
       readonly pinnedAllowedTools?: readonly string[];
     },
@@ -142,6 +144,24 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
             message: `Write tool "${tool.name}" is blocked for ad-hoc scripts; promote the script under scripts/ first.`,
           };
         }
+        const stillAuthorized = () => {
+          const live = options.getState().crews.find((c) => c.id === run.crew.id);
+          return (
+            live &&
+            crewStatus(live) === "active" &&
+            live.autonomy === run.crew.autonomy &&
+            live.harnessVersion === run.crew.harnessVersion &&
+            JSON.stringify(live.guardrails) === JSON.stringify(run.crew.guardrails) &&
+            JSON.stringify(live.access) === JSON.stringify(run.crew.access)
+          );
+        };
+        const revoked = {
+          allowed: false,
+          status: 403,
+          code: "crew_writes_disabled",
+          message: "Crew permissions changed during execution.",
+        };
+        if (!stillAuthorized()) return revoked;
         const mode = crewMode(run.crew);
         if (mode === "dry_run" || run.crew.autonomy === "shadow") {
           return {
@@ -160,6 +180,14 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
           };
         }
         if (mode === "guarded") {
+          if (claims.budgetCapUsd <= 0 && run.crew.guardrails?.some((rule) => rule.trim())) {
+            return {
+              allowed: false,
+              code: "requires_inbox_approval",
+              message:
+                "This write needs a model guardrail check. Return needs_judgment to the lead.",
+            };
+          }
           const orgModel = options.getOrgModel();
           const apiKey =
             orgModel.mode === "api_key"
@@ -192,7 +220,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
             };
           }
         }
-        return { allowed: true };
+        return stillAuthorized() ? { allowed: true } : revoked;
       },
       llmHandler: (req) => {
         const orgModel = options.getOrgModel();
@@ -237,9 +265,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 
       const normPath = input.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
       const registeredProgram = crew.fleet?.scripts.find((s) => s.path === normPath);
-      const effectivePinnedTools =
-        input.pinnedAllowedTools ?? registeredProgram?.pinnedAllowedTools;
-      const pinnedSet = effectivePinnedTools ? new Set(effectivePinnedTools) : null;
+      // A caller may narrow a program's pinned scope, never replace it.
+      const programPins = registeredProgram?.pinnedAllowedTools;
+      const callerPins = input.pinnedAllowedTools;
 
       const toolsByName = new Map<string, RpcToolDefinition>();
       const allowedTools: string[] = [];
@@ -253,7 +281,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
           continue;
         }
         const permittedByEffect = entry.def.effect === "read" || allowWritesInToken;
-        const permittedByPin = pinnedSet ? pinnedSet.has(name) : true;
+        const permittedByPin =
+          (!programPins || programPins.includes(name)) &&
+          (!callerPins || callerPins.includes(name));
         if (permittedByEffect && permittedByPin) {
           allowedTools.push(name);
         }
@@ -274,7 +304,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
         goalId: crew.goal?.kpiLabel ?? crew.id,
         authMode: "service-only",
         allowedTools,
-        budgetCapUsd: crew.dailyBudgetUsd ?? 25,
+        budgetCapUsd: input.deterministic ? 0 : (crew.dailyBudgetUsd ?? 25),
         ttlSeconds,
       });
 

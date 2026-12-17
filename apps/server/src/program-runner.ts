@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import type {
   Crew,
   FleetProgram,
@@ -10,24 +9,48 @@ import type {
   WorkItem,
 } from "@horizon/core";
 import { normalizeWorkItemStatus } from "@horizon/core";
+import { safeWorkspacePath } from "@horizon/sandbox";
 import { upsertBacklogItem } from "./crew-backlog.js";
 import type { InboundCrewTrigger } from "./crew-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 
-export function computeProgramVersionHash(source: string): string {
+export function computeProgramVersionHash(source: string | Uint8Array): string {
   return createHash("sha256").update(source).digest("hex");
+}
+
+export function isProgramPath(path: string): boolean {
+  return (
+    (path.startsWith("scripts/") || path.startsWith("software/")) &&
+    !path.includes("\\") &&
+    !path.includes("\0") &&
+    path.split("/").every((part) => part && part !== "." && part !== "..")
+  );
+}
+
+// Apply the same boundary when pinning and when loading previously saved programs.
+export function readProgramVersionHash(crewDir: string, path: string): string | undefined {
+  if (!isProgramPath(path)) return;
+  try {
+    const full = safeWorkspacePath(crewDir, path);
+    if (realpathSync(full) !== full) return;
+    const stat = statSync(full);
+    if (!stat.isFile() || stat.nlink !== 1) return;
+    return computeProgramVersionHash(readFileSync(full));
+  } catch {
+    return;
+  }
 }
 
 export function verifyProgramVersionHash(
   crewDir: string,
   program: FleetProgram,
 ): { readonly ok: true; readonly hash: string } | { readonly ok: false; readonly reason: string } {
-  const fullPath = join(crewDir, program.path);
-  if (!existsSync(fullPath)) {
-    return { ok: false, reason: `Program file not found on disk: ${program.path}` };
+  const actualHash = readProgramVersionHash(crewDir, program.path);
+  if (!actualHash) {
+    return { ok: false, reason: `Missing or unsafe program file: ${program.path}` };
   }
-  const actualHash = computeProgramVersionHash(readFileSync(fullPath, "utf8"));
-  if (program.versionHash && program.versionHash !== actualHash) {
+  if (!program.versionHash) return { ok: false, reason: "Program has no pinned versionHash" };
+  if (program.versionHash !== actualHash) {
     return {
       ok: false,
       reason: `Program "${program.path}" content changed since versionHash ${program.versionHash.slice(0, 12)} was pinned (actual ${actualHash.slice(0, 12)}). Re-verify and re-pin via program.register.`,
@@ -188,14 +211,29 @@ export async function executeFleetProgram(input: {
       })),
     },
     timeoutSec: 60,
-    ...(program.pinnedAllowedTools ? { pinnedAllowedTools: program.pinnedAllowedTools } : {}),
-    ...(program.versionHash ? { expectedVersionHash: program.versionHash } : {}),
+    pinnedAllowedTools: program.pinnedAllowedTools ?? [],
+    expectedVersionHash: hashCheck.hash,
   });
 
   const finishedAt = input.nowMs();
   const durationMs = Math.max(0, finishedAt - startedAt);
   const exitCode = typeof runRes.exitCode === "number" ? runRes.exitCode : -1;
-  const runError = typeof runRes.error === "string" ? runRes.error : undefined;
+  const parsed =
+    runRes.json && typeof runRes.json === "object" && !Array.isArray(runRes.json)
+      ? (runRes.json as Record<string, unknown>)
+      : {};
+  const rawStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "";
+  const needsJudgment = rawStatus === "needs_judgment" || rawStatus === "escalate";
+  const runError =
+    typeof runRes.error === "string" && runRes.error
+      ? runRes.error
+      : runRes.timedOut
+        ? "Program timed out"
+        : parsed.error ||
+            parsed.ok === false ||
+            (exitCode === 0 && !needsJudgment && !["ok", "complete"].includes(rawStatus))
+          ? "Program did not return a successful structured result"
+          : undefined;
 
   if (runError || exitCode !== 0) {
     const errMsg =
@@ -211,7 +249,7 @@ export async function executeFleetProgram(input: {
     });
     const updatedProgram: FleetProgram = { ...program, health };
     let escalatedWorkItemId: string | undefined;
-    const shouldEscalateRepair = health.consecutiveFailures >= 2;
+    const shouldEscalateRepair = health.consecutiveFailures === 2;
     if (shouldEscalateRepair) {
       const repair = upsertBacklogItem(
         input.crewDir,
@@ -253,12 +291,6 @@ export async function executeFleetProgram(input: {
     };
   }
 
-  const parsed =
-    runRes.json && typeof runRes.json === "object" && !Array.isArray(runRes.json)
-      ? (runRes.json as Record<string, unknown>)
-      : {};
-  const rawStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "ok";
-  const needsJudgment = rawStatus === "needs_judgment" || rawStatus === "escalate";
   const summary =
     typeof parsed.summary === "string" && parsed.summary.trim()
       ? parsed.summary.trim().slice(0, 320)
@@ -296,6 +328,9 @@ export async function executeFleetProgram(input: {
           : {}),
         title,
         status: nextStatus,
+        ...(typeof workItemPayload?.ownerRole === "string"
+          ? { ownerRole: workItemPayload.ownerRole }
+          : {}),
         ...(typeof workItemPayload?.objective === "string"
           ? { objective: workItemPayload.objective }
           : {}),

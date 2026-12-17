@@ -80,6 +80,9 @@ async function main(): Promise<void> {
       autoStartDaemon: true,
       daemonTickIntervalMs,
       allowLiveCli: true,
+      ...(process.env.HORIZON_AGENT_DESKTOP_IMAGE
+        ? { agentDesktopImage: process.env.HORIZON_AGENT_DESKTOP_IMAGE }
+        : {}),
       ...(publicUrl ? { publicUrl } : {}),
       ...(allowedOrigins && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
       ...(staticDir ? { staticDir } : {}),
@@ -95,17 +98,26 @@ async function main(): Promise<void> {
     if (staticDir) {
       process.stdout.write(`Workbench UI served at ${url}\n`);
     }
-    if (requireAuth) {
+    if (requireAuth && process.stdout.isTTY && !process.env.HORIZON_ADMIN_TOKEN) {
       process.stdout.write(`Admin Bearer token: ${cp.adminToken}\n`);
     }
 
     const shutdown = async () => {
-      const timer = setTimeout(() => process.exit(0), 2_000);
+      const timer = setTimeout(() => {
+        process.stderr.write(
+          "Timed out draining Horizon workers. Check pending operations before retrying.\n",
+        );
+        process.exit(1);
+      }, 30_000);
       timer.unref();
       try {
         await cp.close();
-      } finally {
         process.exit(0);
+      } catch {
+        process.stderr.write(
+          "Horizon shutdown failed. Check pending operations before retrying.\n",
+        );
+        process.exit(1);
       }
     };
     process.on("unhandledRejection", (reason) => {

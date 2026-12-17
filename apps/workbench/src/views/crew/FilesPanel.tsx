@@ -1,4 +1,4 @@
-import type { ArtifactKind, HarnessArtifact } from "@horizon/core";
+import type { ArtifactKind, HarnessArtifact, SessionRecord } from "@horizon/core";
 import { Check, Copy, FileCode2, FileText, Folder, Maximize2, Minimize2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
@@ -22,11 +22,56 @@ function fileName(path: string): string {
   return path.split("/").at(-1) ?? path;
 }
 
+// A manual run records the path, not the script hash. Count activity across
+// versions only, never as proof of an execution of the displayed revision.
+function recordedRuns(file: HarnessArtifact, sessions: readonly SessionRecord[]) {
+  const now = Date.now();
+  const since = now - 7 * 86_400_000;
+  let count = 0;
+  for (const s of sessions) {
+    if (
+      s.crewId !== file.crewId ||
+      s.mode !== "live" ||
+      s.scope !== "service" ||
+      s.fork ||
+      !s.outcome
+    )
+      continue;
+    for (const e of s.events) {
+      if (
+        e.kind !== "tool_call" ||
+        e.scope !== "service" ||
+        e.atMs < since ||
+        e.atMs > now ||
+        !e.provenance.some((p) => p.kind === "recorded")
+      )
+        continue;
+      const result = e.result as {
+        exitCode?: number;
+        status?: string;
+        error?: unknown;
+        timedOut?: boolean;
+      } | null;
+      if (!result || result.error || result.timedOut) continue;
+      if (e.tool === "sandbox.runCode" && e.args.path === file.path && result.exitCode === 0)
+        count++;
+      if (
+        e.tool === `program:${file.path}` &&
+        (result.status === "ok" || result.status === "needs_judgment")
+      )
+        count++;
+    }
+  }
+  return count;
+}
+
 export function FilesPanel({
   artifacts,
+  sessions,
   focusPath,
 }: {
   readonly artifacts: readonly HarnessArtifact[];
+  readonly sessions: readonly SessionRecord[];
   readonly focusPath?: string | null;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -131,6 +176,7 @@ export function FilesPanel({
         <CodeViewer
           key={selected.id}
           artifact={selected}
+          runs={selected.kind === "script" ? recordedRuns(selected, sessions) : selected.runsLast7d}
           expandedWidth={viewerExpanded}
           onToggleWidth={() => setViewerExpanded((v) => !v)}
         />
@@ -146,10 +192,12 @@ export function FilesPanel({
 
 function CodeViewer({
   artifact,
+  runs,
   expandedWidth,
   onToggleWidth,
 }: {
   readonly artifact: HarnessArtifact;
+  readonly runs: number;
   readonly expandedWidth: boolean;
   readonly onToggleWidth: () => void;
 }) {
@@ -223,7 +271,13 @@ function CodeViewer({
         <div className="tabular-nums mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
           <span>{AUTHOR_COPY[artifact.authoredBy]}</span>
           <span>Updated {artifact.updatedAt}</span>
-          <span>{artifact.runsLast7d.toLocaleString()} runs in 7d</span>
+          {runs > 0 ? (
+            <span>
+              {runs.toLocaleString()} {artifact.kind === "script" ? "recorded " : ""}
+              {runs === 1 ? "run" : "runs"} in 7d
+              {artifact.kind === "script" ? " · all revisions" : ""}
+            </span>
+          ) : null}
           <span>${artifact.tokenCostUsd.toFixed(2)} tokens</span>
           <span>{lines.length} lines</span>
         </div>

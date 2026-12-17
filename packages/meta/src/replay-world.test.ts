@@ -164,7 +164,8 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
       effect: "read",
       args: { query: "trusted-co" },
     });
-    expect(t3.mockAnswer.resolutionTier).toBe("evidence_search");
+    expect(t3.mockAnswer.resolutionTier).toBe("inferred");
+    expect(t3.mockAnswer.provenance.some((p) => p.kind === "recorded")).toBe(false);
 
     // Personal-scope recording MUST NOT leak into exact match or evidence search!
     const personalAttempt = await world.callTool({
@@ -308,6 +309,12 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
     };
     const textHoldout = await runMockHoldoutTest({
       sessions: [longTextSession],
+      toolMock: {
+        async inferRead() {
+          const prefix = longTextSession.events[0];
+          return { value: prefix?.kind === "tool_call" ? prefix.result : null };
+        },
+      },
       measuredAtMs: T0 + 10_000,
     });
     expect(textHoldout.sessionsTested).toBe(1);

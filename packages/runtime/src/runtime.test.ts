@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { EntityMailbox } from "./mailbox.js";
 import { createGoalReconciler } from "./reconciler.js";
-import { runDurable } from "./runner.js";
+import { canonicalIdempotencyKey, runDurable } from "./runner.js";
 import { createRuntimeStore } from "./store.js";
 
 describe("@horizon/runtime durability, outbox, mailbox & goal loop", () => {
@@ -107,6 +107,47 @@ describe("@horizon/runtime durability, outbox, mailbox & goal loop", () => {
     expect(second.deduped).toBe(true);
     expect(second.idempotencyKey).toBe(first.idempotencyKey);
     expect(second.result).toEqual({ owner: "ae-east" });
+  });
+
+  it("does not repeat an interrupted non-idempotent send after restarting from disk", async () => {
+    const filePath = join(tmpdir(), `horizon-rt-${randomUUID()}.json`);
+    const action = {
+      stepKey: "send",
+      logicalOpKey: "notify/42",
+      actionType: "slack.postMessage",
+      args: { channel: "team", text: "Ready" },
+      idempotent: false,
+    };
+    const crewId = "crew/revenue";
+    try {
+      const idempotencyKey = canonicalIdempotencyKey({ crewId, ...action });
+      createRuntimeStore(filePath).saveOutbox({
+        idempotencyKey,
+        runId: "before",
+        stepKey: action.stepKey,
+        actionType: action.actionType,
+        idempotent: false,
+        status: "pending",
+        updatedAt: 1,
+      });
+      let sends = 0;
+      const receipt = await runDurable(
+        createRuntimeStore(filePath),
+        new EntityMailbox(),
+        { crewId, runId: "after", entityKey: "team" },
+        (ctx) =>
+          ctx.outboxAction({
+            ...action,
+            async execute() {
+              sends += 1;
+            },
+          }),
+      );
+      expect(receipt).toMatchObject({ status: "uncertain_reconcile", deduped: true });
+      expect(sends).toBe(0);
+    } finally {
+      rmSync(filePath, { force: true });
+    }
   });
 
   it("marks failed non-idempotent sends as uncertain_reconcile and refuses to double-send on retry", async () => {

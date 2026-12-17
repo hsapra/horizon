@@ -1361,14 +1361,30 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     });
     expect(createRes.status).toBe(201);
 
-    // Run TWO consecutive crew ticks attempting to write to the SAME contextEntity (acme/app#7)
-    await cp.daemon.tickCrew(crew.id);
-    await cp.daemon.tickCrew(crew.id);
+    // Two independent inbound events reach the action-capable agent. An idle
+    // scheduler tick while waiting for the first approval must not rerun it.
+    const trigger = {
+      triggerKind: "event" as const,
+      actor: "fixture",
+      topic: "issue.updated",
+      payload: {},
+    };
+    await cp.daemon.tickCrew(crew.id, trigger);
+    const first = cp.getState().inbox.find((i) => i.crewId === crew.id && i.status === "open");
+    await cp.daemon.tickCrew(crew.id, trigger);
+    expect(tickCall).toBeGreaterThanOrEqual(2);
 
     const openForCrew = cp
       .getState()
       .inbox.filter((i) => i.crewId === crew.id && i.status === "open");
-    // Deduplicated: still exactly ONE open approval item (updated in place with latest write)
+    // Superseding the payload must invalidate approval from an old tab.
+    if (!first) throw new Error("expected first proposal");
+    const stale = await fetch(`${baseUrl}/api/inbox/${encodeURIComponent(first.id)}/resolve`, {
+      method: "POST",
+      headers: authHeaders(cp.adminToken),
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(stale.status).toBe(404);
     expect(openForCrew).toHaveLength(1);
     const dedupItem = openForCrew[0];
     expect(dedupItem).toBeDefined();

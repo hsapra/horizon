@@ -1,8 +1,20 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
-import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
-import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
+import {
+  CLOSED_WORK_ITEM_STATUSES,
+  type Crew,
+  type HorizonWorkbenchState,
+  type WorkItem,
+  crewStatus,
+  isRecordedExternalWrite,
+} from "@horizon/core";
+import {
+  readBacklog,
+  readOutcomeLog,
+  recordBacklogOutcome,
+  recordOutcomeEntry,
+} from "../crew-backlog.js";
 import type { InboundCrewTrigger } from "../crew-runner.js";
 import { crewSlug } from "../daemon-helpers.js";
 import { type RouteContext, readJson, readRawBody, requireRole, sendJson } from "./context.js";
@@ -47,6 +59,54 @@ function extractGitHubEntityKey(
     return `branch/${prefix}${payload.ref.slice("refs/heads/".length)}`;
   }
   return repo ? `repo/${repo}` : undefined;
+}
+
+function findPullRequestSource(
+  ctx: RouteContext,
+  crewId: string,
+  crewDir: string,
+  matchesReceipt: (result: unknown, requestedRepo?: unknown) => boolean,
+) {
+  // Approval happens after the source session was persisted. Its sent outbox
+  // record connects the delivery to the original run, even after a restart.
+  const delivered = new Map<string, WorkItem>();
+  for (const item of readBacklog(crewDir)) {
+    for (const receipt of item.deliveryReceipts) {
+      if (
+        receipt.kind !== "github.createPullRequest" ||
+        receipt.provenance !== "recorded" ||
+        !receipt.confirmedBy
+      )
+        continue;
+      const sent = ctx.store.getOutbox(receipt.confirmedBy);
+      if (
+        sent?.status === "sent" &&
+        sent.actionType === receipt.kind &&
+        matchesReceipt(sent.result)
+      ) {
+        delivered.set(sent.runId, item);
+      }
+    }
+  }
+  const source = ctx.daemon
+    .listSessions(crewId)
+    .findLast(
+      (s) =>
+        s.crewId === crewId &&
+        s.mode === "live" &&
+        !s.fork &&
+        s.scope === "service" &&
+        (delivered.has(s.sessionId) ||
+          s.events.some(
+            (e) =>
+              e.kind === "tool_call" &&
+              e.scope === "service" &&
+              e.tool === "github.createPullRequest" &&
+              isRecordedExternalWrite(e) &&
+              matchesReceipt(e.result, e.args.repo),
+          )),
+    );
+  return source ? { source, item: delivered.get(source.sessionId) } : undefined;
 }
 
 function matchWebhookCrews(
@@ -143,86 +203,94 @@ export async function handleWebhookRoutes(
 
     const matched = matchWebhookCrews(ctx.getState(), "github");
     const pr = payload.pull_request as Record<string, unknown> | undefined;
-    const prUrl = typeof pr?.html_url === "string" ? pr.html_url : undefined;
-    const prTitle = typeof pr?.title === "string" ? pr.title : "";
     const prNumber = typeof pr?.number === "number" ? pr.number : undefined;
-    const prMerged = Boolean(pr?.merged);
     const review = payload.review as Record<string, unknown> | undefined;
-    const reviewState = typeof review?.state === "string" ? review.state : undefined;
+    const kind =
+      event === "pull_request" && action === "closed" && typeof pr?.merged === "boolean"
+        ? pr.merged
+          ? "pr_merged"
+          : "pr_closed_unmerged"
+        : event === "pull_request_review" && review
+          ? "pr_review_feedback"
+          : undefined;
 
-    if (matched.length > 0) {
+    const prUrl = `https://github.com/${repo}/pull/${prNumber}`;
+    const matchesUrl = (url: unknown) =>
+      typeof url === "string" && url.replace(/\/+$/, "").toLowerCase() === prUrl.toLowerCase();
+    // Receiving an event or reading a PR does not establish who delivered it.
+    // Only trust a signed outcome and the exact PR returned by a live write.
+    if (
+      kind &&
+      secret &&
+      repo &&
+      prNumber !== undefined &&
+      Number.isSafeInteger(prNumber) &&
+      prNumber > 0 &&
+      (pr?.html_url === undefined || matchesUrl(pr.html_url))
+    ) {
+      const matchesReceipt = (result: unknown, requestedRepo?: unknown) => {
+        if (!result || typeof result !== "object") return false;
+        const r = result as Record<string, unknown>;
+        const resultRepo = r.repo ?? requestedRepo;
+        const number = r.pullNumber ?? r.number;
+        if (
+          resultRepo !== undefined &&
+          (typeof resultRepo !== "string" || resultRepo.toLowerCase() !== repo.toLowerCase())
+        )
+          return false;
+        if (number !== undefined && number !== prNumber) return false;
+        return r.url !== undefined
+          ? matchesUrl(r.url)
+          : resultRepo !== undefined && number === prNumber;
+      };
       const now = ctx.nowMs();
+      const title = typeof pr?.title === "string" ? pr.title : "";
+      const summary =
+        kind === "pr_review_feedback"
+          ? `PR review${typeof review?.state === "string" ? ` (${review.state})` : ""} on #${prNumber}${feedbackText ? `: ${feedbackText}` : ""}`
+          : `${kind === "pr_merged" ? "Merged PR" : "Closed PR without merge"} #${prNumber} (${repo})${title ? `: ${title}` : ""}`;
       for (const crew of matched) {
         const crewDir = join(ctx.dataDir, "crews", crewSlug(crew.id));
-        const recentSessions = ctx.daemon.listSessions(crew.id);
-        const matchingSession = [...recentSessions]
-          .reverse()
-          .find(
-            (s) =>
-              (prUrl && JSON.stringify(s.events).includes(prUrl)) ||
-              (entityKey && JSON.stringify(s.events).includes(entityKey)),
-          );
-        const attributedVersion = matchingSession?.configVersion ?? crew.harnessVersion;
-        const attributedAgentId = matchingSession?.activeAgentId;
-        if (event === "pull_request" && action === "closed" && prMerged) {
-          const summary = `Merged PR${prNumber !== undefined ? ` #${prNumber}` : ""}${repo ? ` (${repo})` : ""}${prTitle ? `: ${prTitle}` : ""}`;
-          recordOutcomeEntry(crewDir, {
-            atMs: now,
-            kind: "pr_merged",
-            summary,
-            actor,
-            harnessVersion: attributedVersion,
-            ...(attributedAgentId ? { agentId: attributedAgentId } : {}),
-            ...(entityKey ? { entityKey } : {}),
-            ...(prUrl ? { prUrl } : {}),
-          });
-          attachFeedbackToMatchingBacklogItem(
+        const attribution = findPullRequestSource(ctx, crew.id, crewDir, matchesReceipt);
+        if (!attribution) continue;
+        const { source, item } = attribution;
+        const deliveryId = req.headers["x-github-delivery"];
+        if (
+          readOutcomeLog(crewDir, Number.MAX_SAFE_INTEGER).some(
+            (o) =>
+              o.kind === kind &&
+              matchesUrl(o.prUrl) &&
+              (kind !== "pr_review_feedback" ||
+                (typeof deliveryId === "string" && deliveryId === o.refId)),
+          )
+        )
+          continue;
+        recordOutcomeEntry(crewDir, {
+          atMs: now,
+          kind,
+          summary,
+          actor,
+          prUrl,
+          harnessVersion: source.configVersion,
+          ...(source.activeAgentId ? { agentId: source.activeAgentId } : {}),
+          ...(entityKey ? { entityKey } : {}),
+          ...(item ? { backlogItemId: item.id } : {}),
+          ...(typeof deliveryId === "string" ? { refId: deliveryId } : {}),
+        });
+        if (item) {
+          recordBacklogOutcome(
             crewDir,
-            `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
-            summary,
+            {
+              id: item.id,
+              humanFeedback: summary,
+              ...(kind === "pr_merged" &&
+              !CLOSED_WORK_ITEM_STATUSES.has(item.status) &&
+              item.status !== "measuring"
+                ? { status: "delivered" }
+                : {}),
+            },
             now,
-            { status: "completed", ...(prUrl ? { prUrl } : {}) },
           );
-        } else if (event === "pull_request" && action === "closed" && !prMerged) {
-          const summary = `Closed PR without merge${prNumber !== undefined ? ` #${prNumber}` : ""}${repo ? ` (${repo})` : ""}${prTitle ? `: ${prTitle}` : ""}`;
-          recordOutcomeEntry(crewDir, {
-            atMs: now,
-            kind: "pr_closed_unmerged",
-            summary,
-            actor,
-            harnessVersion: attributedVersion,
-            ...(attributedAgentId ? { agentId: attributedAgentId } : {}),
-            ...(entityKey ? { entityKey } : {}),
-            ...(prUrl ? { prUrl } : {}),
-          });
-          attachFeedbackToMatchingBacklogItem(
-            crewDir,
-            `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
-            summary,
-            now,
-            prUrl ? { prUrl } : undefined,
-          );
-        } else if (event === "pull_request_review") {
-          const summary = `PR review${reviewState ? ` (${reviewState})` : ""}${prNumber !== undefined ? ` on #${prNumber}` : ""}${feedbackText ? `: ${feedbackText}` : ""}`;
-          recordOutcomeEntry(crewDir, {
-            atMs: now,
-            kind: "pr_review_feedback",
-            summary,
-            actor,
-            harnessVersion: attributedVersion,
-            ...(attributedAgentId ? { agentId: attributedAgentId } : {}),
-            ...(entityKey ? { entityKey } : {}),
-            ...(prUrl ? { prUrl } : {}),
-          });
-          if (feedbackText || reviewState) {
-            attachFeedbackToMatchingBacklogItem(
-              crewDir,
-              `${prUrl ?? ""} ${prTitle} ${entityKey ?? ""}`,
-              summary,
-              now,
-              prUrl ? { prUrl } : undefined,
-            );
-          }
         }
       }
     }
@@ -311,6 +379,10 @@ export async function handleWebhookRoutes(
     }
 
     if (payload.type === "block_actions") {
+      if (!secret) {
+        sendJson(res, 401, { error: "webhook_secret_not_configured" });
+        return true;
+      }
       const actions = Array.isArray(payload.actions) ? payload.actions : [];
       const firstAction =
         actions[0] && typeof actions[0] === "object"
@@ -323,14 +395,8 @@ export async function handleWebhookRoutes(
           ? (payload.user as Record<string, unknown>)
           : {};
       const slackUserId = typeof userObj.id === "string" ? userObj.id.trim() : "";
-      const slackUserName =
-        typeof userObj.name === "string" && userObj.name.trim()
-          ? userObj.name.trim()
-          : typeof userObj.username === "string" && userObj.username.trim()
-            ? userObj.username.trim()
-            : "Slack Teammate";
-
       if (
+        actions.length !== 1 ||
         !itemId ||
         (actionId !== "horizon_inbox_approve" && actionId !== "horizon_inbox_decline")
       ) {
@@ -342,7 +408,7 @@ export async function handleWebhookRoutes(
       const member = slackUserId
         ? state.orgMembers.find((m) => m.slackUserId && m.slackUserId === slackUserId)
         : undefined;
-      if (ctx.requireAuth && !member) {
+      if (!member) {
         sendJson(res, 403, {
           error: "unauthorized_slack_user",
           response_type: "ephemeral",
@@ -356,6 +422,17 @@ export async function handleWebhookRoutes(
         sendJson(res, 404, { error: "inbox_item_not_found" });
         return true;
       }
+      const container = payload.container as Record<string, unknown> | undefined;
+      if (
+        (existingItem.category !== "approval" && existingItem.category !== "meta_proposal") ||
+        !existingItem.slackChannelId ||
+        !existingItem.slackMessageTs ||
+        container?.channel_id !== existingItem.slackChannelId ||
+        container.message_ts !== existingItem.slackMessageTs
+      ) {
+        sendJson(res, 403, { error: "slack_action_mismatch" });
+        return true;
+      }
       if (existingItem.status === "resolved") {
         sendJson(res, 200, { ok: true, alreadyResolved: true, itemId });
         return true;
@@ -365,8 +442,8 @@ export async function handleWebhookRoutes(
       const resolved = await resolveInboxItemServerSide(ctx, {
         itemId,
         decision,
-        actorUserId: member?.id ?? (slackUserId ? `slack_${slackUserId}` : "slack_user"),
-        actorName: member?.name ?? slackUserName,
+        actorUserId: member.id,
+        actorName: member.name,
         source: "slack",
       });
       if (!resolved.ok) {
@@ -419,21 +496,29 @@ export async function handleWebhookRoutes(
         (i) =>
           i.status === "open" &&
           i.slackMessageTs === rawThreadTs &&
-          (!i.slackChannelId || !channel || i.slackChannelId === channel),
+          Boolean(channel) &&
+          i.slackChannelId === channel,
       );
       if (matchedInbox) {
+        if (matchedInbox.category === "approval" || matchedInbox.category === "meta_proposal") {
+          sendJson(res, 200, { ok: true, ignored: "explicit_action_required" });
+          return true;
+        }
+        if (!secret) {
+          sendJson(res, 401, { error: "webhook_secret_not_configured" });
+          return true;
+        }
         const member = state.orgMembers.find((m) => m.slackUserId && m.slackUserId === actor);
-        if (ctx.requireAuth && !member) {
+        if (!member) {
           sendJson(res, 403, { error: "unauthorized_slack_user" });
           return true;
         }
         const resolved = await resolveInboxItemServerSide(ctx, {
           itemId: matchedInbox.id,
-          decision: "approve",
           resolutionNote: feedbackText,
           crystallizeToMemory: matchedInbox.category === "known_unknown",
-          actorUserId: member?.id ?? `slack_${actor}`,
-          actorName: member?.name ?? actor,
+          actorUserId: member.id,
+          actorName: member.name,
           source: "slack",
         });
         if (!resolved.ok) {

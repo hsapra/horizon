@@ -1,3 +1,4 @@
+import { evaluatePromotionGate, findUniqueMetaProposal, livePromotionPolicy } from "./replay.js";
 import {
   type AccountActionType,
   type AutonomyTier,
@@ -264,12 +265,48 @@ export function answerKnownUnknown(
 export function promoteMetaPatch(
   state: HorizonWorkbenchState,
   proposalId: string,
+  approval: "automatic" | "human" = "automatic",
 ): HorizonWorkbenchState {
-  const proposal = state.metaProposals.find((p) => p.id === proposalId);
-  if (!proposal || proposal.status === "promoted") {
+  const proposal = findUniqueMetaProposal(state, proposalId);
+  const crew = state.crews.find((c) => c.id === proposal?.crewId);
+  const verdict = proposal?.replayVerdict;
+  if (
+    !proposal ||
+    !crew ||
+    !verdict ||
+    !proposal.targetKind ||
+    proposal.status !== (approval === "human" ? "needs_review" : "ready_to_promote") ||
+    (approval === "human" && proposal.gateDecision?.outcome !== "route_to_inbox") ||
+    proposal.baseVersion !== crew.harnessVersion ||
+    !proposal.candidateVersion ||
+    proposal.candidateVersion === proposal.baseVersion ||
+    verdict.proposalId !== proposal.id ||
+    verdict.configVersion !== proposal.candidateVersion
+  ) {
     return state;
   }
 
+  // Recheck persisted proposals too. Older versions asked for permission before
+  // checking replay quality, so an open Inbox item alone is insufficient.
+  const decision = evaluatePromotionGate(
+    {
+      id: proposal.id,
+      targetKind: proposal.targetKind,
+      targetPath: proposal.targetPath,
+      version: proposal.candidateVersion,
+      summary: proposal.title,
+    },
+    verdict,
+    livePromotionPolicy,
+  );
+  if (
+    decision.outcome === "revise" ||
+    (approval === "automatic" &&
+      (decision.outcome !== "promote" || proposal.gateDecision?.outcome !== "promote"))
+  ) {
+    return state;
+  }
+  const nextVersion = proposal.candidateVersion;
   const updatedProposals = state.metaProposals.map((p) =>
     p.id === proposalId ? { ...p, status: "promoted" as const } : p,
   );
@@ -278,15 +315,8 @@ export function promoteMetaPatch(
     if (crew.id !== proposal.crewId) {
       return crew;
     }
-    const [major, minor, patch] = crew.harnessVersion.replace("v", "").split(".").map(Number);
-    const nextVersion = `v${major ?? 1}.${minor ?? 0}.${(patch ?? 0) + 1}`;
-    const savingsDelta =
-      proposal.costDeltaMonthlyUsd < 0 ? Math.abs(proposal.costDeltaMonthlyUsd) : 0;
-    return {
-      ...crew,
-      harnessVersion: nextVersion,
-      monthlySavingsUsd: crew.monthlySavingsUsd + savingsDelta,
-    };
+    // Replay savings are projections. Only observed impact belongs in crew metrics.
+    return { ...crew, harnessVersion: nextVersion };
   });
 
   const nextEvent = {

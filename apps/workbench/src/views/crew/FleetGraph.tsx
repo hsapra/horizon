@@ -1,10 +1,11 @@
 import type { FleetTopology, SessionRecord, TraceEvent } from "@horizon/core";
 import { ChevronDown, ChevronRight, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
 
 export interface AgentNode {
   readonly id: string; // "lead" or workerId
+  readonly agentId?: string;
   readonly parentId: string | null;
   readonly role: string;
   readonly mode: "lead" | "read_only" | "coder" | "verify" | "manager";
@@ -27,6 +28,12 @@ export interface AgentTraceFilter {
 }
 
 export function eventMatchesAgent(evt: TraceEvent, filter: AgentTraceFilter): boolean {
+  // Older recordings only encoded worker names in model labels. Never let a
+  // matching name override a recorded identity.
+  if (evt.kind === "llm_turn" && evt.workerId) return evt.workerId === filter.id;
+  if (evt.kind === "tool_call" && typeof evt.args._workerId === "string") {
+    return evt.args._workerId === filter.id;
+  }
   if (filter.id === "lead") {
     if (evt.kind === "inbound_trigger" || evt.kind === "decision" || evt.kind === "clock_advance") {
       return true;
@@ -47,9 +54,6 @@ export function eventMatchesAgent(evt: TraceEvent, filter: AgentTraceFilter): bo
     return evt.workerId === filter.id;
   }
   if (evt.kind === "tool_call") {
-    if (evt.args._workerId === filter.id) {
-      return true;
-    }
     return (
       typeof evt.args._worker === "string" &&
       evt.args._worker.toLowerCase().startsWith(filter.role.toLowerCase())
@@ -63,6 +67,7 @@ export function eventMatchesAgent(evt: TraceEvent, filter: AgentTraceFilter): bo
 
 interface MutableNode {
   id: string;
+  agentId?: string;
   parentId: string | null;
   role: string;
   mode: AgentNode["mode"];
@@ -78,9 +83,28 @@ interface MutableNode {
   children: MutableNode[];
 }
 
-function resolveRootRoleLabel(session: SessionRecord, fleetTopology?: FleetTopology): string {
+export function isRunning(session: SessionRecord) {
+  return (
+    session.mode === "live" &&
+    !session.outcome &&
+    !session.events.some((e) => e.kind === "decision")
+  );
+}
+
+export function sessionTask(session: SessionRecord): string | undefined {
+  const trigger = session.events.find((e) => e.kind === "inbound_trigger");
+  const title = trigger?.payload.workItemTitle;
+  return session.workItemId && typeof title === "string" ? title : undefined;
+}
+
+export function resolveRootRoleLabel(
+  session: SessionRecord,
+  fleetTopology?: FleetTopology,
+): string {
   if (!session.activeAgentId) {
-    return "Lead Orchestrator";
+    return session.events.some((e) => e.kind === "decision" && e.plane === "script")
+      ? "Automation"
+      : "Crew lead";
   }
   const matched = fleetTopology?.agents.find((a) => a.id === session.activeAgentId);
   if (matched?.name) {
@@ -97,18 +121,22 @@ export function buildDelegationTree(
   session: SessionRecord,
   fleetTopology?: FleetTopology,
 ): AgentNode {
-  const hasDecision = session.events.some((e) => e.kind === "decision");
-  const isLiveRun = !hasDecision && Boolean(session.outcome?.summary?.startsWith("Running live"));
+  const isLiveRun = isRunning(session);
+  const task = sessionTask(session);
 
   const leadModel =
     session.events.find(
       (e): e is Extract<TraceEvent, { kind: "llm_turn" }> =>
-        e.kind === "llm_turn" && (!e.model.includes(" · ") || e.model.endsWith(" · wrap-up")),
+        e.kind === "llm_turn" &&
+        !e.workerId &&
+        (!e.model.includes(" · ") || e.model.endsWith(" · wrap-up")),
     )?.model ?? "lead";
 
   const nodes = new Map<string, MutableNode>();
   const leadNode: MutableNode = {
     id: "lead",
+    ...(session.activeAgentId ? { agentId: session.activeAgentId } : {}),
+    ...(task ? { taskPreview: task } : {}),
     parentId: null,
     role: resolveRootRoleLabel(session, fleetTopology),
     mode: "lead",
@@ -118,7 +146,7 @@ export function buildDelegationTree(
     turns: 0,
     toolCalls: 0,
     costUsd: 0,
-    activity: isLiveRun ? "Orchestrating cycle…" : (session.outcome?.summary ?? "Completed run"),
+    activity: isLiveRun ? "Running…" : (session.outcome?.summary ?? "Completed run"),
     children: [],
   };
   nodes.set("lead", leadNode);
@@ -131,6 +159,7 @@ export function buildDelegationTree(
     if (!existing) {
       nodes.set(evt.workerId, {
         id: evt.workerId,
+        ...(evt.agentId ? { agentId: evt.agentId } : {}),
         parentId: evt.parentId || "lead",
         role: evt.role,
         mode: evt.mode,
@@ -223,6 +252,11 @@ export function buildDelegationTree(
 
   for (const evt of session.events) {
     if (evt.kind === "llm_turn") {
+      if (evt.workerId) {
+        liveTurns.set(evt.workerId, (liveTurns.get(evt.workerId) ?? 0) + 1);
+        liveCost.set(evt.workerId, (liveCost.get(evt.workerId) ?? 0) + evt.costUsd);
+        continue;
+      }
       const isLeadTurn = !evt.model.includes(" · ") || evt.model.endsWith(" · wrap-up");
       if (isLeadTurn) {
         liveTurns.set("lead", (liveTurns.get("lead") ?? 0) + 1);
@@ -244,15 +278,15 @@ export function buildDelegationTree(
       }
     } else if (evt.kind === "tool_call") {
       const workerId = typeof evt.args._workerId === "string" ? evt.args._workerId : null;
-      const target =
-        (workerId ? nodes.get(workerId) : undefined) ??
-        (typeof evt.args._worker === "string"
-          ? roleLookup.get(evt.args._worker.split(" (")[0]?.toLowerCase() ?? "")
-          : undefined) ??
-        leadNode;
+      const target = workerId
+        ? nodes.get(workerId)
+        : ((typeof evt.args._worker === "string"
+            ? roleLookup.get(evt.args._worker.split(" (")[0]?.toLowerCase() ?? "")
+            : undefined) ?? leadNode);
+      if (!target) continue;
       liveTools.set(target.id, (liveTools.get(target.id) ?? 0) + 1);
       if (target.status === "running") {
-        target.activity = `Running ${evt.tool}`;
+        target.activity = `Last tool · ${evt.tool}`;
       }
     }
   }
@@ -446,24 +480,20 @@ function layoutHorizontalTree(
 }
 
 const MODE_SHORT: Record<AgentNode["mode"], string> = {
-  lead: "lead",
-  manager: "mgr",
+  lead: "owner",
+  manager: "manager",
   read_only: "read",
   coder: "code",
   verify: "verify",
 };
 
-const DEPTH_LABELS = [
-  "Orchestrator",
-  "Depth 1 · Leads",
-  "Depth 2 · Specialists",
-  "Depth 3 · Leaf workers",
-] as const;
+const DEPTH_LABELS = ["Run owner", "Delegated work", "Subtasks"] as const;
 
 interface FleetGraphProps {
   readonly session: SessionRecord | null;
   readonly fleetTopology?: FleetTopology;
   readonly selectedFilter: AgentTraceFilter | null;
+  readonly desktopAction?: (agentId: string) => ReactNode;
   readonly onSelectFilter: (filter: AgentTraceFilter | null) => void;
 }
 
@@ -471,6 +501,7 @@ export function FleetGraph({
   session,
   fleetTopology,
   selectedFilter,
+  desktopAction,
   onSelectFilter,
 }: FleetGraphProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -517,7 +548,8 @@ export function FleetGraph({
     null;
   const hoveredNode =
     (hoveredId ? layout.nodes.find((n) => n.node.id === hoveredId)?.node : null) ?? null;
-  const inspectedNode = selectedNode ?? hoveredNode;
+  const inspectedNode = selectedNode ?? hoveredNode ?? tree;
+  const activeAgent = fleetTopology?.agents.find((a) => a.id === inspectedNode.agentId);
 
   function toggleCollapse(id: string) {
     setCollapsed((prev) => {
@@ -539,29 +571,27 @@ export function FleetGraph({
       <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] pb-2.5">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h3 className="shrink-0 text-[12.5px] font-semibold text-[var(--ink)]">
-              Delegation flow
+            <h3
+              className="truncate text-[13px] font-semibold text-[var(--ink)]"
+              title={tree.taskPreview ?? tree.role}
+            >
+              {tree.taskPreview ?? tree.role}
             </h3>
-            <span className="tabular-nums truncate text-[12px] text-[var(--muted)]">
-              {counts.total === 0
-                ? "Lead only"
-                : `${counts.total} spawned${counts.running > 0 ? ` · ${counts.running} running` : ""}`}
-            </span>
+            {counts.total > 0 ? (
+              <span className="tabular-nums shrink-0 text-[12px] text-[var(--muted)]">
+                {counts.total} delegated{counts.running > 0 ? ` · ${counts.running} running` : ""}
+              </span>
+            ) : null}
           </div>
-          <p className="mt-0.5 h-5 truncate text-[12px] leading-5 text-[var(--muted)]">
-            {counts.total === 0
-              ? "Workers appear left-to-right here automatically as the Lead delegates."
-              : "Hover to trace lineage · click any agent to inspect & filter traces below."}
-          </p>
         </div>
 
         <div className="flex shrink-0 items-center gap-3 text-[11.5px] text-[var(--muted)]">
           <span className="hidden items-center gap-1.5 sm:inline-flex">
-            <span className="inline-block h-2 w-2 rounded-full bg-[var(--accent)]" />
+            <span className="inline-block h-2 w-2 rounded-full bg-[var(--live)]" />
             Running
           </span>
           <span className="hidden items-center gap-1.5 sm:inline-flex">
-            <span className="inline-block h-2 w-2 rounded-full bg-[var(--live)]" />
+            <span className="inline-block h-2 w-2 rounded-full bg-[var(--muted)]" />
             Finished
           </span>
           <span className="hidden items-center gap-1.5 sm:inline-flex">
@@ -685,10 +715,10 @@ export function FleetGraph({
                     aria-label={isRunning ? "Running" : isFailed ? "Failed" : "Finished"}
                     className={`inline-block h-2 w-2 shrink-0 rounded-full ${
                       isRunning
-                        ? "bg-[var(--accent)]"
+                        ? "bg-[var(--live)]"
                         : isFailed
                           ? "bg-[var(--danger)]"
-                          : "bg-[var(--live)]"
+                          : "bg-[var(--muted)]"
                     }`}
                   />
                   <div className="min-w-0 flex-1">
@@ -702,7 +732,7 @@ export function FleetGraph({
                       </span>
                       {layout.density === "compact" ? (
                         <span className="tabular-nums shrink-0 text-[10.5px] text-[var(--muted)]">
-                          {node.turns}t{node.costUsd > 0 ? ` · $${node.costUsd.toFixed(2)}` : ""}
+                          {node.turns}t{node.costUsd > 0 ? ` · $${node.costUsd.toFixed(4)}` : ""}
                         </span>
                       ) : layout.density === "dense" ? (
                         <span className="tabular-nums shrink-0 text-[10.5px] text-[var(--muted)]">
@@ -719,7 +749,7 @@ export function FleetGraph({
                         <span>
                           {node.turns}t/{node.toolCalls}c
                         </span>
-                        {node.costUsd > 0 ? <span>· ${node.costUsd.toFixed(2)}</span> : null}
+                        {node.costUsd > 0 ? <span>· ${node.costUsd.toFixed(4)}</span> : null}
                       </div>
                     ) : null}
                   </div>
@@ -757,67 +787,64 @@ export function FleetGraph({
 
       {/* Stable footer below canvas: inspecting or hovering an agent never shifts pills above */}
       <div className="mt-2.5 min-h-[54px] border-t border-[var(--border)] pt-2.5">
-        {inspectedNode ? (
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <span className="text-[12.5px] font-semibold text-[var(--ink)]">
-                  {inspectedNode.role}
-                </span>
-                <span className="font-mono-code text-[11.5px] text-[var(--muted)]">
-                  {inspectedNode.model}
-                </span>
-                <span className="text-[11.5px] text-[var(--muted)]">
-                  · {MODE_SHORT[inspectedNode.mode]}
-                  {inspectedNode.verdict ? ` · ${inspectedNode.verdict}` : ""}
-                </span>
-              </div>
-              <div className="tabular-nums flex shrink-0 items-center gap-2 text-[11.5px] text-[var(--muted)]">
-                <span>
-                  {inspectedNode.turns} {inspectedNode.turns === 1 ? "turn" : "turns"} ·{" "}
-                  {inspectedNode.toolCalls} {inspectedNode.toolCalls === 1 ? "tool" : "tools"}
-                  {inspectedNode.costUsd > 0 ? ` · $${inspectedNode.costUsd.toFixed(4)}` : ""}
-                </span>
-                {selectedNode ? (
-                  <button
-                    type="button"
-                    onClick={() => onSelectFilter(null)}
-                    className="font-medium text-[var(--ink-secondary)] underline-offset-2 hover:text-[var(--ink)] hover:underline"
-                  >
-                    Clear filter
-                  </button>
-                ) : null}
-              </div>
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="text-[12.5px] font-semibold text-[var(--ink)]">
+                {inspectedNode.role}
+              </span>
+              <span className="font-mono-code text-[11.5px] text-[var(--muted)]">
+                {inspectedNode.model}
+              </span>
+              <span className="text-[11.5px] text-[var(--muted)]">
+                · {MODE_SHORT[inspectedNode.mode]}
+                {inspectedNode.verdict ? ` · ${inspectedNode.verdict}` : ""}
+              </span>
             </div>
-            {selectedNode ? (
-              <div className="space-y-1">
-                {selectedNode.taskPreview ? (
-                  <ExpandableText
-                    key={`${selectedNode.id}-task`}
-                    text={`Task: ${selectedNode.taskPreview}`}
-                    maxLines={2}
-                    className="text-[12px] leading-[1.45] text-[var(--muted)]"
-                  />
-                ) : null}
-                <ExpandableText
-                  key={`${selectedNode.id}-activity`}
-                  text={selectedNode.activity}
-                  maxLines={3}
-                  className="text-[12.5px] leading-[1.5] text-[var(--ink-secondary)]"
-                />
-              </div>
-            ) : (
-              <p className="line-clamp-2 text-[12px] leading-[1.45] text-[var(--ink-secondary)]">
-                {inspectedNode.activity}
-              </p>
-            )}
+            <div className="tabular-nums flex shrink-0 items-center gap-2 text-[11.5px] text-[var(--muted)]">
+              <span>
+                {inspectedNode.turns} {inspectedNode.turns === 1 ? "turn" : "turns"} ·{" "}
+                {inspectedNode.toolCalls} {inspectedNode.toolCalls === 1 ? "tool" : "tools"}
+                {inspectedNode.costUsd > 0 ? ` · $${inspectedNode.costUsd.toFixed(4)}` : ""}
+              </span>
+              {activeAgent?.status === "active" ? desktopAction?.(activeAgent.id) : null}
+              {selectedNode ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectFilter(null)}
+                  className="font-medium text-[var(--ink-secondary)] underline-offset-2 hover:text-[var(--ink)] hover:underline"
+                >
+                  Clear filter
+                </button>
+              ) : null}
+            </div>
           </div>
-        ) : (
-          <p className="text-[12px] leading-[1.45] text-[var(--muted)]">
-            Click any agent above to inspect its full task, latest activity, and filter its traces
-            below.
-          </p>
-        )}
+          {activeAgent ? (
+            <p className="text-[12px] leading-[1.45] text-[var(--muted)]">{activeAgent.role}</p>
+          ) : null}
+          {selectedNode ? (
+            <div className="space-y-1">
+              {selectedNode.taskPreview && selectedNode.id !== "lead" ? (
+                <ExpandableText
+                  key={`${selectedNode.id}-task`}
+                  text={`Task: ${selectedNode.taskPreview}`}
+                  maxLines={2}
+                  className="text-[12px] leading-[1.45] text-[var(--muted)]"
+                />
+              ) : null}
+              <ExpandableText
+                key={`${selectedNode.id}-activity`}
+                text={selectedNode.activity}
+                maxLines={3}
+                className="text-[12.5px] leading-[1.5] text-[var(--ink-secondary)]"
+              />
+            </div>
+          ) : (
+            <p className="line-clamp-2 text-[12px] leading-[1.45] text-[var(--ink-secondary)]">
+              {inspectedNode.activity}
+            </p>
+          )}
+        </div>
       </div>
     </div>
   );

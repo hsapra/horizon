@@ -158,11 +158,15 @@ describe("@horizon/server live control plane integration", () => {
 
   it("triggers Reality Watchdog rollback on live Sim-to-Real divergence and pins a watchdog_rollback ReplayCase", async () => {
     const { cp, baseUrl } = await bootServer();
+    const active = cp.getState().metaProposals.find((p) => p.id === "meta-1");
+    if (!active) throw new Error("missing sample promotion");
+    // The original file did not exist. A rollback needs an explicit base snapshot.
+    Object.assign(active, { previousContent: null });
     const res = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/watchdog`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        previousVersion: "v2.4.0",
+        previousVersion: "v0.0.0", // Caller-supplied versions cannot override the recorded base.
         observedPrimaryScore: 0.88,
         observedCounterMetric: 0.09,
         maxCounterMetric: 0.02,
@@ -177,6 +181,7 @@ describe("@horizon/server live control plane integration", () => {
     };
     expect(body.status).toBe("rollback");
     expect(body.revertToVersion).toBe("v2.4.0");
+    expect(body.newGoldenCaseId).toContain("sess_live_99");
     expect(cp.getState().crews.find((c) => c.id === "crew/revenue")?.harnessVersion).toBe("v2.4.0");
     expect(
       cp
@@ -186,6 +191,58 @@ describe("@horizon/server live control plane integration", () => {
         ),
     ).toBe(true);
     expect(cp.bus.replay(1).some((e) => e.topic === "meta.watchdog.rollback")).toBe(true);
+  });
+
+  it("preserves unreadable workspace and vault files instead of initializing over them", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-damaged-"));
+    const start = () => createHorizonControlPlane({ dataDir, skipCliProbes: true });
+    const state = join(dataDir, "workbench-state.json");
+    const key = join(dataDir, "vault.key");
+    const vault = join(dataDir, "vault.enc");
+    try {
+      for (const damaged of ["{", '{"org":{},"state":{}}']) {
+        writeFileSync(state, damaged);
+        expect(start).toThrow(/workbench-state.json/);
+        expect(readFileSync(state, "utf8")).toBe(damaged);
+      }
+      rmSync(state);
+      createEncryptedHostVault(dataDir).setNamed("fixture", "saved");
+      const original = readFileSync(vault);
+      writeFileSync(key, "invalid");
+      expect(start).toThrow(/vault.key/);
+      expect(readFileSync(key, "utf8")).toBe("invalid");
+      rmSync(key);
+      expect(start).toThrow(/vault.key/);
+      expect(existsSync(key)).toBe(false);
+      writeFileSync(key, "00".repeat(32));
+      expect(start).toThrow(/vault.enc/);
+      expect(readFileSync(vault)).toEqual(original);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects failed state and vault writes without exposing the unsaved changes", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-save-failed-"));
+    const cp = createHorizonControlPlane({ dataDir, skipCliProbes: true });
+    const url = await cp.listen(0);
+    try {
+      const previous = cp.getState();
+      mkdirSync(join(dataDir, "workbench-state.json"));
+      const response = await fetch(`${url}/api/crews/crew%2Frevenue/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "paused" }),
+      });
+      expect(response.status).toBe(500);
+      expect(cp.getState().crews).toEqual(previous.crews);
+      rmSync(join(dataDir, "vault.enc"), { force: true });
+      mkdirSync(join(dataDir, "vault.enc"));
+      expect(() => cp.secretVault.setNamed("fixture", "unsaved")).toThrow();
+      expect(cp.secretVault.getNamed("fixture")).toBeUndefined();
+    } finally {
+      await cp.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("handles one-time org setup, atomic persistence across restarts, Bearer auth, 413 cap, connectors, providers & static SPA", async () => {
@@ -433,7 +490,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(((await teamsRes.json()) as { healthy: boolean }).healthy).toBe(true);
   });
 
-  it("runs always-on CrewDaemon ticks, updates KPIs, persists encrypted secrets, and auto-promotes control-arm Meta-Loops", async () => {
+  it("records manual ticks and KPI updates without promoting a change on idle sessions", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-daemon-"));
     const cp = createHorizonControlPlane({
       dataDir: dir,
@@ -460,7 +517,7 @@ describe("@horizon/server live control plane integration", () => {
 
     const beforeVersion = cp.getState().crews.find((c) => c.id === "crew/revenue")?.harnessVersion;
 
-    // 3 live ticks record 3 JSONL SessionRecords, update KPI progress, and automatically fire the Meta-Loop asynchronously!
+    // Reaching the cadence alone does not establish a failure to fix.
     for (let i = 0; i < 3; i += 1) {
       const tickRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/tick`, { method: "POST" });
       expect(tickRes.status).toBe(200);
@@ -479,14 +536,12 @@ describe("@horizon/server live control plane integration", () => {
     };
     expect(daemonStatus.totalTicks).toBe(3);
     expect(daemonStatus.totalSessionsRecorded).toBe(3);
-    expect(daemonStatus.totalMetaCycles).toBe(1);
+    expect(daemonStatus.totalMetaCycles).toBe(0);
 
-    // Control-arm Meta-Loop auto-promoted the patch, bumped harnessVersion, and registered a real script artifact!
     const afterCrew = cp.getState().crews.find((c) => c.id === "crew/revenue");
-    expect(afterCrew?.harnessVersion).not.toBe(beforeVersion);
-    expect(cp.getState().artifacts.some((a) => a.crewId === "crew/revenue")).toBe(true);
+    expect(afterCrew?.harnessVersion).toBe(beforeVersion);
     expect(cp.bus.replay(1).some((e) => e.topic === "crew.kpi.updated")).toBe(true);
-    expect(cp.bus.replay(1).some((e) => e.topic === "meta.patch.promoted")).toBe(true);
+    expect(cp.bus.replay(1).some((e) => e.topic === "meta.patch.promoted")).toBe(false);
   });
 
   it("keeps fresh workspaces free of demo pools/spend, plans crews via POST /api/crews/plan, and gates daemon before org init", async () => {
@@ -828,10 +883,10 @@ describe("@horizon/server live control plane integration", () => {
     const updatedCrew = cp.getState().crews.find((c) => c.id === "crew/revenue");
     expect(updatedCrew?.goal?.progressSummary).toContain("triage comment");
     const firstMetric = updatedCrew?.responsibilities[0]?.metrics[0];
-    expect(firstMetric?.current).toBe("12 accounts");
-    expect(firstMetric?.series).toEqual([12]);
-    expect(firstMetric?.seriesNotes?.[0]).toContain("acme/app");
-    expect(firstMetric?.seriesSessionIds?.[0]).toBeTruthy();
+    // GitHub issue triage is not evidence of the claimed sourced-account count.
+    expect(firstMetric?.current).toBe("—");
+    expect(firstMetric?.series).toBeUndefined();
+    expect(firstMetric?.status).toBe("watch");
 
     const approveRes = await fetch(`${baseUrl}/api/inbox/${approvalItem?.id}/resolve`, {
       method: "POST",
@@ -862,7 +917,18 @@ describe("@horizon/server live control plane integration", () => {
     });
     expect(ghCommentCalls).toBe(1);
 
+    // Record an independent successful read for the regression arm.
+    llmStep = 0;
+    const guard = await cp.daemon.tickCrew("crew/revenue", {
+      triggerKind: "event",
+      actor: "test",
+      topic: "issues.opened",
+      payload: { issueNumber: 43 },
+    });
+    expect(guard?.outcome?.passed).toBe(true);
+    expect(ghCommentCalls).toBe(1);
     // Real trace-replayed Meta-Loop distills human feedback with eval-synthesizer (no hardcoded -$45/mo)
+    const artifactsBefore = cp.getState().artifacts;
     const metaRes = await fetch(
       `${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/meta-loop`,
       {
@@ -871,15 +937,12 @@ describe("@horizon/server live control plane integration", () => {
     );
     expect(metaRes.status).toBe(200);
     const metaBody = (await metaRes.json()) as { ok: boolean; outcome: string; proposalId: string };
-    expect(metaBody.outcome).toBe("promote");
+    // Neither arm performed the requested behavior. Putting the answer in an eval file
+    // must not let that file teach the model the answer or earn a promotion.
+    expect(metaBody.outcome).toBe("revise");
     const proposal = cp.getState().metaProposals.find((p) => p.id === metaBody.proposalId);
     expect(proposal?.metaAgentKind).toBe("eval-synthesizer");
-    expect(proposal?.costDeltaMonthlyUsd).not.toBe(-45);
-    const art = cp
-      .getState()
-      .artifacts.find((a) => a.crewId === "crew/revenue" && a.authoredBy === "meta-agent");
-    expect(art).toBeDefined();
-    expect(existsSync(join(dir, "crews", "crew-revenue", art?.path ?? ""))).toBe(true);
+    expect(cp.getState().artifacts).toEqual(artifactsBefore);
   });
 
   it("verifies GitHub/Slack webhooks (HMAC + Slack url_verification) and captures external human feedback into traces", async () => {
@@ -1249,15 +1312,24 @@ describe("@horizon/server live control plane integration", () => {
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        if (turn <= 10) {
+        if (turn <= 10 || turn === 12) {
           return new Response(
             JSON.stringify({
               message: {
                 content: JSON.stringify({
                   type: "tool_call",
-                  tool: "workspace.listFiles",
-                  args: {},
-                  reason: `Inspect workspace step ${turn}`,
+                  tool: turn === 10 ? "crew.updateMemory" : "workspace.listFiles",
+                  args:
+                    turn === 10
+                      ? {
+                          content:
+                            "# Findings\n- Repo build requires core first.\n- Verified 10 steps in one segment.",
+                        }
+                      : {},
+                  reason:
+                    turn === 10
+                      ? "Record the verified build order"
+                      : `Inspect workspace step ${turn}`,
                 }),
               },
             }),
@@ -1275,9 +1347,7 @@ describe("@horizon/server live control plane integration", () => {
                   summary: "Completed deep investigation beyond 8 steps and saved scratchpad.",
                   overallProgress: "Mapped workspace and persisted findings to MEMORY.md.",
                   nextMilestone: "Apply verified fixes",
-                  planUpdate: "# Plan\n- [ ] Apply verified fixes\n",
-                  memoryUpdate:
-                    "# Findings\n- Repo build requires core first.\n- Verified 10 steps in one segment.",
+                  memoryUpdate: "An unrecorded replacement must not overwrite the scratchpad.",
                   nextCheckSeconds: 30,
                 }),
               },
@@ -2902,6 +2972,110 @@ describe("@horizon/server live control plane integration", () => {
     expect(hritikAfter.providers[0]?.accounts.map((a) => a.email)).toEqual(["hritik@gmail.com"]);
     expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(4);
   }, 15_000);
+
+  it("resumes an empty GitHub baseline after restart and retries a broken event page without committing its ETag", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-github-watermark-"));
+    const git = join(dataDir, "crews", "example", "repos", "app", ".git");
+    mkdirSync(git, { recursive: true });
+    writeFileSync(join(git, "config"), "url = https://github.com/acme/app.git\n");
+    const polls: (string | null)[] = [];
+    const events = Array.from({ length: 12 }, (_, i) => ({
+      id: String(12 - i),
+      type: "PushEvent",
+      payload: { ref: "refs/heads/main" },
+    }));
+    const open = () =>
+      createHorizonControlPlane({
+        dataDir,
+        skipCliProbes: true,
+        fetchImpl: async (url, init) => {
+          if (!String(url).includes("/repos/acme/app/events"))
+            return new Response(null, { status: 404 });
+          polls.push(new Headers(init?.headers).get("if-none-match"));
+          if (polls.length === 1) return Response.json([], { headers: { etag: '"empty"' } });
+          if (polls.length === 2) return Response.json([{}], { headers: { etag: '"bad"' } });
+          return Response.json(events, { headers: { etag: '"full"' } });
+        },
+      });
+    let cp = open();
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+    cp.secretVault.setNamed("github", "test-account-one");
+    expect((await cp.eventPoller.pollOnce()).newEvents).toBe(0);
+    await cp.close();
+    cp = open();
+    expect((await cp.eventPoller.pollOnce()).newEvents).toBe(0);
+    expect((await cp.eventPoller.pollOnce()).newEvents).toBe(12);
+    await cp.close();
+    cp = open();
+    expect((await cp.eventPoller.pollOnce()).newEvents).toBe(0);
+    cp.secretVault.setNamed("github", "test-account-two");
+    expect((await cp.eventPoller.pollOnce()).newEvents).toBe(0);
+    expect(polls).toEqual([null, '"empty"', '"empty"', '"full"', null]);
+  });
+
+  it("resumes Gmail from processed history across restarts and push notifications, without losing partial pages", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-mail-watermark-"));
+    let mailbox = "one@example.test";
+    let fail = true;
+    const starts: string[] = [];
+    const open = () => {
+      const cp = createHorizonControlPlane({
+        dataDir,
+        skipCliProbes: true,
+        fetchImpl: async (input) => {
+          const url = new URL(String(input));
+          if (url.pathname.endsWith("/profile"))
+            return Response.json({ historyId: mailbox.startsWith("one") ? "100" : "200" });
+          if (url.pathname.endsWith("/history")) {
+            const start = url.searchParams.get("startHistoryId") ?? "";
+            starts.push(start);
+            if (start !== "100") return Response.json({ historyId: start });
+            const last = url.searchParams.has("pageToken");
+            if (fail && last) return Response.json({ historyId: "110", history: "invalid" });
+            const message = { id: last ? "second" : "first" };
+            return Response.json({
+              historyId: "110",
+              history: [{ messagesAdded: [{ message }] }],
+              ...(!last ? { nextPageToken: "page2" } : {}),
+            });
+          }
+          return Response.json({ id: url.pathname.split("/").at(-1), threadId: "thread" });
+        },
+      });
+      cp.oauthManager.listAllConnectedAccounts = () => [
+        { scope: "personal", ownerUserId: "test", id: "same-id", email: mailbox },
+      ];
+      cp.oauthManager.getValidAccessToken = async () => "test";
+      return cp;
+    };
+    let cp = open();
+    cleanups.push(async () => {
+      await cp.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+    expect((await cp.gmailPoller.pollOnce()).historyId).toBe("100");
+    await cp.close();
+    cp = open();
+    expect(await cp.gmailPoller.pollOnce("110", mailbox)).toMatchObject({
+      historyId: "100",
+      newMessages: 0,
+    });
+    fail = false;
+    expect(await cp.gmailPoller.pollOnce("110", mailbox)).toMatchObject({
+      historyId: "110",
+      newMessages: 2,
+    });
+    mailbox = "two@example.test";
+    expect((await cp.gmailPoller.pollOnce()).historyId).toBe("200");
+    mailbox = "one@example.test";
+    await cp.close();
+    cp = open();
+    expect(await cp.gmailPoller.pollOnce()).toMatchObject({ historyId: "110", newMessages: 0 });
+    expect(starts).toEqual(["100", "100", "100", "100", "110"]);
+  });
 
   it("enforces read/write auth, persists adminToken & pool configs, enforces signed webhooks, and polls GitHub with ETags", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-aws-poller-"));

@@ -680,7 +680,10 @@ export function CrewCharterCard(props: CrewCharterCardProps) {
 
       {/* Collapsible Footer Disclosure */}
       <div className="border-t border-[var(--border)] px-5 py-3">
-        <details className="text-[12.5px]">
+        <details
+          open={plan.scenarios.some((scenario) => scenario.status === "pending")}
+          className="text-[12.5px]"
+        >
           <summary className="tabular-nums cursor-pointer text-[12px] text-[var(--muted)] hover:text-[var(--ink)]">
             Initial architecture ({plan.scripts.length}{" "}
             {plan.scripts.length === 1 ? "script" : "scripts"} · {plan.agents.length}{" "}

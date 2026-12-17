@@ -10,12 +10,63 @@ import {
   type WorkItemAttempt,
   type WorkItemStatus,
   type WorkTransitionErrorCode,
+  type WorkTransitionResult,
+  type WorkTransitionValidationInput,
   type WorkVerificationReceipt,
   isValidWorkItemStatus,
   normalizeWorkItemStatus,
   selectActionableWorkItems,
   validateWorkItemTransition,
 } from "@horizon/core";
+
+import { currentReviewRevision } from "./evidence-ledger.js";
+
+function validateCurrentTransition(
+  dir: string,
+  input: WorkTransitionValidationInput,
+): WorkTransitionResult {
+  const check = validateWorkItemTransition(input);
+  if (!check.ok || (input.nextStatus !== "delivered" && input.nextStatus !== "completed"))
+    return check;
+  const latest = [
+    ...(input.existing?.verificationReceipts ?? []),
+    ...(input.incomingVerifications ?? []),
+  ]
+    .filter((v) => v.provenance === "recorded")
+    .at(-1);
+  const rev = latest?.revisionFingerprint;
+  const files = [
+    ...(input.existing?.deliveryReceipts ?? []),
+    ...(input.incomingDeliveries ?? []),
+  ].filter((r) => r.kind === "workspace_file" && r.provenance === "recorded");
+  // A caller cannot waive review of a submitted file by clearing its criteria
+  // or substituting a passing check on another file.
+  if (
+    files.length &&
+    (latest?.verdict !== "pass" ||
+      latest.verifier === input.existing?.ownerRole ||
+      !rev?.startsWith("files:") ||
+      files.some((r) => !latest.verifiedScopes?.includes(r.target)))
+  ) {
+    return {
+      ok: false,
+      error: "verification_required",
+      message: "An independent reviewer must check every submitted file before completion.",
+    };
+  }
+  if (
+    latest?.verdict === "pass" &&
+    (rev?.startsWith("files:") || rev?.startsWith("workspace:")) &&
+    rev !== currentReviewRevision(dir, latest)
+  ) {
+    return {
+      ok: false,
+      error: "verification_required",
+      message: "The reviewed work changed. Verify the current revision before delivery.",
+    };
+  }
+  return check;
+}
 
 export type BacklogStatus = WorkItemStatus;
 export type BacklogItem = WorkItem;
@@ -33,6 +84,10 @@ export interface UpsertBacklogItemInput {
   readonly successCriteria?: readonly string[];
   readonly blocker?: string;
   readonly waitingOn?: string;
+  /** Exact event topic or entity key. Prose in waitingOn is for people only. */
+  readonly waitingDependency?: string;
+  /** Absolute deadline for a deliberate retry. Omit for event-only waits. */
+  readonly wakeAtMs?: number;
   readonly nextAction?: string;
   readonly decision?: string;
   readonly decisionReason?: string;
@@ -275,6 +330,16 @@ function parseVerificationReceipts(raw: unknown): readonly WorkVerificationRecei
     out.push({
       verifier: verifier.slice(0, 120),
       verdict,
+      ...(typeof r.revisionFingerprint === "string"
+        ? { revisionFingerprint: r.revisionFingerprint }
+        : {}),
+      ...(Array.isArray(r.verifiedScopes)
+        ? {
+            verifiedScopes: r.verifiedScopes
+              .filter((s): s is string => typeof s === "string")
+              .slice(0, 20),
+          }
+        : {}),
       summary: summary.slice(0, 400),
       provenance,
       recordedAt:
@@ -369,6 +434,12 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
         ...(typeof r.waitingOn === "string" && r.waitingOn.trim()
           ? { waitingOn: r.waitingOn.trim() }
           : {}),
+        ...(typeof r.waitingDependency === "string" && r.waitingDependency.trim()
+          ? { waitingDependency: r.waitingDependency.trim() }
+          : {}),
+        ...(typeof r.wakeAtMs === "number" && Number.isSafeInteger(r.wakeAtMs)
+          ? { wakeAtMs: r.wakeAtMs }
+          : {}),
         ...(typeof r.nextAction === "string" && r.nextAction.trim()
           ? { nextAction: r.nextAction.trim() }
           : {}),
@@ -398,6 +469,9 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
               ),
             }
           : {}),
+        ...(typeof r.ownerRole === "string" && r.ownerRole.trim()
+          ? { ownerRole: r.ownerRole.trim() }
+          : {}),
         ...(typeof r.entityKey === "string" && r.entityKey.trim()
           ? { entityKey: r.entityKey.trim() }
           : {}),
@@ -425,6 +499,7 @@ export function renderBacklogMarkdown(items: readonly WorkItem[]): string {
     const lines = [
       `### [${item.status}] ${item.title} (\`${item.id}\`, rev ${item.revision}, verify=${item.verificationStatus})`,
     ];
+    if (item.ownerRole) lines.push(`- **Owner:** ${item.ownerRole}`);
     if (item.objective) {
       lines.push(`- **Objective:** ${item.objective}`);
     }
@@ -552,7 +627,7 @@ export function upsertBacklogItem(
   const nextMeasured = input.measuredOutcome?.trim() || existing?.measuredOutcome;
 
   // Enforce runtime transition rules (anti-reopen, live-only delivery receipt, verification gate).
-  const check = validateWorkItemTransition({
+  const check = validateCurrentTransition(crewDir, {
     ...(existing ? { existing } : {}),
     nextStatus: normalizedStatus,
     newEvidence: newEvList,
@@ -595,6 +670,9 @@ export function upsertBacklogItem(
     input.newHypothesis?.trim() || input.hypothesis?.trim() || existing?.hypothesis;
   const nextObserved = input.observedBehavior?.trim() || existing?.observedBehavior;
   const nextPriorArt = input.existingPriorArt?.trim() || existing?.existingPriorArt;
+  const parked = normalizedStatus === "waiting" || normalizedStatus === "blocked";
+  const dependency = input.waitingDependency?.trim() ?? existing?.waitingDependency;
+  const wakeAtMs = input.wakeAtMs ?? existing?.wakeAtMs;
   const nextBlocker =
     input.blocker !== undefined ? input.blocker.trim() || undefined : existing?.blocker;
   const nextWaitingOn =
@@ -625,7 +703,9 @@ export function upsertBacklogItem(
     triedApproaches: existing?.triedApproaches ?? [],
     successCriteria: nextSuccessCriteria,
     ...(nextBlocker ? { blocker: nextBlocker.slice(0, 400) } : {}),
-    ...(nextWaitingOn ? { waitingOn: nextWaitingOn.slice(0, 300) } : {}),
+    ...(parked && nextWaitingOn ? { waitingOn: nextWaitingOn.slice(0, 300) } : {}),
+    ...(parked && dependency ? { waitingDependency: dependency.slice(0, 180) } : {}),
+    ...(parked && wakeAtMs && Number.isSafeInteger(wakeAtMs) ? { wakeAtMs } : {}),
     ...(nextAction ? { nextAction: nextAction.slice(0, 400) } : {}),
     verificationStatus: deriveVerificationStatus(mergedVerifications),
     verificationReceipts: mergedVerifications,
@@ -732,6 +812,12 @@ export function recordWorkVerification(
   const nextReceipts = [...existing.verificationReceipts, receipt].slice(-20);
   const updated: WorkItem = {
     ...existing,
+    ...(existing.status === "verifying"
+      ? {
+          status: "executing" as const,
+          nextAction: `Verification ${receipt.verdict} by ${receipt.verifier}. ${receipt.summary}`,
+        }
+      : {}),
     verificationReceipts: nextReceipts,
     verificationStatus: deriveVerificationStatus(nextReceipts),
     updatedAt: receipt.recordedAt,
@@ -772,7 +858,7 @@ export function recordWorkDelivery(
 
   let nextStatus = existing.status;
   if (input.markDelivered) {
-    const check = validateWorkItemTransition({
+    const check = validateCurrentTransition(crewDir, {
       existing,
       nextStatus: "delivered",
       incomingDeliveries: [receipt],
@@ -796,6 +882,42 @@ export function recordWorkDelivery(
   items[idx] = updated;
   writeBacklog(crewDir, items);
   return { ok: true, item: updated };
+}
+
+/** Called by the host after a connector write reaches the sent outbox state. */
+export function recordSentDelivery(
+  crewDir: string,
+  id: string,
+  tool: string,
+  args: Record<string, unknown>,
+  result: unknown,
+  key: string,
+  now: number,
+) {
+  const item = readBacklog(crewDir).find((i) => i.id === id);
+  if (!item || item.deliveryReceipts.some((r) => r.confirmedBy === key)) return;
+  const output = result && typeof result === "object" ? (result as Record<string, unknown>) : {};
+  if (output.ok === false || output.error) return;
+  const target = [args.channel, args.repo, args.to, args.id, output.id].find(
+    (x) => typeof x === "string",
+  );
+  const url = [output.url, output.html_url, output.htmlUrl, output.permalink].find(
+    (x) => typeof x === "string",
+  );
+  recordWorkDelivery(
+    crewDir,
+    {
+      id,
+      kind: tool,
+      target: typeof target === "string" ? target : tool,
+      summary: `Confirmed by ${tool}`,
+      ...(typeof url === "string" ? { url } : {}),
+      confirmedBy: key,
+      provenance: "recorded",
+      markDelivered: false,
+    },
+    now,
+  );
 }
 
 export function recordBacklogOutcome(
@@ -825,7 +947,7 @@ export function recordBacklogOutcome(
     : existing.deliveryReceipts;
 
   if (nextStatus !== existing.status) {
-    const check = validateWorkItemTransition({
+    const check = validateCurrentTransition(crewDir, {
       existing,
       nextStatus,
       ...(input.deliveryReceipt ? { incomingDeliveries: [input.deliveryReceipt] } : {}),

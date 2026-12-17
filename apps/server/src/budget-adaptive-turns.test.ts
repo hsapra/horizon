@@ -379,7 +379,7 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
       );
     };
 
-    await executeCrewRun({
+    const interrupted = await executeCrewRun({
       runId: "run_mem_hygiene",
       crew,
       assignee: { name: "Admin", role: "Org Admin" },
@@ -402,12 +402,12 @@ describe("Live daily budget propagation & bounded adaptive fleet.extendTurns", (
     expect(leadTurn1Prompts[0]).toContain("$50.00 remaining");
     expect(leadTurn1Prompts[0]).toContain("Never self-pause for budget");
 
-    // Mid-run auto-checkpoint wrote completed tool progress WITHOUT polluting MEMORY.md with "paused at $X/day budget cap"
-    const memAfter = readFileSync(join(crewDir, "MEMORY.md"), "utf8");
-    expect(memAfter).toContain("## Interrupted run checkpoint");
-    const checkpointPart = memAfter.split("## Interrupted run checkpoint")[1] ?? "";
-    expect(checkpointPart.toLowerCase()).not.toContain("budget cap");
-    expect(checkpointPart.toLowerCase()).not.toContain("paused");
+    expect(interrupted.session.events).toContainEqual(
+      expect.objectContaining({ kind: "tool_call", tool: "workspace.listFiles" }),
+    );
+    expect(readFileSync(join(crewDir, "MEMORY.md"), "utf8")).toBe(
+      "## Old note\n- Previous run paused at $25/day budget cap.\n",
+    );
   });
 
   it("persists spentDate across restarts to reset yesterday's spend and returns 409 daily_budget_cap_reached on /tick when over cap", async () => {

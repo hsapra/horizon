@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type {
   AgentHarnessSpec,
@@ -23,6 +23,7 @@ import type {
   SandboxDevEnvRequest,
   SandboxFsRequest,
 } from "@horizon/sandbox";
+import { safeWorkspacePath } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import {
   isValidBacklogStatus,
@@ -30,12 +31,12 @@ import {
   recordBacklogOutcome,
   recordOutcomeEntry,
   recordWorkAttempt,
-  recordWorkDelivery,
   upsertBacklogItem,
 } from "./crew-backlog.js";
 import { persistAndVerifyCrewScript, persistCrewArtifactFile } from "./daemon-helpers.js";
 import {
   computeWorkspaceFingerprint,
+  currentReviewRevision,
   findReusableCheckReceipt,
   readEvidenceLedger,
   recordCheckReceipt,
@@ -45,8 +46,10 @@ import {
   type BackgroundWorkerPool,
   DEFAULT_WORKER_STEPS,
   MAX_DELEGATION_DEPTH,
+  MAX_PARALLEL_WORKERS,
   MAX_WORKER_STEPS,
   type WorkerMode,
+  createBackgroundWorkerPool,
   parseWorkerMode,
   runDelegatedWorker,
   validateWorkerAssignment,
@@ -54,7 +57,11 @@ import {
 import { type OrgModelConfig, boundJsonValue } from "./llm-adapter.js";
 import type { ToolDescription } from "./native-tools.js";
 import { readPersistentOwnerState } from "./owner-continuity.js";
-import { computeProgramVersionHash, normalizeProgramTriggers } from "./program-runner.js";
+import {
+  isProgramPath,
+  normalizeProgramTriggers,
+  readProgramVersionHash,
+} from "./program-runner.js";
 import {
   type RepoSkillDescriptor,
   boundHeadTail,
@@ -62,6 +69,7 @@ import {
   writeCrewMemory,
 } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
+import { passesRosterAllowlist } from "./tool-descriptions.js";
 import { runWebFetch, runWebSearch } from "./web-research.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
 
@@ -239,7 +247,6 @@ export type BuiltInToolOutcome =
       readonly handled: true;
       readonly effect: "read" | "write";
       readonly observation: unknown;
-      readonly memorySaved?: boolean;
     };
 
 function findSpecialistSpec(
@@ -251,6 +258,46 @@ function findSpecialistSpec(
   return specs.find(
     (s) => s.name.toLowerCase() === target || s.slug === targetSlug || s.slug === target,
   );
+}
+
+function workspaceFileName(raw: string): string {
+  const parts = raw
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((part) => part && part !== ".");
+  const path = parts.join("/");
+  return parts.includes("..") || raw.includes("\0") || path !== path.trim() ? "" : path;
+}
+
+// Keep mutations of control-plane state on their typed tools. Check the eventual
+// write target too, including dangling symlinks and aliases to existing records.
+function canWriteWorkspaceFile(root: string, rel: string): boolean {
+  const key = rel.toLowerCase();
+  if (
+    !key ||
+    [
+      "backlog.json",
+      "backlog.md",
+      "outcomes.jsonl",
+      "checks_ledger.json",
+      "fleet.json",
+      "entities",
+      "memory",
+    ].includes(key) ||
+    /^entities\/[^/]+\.(?:checks|owner)\.json$/.test(key) ||
+    /^(?:memory\/agents|\.sandbox-env)(?:\/|$)/.test(key)
+  )
+    return false;
+  let full = root;
+  for (const part of rel.split("/")) {
+    full = join(full, part);
+    const stat = lstatSync(full, { throwIfNoEntry: false });
+    if (!stat) break;
+    if (stat.isSymbolicLink() || (!stat.isDirectory() && (!stat.isFile() || stat.nlink > 1)))
+      return false;
+  }
+  return true;
 }
 
 function buildSandboxFsRequest(args: Record<string, unknown>): SandboxFsRequest | null {
@@ -342,6 +389,18 @@ function buildSandboxDevEnvRequest(args: Record<string, unknown>): SandboxDevEnv
   };
 }
 
+// Nested code receives at most the connector rights of the caller. A worker
+// must never recover primary-only writes through a promoted script.
+function codeModeTools(ctx: BuiltInToolContext): readonly string[] | undefined {
+  const agent = ctx.activeAgentNode;
+  if (ctx.delegationDepth || agent?.mode === "verify") {
+    return (ctx.readOnlyConnectors?.tools ?? [])
+      .map(({ name }) => name)
+      .filter((name) => passesRosterAllowlist(name, agent));
+  }
+  return agent?.allowedTools.length ? agent.allowedTools : undefined;
+}
+
 export async function executeBuiltInTool(
   ctx: BuiltInToolContext,
   step: { readonly tool: string; readonly args: Record<string, unknown>; readonly reason: string },
@@ -382,7 +441,7 @@ export async function executeBuiltInTool(
       const op = args.op;
       const effect: "read" | "write" =
         op === "write" || op === "patch" || op === "delete" ? "write" : "read";
-      const fsReq = buildSandboxFsRequest(args);
+      let fsReq = buildSandboxFsRequest(args);
       if (!fsReq) {
         return {
           handled: true,
@@ -393,6 +452,13 @@ export async function executeBuiltInTool(
         };
       }
       try {
+        if (fsReq.op === "write" || fsReq.op === "patch" || fsReq.op === "delete") {
+          const path = workspaceFileName(fsReq.path);
+          if (!canWriteWorkspaceFile(ctx.sandboxManager.workspaceDirFor(ctx.crew.id), path)) {
+            return { handled: true, effect, observation: { error: "invalid_or_protected_path" } };
+          }
+          fsReq = { ...fsReq, path };
+        }
         const observation = boundJsonValue(
           await ctx.sandboxManager.fs(ctx.crew, fsReq),
           200,
@@ -409,18 +475,7 @@ export async function executeBuiltInTool(
         ) {
           ctx.deliveryTelemetry.codeEdits += 1;
         }
-        const reqPath = typeof args.path === "string" ? args.path.toLowerCase() : "";
-        const memorySaved =
-          (op === "write" || op === "patch") &&
-          (reqPath === "memory.md" ||
-            reqPath.endsWith("/memory.md") ||
-            reqPath.startsWith("notes/"));
-        return {
-          handled: true,
-          effect,
-          observation,
-          ...(memorySaved ? { memorySaved: true } : {}),
-        };
+        return { handled: true, effect, observation };
       } catch (err) {
         return {
           handled: true,
@@ -474,11 +529,15 @@ export async function executeBuiltInTool(
         }
       }
       try {
-        const execOut = await ctx.sandboxManager.exec(ctx.crew, {
-          command,
-          ...(cwdRel ? { cwd: cwdRel } : {}),
-          ...(typeof args.timeoutSec === "number" ? { timeoutSec: args.timeoutSec } : {}),
-        });
+        const execOut = await ctx.sandboxManager.exec(
+          ctx.crew,
+          {
+            command,
+            ...(cwdRel ? { cwd: cwdRel } : {}),
+            ...(typeof args.timeoutSec === "number" ? { timeoutSec: args.timeoutSec } : {}),
+          },
+          ctx.activeAgentNode?.id,
+        );
         const fingerprintAfter = computeWorkspaceFingerprint(targetFsDir);
         const pureReadOnly =
           fingerprintBefore !== "missing" && fingerprintBefore === fingerprintAfter;
@@ -574,7 +633,11 @@ export async function executeBuiltInTool(
         return {
           handled: true,
           effect: "read",
-          observation: boundJsonValue(await ctx.sandboxManager.browser(ctx.crew, req), 60, 10_000),
+          observation: boundJsonValue(
+            await ctx.sandboxManager.browser(ctx.crew, req, ctx.activeAgentNode?.id),
+            60,
+            10_000,
+          ),
         };
       } catch (err) {
         return {
@@ -627,6 +690,7 @@ export async function executeBuiltInTool(
       try {
         const rawCodeResult = await ctx.sandboxManager.runCode(ctx.crew, {
           path: codePath,
+          pinnedAllowedTools: codeModeTools(ctx),
           ...(Array.isArray(args.args)
             ? { args: args.args.filter((a): a is string => typeof a === "string") }
             : {}),
@@ -707,7 +771,7 @@ export async function executeBuiltInTool(
     };
   }
 
-  // --- Parallel tool-using worker fleet delegation (max depth 2) ---
+  // --- Parallel tool-using worker fleet delegation ---
   if (tool === "fleet.delegate") {
     const parentDepth = ctx.delegationDepth ?? 0;
     const childDepth = parentDepth + 1;
@@ -719,6 +783,20 @@ export async function executeBuiltInTool(
       };
     }
     const rawList = Array.isArray(args.specialists) ? args.specialists : [];
+    // Reject the entire batch before saving assignments or starting any worker.
+    const active = ctx.workerPool?.activeHandles("run") ?? [];
+    if (active.length + rawList.length > MAX_PARALLEL_WORKERS) {
+      return {
+        handled: true,
+        effect: "read",
+        observation: {
+          ok: false,
+          error: "worker_limit_exceeded",
+          maxWorkers: MAX_PARALLEL_WORKERS,
+          available: MAX_PARALLEL_WORKERS - active.length,
+        },
+      };
+    }
     const MAX_INLINE_TASK_CHARS = 32_000;
     const unregisteredRejections: {
       readonly requestedRole: string;
@@ -888,6 +966,25 @@ export async function executeBuiltInTool(
       return { handled: true, effect: "read", observation: { error: "specialists_required" } };
     }
 
+    // Claim the whole batch before starting any writers. Readers can share an entity.
+    const writers = new Set(
+      ctx.workerPool
+        ?.activeHandles()
+        .filter((w) => w.mode === "coder" || w.mode === "manager")
+        .map((w) => w.entityKey),
+    );
+    for (const spec of specs) {
+      if (!spec.entityKey || (spec.mode !== "coder" && spec.mode !== "manager")) continue;
+      if (writers.has(spec.entityKey)) {
+        return {
+          handled: true,
+          effect: "read",
+          observation: { ok: false, error: "duplicate_writer", entityKey: spec.entityKey },
+        };
+      }
+      writers.add(spec.entityKey);
+    }
+
     // Pre-dispatch capability validation: fail fast BEFORE spawning any worker whose assignment
     // requires tools unavailable or disallowed for its requested mode.
     const hasSandbox = !ctx.isReplay && Boolean(ctx.sandboxManager);
@@ -927,25 +1024,45 @@ export async function executeBuiltInTool(
         recordWorkerSpawnTelemetry(ctx.deliveryTelemetry, spec.mode);
       }
     }
-    const isAsync = args.async === true && !ctx.isReplay && Boolean(ctx.workerPool);
-    if (isAsync && ctx.workerPool) {
-      const launched = specs.map((spec) => {
-        const spawnSeq = ctx.nextSeq();
-        const workerId = `w_${childDepth}_${spawnSeq}`;
-        const handle = {
-          workerId,
-          role: spec.role,
-          mode: spec.mode,
-          depth: childDepth,
-          ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
-        };
-        const promise = runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool, {
-          workerId,
-          spawnSeq,
+    const background = args.async === true && !ctx.isReplay ? ctx.workerPool : undefined;
+    // A synchronous batch uses the same failure handling as background workers,
+    // without consuming or re-delivering completions from other batches.
+    const pool = background ?? ctx.workerPool?.fork() ?? createBackgroundWorkerPool();
+    const launched = specs.map((spec) => {
+      const spawnSeq = ctx.nextSeq();
+      const workerId = `w_${childDepth}_${spawnSeq}`;
+      const handle = {
+        workerId,
+        role: spec.role,
+        mode: spec.mode,
+        depth: childDepth,
+        ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
+      };
+      const children = spec.mode === "manager" ? pool.fork() : undefined;
+      const promise = runDelegatedWorker(
+        { ...ctx, workerPool: children },
+        spec,
+        childDepth,
+        executeBuiltInTool,
+        { workerId, spawnSeq },
+      ).catch(async (err) => {
+        // A manager may have launched children before a later model turn failed.
+        if (children) await children.awaitWorkers({ mode: "all" });
+        ctx.recordEvent({
+          seq: ctx.nextSeq(),
+          atMs: ctx.nowMs(),
+          kind: "worker_status",
+          ...handle,
+          parentId: ctx.parentWorkerId ?? "lead",
+          model: ctx.fleetModels[spec.tier],
+          status: "failed",
+          completionStatus: "failed",
         });
-        ctx.workerPool?.register(handle, promise);
-        return handle;
+        throw err;
       });
+      return { handle, result: pool.register(handle, promise) };
+    });
+    if (background) {
       const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
       return {
         handled: true,
@@ -954,15 +1071,13 @@ export async function executeBuiltInTool(
           delegatedCount: launched.length,
           depth: childDepth,
           async: true,
-          launched,
-          activeCount: ctx.workerPool.activeHandles().length,
+          launched: launched.map(({ handle }) => handle),
+          activeCount: background.activeHandles().length,
           ...(checkpoint ? { _deliveryCheckpoint: checkpoint } : {}),
         }),
       };
     }
-    const results = await Promise.all(
-      specs.map((spec) => runDelegatedWorker(ctx, spec, childDepth, executeBuiltInTool)),
-    );
+    const results = await Promise.all(launched.map(({ result }) => result));
     const checkpoint = evaluateDeliveryCheckpoint(ctx.deliveryTelemetry);
     return {
       handled: true,
@@ -1095,6 +1210,10 @@ export async function executeBuiltInTool(
         ...(strArr(args.successCriteria) ? { successCriteria: strArr(args.successCriteria) } : {}),
         ...(typeof args.blocker === "string" ? { blocker: args.blocker } : {}),
         ...(typeof args.waitingOn === "string" ? { waitingOn: args.waitingOn } : {}),
+        ...(typeof args.waitingDependency === "string"
+          ? { waitingDependency: args.waitingDependency }
+          : {}),
+        ...(typeof args.wakeAtMs === "number" ? { wakeAtMs: args.wakeAtMs } : {}),
         ...(typeof args.nextAction === "string" ? { nextAction: args.nextAction } : {}),
         ...(typeof args.decision === "string" ? { decision: args.decision } : {}),
         ...(typeof args.decisionReason === "string" ? { decisionReason: args.decisionReason } : {}),
@@ -1178,20 +1297,6 @@ export async function executeBuiltInTool(
 
   if (tool === "work.recordDelivery") {
     const id = typeof args.id === "string" ? args.id.trim() : "";
-    const kind = typeof args.kind === "string" ? args.kind.trim() : "";
-    const target = typeof args.target === "string" ? args.target.trim() : "";
-    const summary = typeof args.summary === "string" ? args.summary.trim() : "";
-    const url = typeof args.url === "string" ? args.url.trim() : undefined;
-    if (!id || !kind || !summary) {
-      return {
-        handled: true,
-        effect: "write",
-        observation: { ok: false, error: "work.recordDelivery requires id, kind, and summary" },
-      };
-    }
-    // Provenance is ALWAYS enforced by the runtime (never trusted from LLM args):
-    // simulated/replayed runs cannot forge live delivery receipts.
-    const provenance = ctx.isReplay ? "replayed" : "recorded";
     if (ctx.isReplay) {
       return {
         handled: true,
@@ -1204,29 +1309,20 @@ export async function executeBuiltInTool(
         },
       };
     }
-    const recorded = recordWorkDelivery(
-      ctx.crewDir,
-      {
-        id,
-        kind,
-        target: target || kind,
-        summary,
-        ...(url ? { url } : {}),
-        provenance,
-        ...(typeof args.confirmedBy === "string" ? { confirmedBy: args.confirmedBy } : {}),
-        markDelivered: args.markDelivered !== false,
-      },
-      ctx.nowMs(),
-    );
-    if (recorded.ok && ctx.deliveryTelemetry) {
-      ctx.deliveryTelemetry.externalDeliveries += 1;
-      ctx.deliveryTelemetry.workItemsExecuted += 1;
+    // The model can acknowledge a host receipt but cannot manufacture one.
+    const item = readBacklog(ctx.crewDir).find((i) => i.id === id);
+    if (!item?.deliveryReceipts.some((r) => r.provenance === "recorded" && r.confirmedBy)) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: false, error: "delivery_receipt_required" },
+      };
     }
-    return {
-      handled: true,
-      effect: "write",
-      observation: boundJsonValue(recorded, 30, 4_000),
-    };
+    const recorded =
+      args.markDelivered === false || item.status === "completed"
+        ? { ok: true, item }
+        : recordBacklogOutcome(ctx.crewDir, { id, status: "delivered" }, ctx.nowMs());
+    return { handled: true, effect: "write", observation: boundJsonValue(recorded, 30, 4_000) };
   }
 
   if (tool === "work.recordOutcome" || tool === "backlog.recordOutcome") {
@@ -1306,10 +1402,13 @@ export async function executeBuiltInTool(
       };
     }
     const receipts = readEvidenceLedger(ctx.crewDir, entityKey).slice(-15);
-    const currentRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
     const matchedItem = entityKey
       ? readBacklog(ctx.crewDir).find((i) => i.id === entityKey || i.entityKey === entityKey)
       : undefined;
+    const currentRevisionFingerprint = currentReviewRevision(
+      ctx.crewDir,
+      matchedItem?.verificationReceipts.at(-1),
+    );
     const verificationFreshness = matchedItem
       ? evaluateVerificationFreshness(matchedItem.verificationReceipts, {
           currentRevisionFingerprint,
@@ -1345,9 +1444,8 @@ export async function executeBuiltInTool(
 
   // --- Autonomous Crew-Authored Software (`FleetProgram`) registration ---
   if (tool === "program.register") {
-    const rawPath =
-      typeof args.path === "string" ? args.path.trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
-    if (!rawPath || (!rawPath.startsWith("software/") && !rawPath.startsWith("scripts/"))) {
+    const rawPath = typeof args.path === "string" ? args.path.trim().replace(/\\/g, "/") : "";
+    if (!isProgramPath(rawPath)) {
       return {
         handled: true,
         effect: "write",
@@ -1368,26 +1466,33 @@ export async function executeBuiltInTool(
         observation: { ok: true, path: rawPath, replaySimulated: true },
       };
     }
-    const fullPath = join(ctx.crewDir, rawPath);
-    if (!existsSync(fullPath)) {
+    const versionHash = readProgramVersionHash(ctx.crewDir, rawPath);
+    if (!versionHash) {
       return {
         handled: true,
         effect: "write",
         observation: {
           ok: false,
           error: "program_file_not_found",
-          message: `Write ${rawPath} via workspace.writeFile or sandbox.fs before calling program.register.`,
+          message: `Save ${rawPath} as a regular file without links via workspace.writeFile or sandbox.fs before calling program.register.`,
         },
       };
     }
-    const source = readFileSync(fullPath, "utf8");
-    const versionHash = computeProgramVersionHash(source);
     const triggers = normalizeProgramTriggers(args.triggers);
-    const pinnedAllowedTools = Array.isArray(args.pinnedAllowedTools)
+    const requestedTools = Array.isArray(args.pinnedAllowedTools)
       ? args.pinnedAllowedTools.filter(
           (t): t is string => typeof t === "string" && t.trim().length > 0,
         )
       : undefined;
+    const permitted = codeModeTools(ctx);
+    if (permitted && requestedTools?.some((name) => !permitted.includes(name))) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { ok: false, error: "program_tool_outside_agent_scope" },
+      };
+    }
+    const pinnedAllowedTools = requestedTools ?? permitted;
     const description =
       typeof args.description === "string" && args.description.trim()
         ? args.description.trim().slice(0, 240)
@@ -1627,7 +1732,6 @@ export async function executeBuiltInTool(
       handled: true,
       effect: "write",
       observation: { saved: true, path: "MEMORY.md", mode: modeArg, chars },
-      memorySaved: true,
     };
   }
   if (tool === "workspace.listFiles") {
@@ -1643,47 +1747,28 @@ export async function executeBuiltInTool(
     };
   }
   if (tool === "workspace.readFile") {
-    const reqPath = typeof args.path === "string" ? args.path : "";
-    const safeRel = reqPath.replace(/\\/g, "/").replace(/^\/+/, "");
-    if (ctx.isReplay) {
-      const hit = ctx.harnessFiles.find((f) => f.path === safeRel);
-      if (hit) {
-        return {
-          handled: true,
-          effect: "read",
-          observation: { path: hit.path, content: boundHeadTail(hit.content, 16_000, hit.path) },
-        };
-      }
-      if (ctx.hasReplayWorkspace && safeRel && !safeRel.includes("..")) {
-        const full = join(ctx.crewDir, safeRel);
-        if (existsSync(full)) {
-          return {
-            handled: true,
-            effect: "read",
-            observation: {
-              path: safeRel,
-              content: boundHeadTail(readFileSync(full, "utf8"), 16_000, safeRel),
-            },
-          };
-        }
+    const path = workspaceFileName(typeof args.path === "string" ? args.path : "");
+    if (!path) return { handled: true, effect: "read", observation: { error: "invalid_path" } };
+    try {
+      let content = ctx.isReplay
+        ? ctx.harnessFiles.find((f) => f.path === path)?.content
+        : undefined;
+      if (content === undefined && canUseWorkspaceDisk) {
+        const full = safeWorkspacePath(ctx.crewDir, path);
+        if (statSync(full, { throwIfNoEntry: false })?.isFile())
+          content = readFileSync(full, "utf8");
       }
       return {
         handled: true,
         effect: "read",
-        observation: { error: "not_found" },
+        observation:
+          content === undefined
+            ? { error: "not_found" }
+            : { path, content: boundHeadTail(content, 16_000, path) },
       };
+    } catch {
+      return { handled: true, effect: "read", observation: { error: "invalid_path" } };
     }
-    if (safeRel && !safeRel.includes("..")) {
-      const full = join(ctx.crewDir, safeRel);
-      return {
-        handled: true,
-        effect: "read",
-        observation: existsSync(full)
-          ? { path: safeRel, content: boundHeadTail(readFileSync(full, "utf8"), 16_000, safeRel) }
-          : { error: "not_found" },
-      };
-    }
-    return { handled: true, effect: "read", observation: { error: "invalid_path" } };
   }
   if (tool === "workspace.writeFile" || tool === "crew.writeScript") {
     const rawPath =
@@ -1699,8 +1784,8 @@ export async function executeBuiltInTool(
           ? args.code
           : "";
     const summary = typeof args.summary === "string" ? args.summary : step.reason;
-    const safeRel = rawPath.replace(/\\/g, "/").replace(/^\/+/, "");
-    if (!safeRel || safeRel.includes("..")) {
+    const safeRel = workspaceFileName(rawPath);
+    if (!safeRel) {
       return { handled: true, effect: "write", observation: { error: "invalid_path" } };
     }
     const explicitHarnessKind: Exclude<ArtifactKind, "trace"> | null =
@@ -1717,6 +1802,21 @@ export async function executeBuiltInTool(
                 : safeRel.startsWith("scripts/") || safeRel.startsWith("software/")
                   ? "script"
                   : null;
+    const canonical = explicitHarnessKind
+      ? canonicalHarnessPath(explicitHarnessKind, safeRel)
+      : safeRel;
+    // persistAndVerifyCrewScript always executes from scripts/, including Python evals.
+    const target =
+      canonical.startsWith("evals/") && canonical.endsWith(".py")
+        ? canonical.replace(/^evals\//, "scripts/")
+        : canonical;
+    if (canUseWorkspaceDisk && !canWriteWorkspaceFile(ctx.crewDir, target)) {
+      return {
+        handled: true,
+        effect: "write",
+        observation: { error: "invalid_or_protected_path" },
+      };
+    }
     if (!explicitHarnessKind) {
       // Ordinary workspace file (notes/, drafts/, reports/, data/, etc.): write directly
       // without silently redirecting into skills/ or promoting into permanent harness prompts.
@@ -1732,7 +1832,6 @@ export async function executeBuiltInTool(
       };
     }
     const artifactKind = explicitHarnessKind;
-    const canonical = canonicalHarnessPath(artifactKind, safeRel);
     let ranInSandbox = false;
     let stdout = "";
     if (!ctx.isReplay) {

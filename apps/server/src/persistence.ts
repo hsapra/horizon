@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -48,34 +49,78 @@ const MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+// Only an absent file means first startup. Permissions, broken links and invalid
+// contents must never cause the control plane to initialize over existing data.
+export function readOptionalFile(filePath: string): string | undefined {
+  if (!lstatSync(filePath, { throwIfNoEntry: false })) return undefined;
+  return readFileSync(filePath, "utf8");
+}
+
 export function loadPersistedData(dataDir: string): PersistedControlPlaneData | null {
-  const filePath = join(dataDir, "workbench-state.json");
-  if (!existsSync(filePath)) {
-    return null;
-  }
+  const raw = readOptionalFile(join(dataDir, "workbench-state.json"));
+  if (raw === undefined) return null;
+  let parsed: PersistedControlPlaneData;
   try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as PersistedControlPlaneData;
-    if (parsed && typeof parsed === "object" && parsed.state && parsed.org) {
-      return parsed;
-    }
-    return null;
+    parsed = JSON.parse(raw);
   } catch {
-    return null;
+    throw new Error("Invalid JSON in workbench-state.json. Restore the file before restarting.");
   }
+  const org = parsed?.org;
+  const state = parsed?.state;
+  if (
+    typeof org?.initialized !== "boolean" ||
+    typeof org.orgName !== "string" ||
+    !Array.isArray(org.teams) ||
+    !org.teams.every((team) => typeof team === "string") ||
+    typeof state?.orgName !== "string" ||
+    typeof state.hostAppliance?.tailscaleUrl !== "string" ||
+    typeof state.defaultSandboxPoolId !== "string" ||
+    ![
+      state.crews,
+      state.orgMembers,
+      state.sandboxPools,
+      state.threads,
+      state.inbox,
+      state.artifacts,
+      state.metaProposals,
+      state.decisionLedger,
+      state.proceduralMemory,
+      state.workingNow,
+      state.upcoming,
+      state.modelRoutes,
+      state.refiningScenarios,
+      state.bootstrappingSources,
+      state.knownUnknowns,
+      state.busEvents,
+      state.boundaryAudits,
+      state.iorEntities,
+    ].every(Array.isArray) ||
+    (state.replayCases !== undefined && !Array.isArray(state.replayCases)) ||
+    (state.sessions !== undefined && !Array.isArray(state.sessions)) ||
+    (parsed.mcpServers !== undefined && !Array.isArray(parsed.mcpServers))
+  ) {
+    throw new Error(
+      "Invalid workspace in workbench-state.json. Restore the file before restarting.",
+    );
+  }
+  return parsed;
 }
 
 export function savePersistedData(dataDir: string, data: PersistedControlPlaneData): void {
   mkdirSync(dataDir, { recursive: true });
-  const filePath = join(dataDir, "workbench-state.json");
+  writeAtomicFile(join(dataDir, "workbench-state.json"), JSON.stringify(data, null, 2));
+}
+
+export function writeAtomicFile(filePath: string, contents: string): void {
   const tmpPath = `${filePath}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+    writeFileSync(tmpPath, contents, { mode: 0o600, flag: "wx" });
     renameSync(tmpPath, filePath);
   } catch (err) {
     try {
-      rmSync(tmpPath, { force: true });
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") rmSync(tmpPath, { force: true });
     } catch {
-      // Ignore cleanup failure when disk is full.
+      // Preserve the original write failure.
     }
     throw err;
   }

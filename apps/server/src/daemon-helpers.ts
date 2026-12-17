@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -14,8 +22,11 @@ import {
   type PatchTargetKind,
   type ResponsibilityMetric,
   type SessionRecord,
+  findUniqueMetaProposal,
+  metricProgress,
   parseAgentHarnessSpec,
   parseFleetTopologyJson,
+  promoteMetaPatch,
   rollbackMetaPatch,
 } from "@horizon/core";
 import { readFleetTopology, syncCrewFleetFromTopology } from "./fleet-topology-store.js";
@@ -137,7 +148,6 @@ export function attachScriptToFleet(
               ? {
                   ...s,
                   kind: "program" as const,
-                  runsLast7d: s.runsLast7d + 1,
                   ...(description ? { description } : {}),
                   ...(versionHash ? { versionHash } : {}),
                   ...(triggers ? { triggers } : {}),
@@ -249,7 +259,7 @@ function matchKpiReading(
   const target = metricLabel.trim().toLowerCase();
   for (const [k, v] of Object.entries(readings)) {
     const norm = k.trim().toLowerCase();
-    if (norm === target || norm.includes(target) || target.includes(norm)) {
+    if (norm && norm === target && Number.isFinite(v.value) && v.evidence?.trim()) {
       return v;
     }
   }
@@ -265,22 +275,25 @@ function updateMetricFromTraces(
     return { ...metric, current: "—", delta: "no runs yet" };
   }
   const recentSessions = sessions.slice(-28);
-  const groundedPoints = recentSessions.flatMap((s) => {
-    const reading = s.outcome?.kpiReadings
-      ? matchKpiReading(metric.label, s.outcome.kpiReadings)
-      : undefined;
-    if (!reading) {
-      return [];
-    }
-    return [
-      {
-        value: reading.value,
-        display: reading.display,
-        note: reading.evidence || s.outcome?.summary || "Measured during run.",
-        sessionId: s.sessionId,
-      },
-    ];
-  });
+  const groundedPoints = sessions
+    .flatMap((s) => {
+      if (s.mode !== "live" || s.scope !== "service" || s.fork) return [];
+      const reading = s.outcome?.kpiReadings
+        ? matchKpiReading(metric.label, s.outcome.kpiReadings)
+        : undefined;
+      if (!reading) {
+        return [];
+      }
+      return [
+        {
+          value: reading.value,
+          display: reading.display,
+          note: reading.evidence || s.outcome?.summary || "Measured during run.",
+          sessionId: s.sessionId,
+        },
+      ];
+    })
+    .slice(-28);
 
   const delta = `${stats.runsCompleted} runs · ${stats.toolObservations} tool calls · ${stats.medianDurationSec}s median`;
   const { seriesStart: _s, seriesEnd: _e, ...rest } = metric;
@@ -291,7 +304,7 @@ function updateMetricFromTraces(
       ...rest,
       current: latest?.display ?? String(latest?.value ?? "—"),
       delta,
-      status: stats.passRatePct >= 80 ? "on_track" : "watch",
+      status: metricProgress(metric.target, latest?.value) === 1 ? "on_track" : "watch",
       series: groundedPoints.map((p) => p.value),
       seriesNotes: groundedPoints.map((p) => p.note),
       seriesSessionIds: groundedPoints.map((p) => p.sessionId),
@@ -313,25 +326,6 @@ function updateMetricFromTraces(
     seriesNotes: runNotes,
     seriesSessionIds: runIds,
   };
-}
-
-function computePrimaryGoalProgress(metric: ResponsibilityMetric | undefined): number {
-  const latestVal = metric?.series?.at(-1);
-  if (latestVal === undefined || !metric) {
-    return 0;
-  }
-  const targetMatch = metric.target.match(/[\d.]+/);
-  const targetNum = targetMatch ? Number(targetMatch[0]) : Number.NaN;
-  if (!Number.isFinite(targetNum) || targetNum <= 0) {
-    return latestVal > 0 ? 1 : 0;
-  }
-  const lowerIsBetter = metric.target.trim().startsWith("<");
-  const ratio = lowerIsBetter
-    ? latestVal <= targetNum
-      ? 1
-      : targetNum / Math.max(latestVal, 1e-6)
-    : latestVal / targetNum;
-  return Number(Math.max(0, Math.min(1, ratio)).toFixed(2));
 }
 
 /**
@@ -362,7 +356,7 @@ export function applyEmpiricalCrewMetrics(
   }));
   const primaryMetric = updatedResponsibilities[0]?.metrics[0];
   const primaryCurrent = primaryMetric?.current ?? "—";
-  const progress = computePrimaryGoalProgress(primaryMetric);
+  const progress = metricProgress(primaryMetric?.target ?? "", primaryMetric?.series?.at(-1));
 
   return {
     ...crew,
@@ -380,6 +374,7 @@ export function applyEmpiricalCrewMetrics(
           goal: {
             ...crew.goal,
             progress,
+            ...(primaryMetric ? { targetLabel: primaryMetric.target } : {}),
             currentLabel: primaryCurrent,
             secondary: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · ${stats.scriptRatioPct}% code · $${spentTodayUsd.toFixed(2)} today`,
             progressSummary: latestSummary,
@@ -586,104 +581,51 @@ function targetKindToArtifactKind(kind: PatchTargetKind): Exclude<ArtifactKind, 
   return "skill";
 }
 
-export interface PersistedHarnessPatch {
-  readonly persistedPath: string;
-  readonly targetKind: PatchTargetKind;
-  readonly ranInSandbox: boolean;
-}
-
-/**
- * Persists a promoted Meta-Proposal file to `crews/<slug>/<targetPath>`, running optional
- * sandbox script verification for `scripts/*.py` patches.
- */
-export async function persistHarnessPatchToDisk(options: {
-  readonly dataDir: string;
-  readonly crewId: string;
-  readonly targetKind: PatchTargetKind;
-  readonly targetPath: string;
-  readonly content: string;
-  readonly companionFiles?: readonly { readonly path: string; readonly content: string }[];
-  readonly allowSandboxExec: boolean;
-}): Promise<PersistedHarnessPatch> {
-  const slug = crewSlug(options.crewId);
-  const normPath = options.targetPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (options.companionFiles) {
-    for (const comp of options.companionFiles) {
-      const compNorm = comp.path.replace(/\\/g, "/").replace(/^\/+/, "");
-      if (compNorm && !compNorm.includes("..")) {
-        persistCrewArtifactFile(options.dataDir, slug, compNorm, comp.content);
-      }
-    }
-  }
-  if (options.targetKind === "script" && !normPath.startsWith("software/")) {
-    const scriptRes = await persistAndVerifyCrewScript(
-      options.dataDir,
-      slug,
-      normPath,
-      options.content,
-      options.allowSandboxExec,
-    );
-    return {
-      persistedPath: `scripts/${scriptRes.safeName}`,
-      targetKind: options.targetKind,
-      ranInSandbox: scriptRes.ranInSandbox,
-    };
-  }
-  const persistedPath = persistCrewArtifactFile(options.dataDir, slug, normPath, options.content);
-  return {
-    persistedPath,
-    targetKind: options.targetKind,
-    ranInSandbox: false,
-  };
-}
-
 /**
  * Pure state materializer: upserts a promoted Meta-Proposal artifact into `state.artifacts`,
  * graduates promoted scripts into runnable `$0` `FleetProgram`s (pinned hash + triggers +
  * pinnedAllowedTools), and syncs `fleet.json` / `agents/*.md` into `crew.fleet`.
  */
-export function applyMaterializedHarnessPatch(options: {
+function applyMaterializedHarnessPatch(options: {
   readonly state: HorizonWorkbenchState;
   readonly proposal: MetaProposal;
-  readonly persisted: PersistedHarnessPatch;
+  readonly targetKind: PatchTargetKind;
   readonly content: string;
   readonly orgModel: OrgModelConfig;
-  readonly artifactIdSuffix?: string;
 }): {
   readonly nextState: HorizonWorkbenchState;
   readonly artifact: HarnessArtifact;
 } {
-  const { state, proposal, persisted, content, orgModel } = options;
+  const { state, proposal, targetKind, content, orgModel } = options;
   const crew = state.crews.find((c) => c.id === proposal.crewId);
-  const suffix = options.artifactIdSuffix ?? proposal.id.replace(/[^a-z0-9]+/gi, "_");
+  const suffix = proposal.id.replace(/[^a-z0-9]+/gi, "_");
   const artifact: HarnessArtifact = {
     id: `${proposal.crewId}/art_meta_${suffix}`,
     crewId: proposal.crewId,
-    kind: targetKindToArtifactKind(persisted.targetKind),
-    path: persisted.persistedPath,
+    kind: targetKindToArtifactKind(targetKind),
+    path: proposal.targetPath,
     authoredBy: "meta-agent",
     updatedAt: "just now",
-    runsLast7d: persisted.ranInSandbox ? 1 : 0,
+    runsLast7d: 0,
     tokenCostUsd: 0,
     summary: proposal.title,
     content,
   };
   const fleetModels = resolveFleetModels(orgModel, crew?.modelTier ?? "balanced");
-  const parsedTopology =
-    persisted.targetKind === "fleet_topology" ? parseFleetTopologyJson(content) : null;
+  const parsedTopology = targetKind === "fleet_topology" ? parseFleetTopologyJson(content) : null;
 
   const nextCrews =
-    persisted.targetKind === "fleet_topology" && parsedTopology?.ok
+    targetKind === "fleet_topology" && parsedTopology?.ok
       ? state.crews.map((c) =>
           c.id === proposal.crewId
             ? syncCrewFleetFromTopology(c, parsedTopology.topology, orgModel)
             : c,
         )
-      : persisted.targetKind === "script"
+      : targetKind === "script"
         ? state.crews.map((c) =>
             c.id === proposal.crewId
               ? attachScriptToFleet(c, artifact, `${proposal.crewId}/s_meta_${suffix}`, {
-                  triggers: proposal.programTriggers ?? [{ kind: "schedule", intervalSec: 300 }],
+                  ...(proposal.programTriggers ? { triggers: proposal.programTriggers } : {}),
                   ...(proposal.pinnedAllowedTools
                     ? { pinnedAllowedTools: proposal.pinnedAllowedTools }
                     : {}),
@@ -691,10 +633,10 @@ export function applyMaterializedHarnessPatch(options: {
                 })
               : c,
           )
-        : persisted.targetKind === "agent" || persisted.targetKind === "strategy_arm"
+        : targetKind === "agent" || targetKind === "strategy_arm"
           ? state.crews.map((c) =>
               c.id === proposal.crewId
-                ? syncAgentSpecToFleet(c, persisted.persistedPath, content, fleetModels)
+                ? syncAgentSpecToFleet(c, proposal.targetPath, content, fleetModels)
                 : c,
             )
           : state.crews;
@@ -722,92 +664,94 @@ export function applyMaterializedHarnessPatch(options: {
       ...state,
       artifacts: nextArtifacts,
       crews: nextCrews,
+      ...(targetKind === "script"
+        ? {
+            metaProposals: state.metaProposals.map((p) =>
+              p.id === proposal.id
+                ? {
+                    ...p,
+                    previousProgram:
+                      crew?.fleet?.scripts.find((s) => s.path === proposal.targetPath) ?? null,
+                  }
+                : p,
+            ),
+          }
+        : {}),
     },
   };
 }
 
 /**
- * Shared promotion materializer used by BOTH automatic Meta-Loop promotion and
- * Human Inbox approval (`POST /api/inbox/:id/resolve`): writes the promoted file (and any
- * companion files) to disk, upserts `state.artifacts`, and syncs `crew.fleet`.
+ * Both approval paths recheck the current version, replay verdict and file snapshots.
+ * No async gap between validation and install. Replay already ran the candidate;
+ * activating a script must never run it again with the live workspace mounted.
  */
-export async function materializePromotedHarnessPatch(options: {
+export function materializePromotedHarnessPatch(options: {
   readonly state: HorizonWorkbenchState;
-  readonly proposal: MetaProposal;
+  readonly proposalId: string;
   readonly dataDir: string;
   readonly orgModel: OrgModelConfig;
-  readonly allowSandboxExec: boolean;
-  readonly content?: string;
-  readonly artifactIdSuffix?: string;
-}): Promise<{
-  readonly nextState: HorizonWorkbenchState;
-  readonly persistedPath: string;
-  readonly artifact: HarnessArtifact | null;
-}> {
-  const content = options.content ?? options.proposal.proposedContent;
-  if (!content || !content.trim()) {
-    return {
-      nextState: options.state,
-      persistedPath: options.proposal.targetPath,
-      artifact: null,
-    };
+  readonly approval: "human" | "automatic";
+}) {
+  const { state, proposalId, dataDir, orgModel, approval } = options;
+  const promoted = promoteMetaPatch(state, proposalId, approval);
+  const proposal = promoted.metaProposals.find((p) => p.id === proposalId);
+  if (promoted === state || !proposal?.proposedContent?.trim() || !proposal.targetKind) {
+    return null;
   }
-  const targetKind =
-    options.proposal.targetKind ?? inferTargetKindFromPath(options.proposal.targetPath);
-  const crewRoot = join(options.dataDir, "crews", crewSlug(options.proposal.crewId));
-  const targetDiskPath = join(crewRoot, options.proposal.targetPath.replace(/^\/+/, ""));
-  const previousContent =
-    options.proposal.previousContent !== undefined
-      ? options.proposal.previousContent
-      : existsSync(targetDiskPath)
-        ? readFileSync(targetDiskPath, "utf8")
-        : null;
-  const enrichedCompanions = options.proposal.companionFiles?.map((c) => {
-    const p = join(crewRoot, c.path.replace(/^\/+/, ""));
-    return {
-      ...c,
-      previousContent:
-        c.previousContent !== undefined
-          ? c.previousContent
-          : existsSync(p)
-            ? readFileSync(p, "utf8")
-            : null,
-    };
+  const crewRoot = join(dataDir, "crews", crewSlug(proposal.crewId));
+  const files = [
+    {
+      path: proposal.targetPath,
+      content: proposal.proposedContent,
+      previousContent: proposal.previousContent,
+    },
+    ...(proposal.companionFiles ?? []),
+  ];
+  if (new Set(files.map((f) => f.path)).size !== files.length) return null;
+  for (const f of files) {
+    // Only activate a reviewed path and the exact base used for comparison.
+    if (
+      f.previousContent === undefined ||
+      (f.path !== "fleet.json" &&
+        !/^(agents|skills|scripts|software|routines|evals|policies)\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(
+          f.path,
+        ))
+    )
+      return null;
+    const dest = join(crewRoot, f.path);
+    if (
+      lstatSync(dirname(dest), { throwIfNoEntry: false })?.isSymbolicLink() ||
+      lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink()
+    )
+      return null;
+    const current = existsSync(dest) ? readFileSync(dest, "utf8") : null;
+    if (current !== f.previousContent) return null;
+  }
+  const result = applyMaterializedHarnessPatch({
+    state: promoted,
+    proposal,
+    targetKind: proposal.targetKind,
+    content: proposal.proposedContent,
+    orgModel,
   });
-  const proposalWithSnapshot: MetaProposal = {
-    ...options.proposal,
-    previousContent,
-    ...(enrichedCompanions ? { companionFiles: enrichedCompanions } : {}),
-  };
-
-  const persisted = await persistHarnessPatchToDisk({
-    dataDir: options.dataDir,
-    crewId: proposalWithSnapshot.crewId,
-    targetKind,
-    targetPath: proposalWithSnapshot.targetPath,
-    content,
-    ...(enrichedCompanions ? { companionFiles: enrichedCompanions } : {}),
-    allowSandboxExec: options.allowSandboxExec,
-  });
-  const stateWithSnapshot: HorizonWorkbenchState = {
-    ...options.state,
-    metaProposals: options.state.metaProposals.map((p) =>
-      p.id === proposalWithSnapshot.id ? proposalWithSnapshot : p,
-    ),
-  };
-  const applied = applyMaterializedHarnessPatch({
-    state: stateWithSnapshot,
-    proposal: proposalWithSnapshot,
-    persisted,
-    content,
-    orgModel: options.orgModel,
-    ...(options.artifactIdSuffix ? { artifactIdSuffix: options.artifactIdSuffix } : {}),
-  });
-  return {
-    nextState: applied.nextState,
-    persistedPath: persisted.persistedPath,
-    artifact: applied.artifact,
-  };
+  const written: typeof files = [];
+  try {
+    for (const f of files) {
+      const dest = join(crewRoot, f.path);
+      mkdirSync(dirname(dest), { recursive: true });
+      written.push(f);
+      writeFileSync(dest, f.content, "utf8");
+    }
+  } catch (error) {
+    for (const f of written.reverse()) {
+      const dest = join(crewRoot, f.path);
+      if (typeof f.previousContent === "string") writeFileSync(dest, f.previousContent, "utf8");
+      else rmSync(dest, { force: true });
+    }
+    throw error;
+  }
+  return result;
 }
 
 /**
@@ -825,8 +769,15 @@ export function rollbackMaterializedHarnessPatch(options: {
   readonly nextState: HorizonWorkbenchState;
   readonly revertedPaths: readonly string[];
 } {
-  const proposal = options.state.metaProposals.find((p) => p.id === options.proposalId);
-  if (!proposal) {
+  const proposal = findUniqueMetaProposal(options.state, options.proposalId);
+  const crew = options.state.crews.find((c) => c.id === proposal?.crewId);
+  if (
+    proposal?.status !== "promoted" ||
+    !crew ||
+    !proposal.baseVersion ||
+    crew.harnessVersion !== proposal.candidateVersion ||
+    proposal.previousContent === undefined
+  ) {
     return { nextState: options.state, revertedPaths: [] };
   }
   const crewRoot = join(options.dataDir, "crews", crewSlug(proposal.crewId));
@@ -871,25 +822,23 @@ export function rollbackMaterializedHarnessPatch(options: {
     return typeof prev === "string" ? [{ ...art, content: prev, updatedAt: "rolled back" }] : [];
   });
 
-  // Remove newly promoted scripts/programs from crew.fleet.scripts and resync fleet.json
+  // Restore the matching registration. Without a snapshot, leave the old file unscheduled.
   const restoredTopology = readFleetTopology(crewRoot);
   const nextCrews = nextState.crews.map((c) => {
     if (c.id !== proposal.crewId) {
       return c;
     }
     let updated = c;
-    if (
-      updated.fleet &&
-      (proposal.targetKind === "script" || proposal.targetPath.endsWith(".py")) &&
-      typeof proposal.previousContent !== "string"
-    ) {
-      updated = {
-        ...updated,
-        fleet: {
-          ...updated.fleet,
-          scripts: updated.fleet.scripts.filter((s) => s.path !== proposal.targetPath),
-        },
-      };
+    if (updated.fleet && proposal.targetKind === "script") {
+      const prior = proposal.previousProgram;
+      const scripts = updated.fleet.scripts.filter((s) => s.path !== proposal.targetPath);
+      if (
+        prior &&
+        prior.path === proposal.targetPath &&
+        typeof proposal.previousContent === "string"
+      )
+        scripts.push(prior);
+      updated = { ...updated, fleet: { ...updated.fleet, scripts } };
     }
     if (restoredTopology) {
       updated = syncCrewFleetFromTopology(updated, restoredTopology, options.orgModel);

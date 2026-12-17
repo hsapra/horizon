@@ -482,7 +482,21 @@ export function diffFleetTopologyWritePermissions(
       continue;
     }
     const prior = prevById.get(agent.id);
-    const priorSet = new Set(prior?.allowedTools ?? []);
+    const active = prior?.status === "active" ? prior : undefined;
+    // Empty lists grant all permissions of the role. A restored or promoted
+    // owner may gain write access even if the tool names did not change.
+    const writable = agent.mode === "coder" || agent.mode === "coordinator";
+    const alreadyWritable = active?.mode === "coder" || active?.mode === "coordinator";
+    if (
+      writable &&
+      !agent.allowedTools.length &&
+      (!alreadyWritable ||
+        active?.allowedTools.length ||
+        (agent.mode === "coordinator" && active?.mode !== "coordinator"))
+    ) {
+      expansions.push(`${agent.id}:default-${agent.mode}`);
+    }
+    const priorSet = new Set(writable && !alreadyWritable ? [] : (active?.allowedTools ?? []));
     for (const tool of agent.allowedTools) {
       if (priorSet.has(tool)) {
         continue;

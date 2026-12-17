@@ -14,7 +14,7 @@ export const builtInDescriptions = {
   "sandbox.runCode":
     "(read) — Execute a crew-authored .py/.mjs/.js/.sh program inside /workspace. Python programs can `import horizon_rpc; horizon_rpc.call(...)` and `horizon_rpc.list_tools()` to query connected read-only systems, aggregate data, and emit compact JSON | args: { path: string, args?: string[], input?: object, timeoutSec?: number }",
   "sandbox.repoSync":
-    "(read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth | args: { owner: string, repo: string, branch?: string, dir?: string }",
+    "(read) — Shallow-clone or update a GitHub repo into repos/<repo> using host-side auth. Set branch to a branch name or a full 40-character commit SHA for a detached checkout | args: { owner: string, repo: string, branch?: string, dir?: string }",
   "sandbox.devEnv":
     '(read/write workspace) — Persistent dev environment & PR preview lifecycle (`inspect`, `bootstrap`, `start`, `status`, `logs`, `stop`, `preview`) | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs"|"stop"|"preview", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, setupCommand?: string, seedCommand?: string, services?: [...], serviceId?: string, serviceIds?: string[], tailLines?: number, repo?: string, prNumber?: number, branch?: string, previewCommand?: string, previewUrlPattern?: string }',
   "sandbox.worktree":
@@ -41,11 +41,11 @@ export const builtInDescriptions = {
   "work.list":
     '(read) — Read the authoritative durable Work Queue (`BACKLOG.json`). Work items survive across sessions; each session advances the highest-value item | args: { status?: "discovered"|"investigating"|"ready"|"executing"|"verifying"|"delivered"|"measuring"|"completed"|"blocked"|"waiting"|"rejected"|"already_covered" }',
   "work.upsert":
-    "(write workspace) — Create/update an authoritative durable WorkItem (runtime enforces anti-reopen on closed items unless `newEvidence` or `newHypothesis` is provided, and enforces live verification + live delivery receipts before `delivered`/`completed`) | args: { id?, title, objective?, status, priority?, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, successCriteria?, blocker?, waitingOn?, nextAction?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, entityKey?, newEvidence?, newHypothesis? }",
+    "(write workspace) — Create/update an authoritative durable WorkItem (runtime enforces anti-reopen on closed items unless `newEvidence` or `newHypothesis` is provided, and enforces live verification + live delivery receipts before `delivered`/`completed`) | args: { id?, title, objective?, status, priority?, hypothesis?, observedBehavior?, existingPriorArt?, evidence?, unresolvedQuestions?, successCriteria?, blocker?, waitingOn?, waitingDependency? (exact event topic or entity key), wakeAtMs? (absolute retry time), ownerRole? (persistent agent ID), nextAction?, decision?, decisionReason?, reopenRequires?, estimatedImpact?, entityKey?, newEvidence?, newHypothesis? }",
   "work.recordAttempt":
     '(write workspace) — Log what this session tried on a WorkItem so future sessions never repeat failed approaches | args: { id, summary, outcome: "succeeded"|"failed"|"inconclusive", actor? }',
   "work.recordDelivery":
-    "(write workspace) — Record an external live delivery receipt on a WorkItem (rejected during replay/simulation; live execution only; marks item `delivered` when verification gate is satisfied unless `markDelivered: false`) | args: { id, kind, target?, summary, url?, confirmedBy?, markDelivered? }",
+    "(write workspace) — Acknowledge a successful host connector write for the active item once verified. Requires a stored receipt | args: { id, markDelivered? }",
   "work.recordOutcome":
     "(write workspace) — Record measured real-world outcome, delivery URL, or human feedback on a WorkItem | args: { id, status?, prUrl?, measuredOutcome?, humanFeedback? }",
   "work.getEvidence":
@@ -58,7 +58,7 @@ export const builtInDescriptions = {
   "workspace.listFiles": "(read) — List files in your persistent crew workspace | args: {}",
   "workspace.readFile": "(read) — Read a file from your crew workspace | args: { path: string }",
   "workspace.writeFile":
-    "(write workspace) — Write workspace notes/drafts/reports to their requested relative path (e.g. notes/, drafts/, reports/), OR explicitly promote reusable harness files under software/, scripts/, agents/, routines/, evals/, or skills/ | args: { path: string, content: string, summary?: string }",
+    "(write workspace) — Save a file. Set deliverable:true for final requested output so a verifier can inspect it. Omit for scratch files. | args: {path:string, content:string, deliverable?:boolean, summary?:string}",
   "program.register":
     '(write workspace) — Promote an audited software/*.py or scripts/*.py program into an independently executable $0-LLM FleetProgram pinned by SHA-256 versionHash and allowed tools; inside Python, `res = horizon_rpc.call(tool, args)` returns `{"ok": True, "result": <tool output>}` (read `data = res.get("result", res)`) and programs emit JSON `{ status: "complete" | "needs_judgment", summary, workItem? }` | args: { path, description?, triggers: [{ kind: "schedule", intervalSec } | { kind: "event", topic } | { kind: "work_item_stage", stage } | { kind: "manual" }], pinnedAllowedTools?: string[], inputsSchema?: string, outputsSchema?: string }',
 } as const;

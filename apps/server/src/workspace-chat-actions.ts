@@ -356,6 +356,7 @@ async function handleCrewAction(
       ctx.setState(updateCrewSettings(ctx.getState(), crew.id, { status: nextStatus }));
       ctx.persist();
       const revokedRuns = nextStatus === "paused" ? revokeCrewRuns(ctx, crew.id) : 0;
+      if (nextStatus === "paused") await ctx.sandboxManager.pauseIdle(crew.id);
       await ctx.bus.publish({
         topic: "crew.status.changed",
         sourcePrincipal: `user/${caller.userId}`,
@@ -717,6 +718,15 @@ async function handleCrewAction(
         dataDir: ctx.dataDir,
         orgModel: ctx.getOrgModel(),
       });
+      if (rolled.revertedPaths.length === 0) {
+        return failReceipt(
+          type,
+          "Rollback proposal",
+          "Only the active patch with a recorded prior version can be rolled back.",
+          "stale_proposal",
+          crew.id,
+        );
+      }
       ctx.setState(rolled.nextState);
       ctx.persist();
       await ctx.bus.publish({

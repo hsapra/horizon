@@ -1,38 +1,35 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HorizonWorkbenchState } from "@horizon/core";
-import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage, shell } from "electron";
-import type { DaemonStatus, MenuBarSummary } from "./bridge";
+import {
+  BrowserWindow,
+  Menu,
+  Tray,
+  app,
+  ipcMain,
+  nativeImage,
+  powerMonitor,
+  shell,
+} from "electron";
+import type { MenuBarSummary } from "./bridge";
 import { CHANNELS } from "./channels";
+import { createDaemonSupervisor } from "./daemon";
 import { isSafeExternalUrl } from "./external-url";
 import { menuBarSummary, trayTitle } from "./summary";
 
-const PORT = 4310;
+const port = Number(process.env.HORIZON_PORT);
+const PORT = Number.isInteger(port) && port > 0 && port <= 65_535 ? port : 4310;
 const API = `http://127.0.0.1:${PORT}`;
 const REPO = join(__dirname, "../../..");
 const CLI = join(REPO, "packages/cli/dist/cli.js");
 const UI_FILE = join(REPO, "apps/workbench/dist/index.html");
 const ICON_FILE = join(REPO, "apps/desktop/assets/icon.png");
 
-let daemon: ChildProcess | null = null;
-let startedAt = 0;
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let daemonIntentionalStop = false;
-let restartTimer: ReturnType<typeof setTimeout> | null = null;
-let recentRestartTimestamps: number[] = [];
 
 const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
-const RESTART_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
 
 function appendDaemonLog(dataDir: string, line: string): void {
   try {
@@ -55,141 +52,36 @@ async function api<T>(path: string): Promise<T | null> {
   }
 }
 
-async function daemonStatus(): Promise<DaemonStatus> {
-  const up = (await api<{ status: string }>("/api/health")) !== null;
-  return {
-    state: up ? "running" : daemon ? "starting" : "stopped",
-    controlPlaneUrl: API,
-    launchAgent: "none",
-    uptimeSeconds: up && daemon ? Math.round((Date.now() - startedAt) / 1000) : 0,
-  };
-}
-
-function terminateStaleDaemon(dataDir: string): void {
-  const pidPath = join(dataDir, "daemon.pid");
-  if (!existsSync(pidPath)) {
-    return;
-  }
-  try {
-    const pid = Number(readFileSync(pidPath, "utf8").trim());
-    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
-      try {
-        process.kill(pid, "SIGTERM");
-        setTimeout(() => {
-          try {
-            process.kill(pid, "SIGKILL");
-          } catch {
-            // Already exited.
-          }
-        }, 500).unref();
-      } catch {
-        // Process already gone.
-      }
-    }
-  } catch {
-    // Ignore corrupt pid file.
-  } finally {
-    try {
-      rmSync(pidPath, { force: true });
-    } catch {
-      // Ignore cleanup errors.
-    }
-  }
-}
-
-async function startDaemon(): Promise<DaemonStatus> {
-  daemonIntentionalStop = false;
-  if (restartTimer) {
-    clearTimeout(restartTimer);
-    restartTimer = null;
-  }
-  if (!daemon && (await daemonStatus()).state === "stopped") {
-    const dataDir = join(app.getPath("userData"), "control-plane");
-    mkdirSync(dataDir, { recursive: true });
-    terminateStaleDaemon(dataDir);
-    appendDaemonLog(
-      dataDir,
-      `[${new Date().toISOString()}] Starting Horizon daemon on port ${PORT}\n`,
-    );
-    daemon = spawn(
-      process.execPath,
-      [CLI, "start", "--port", String(PORT), "--data-dir", dataDir],
-      {
-        env: {
-          ...process.env,
-          ELECTRON_RUN_AS_NODE: "1",
-          GIT_TERMINAL_PROMPT: "0",
-          GCM_INTERACTIVE: "never",
-        },
-        stdio: ["ignore", "pipe", "pipe"],
+function launchDaemon(): ChildProcess {
+  const dataDir = join(app.getPath("userData"), "control-plane");
+  mkdirSync(dataDir, { recursive: true });
+  appendDaemonLog(dataDir, `[${new Date().toISOString()}] Starting Horizon on port ${PORT}\n`);
+  const child = spawn(
+    process.execPath,
+    [CLI, "start", "--host", "127.0.0.1", "--port", String(PORT), "--data-dir", dataDir],
+    {
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        GCM_INTERACTIVE: "never",
       },
-    );
-    if (daemon.pid) {
-      writeFileSync(join(dataDir, "daemon.pid"), String(daemon.pid), "utf8");
-    }
-    daemon.stdout?.on("data", (chunk: Buffer) => {
-      appendDaemonLog(dataDir, chunk.toString("utf8"));
-    });
-    daemon.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      process.stderr.write(`[horizon-daemon] ${text}`);
-      appendDaemonLog(dataDir, `[stderr] ${text}`);
-    });
-    startedAt = Date.now();
-    daemon.once("exit", (code, signal) => {
-      daemon = null;
-      appendDaemonLog(
-        dataDir,
-        `[${new Date().toISOString()}] Horizon daemon exited (code=${String(code)}, signal=${String(signal)})\n`,
-      );
-      try {
-        rmSync(join(dataDir, "daemon.pid"), { force: true });
-      } catch {
-        // Ignore cleanup errors.
-      }
-      if (!daemonIntentionalStop) {
-        const now = Date.now();
-        recentRestartTimestamps = recentRestartTimestamps.filter((ts) => now - ts < 5 * 60_000);
-        if (recentRestartTimestamps.length < 5) {
-          const delayMs =
-            RESTART_BACKOFF_MS[
-              Math.min(recentRestartTimestamps.length, RESTART_BACKOFF_MS.length - 1)
-            ] ?? 15_000;
-          recentRestartTimestamps.push(now);
-          appendDaemonLog(
-            dataDir,
-            `[${new Date().toISOString()}] Auto-restarting Horizon daemon in ${delayMs}ms (attempt ${recentRestartTimestamps.length}/5)\n`,
-          );
-          restartTimer = setTimeout(() => {
-            restartTimer = null;
-            void startDaemon();
-          }, delayMs);
-        } else {
-          appendDaemonLog(
-            dataDir,
-            `[${new Date().toISOString()}] Paused auto-restart after 5 crashes within 5m; check daemon.log\n`,
-          );
-        }
-      }
-    });
-    for (let i = 0; i < 30 && (await daemonStatus()).state !== "running"; i++) {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  return daemonStatus();
+      // The CLI may print its admin token to stdout. Never copy it to daemon.log.
+      stdio: ["ignore", "ignore", "pipe"],
+    },
+  );
+  child.stderr?.on("data", (chunk: Buffer) => {
+    appendDaemonLog(dataDir, `[stderr] ${chunk.toString("utf8")}`);
+  });
+  return child;
 }
 
-async function stopDaemon(): Promise<DaemonStatus> {
-  daemonIntentionalStop = true;
-  if (restartTimer) {
-    clearTimeout(restartTimer);
-    restartTimer = null;
-  }
-  daemon?.kill("SIGTERM");
-  daemon = null;
-  await new Promise((r) => setTimeout(r, 300));
-  return daemonStatus();
-}
+const daemon = createDaemonSupervisor(API, launchDaemon, (message) =>
+  appendDaemonLog(
+    join(app.getPath("userData"), "control-plane"),
+    `[${new Date().toISOString()}] ${message}\n`,
+  ),
+);
 
 async function summary(): Promise<MenuBarSummary | null> {
   const state = await api<HorizonWorkbenchState>("/api/state");
@@ -227,11 +119,34 @@ function showWindow() {
     win = null;
   });
   const devUrl = process.env.HORIZON_UI_URL;
-  void (devUrl ? win.loadURL(devUrl) : win.loadURL(API).catch(() => win?.loadFile(UI_FILE)));
+  const window = win;
+  if (devUrl) void window.loadURL(devUrl);
+  else {
+    void daemon.status().then(async ({ state }) => {
+      if (window.isDestroyed()) return;
+      if (state === "running") {
+        try {
+          await window.loadURL(API);
+          return;
+        } catch {
+          // A restart during navigation will reconnect on the next tray refresh.
+        }
+      }
+      if (!window.isDestroyed()) await window.loadFile(UI_FILE);
+    });
+  }
 }
 
 async function refreshTray() {
-  const s = await summary();
+  const { state } = await daemon.reconcile();
+  if (
+    state === "running" &&
+    win?.webContents.getURL().startsWith("file:") &&
+    !process.env.HORIZON_UI_URL
+  ) {
+    void win.loadURL(API).catch(() => win?.loadFile(UI_FILE));
+  }
+  const s = state === "running" ? await summary() : null;
   tray?.setTitle(trayTitle(s));
   tray?.setContextMenu(
     Menu.buildFromTemplate([
@@ -259,44 +174,21 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on("second-instance", showWindow);
   app.on("activate", showWindow);
-  const killDaemon = () => {
-    daemonIntentionalStop = true;
-    if (restartTimer) {
-      clearTimeout(restartTimer);
-      restartTimer = null;
-    }
-    const child = daemon;
-    daemon = null;
-    if (!child) {
-      return;
-    }
-    child.kill("SIGTERM");
-    setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already exited.
-      }
-    }, 1_500).unref();
-  };
-  app.on("before-quit", killDaemon);
-  process.once("SIGINT", () => {
-    killDaemon();
-    app.quit();
+  app.on("before-quit", () => {
+    void daemon.stop();
   });
-  process.once("SIGTERM", () => {
-    killDaemon();
-    app.quit();
-  });
+  process.once("SIGINT", () => app.quit());
+  process.once("SIGTERM", () => app.quit());
+  // Closing the last window leaves the tray and control plane available.
   app.on("window-all-closed", () => {});
 
   void app.whenReady().then(async () => {
     if (process.platform === "darwin" && app.dock && existsSync(ICON_FILE)) {
       app.dock.setIcon(nativeImage.createFromPath(ICON_FILE));
     }
-    ipcMain.handle(CHANNELS.getDaemonStatus, daemonStatus);
-    ipcMain.handle(CHANNELS.startDaemon, startDaemon);
-    ipcMain.handle(CHANNELS.stopDaemon, stopDaemon);
+    ipcMain.handle(CHANNELS.getDaemonStatus, daemon.status);
+    ipcMain.handle(CHANNELS.startDaemon, daemon.start);
+    ipcMain.handle(CHANNELS.stopDaemon, daemon.stop);
     ipcMain.handle(CHANNELS.getMenuBarSummary, summary);
     ipcMain.handle(CHANNELS.openExternalUrl, (_event, url: string) => {
       if (typeof url === "string" && isSafeExternalUrl(url)) {
@@ -304,9 +196,14 @@ if (!app.requestSingleInstanceLock()) {
       }
     });
 
-    await startDaemon();
-    tray = new Tray(nativeImage.createEmpty());
+    tray = new Tray(
+      process.platform === "darwin" || !existsSync(ICON_FILE)
+        ? nativeImage.createEmpty()
+        : nativeImage.createFromPath(ICON_FILE).resize({ width: 16, height: 16 }),
+    );
+    await daemon.start();
     await refreshTray();
+    powerMonitor.on("resume", () => void refreshTray());
     setInterval(() => void refreshTray(), 15_000);
     showWindow();
   });

@@ -1,4 +1,11 @@
-import { ModalClient, type Sandbox as ModalSandbox, type SandboxCreateParams } from "modal";
+import { createHash } from "node:crypto";
+import {
+  AlreadyExistsError,
+  ModalClient,
+  type Sandbox as ModalSandbox,
+  NotFoundError,
+  type SandboxCreateParams,
+} from "modal";
 import type { ProviderHealthStatus, SandboxProviderPlugin } from "./providers.js";
 import {
   DEFAULT_SANDBOX_LIMITS,
@@ -24,6 +31,7 @@ export interface ModalSdkClientLike {
     fromName(name: string, params?: { createIfMissing?: boolean }): Promise<unknown>;
   };
   readonly sandboxes: {
+    fromName?(appName: string, name: string): Promise<ModalSdkSandboxLike>;
     create(
       app: unknown,
       image: unknown,
@@ -35,6 +43,7 @@ export interface ModalSdkClientLike {
 
 export interface ModalSdkSandboxLike {
   readonly sandboxId: string;
+  poll?(): Promise<number | null>;
   exec(
     command: string[],
     params?: {
@@ -98,6 +107,7 @@ function createModalRestDriver(
   fetchImpl: typeof fetch,
 ): SandboxDriver {
   const base = baseUrl.replace(/\/$/, "");
+  const expired = new WeakSet<SandboxHandle>();
   const headers = {
     authorization: `Bearer ${tokenSecret}`,
     "content-type": "application/json",
@@ -136,6 +146,9 @@ function createModalRestDriver(
         containerName: body.id ?? body.sandboxID ?? options.sandboxId,
       };
     },
+    async isAlive(handle) {
+      return !expired.has(handle);
+    },
     async exec(handle, command, timeoutMs = DEFAULT_SANDBOX_LIMITS.timeoutMs): Promise<ExecResult> {
       const res = await fetchImpl(
         `${base}/sandboxes/${encodeURIComponent(handle.containerName)}/exec`,
@@ -146,6 +159,10 @@ function createModalRestDriver(
           signal: AbortSignal.timeout(timeoutMs + 2_000),
         },
       );
+      if (res.status === 404 || res.status === 410) {
+        expired.add(handle);
+        throw new Error("Modal sandbox is gone. Check the workspace before resuming work.");
+      }
       if (!res.ok) {
         return {
           exitCode: 1,
@@ -157,10 +174,17 @@ function createModalRestDriver(
       return (await res.json()) as ExecResult;
     },
     async stop(handle): Promise<void> {
-      await fetchImpl(`${base}/sandboxes/${encodeURIComponent(handle.containerName)}`, {
-        method: "DELETE",
-        headers,
-      });
+      if (expired.has(handle)) return;
+      const result = await fetchImpl(
+        `${base}/sandboxes/${encodeURIComponent(handle.containerName)}`,
+        {
+          method: "DELETE",
+          headers,
+        },
+      );
+      if (!result.ok && result.status !== 404 && result.status !== 410) {
+        throw new Error(`Modal bridge stop failed (HTTP ${result.status})`);
+      }
     },
   };
 }
@@ -368,18 +392,36 @@ export function createModalProvider(
 
         async start(options: SandboxStartOptions): Promise<SandboxHandle> {
           const limits = { ...DEFAULT_SANDBOX_LIMITS, ...options.limits };
-          const app = await client.apps.fromName(appName, { createIfMissing: true });
           const imageTag = options.image?.trim() || defaultImage;
+          const digest = createHash("sha256")
+            .update(JSON.stringify([volumePrefix, options.sandboxId]))
+            .digest("hex")
+            .slice(0, 24);
+          const volName = `${sanitizeModalName(volumePrefix).slice(0, 23)}-${digest}`;
+          // A run-scoped capability must never be inherited by a later run.
+          const reusable = !options.accessToken && !options.refreshToken;
+          const bind = (sb: ModalSdkSandboxLike): SandboxHandle => {
+            activeSandboxes.set(sb.sandboxId, sb);
+            return { id: options.sandboxId, kind: "oci", containerName: sb.sandboxId };
+          };
+          if (reusable && client.sandboxes.fromName) {
+            try {
+              return bind(await client.sandboxes.fromName(appName, volName));
+            } catch (error) {
+              if (!(error instanceof NotFoundError)) throw error;
+            }
+          }
+          const app = await client.apps.fromName(appName, { createIfMissing: true });
           const image = client.images.fromRegistry(imageTag);
-          const volName = sanitizeModalName(`${volumePrefix}-${options.sandboxId.split("-")[0]}`);
           const volume = await client.volumes.fromName(volName, { createIfMissing: true });
 
           const createParams: SandboxCreateParams = {
             workdir: MODAL_WORKDIR,
             cpu: limits.cpus,
             memoryMiB: limits.memoryMb,
-            timeoutMs: 60 * 60 * 1_000,
-            idleTimeoutMs: 15 * 60 * 1_000,
+            ...(reusable ? { name: volName } : {}),
+            // Native Modal's maximum lifetime. Idle work is not a stop signal.
+            timeoutMs: 24 * 60 * 60 * 1_000,
             volumes: { [MODAL_WORKDIR]: volume as unknown as never },
             ...(gpu ? { gpu } : {}),
             ...(region ? { regions: [region] } : {}),
@@ -397,13 +439,27 @@ export function createModalProvider(
             },
           };
 
-          const sb = await client.sandboxes.create(app, image, createParams);
-          activeSandboxes.set(sb.sandboxId, sb);
-          return {
-            id: options.sandboxId,
-            kind: "oci",
-            containerName: sb.sandboxId,
-          };
+          try {
+            return bind(await client.sandboxes.create(app, image, createParams));
+          } catch (error) {
+            if (reusable && error instanceof AlreadyExistsError && client.sandboxes.fromName) {
+              return bind(await client.sandboxes.fromName(appName, volName));
+            }
+            throw error;
+          }
+        },
+
+        async isAlive(handle) {
+          const sb = activeSandboxes.get(handle.containerName);
+          if (!sb) return false;
+          if (!sb.poll) return true;
+          try {
+            if ((await sb.poll()) === null) return true;
+          } catch (error) {
+            if (!(error instanceof NotFoundError)) throw error;
+          }
+          activeSandboxes.delete(handle.containerName);
+          return false;
         },
 
         async exec(
@@ -446,10 +502,14 @@ export function createModalProvider(
 
         async stop(handle): Promise<void> {
           const sb = activeSandboxes.get(handle.containerName);
-          activeSandboxes.delete(handle.containerName);
           if (sb) {
-            await sb.terminate();
+            try {
+              await sb.terminate();
+            } catch (error) {
+              if (!(error instanceof NotFoundError)) throw error;
+            }
           }
+          activeSandboxes.delete(handle.containerName);
           if (activeSandboxes.size === 0) {
             client.close();
           }

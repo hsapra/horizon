@@ -402,6 +402,7 @@ interface LaunchBarProps {
   readonly name: string;
   readonly nameTaken: boolean;
   readonly pending: number;
+  readonly busy: boolean;
   readonly modelTier: CrewModelTier;
   readonly dailyBudgetUsd: number;
   readonly hideNameInput?: boolean;
@@ -412,7 +413,7 @@ interface LaunchBarProps {
 }
 
 export function LaunchBar(props: LaunchBarProps) {
-  const ready = props.pending === 0 && props.name.trim().length > 0 && !props.nameTaken;
+  const ready = !props.busy && props.name.trim().length > 0 && !props.nameTaken;
   const activeTier = MODEL_TIERS.find((t) => t.id === props.modelTier) ?? MODEL_TIERS[1];
 
   return (
@@ -486,7 +487,9 @@ export function LaunchBar(props: LaunchBarProps) {
           <p className="min-w-0 flex-1 text-[12px] text-[var(--muted)]">
             {props.nameTaken
               ? "A crew with this name already exists."
-              : "Dry run drafts without sending. Active works continuously within your budget and guardrails."}
+              : props.pending > 0
+                ? `Both choices approve the charter and ${props.pending} pending sample ${props.pending === 1 ? "check" : "checks"}. Dry run drafts without sending.`
+                : "Dry run drafts without sending. Launch activates the crew within your budget and guardrails."}
           </p>
         )}
         <div className="flex shrink-0 items-center gap-2">

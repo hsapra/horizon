@@ -13,9 +13,11 @@ import {
 import { type RuntimeStore, createRuntimeStore } from "@horizon/runtime";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
+import { createAgentDesktops } from "./agent-desktop.js";
 import { createCodeModeBridge } from "./code-mode-bridge.js";
 import type { PendingToolWrite } from "./crew-runner.js";
 import { type CrewDaemon, createCrewDaemon } from "./daemon.js";
+import { createDesktopViewer } from "./desktop-viewer.js";
 import { readGitHubCliToken } from "./doctor.js";
 import { type ConnectorEventPoller, createConnectorEventPoller } from "./event-poller.js";
 import { type GmailEventPoller, createGmailEventPoller } from "./gmail-poller.js";
@@ -62,6 +64,7 @@ import { type WikiLibrarian, createWikiLibrarian } from "./wiki-librarian.js";
 
 export interface ControlPlaneOptions {
   readonly dataDir: string;
+  readonly agentDesktopImage?: string;
   readonly nowMs?: () => number;
   readonly fetchImpl?: typeof fetch;
   readonly staticDir?: string;
@@ -140,9 +143,27 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "1" ||
       Boolean(options.requireAuth));
   let controlPlaneUrl = "http://127.0.0.1:4310";
+  const snapshot = () => ({
+    org: orgMeta,
+    state,
+    mcpServers,
+    orgModel,
+    connectorAccounts,
+    teamConnectorAccounts,
+    personalConnectorAccounts,
+    sandboxPoolConfigs,
+    ...(publicUrlOverride ? { publicUrl: publicUrlOverride } : {}),
+    requireSignedWebhooks,
+  });
+  let lastSaved = snapshot();
   const persist = () => {
+    const next = snapshot();
     try {
-      savePersistedData(options.dataDir, {
+      savePersistedData(options.dataDir, next);
+      lastSaved = next;
+    } catch (cause) {
+      // A rejected change must neither remain visible nor leak into the next save.
+      ({
         org: orgMeta,
         state,
         mcpServers,
@@ -151,13 +172,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         teamConnectorAccounts,
         personalConnectorAccounts,
         sandboxPoolConfigs,
-        ...(publicUrlOverride ? { publicUrl: publicUrlOverride } : {}),
+        publicUrl: publicUrlOverride = "",
         requireSignedWebhooks,
-      });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code ?? "ERR";
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[horizon-server] Failed to persist state (${code}): ${msg}\n`);
+      } = lastSaved);
+      throw new Error("Could not save workspace state. Check storage and retry.", { cause });
     }
   };
 
@@ -204,6 +222,9 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     nowMs,
   });
   const sandboxManager = createSandboxManager({
+    ...(options.agentDesktopImage
+      ? { desktops: createAgentDesktops(options.dataDir, options.agentDesktopImage) }
+      : {}),
     dataDir: options.dataDir,
     secretVault,
     sandboxRegistry,
@@ -238,7 +259,9 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     nowMs,
     getState: () => state,
     setState(next) {
+      const changed = next.crews !== state.crews || next.sandboxPools !== state.sandboxPools;
       state = next;
+      if (changed) viewer.revalidate();
       persist();
     },
     getOrgModel: () => orgModel,
@@ -254,6 +277,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   });
 
   const eventPoller = createConnectorEventPoller({
+    store,
     dataDir: options.dataDir,
     bus,
     daemon,
@@ -275,6 +299,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   });
 
   const gmailPoller = createGmailEventPoller({
+    store,
     oauthManager,
     bus,
     daemon,
@@ -301,6 +326,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     secretVault.setNamed("control-plane:admin-token", adminToken);
   }
   const sessionStore = createSessionStore({
+    onAccessChanged: () => viewer.revalidate(),
     secretVault,
     adminToken,
     nowMs,
@@ -399,7 +425,9 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     readGitHubCliToken: options.readGitHubCliToken ?? readGitHubCliToken,
     getState: () => state,
     setState: (next) => {
+      const changed = next.crews !== state.crews || next.sandboxPools !== state.sandboxPools;
       state = next;
+      if (changed) viewer.revalidate();
     },
     getOrgMeta: () => orgMeta,
     setOrgMeta: (next) => {
@@ -487,6 +515,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     verifyInvite: inviteSigner.verify,
   };
 
+  const viewer = createDesktopViewer(ctx);
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -546,6 +575,12 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         return;
       }
 
+      const desktop = /^\/api\/crews\/([^/]+)\/agents\/([^/]+)\/desktop$/.exec(path);
+      if (method === "POST" && desktop?.[1] && desktop[2]) {
+        await viewer.open(req, res, decodeURIComponent(desktop[1]), decodeURIComponent(desktop[2]));
+        return;
+      }
+
       if (method === "GET" && path === "/api/auth/me") {
         const effective = caller ?? {
           userId: state.orgMembers[0]?.id ?? "usr_admin",
@@ -561,6 +596,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       if (method === "POST" && path === "/api/auth/logout") {
         const rawTok = extractRequestToken(req);
         const revoked = rawTok ? sessionStore.revoke(rawTok) : false;
+        // The installation admin token cannot be revoked by logout.
+        if (rawTok && !revoked) viewer.revalidate(rawTok);
         sendJson(res, 200, { ok: true, revoked });
         return;
       }
@@ -644,6 +681,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     },
     async listen(port, host = "127.0.0.1") {
       server = createServer((req, res) => void handleRequest(req, res));
+      viewer.attach(server);
       await new Promise<void>((resolve, reject) => {
         server?.once("error", reject);
         server?.listen(port, host, () => resolve());
@@ -676,6 +714,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       eventPoller.stop();
       daemon.stop();
       await daemon.waitForIdleMetaLoops();
+      viewer.close();
       await sandboxManager.disposeAll();
       await codeModeBridge.close();
       for (const client of sseClients.keys()) {

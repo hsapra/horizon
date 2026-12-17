@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGlobalEventBus } from "@horizon/bus";
@@ -10,6 +11,7 @@ import {
   computeRunOutcomeScore,
   createInitialWorkbenchState,
   extractRunScoreSignalsFromEvents,
+  metricProgress,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import { createRuntimeStore } from "@horizon/runtime";
@@ -23,7 +25,9 @@ import {
   buildLiveConnectorTools,
   collectRecentVerificationEvidence,
   hydratePrFilesFromRemoteSandbox,
+  hydratePrFilesFromSandbox,
 } from "./runner-connectors.js";
+import { measuredReadings } from "./runner-helpers.js";
 import { scriptedOpenAiReply } from "./scripted-openai.js";
 import { createEncryptedHostVault } from "./vault.js";
 
@@ -167,46 +171,102 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
     expect(runOut.session.outcome?.scoreLabel).not.toBe("verified-delivery");
   });
 
-  it("preserves large remote files intact and refuses to publish truncated PR exports", async () => {
-    const crew = makeCrew();
-    const full40k = `${"export const line = 'ok';\n".repeat(1600)}export const END = true;\n`;
-    expect(full40k.length).toBeGreaterThan(40_000);
-
-    // 1. Clean 40k export requests high maxStdoutChars and hydrates intact
+  it("exports complete PRs locally and remotely, including large and empty files", async () => {
+    const crew = makeCrew({ id: "oss" });
+    const dir = mkdtempSync(join(tmpdir(), "horizon-pr-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const root = join(dir, "crews", crew.id);
+    const cwd = join(root, "repos", "app");
+    mkdirSync(cwd, { recursive: true });
+    const args = { repo: "acme/app", branch: "feat/verified", base: "main" };
+    const local = () => hydratePrFilesFromSandbox(dir, crew.id, args);
     let capturedMaxStdout = 0;
-    const cleanHydrated = await hydratePrFilesFromRemoteSandbox(
-      crew,
-      { repo: "acme/app", branch: "feat/big", base: "main" },
-      async (_c, input) => {
-        if (input.command.includes("git diff --name-only")) {
-          return { exitCode: 0, stdout: "src/large.ts\n" };
+    const remote = (fault = "") =>
+      hydratePrFilesFromRemoteSandbox(crew, args, async (_crew, input) => {
+        const res = spawnSync("sh", ["-c", input.command], {
+          cwd: join(root, input.cwd ?? "."),
+          encoding: "utf8",
+        });
+        if (input.command.includes("git diff")) {
+          if (fault === "truncated list") return { exitCode: 0, stdout: res.stdout.slice(0, -5) };
+          if (fault === "diff failed") return { exitCode: 1, stdout: res.stdout };
+        } else if (res.stdout.length) {
+          capturedMaxStdout = input.maxStdoutChars ?? 0;
+          if (fault === "missing") return { exitCode: 0, stdout: "" };
+          if (fault === "read failed") return { exitCode: 1, stdout: res.stdout };
+          if (fault === "clipped") return { exitCode: 0, stdout: res.stdout.slice(0, 7500) };
+          if (fault === "marker")
+            return {
+              exitCode: 0,
+              stdout: `${res.stdout.slice(0, 7500)}\n...[truncated 32500 chars]`,
+            };
         }
-        capturedMaxStdout = input.maxStdoutChars ?? 0;
-        return { exitCode: 0, stdout: full40k };
-      },
-    );
+        return { exitCode: res.status ?? 1, stdout: res.stdout };
+      });
+    // With no checkout, the caller can open a PR against an already pushed branch.
+    expect(local()).toBe(args);
+    expect(await remote()).toBe(args);
+    const git = (...params: string[]) =>
+      execFileSync(
+        "git",
+        ["-c", "user.name=Horizon", "-c", "user.email=test@example.com", ...params],
+        { cwd, stdio: "ignore" },
+      );
+    const commit = () => {
+      git("add", "-A");
+      git("commit", "-m", "fixture");
+    };
+    git("init", "-b", "main");
+    writeFileSync(join(cwd, "old.txt"), "keep");
+    commit();
+    git("checkout", "-b", args.branch);
+    expect(await remote()).toBe(args);
+    const full40k = `${"export const line = 'ok';\n".repeat(1600)}export const END = true;\n`;
+    writeFileSync(join(cwd, "empty.txt"), "");
+    writeFileSync(join(cwd, "large.ts"), full40k);
+    commit();
+    const files = [
+      { path: "empty.txt", content: "" },
+      { path: "large.ts", content: full40k },
+    ];
+    expect(local().files).toEqual(files);
+    expect((await remote()).files).toEqual(files);
     expect(capturedMaxStdout).toBeGreaterThan(40_000);
-    const files = cleanHydrated.files as { path: string; content: string }[];
-    expect(files).toHaveLength(1);
-    expect(files[0]?.content.length).toBe(full40k.length);
 
-    // 2. Truncated export containing Horizon's truncation marker MUST fail closed with _hydrationError
-    const truncatedHydrated = await hydratePrFilesFromRemoteSandbox(
-      crew,
-      { repo: "acme/app", branch: "feat/truncated", base: "main" },
-      async (_c, input) => {
-        if (input.command.includes("git diff --name-only")) {
-          return { exitCode: 0, stdout: "src/large.ts\n" };
-        }
-        return {
-          exitCode: 0,
-          stdout: `${full40k.slice(0, 7500)}\n...[truncated 32500 chars]`,
-        };
-      },
-    );
-    expect(typeof truncatedHydrated._hydrationError).toBe("string");
-    expect(truncatedHydrated.files).toBeUndefined();
-  });
+    function blocked(out: Record<string, unknown>) {
+      expect(out._hydrationError).toEqual(expect.any(String));
+      expect(out.files).toBeUndefined();
+    }
+    for (const fault of [
+      "truncated list",
+      "diff failed",
+      "read failed",
+      "missing",
+      "clipped",
+      "marker",
+    ])
+      blocked(await remote(fault));
+    for (const bad of ["binary", "oversized", "rename", "delete", "too many files"]) {
+      if (bad === "rename") git("mv", "old.txt", "new.txt");
+      else if (bad === "delete") git("rm", "old.txt");
+      else if (bad === "too many files") {
+        for (let i = 0; i < 24; i++) writeFileSync(join(cwd, `extra-${i}`), "extra");
+      } else writeFileSync(join(cwd, "z.txt"), bad === "binary" ? "a\0b" : "z".repeat(256_001));
+      commit();
+      const rejected = local();
+      blocked(rejected);
+      blocked(await remote());
+      for (const direct of [{ ...args, files }, { ...args, ...files[0] }, rejected]) {
+        expect(hydratePrFilesFromSandbox(dir, crew.id, direct)).toBe(direct);
+        expect(
+          await hydratePrFilesFromRemoteSandbox(crew, direct, async () => {
+            throw Error("unexpected read");
+          }),
+        ).toBe(direct);
+      }
+      git("reset", "--hard", "HEAD^");
+    }
+  }, 30_000);
 
   it("prevents overlapping scheduler backlog accumulation while a crew run is active", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-p0-sched-"));
@@ -373,6 +433,63 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
     expect(blockedByOrgCap).toBeNull();
     expect(llmCalls).toBe(1);
     expect(orgPausedEvents).toHaveLength(1);
+  });
+
+  it("ties a KPI to an actual reading, keeps it through idle turns, and applies its own target", () => {
+    const crew = makeCrew();
+    const label = crew.responsibilities[0]?.metrics[0]?.label;
+    if (!label) throw new Error("Missing KPI");
+    const events: TraceEvent[] = [
+      {
+        seq: 2,
+        kind: "tool_call",
+        atMs: 10,
+        tool: "sandbox.runCode",
+        effect: "read",
+        scope: "service",
+        provenance: [{ kind: "recorded", path: "/" }],
+        args: {},
+        result: { exitCode: 0, stdout: JSON.stringify({ [label]: 12 }) },
+      },
+    ];
+    const reading = { value: 12, evidence: "counted from source" };
+    const kpiReadings = measuredReadings(events, { [label]: reading });
+    if (!kpiReadings) throw new Error("Expected measured KPI");
+    expect(measuredReadings(events, { [label]: { ...reading, value: 600 } })).toBeUndefined();
+    const base: SessionRecord = {
+      sessionId: "actual",
+      crewId: crew.id,
+      configVersion: "1",
+      startedAtMs: 10,
+      events,
+      scope: "service",
+      mode: "live",
+    };
+    const pass = { passed: true, primaryScore: 1, counterMetric: 0 };
+    const after = applyEmpiricalCrewMetrics(
+      crew,
+      [
+        { ...base, outcome: { ...pass, kpiReadings } },
+        ...Array.from({ length: 30 }, (_, i) => ({
+          ...base,
+          sessionId: String(i),
+          events: [],
+          outcome: pass,
+        })),
+      ],
+      0,
+      "Done",
+    );
+    expect(after.responsibilities[0]?.metrics[0]).toMatchObject({
+      current: "12",
+      status: "watch",
+      seriesSessionIds: ["actual"],
+    });
+    expect(metricProgress("≤ 0", 1)).toBe(0);
+    expect(metricProgress("≤ 0", 0)).toBe(1);
+    expect(metricProgress("< 5%", 5)).toBeLessThan(1);
+    expect(metricProgress("≥ 1,000", 999)).toBeLessThan(1);
+    expect(metricProgress("Improve substantially", 100)).toBe(0);
   });
 
   it("never marks unmeasured KPIs on_track, never scores queued_for_inbox as verified-delivery, and rejects coder/zero-tool passes as independent verification", () => {

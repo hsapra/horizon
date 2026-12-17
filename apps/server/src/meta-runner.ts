@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -23,9 +24,11 @@ import {
   type ToolTransport,
   type TraceEvent,
   evaluatePromotionGate,
+  isExternalWriteTool,
+  livePromotionPolicy,
   memberTeams,
-  promoteMetaPatch,
   recordReplayVerdict,
+  toolResultFailed,
 } from "@horizon/core";
 import {
   type PersonaSpec,
@@ -44,23 +47,29 @@ import {
   createHorizonProxyServer,
 } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
-import { writePythonSdk } from "@horizon/sandbox";
+import {
+  DEFAULT_SANDBOX_IMAGE,
+  type ExecResult,
+  type SandboxDriver,
+  type SandboxHandle,
+  detectLocalSandboxDriver,
+  writePythonSdk,
+} from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 
 const execFileAsync = promisify(execFile);
 import { readBacklog, writeBacklog } from "./crew-backlog.js";
 import { buildLiveConnectorTools, executeCrewRun } from "./crew-runner.js";
 import {
-  applyMaterializedHarnessPatch,
   bumpPatchVersion,
   crewSlug,
   loadCrewHarnessFiles,
-  persistHarnessPatchToDisk,
+  materializePromotedHarnessPatch,
 } from "./daemon-helpers.js";
-import { readFleetTopology, writeFleetTopology } from "./fleet-topology-store.js";
+import { readFleetTopology } from "./fleet-topology-store.js";
 import { composeInboxBrief } from "./inbox-writer.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
-import { collectSignals, verifyScriptSyntax } from "./meta-forensics.js";
+import { collectSignals } from "./meta-forensics.js";
 import { AGENT_LABELS, hasLiveModel, synthesizePatch } from "./meta-synthesis.js";
 import { extractFirstJsonObject, readCrewMemory, readCrewPlan } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
@@ -265,57 +274,37 @@ export function extractReplayPersonas(
   return personas;
 }
 
-/**
- * Seeds a clean, isolated per-trial virtual workspace (`mkdtempSync`) with arm-specific
- * `fleet.json`, sanitized `BACKLOG.json`, `PLAN.md`, `MEMORY.md`, and `memory/agents/*.md`
- * so Day 1 starts with realistic production memory and Day 2+ persists evolved state without
- * ever mutating live `dataDir`.
- */
-function createIsolatedReplayWorkspace(params: {
-  readonly liveCrewDir: string;
-  readonly armFiles: readonly { readonly path: string; readonly content: string }[];
-}): string {
-  const wsDir = mkdtempSync(join(tmpdir(), "horizon-replay-ws-"));
-  const armTopologyFile = params.armFiles.find((f) => f.path === "fleet.json");
-  if (armTopologyFile) {
-    writeFileSync(join(wsDir, "fleet.json"), armTopologyFile.content, "utf8");
-  } else {
-    const liveTopo = readFleetTopology(params.liveCrewDir);
-    if (liveTopo) {
-      writeFleetTopology(wsDir, liveTopo);
-    }
-  }
-  const sanitizedBacklog = readBacklog(params.liveCrewDir).slice(0, 40);
-  if (sanitizedBacklog.length > 0) {
-    writeBacklog(wsDir, sanitizedBacklog);
-  }
-  const existingPlan = readCrewPlan(params.liveCrewDir, 8_000);
-  if (existingPlan.trim()) {
-    writeFileSync(join(wsDir, "PLAN.md"), existingPlan, "utf8");
-  }
-  const existingMemory = readCrewMemory(params.liveCrewDir, 8_000);
-  if (existingMemory.trim()) {
-    writeFileSync(join(wsDir, "MEMORY.md"), existingMemory, "utf8");
-  }
-  const liveAgentMemDir = join(params.liveCrewDir, "memory", "agents");
-  if (existsSync(liveAgentMemDir)) {
-    const wsAgentMemDir = join(wsDir, "memory", "agents");
-    try {
-      for (const entry of readdirSync(liveAgentMemDir, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith(".md")) {
-          continue;
-        }
-        const raw = readFileSync(join(liveAgentMemDir, entry.name), "utf8");
-        if (raw.trim()) {
-          mkdirSync(wsAgentMemDir, { recursive: true });
-          writeFileSync(join(wsAgentMemDir, entry.name), raw.slice(0, 8_000), "utf8");
-        }
+/** Capture once. Concurrent crew writes must not change the candidate's starting state. */
+function captureReplayWorkspace(crewDir: string) {
+  const files = new Map<string, string>();
+  const plan = readCrewPlan(crewDir, 8_000);
+  const memory = readCrewMemory(crewDir, 8_000);
+  if (plan.trim()) files.set("PLAN.md", plan);
+  if (memory.trim()) files.set("MEMORY.md", memory);
+  const agentDir = join(crewDir, "memory", "agents");
+  if (existsSync(agentDir)) {
+    for (const entry of readdirSync(agentDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".md")) {
+        files.set(
+          join("memory", "agents", entry.name),
+          readFileSync(join(agentDir, entry.name), "utf8").slice(0, 8_000),
+        );
       }
-    } catch {
-      // Ignore unreadable agent memory directory in replay seed.
     }
   }
-  return wsDir;
+  const backlog = readBacklog(crewDir).slice(0, 40);
+  return (armFiles: readonly { readonly path: string; readonly content: string }[]) => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-replay-ws-"));
+    const topology = armFiles.find((f) => f.path === "fleet.json");
+    if (topology) writeFileSync(join(dir, "fleet.json"), topology.content);
+    if (backlog.length) writeBacklog(dir, backlog);
+    for (const [path, content] of files) {
+      const dest = join(dir, path);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content);
+    }
+    return dir;
+  };
 }
 
 function formatWorldEventsFeedback(
@@ -332,6 +321,23 @@ function formatWorldEventsFeedback(
     .join("\n");
 }
 
+// Zero writes does not mean an empty queue. Only bypass judgment when
+// the recorded collection is demonstrably empty and complete.
+function emptyPoll(value: unknown) {
+  if (Array.isArray(value)) return value.length === 0;
+  if (!value || typeof value !== "object" || toolResultFailed(value)) return false;
+  const page = value as Record<string, unknown>;
+  const lists = Object.values(page).filter(Array.isArray);
+  return (
+    lists.length > 0 &&
+    lists.every((rows) => rows.length === 0) &&
+    !page.truncated &&
+    !page.nextPage &&
+    !page.hasMore &&
+    !page.totalCount
+  );
+}
+
 function buildReplayTask(
   id: string,
   role: "target" | "guard",
@@ -342,11 +348,10 @@ function buildReplayTask(
   personas?: readonly PersonaSpec[],
 ): SimTask {
   const cassettes: Record<string, unknown> = {};
-  let baselineToolCalls = 0;
+  const trigger = s.events.find((e) => e.kind === "inbound_trigger");
   let baselineWrites = 0;
   for (const evt of s.events) {
     if (evt.kind === "tool_call") {
-      baselineToolCalls += 1;
       if (evt.effect === "write") {
         baselineWrites += 1;
       }
@@ -368,11 +373,10 @@ function buildReplayTask(
     initialState: {
       baselinePassed: s.outcome?.passed ?? true,
       baselineScore: s.outcome?.primaryScore ?? 0.85,
-      baselineToolCalls,
       baselineWrites,
       ...(expectedRule ? { expectedRule } : {}),
     },
-    triggerPayload: { sessionId: s.sessionId, ...(expectedRule ? { expectedRule } : {}) },
+    triggerPayload: trigger?.payload ?? { sessionId: s.sessionId },
     gradeOutcome(snap) {
       const passed = snap.state.runPassed === true;
       const score = Number(snap.state.runScore ?? (passed ? 0.92 : 0.4));
@@ -388,19 +392,40 @@ interface ReplayProgramRunOutput {
   readonly toolCalls: readonly Extract<TraceEvent, { kind: "tool_call" }>[];
 }
 
+// Require a locally installed image. Never run the candidate on the host or give
+// a replay access to the live crew sandbox, its workspace, or its credentials.
+async function replayImage(binary: string, needsNode: boolean) {
+  // Docker Desktop remaps Unix sockets to root:root 0660 in the VM.
+  const images = needsNode
+    ? [DEFAULT_SANDBOX_IMAGE, "node:22-bookworm-slim", "node:22-slim"]
+    : ["python:3.12-slim", DEFAULT_SANDBOX_IMAGE, "python:3-alpine"];
+  for (const image of images) {
+    try {
+      await execFileAsync(binary, ["image", "inspect", image], { timeout: 3_000 });
+      return image;
+    } catch {
+      // Try the next locally installed image.
+    }
+  }
+  return null;
+}
+
 interface ReplayProgramHarness {
+  check(isEval: boolean): Promise<ExecResult>;
   run(triggerPayload: Record<string, unknown>): Promise<ReplayProgramRunOutput>;
   close(): Promise<void>;
 }
 
 /**
- * Provisions ONE scrubbed temp workspace + loopback `HorizonProxyServer` + wall-clock Ed25519
+ * Provisions one networkless sandbox + Unix-socket `HorizonProxyServer` + wall-clock Ed25519
  * capability JWT for a candidate trial, reused across every multi-day rollout cycle so:
  * - `.program-state` persists across Day 1 -> Day 2 -> Day 3 inside the isolated trial
  * - the same wall-clock capability JWT stays valid while `world.nowMs()` jumps days forward
  * - proxy setup & SDK staging execute once per trial instead of once per cycle.
  */
 async function createReplayProgramHarness(params: {
+  readonly driver: SandboxDriver;
+  readonly image: string;
   readonly crewId: string;
   readonly targetPath: string;
   readonly source: string;
@@ -410,12 +435,14 @@ async function createReplayProgramHarness(params: {
     readonly effect: "read" | "write";
     readonly description?: string;
   }[];
-  readonly replayTransport: ToolTransport;
+  readonly replayTransport?: ToolTransport;
   readonly nowMs: () => number;
 }): Promise<ReplayProgramHarness> {
-  const workDir = mkdtempSync(join(tmpdir(), "horizon-replay-prog-"));
-  const sdkDir = join(workDir, ".horizon-sdk");
-  const scriptFile = join(workDir, params.targetPath.replace(/^\/+/, ""));
+  const { driver, image } = params;
+  const ext = params.targetPath.split(".").pop()?.toLowerCase();
+  const interpreter = ext === "py" ? "python3" : ext === "sh" ? "sh" : "node";
+  const filename = `candidate.${ext}`;
+  const command = [interpreter, `/horizon-sdk/${filename}`];
   let activeToolCalls: Extract<TraceEvent, { kind: "tool_call" }>[] = [];
   const rpcTools: RpcToolDefinition[] = params.replayTools.map((t) => ({
     name: t.name,
@@ -437,7 +464,7 @@ async function createReplayProgramHarness(params: {
     // and replay state advance on the simulated multi-day virtual clock (`nowMs`).
     nowSeconds: () => Math.floor(Date.now() / 1000),
     nowMs: params.nowMs,
-    replayTransport: params.replayTransport,
+    ...(params.replayTransport ? { replayTransport: params.replayTransport } : {}),
     onTraceEvent: (evt) => {
       if (evt.kind === "tool_call") {
         activeToolCalls.push(evt);
@@ -448,15 +475,20 @@ async function createReplayProgramHarness(params: {
     },
   });
 
-  let proxyUrl = "";
-  let issued: ReturnType<typeof proxy.issueRunTokens>;
+  const dir = mkdtempSync(join(tmpdir(), "hz-replay-"));
+  const workspaceDir = join(dir, "workspace");
+  const sdkDir = join(dir, "sdk");
+  let handle: SandboxHandle;
   try {
-    mkdirSync(sdkDir, { recursive: true });
+    mkdirSync(workspaceDir);
+    // The private (0700) parent is never mounted. Container UIDs may differ
+    // from the host user's UID. Only the scratch directory is writable.
+    chmodSync(workspaceDir, 0o777);
     writePythonSdk(sdkDir);
-    mkdirSync(dirname(scriptFile), { recursive: true });
-    writeFileSync(scriptFile, params.source, "utf8");
-    proxyUrl = await proxy.listen({ port: 0, host: "127.0.0.1" });
-    issued = proxy.issueRunTokens({
+    writeFileSync(join(sdkDir, filename), params.source, "utf8");
+    const proxySocketPath = await proxy.listen({ unixSocket: join(dir, "rpc") });
+    chmodSync(proxySocketPath, 0o666);
+    const issued = proxy.issueRunTokens({
       runId: `replay_prog_${randomUUID().slice(0, 8)}`,
       crewId: params.crewId,
       responsibilityId: "meta-replay",
@@ -465,37 +497,51 @@ async function createReplayProgramHarness(params: {
       allowedTools: params.allowedTools,
       budgetCapUsd: 0,
     });
+    handle = await driver.start({
+      sandboxId: randomUUID(),
+      workspaceDir,
+      sdkDir,
+      proxySocketPath,
+      image,
+      accessToken: issued.accessToken,
+      refreshToken: issued.refreshToken,
+    });
   } catch (err) {
     await proxy.close().catch(() => undefined);
-    rmSync(workDir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
     throw err;
   }
 
   return {
+    check(isEval) {
+      return driver.exec(
+        handle,
+        isEval ? command : [...command, "--help"],
+        isEval ? 20_000 : 15_000,
+      );
+    },
     async run(triggerPayload) {
       const cycleCalls: Extract<TraceEvent, { kind: "tool_call" }>[] = [];
       activeToolCalls = cycleCalls;
       try {
-        const scrubbedEnv: Record<string, string> = {
-          PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/local/bin",
-          HOME: workDir,
-          TMPDIR: workDir,
-          PYTHONPATH: sdkDir,
-          HORIZON_PROXY_URL: proxyUrl,
-          HORIZON_ACCESS_TOKEN: issued.accessToken,
-          HORIZON_REFRESH_TOKEN: issued.refreshToken,
-          HORIZON_STATE_DIR: join(workDir, ".program-state"),
+        const { stdout, stderr, exitCode, timedOut } = await driver.exec(handle, command, 15_000, {
+          // OCI /tmp is a bounded tmpfs and survives every exec in this trial.
+          HORIZON_STATE_DIR:
+            driver.kind === "oci" ? "/tmp/.program-state" : "/workspace/.program-state",
           HORIZON_INPUT_JSON: JSON.stringify({
             crewId: params.crewId,
             trigger: triggerPayload,
           }),
-        };
-        const { stdout } = await execFileAsync("python3", [scriptFile], {
-          cwd: workDir,
-          env: scrubbedEnv,
-          timeout: 15_000,
-          maxBuffer: 256 * 1024,
         });
+        if (timedOut || exitCode !== 0) {
+          return {
+            status: "error",
+            summary: timedOut
+              ? "Program timed out"
+              : stderr.trim().slice(0, 240) || `Program exited ${exitCode}`,
+            toolCalls: cycleCalls,
+          };
+        }
         const lines = stdout
           .trim()
           .split(/\r?\n/)
@@ -529,17 +575,17 @@ async function createReplayProgramHarness(params: {
           toolCalls: cycleCalls,
         };
       } catch (err) {
-        const e = err as { stderr?: string; message?: string };
         return {
           status: "error",
-          summary: (e.stderr || e.message || String(err)).trim().slice(0, 240),
+          summary: (err instanceof Error ? err.message : String(err)).trim().slice(0, 240),
           toolCalls: cycleCalls,
         };
       }
     },
     async close() {
+      await driver.stop(handle).catch(() => undefined);
       await proxy.close().catch(() => undefined);
-      rmSync(workDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
     },
   };
 }
@@ -551,8 +597,20 @@ async function createReplayProgramHarness(params: {
  * `CounterfactualWorld.asToolTransport()` with the full observed tool surface.
  */
 export async function runTraceReplayedMetaLoop(
-  input: MetaLoopRunInput,
+  request: MetaLoopRunInput,
 ): Promise<MetaLoopRunOutput> {
+  // Exclude private recordings before *any* synthesis, fallbacks, mocks, or judging.
+  const input = {
+    ...request,
+    sessions: request.sessions.filter(
+      (s) =>
+        s.crewId === request.crew.id &&
+        s.mode === "live" &&
+        !s.fork &&
+        s.scope === "service" &&
+        !s.events.some((e) => "scope" in e && e.scope === "personal"),
+    ),
+  };
   const { feedback, kind, errorTools } = collectSignals(input);
   const nextVersion = bumpPatchVersion(input.crew.harnessVersion);
   const proposalId = `meta_${crewSlug(input.crew.id)}_${input.cycleNumber}_${randomUUID().slice(0, 8)}`;
@@ -566,6 +624,17 @@ export async function runTraceReplayedMetaLoop(
   }
   const observedTools = [...observedToolEffects.keys()];
 
+  const skip = (reason: string): MetaLoopRunOutput => ({
+    nextState: input.getState(),
+    proposalId,
+    outcome: "revise",
+    reason,
+    metaAgentKind: kind,
+    nextVersion: input.crew.harnessVersion,
+  });
+  if (input.sessions.length < 2 || !input.sessions.some((s) => s.outcome?.passed)) {
+    return skip("Waiting for a target and an independent passing guard from live service runs.");
+  }
   const synth = await synthesizePatch(
     input,
     kind,
@@ -575,16 +644,7 @@ export async function runTraceReplayedMetaLoop(
     nextVersion,
   );
 
-  if (synth.skipped) {
-    return {
-      nextState: input.getState(),
-      proposalId,
-      outcome: "revise",
-      reason: synth.reason,
-      metaAgentKind: kind,
-      nextVersion: input.crew.harnessVersion,
-    };
-  }
+  if (synth.skipped) return skip(synth.reason);
 
   const currentSnapshot = input.getState();
   const baseHarnessFiles = loadCrewHarnessFiles(
@@ -599,120 +659,110 @@ export async function runTraceReplayedMetaLoop(
     ...baseHarnessFiles.filter((f) => f.path !== synth.targetPath && !companionPaths.has(f.path)),
   ];
 
-  // Sandbox smoke-check for newly synthesized scripts & Python evals: catch syntax or runtime
-  // crashes inside the crew's real scrubbed sandbox before running paired control-arm replay.
-  if (synth.targetKind === "script" || synth.targetKind === "eval") {
-    const ext = synth.targetPath.split(".").pop()?.toLowerCase() ?? "";
-    const isRunnable = ext === "py" || ext === "mjs" || ext === "js" || ext === "sh";
-    if (isRunnable && input.sandboxManager) {
-      const stagePath = `.meta-staging/verify_${input.nowMs}.${ext}`;
-      try {
-        await input.sandboxManager.fs(input.crew, {
-          op: "write",
-          path: stagePath,
-          content: synth.content,
-        });
-        const smoke = await input.sandboxManager.runCode(input.crew, {
-          path: stagePath,
-          args: synth.targetKind === "script" ? ["--help"] : [],
-          timeoutSec: synth.targetKind === "eval" ? 20 : 15,
-        });
-        // Scripts: POSIX/argparse --help exits 0 (help) or 2 (usage).
-        // Evals: standalone check must exit 0 to pass.
-        const passedSmoke =
-          !smoke.timedOut &&
-          (synth.targetKind === "script"
-            ? smoke.exitCode === 0 || smoke.exitCode === 2
-            : smoke.exitCode === 0);
-        if (!passedSmoke) {
-          const rawErr = typeof smoke.stderr === "string" ? smoke.stderr : "";
-          const rawOut = typeof smoke.stdout === "string" ? smoke.stdout : "";
-          const detail = (rawErr || rawOut).trim().slice(0, 220);
-          return {
-            nextState: input.getState(),
-            proposalId,
-            outcome: "revise",
-            reason: `Sandbox ${synth.targetKind === "eval" ? "eval" : "smoke"}-check failed for ${synth.targetPath} (exit=${smoke.exitCode}): ${detail || "runtime error"}`,
-            metaAgentKind: kind,
-            nextVersion: input.crew.harnessVersion,
-          };
-        }
-      } catch {
-        // Sandbox manager unavailable or transient error: fall back to local syntax check below.
-        if (ext === "py") {
-          const syntax = await verifyScriptSyntax(synth.targetPath, synth.content);
-          if (!syntax.ok) {
-            return {
-              nextState: input.getState(),
-              proposalId,
-              outcome: "revise",
-              reason: `Syntax check failed for ${synth.targetPath}: ${syntax.error ?? "invalid syntax"}`,
-              metaAgentKind: kind,
-              nextVersion: input.crew.harnessVersion,
-            };
-          }
-        }
-      } finally {
-        await input.sandboxManager
-          .fs(input.crew, { op: "delete", path: stagePath })
-          .catch(() => undefined);
-      }
-    } else if (isRunnable && ext === "py" && !hasLiveModel(input)) {
-      const syntax = await verifyScriptSyntax(synth.targetPath, synth.content);
-      if (!syntax.ok) {
-        return {
-          nextState: input.getState(),
-          proposalId,
-          outcome: "revise",
-          reason: `Syntax check failed for ${synth.targetPath}: ${syntax.error ?? "invalid syntax"}`,
-          metaAgentKind: kind,
-          nextVersion: input.crew.harnessVersion,
-        };
-      }
-    }
+  const crewRootDir = join(input.dataDir, "crews", crewSlug(input.crew.id));
+  const targetDiskFile = join(crewRootDir, synth.targetPath.replace(/^\/+/, ""));
+  const previousContent = existsSync(targetDiskFile) ? readFileSync(targetDiskFile, "utf8") : null;
+  const companionFilesWithSnapshots = synth.companionFiles?.map((cf) => {
+    const cfDisk = join(crewRootDir, cf.path.replace(/^\/+/, ""));
+    return {
+      path: cf.path,
+      content: cf.content,
+      previousContent: existsSync(cfDisk) ? readFileSync(cfDisk, "utf8") : null,
+    };
+  });
+  if (
+    [{ path: synth.targetPath, content: synth.content }, ...(synth.companionFiles ?? [])].every(
+      (file) =>
+        baseHarnessFiles.some((base) => base.path === file.path && base.content === file.content),
+    )
+  ) {
+    return skip("The proposed change matches the current harness.");
+  }
+  const createWorkspace = captureReplayWorkspace(crewRootDir);
+  const topology = readFleetTopology(crewRootDir) ?? input.crew.fleet?.topology;
+  const changedAgent =
+    synth.targetKind === "agent"
+      ? topology?.agents.find((a) => a.specPath === synth.targetPath)
+      : undefined;
+  if (synth.targetKind === "agent" && topology && !changedAgent) {
+    return skip("The proposed agent is not on the current roster.");
+  }
+  const applicable = input.sessions.filter(
+    (s) => !changedAgent || s.activeAgentId === changedAgent.id,
+  );
+  if (!applicable.length) return skip("No recorded run exercised the proposed agent.");
+
+  const isAutonomousPythonProgram =
+    synth.targetKind === "script" &&
+    synth.targetPath.endsWith(".py") &&
+    Boolean(
+      synth.programTriggers?.some(
+        (t) => t.kind === "schedule" || t.kind === "event" || t.kind === "work_item_stage",
+      ),
+    );
+
+  const executable =
+    (synth.targetKind === "script" || synth.targetKind === "eval") &&
+    /\.(py|mjs|js|sh)$/i.test(synth.targetPath);
+  const guardEvals = patchedHarnessFiles.filter(
+    (f) => f.path.startsWith("evals/") && f.path.endsWith(".py") && f.path !== synth.targetPath,
+  );
+  const needsSandbox = executable || guardEvals.length > 0;
+  const needsNode = executable && /\.m?js$/i.test(synth.targetPath);
+  // A runtime on PATH may not have the image another installed runtime has.
+  const images: { image?: string; guardImage?: string } = {};
+  const driver = needsSandbox
+    ? await detectLocalSandboxDriver(async (binary) => {
+        const candidate = await replayImage(binary, needsNode);
+        if (!candidate) return false;
+        const guard = needsNode && guardEvals.length ? await replayImage(binary, false) : candidate;
+        if (!guard) return false;
+        images.image = candidate;
+        images.guardImage = guard;
+        return true;
+      })
+    : null;
+  const { image, guardImage } = images;
+  if (needsSandbox && (!driver || !image || !guardImage)) {
+    return skip("Isolated replay requires a local container runtime and a compatible image.");
   }
 
-  // Execute existing guard `evals/*.py` checks in the crew's sandbox during candidate evaluation
-  // so previously crystallized regression evals actively guard future harness upgrades.
-  const guardEvals = patchedHarnessFiles.filter(
-    (f) =>
-      f.path.startsWith("evals/") &&
-      f.path.endsWith(".py") &&
-      !(synth.targetKind === "eval" && f.path === synth.targetPath),
-  );
-  if (guardEvals.length > 0 && input.sandboxManager) {
-    for (const [idx, evalFile] of guardEvals.entries()) {
-      const stagePath = `.meta-staging/guard_eval_${idx}_${input.nowMs}.py`;
+  // Autonomous programs run against the replay transport below. Every other
+  // executable check gets its own empty workspace and zero tool grants.
+  const checks = [
+    ...(executable && !isAutonomousPythonProgram
+      ? [{ path: synth.targetPath, content: synth.content }]
+      : []),
+    ...guardEvals,
+  ];
+  if (driver && image && guardImage) {
+    for (const file of checks) {
+      const isGuard = file.path !== synth.targetPath;
+      const isEval = isGuard || synth.targetKind === "eval";
+      let harness: ReplayProgramHarness | undefined;
       try {
-        await input.sandboxManager.fs(input.crew, {
-          op: "write",
-          path: stagePath,
-          content: evalFile.content,
+        harness = await createReplayProgramHarness({
+          driver,
+          image: isGuard ? guardImage : image,
+          crewId: input.crew.id,
+          targetPath: file.path,
+          source: file.content,
+          allowedTools: [],
+          replayTools: [],
+          nowMs: () => input.nowMs,
         });
-        const evalRes = await input.sandboxManager.runCode(input.crew, {
-          path: stagePath,
-          args: [],
-          timeoutSec: 20,
-        });
-        if (evalRes.timedOut || evalRes.exitCode !== 0) {
-          const rawErr = typeof evalRes.stderr === "string" ? evalRes.stderr : "";
-          const rawOut = typeof evalRes.stdout === "string" ? evalRes.stdout : "";
-          const detail = (rawErr || rawOut).trim().slice(0, 220);
-          return {
-            nextState: input.getState(),
-            proposalId,
-            outcome: "revise",
-            reason: `Regression eval ${evalFile.path} failed (exit=${evalRes.exitCode}): ${detail || "eval assertion failed"}`,
-            metaAgentKind: kind,
-            nextVersion: input.crew.harnessVersion,
-          };
+        const result = await harness.check(isEval);
+        if (result.timedOut || (result.exitCode !== 0 && (isEval || result.exitCode !== 2))) {
+          const label = isGuard
+            ? `Regression eval ${file.path} failed`
+            : `Sandbox ${isEval ? "eval" : "smoke"}-check failed for ${file.path}`;
+          const detail = (result.stderr || result.stdout).trim().slice(0, 220);
+          return skip(`${label} (exit=${result.exitCode}): ${detail || "runtime error"}`);
         }
       } catch {
-        // Ignore transient sandbox transport errors on guard evals so non-sandboxed runs still proceed.
+        return skip(`Unable to run isolated replay check for ${file.path}.`);
       } finally {
-        await input.sandboxManager
-          .fs(input.crew, { op: "delete", path: stagePath })
-          .catch(() => undefined);
+        await harness?.close();
       }
     }
   }
@@ -720,14 +770,14 @@ export async function runTraceReplayedMetaLoop(
   const personas = extractReplayPersonas(currentSnapshot.orgMembers, input.sessions);
   const mined = mineReplayCases({
     crewId: input.crew.id,
-    sessions: input.sessions,
+    sessions: [...applicable].reverse(),
     feedback,
-    changedTools: observedTools,
+    ...(synth.pinnedAllowedTools ? { changedTools: synth.pinnedAllowedTools } : {}),
     allowPersonalRecordings: false,
   });
   const minedTargets = mined.filter((c) => c.role === "target").slice(0, 2);
   const minedGuards = mined.filter((c) => c.role === "guard").slice(0, 2);
-  const byId = new Map(input.sessions.map((s) => [s.sessionId, s]));
+  const byId = new Map(applicable.map((s) => [s.sessionId, s]));
   const tasks: SimTask[] = [...minedTargets, ...minedGuards].flatMap((c) => {
     const s = byId.get(c.sourceSessionId);
     return s
@@ -770,7 +820,7 @@ export async function runTraceReplayedMetaLoop(
       seenTaskIds.add(pinned.id);
     }
   }
-  const latest = input.sessions.at(-1);
+  const latest = applicable.at(-1);
   if (!tasks.some((t) => t.role === "target") && latest) {
     tasks.unshift(
       buildReplayTask(
@@ -785,6 +835,11 @@ export async function runTraceReplayedMetaLoop(
     );
   }
 
+  const targetIds = new Set(tasks.filter((t) => t.role === "target").map((t) => t.sourceSessionId));
+  const pairedTasks = tasks.filter((t) => t.role === "target" || !targetIds.has(t.sourceSessionId));
+  if (!pairedTasks.some((task) => task.role === "guard")) {
+    return skip("No independent passing guard exercises this change.");
+  }
   // Combine connected live connector tools with every tool observed in recorded sessions
   // (including sandbox.*, wiki.*, etc.) so counterfactual replay mirrors the crew's real tool surface.
   const liveTools = buildLiveConnectorTools({
@@ -861,16 +916,7 @@ export async function runTraceReplayedMetaLoop(
   const assignee = currentSnapshot.orgMembers[0];
   const horizonDays = Math.max(1, input.horizonDays ?? 3);
   const maxTrajectoryCycles = Math.max(1, input.maxTrajectoryCycles ?? 3);
-  const liveCrewDir = join(input.dataDir, "crews", crewSlug(input.crew.id));
 
-  const isAutonomousPythonProgram =
-    synth.targetKind === "script" &&
-    synth.targetPath.endsWith(".py") &&
-    Boolean(
-      synth.programTriggers?.some(
-        (t) => t.kind === "schedule" || t.kind === "event" || t.kind === "work_item_stage",
-      ),
-    );
   const scheduleProgramTrigger = isAutonomousPythonProgram
     ? synth.programTriggers?.find((t) => t.kind === "schedule")
     : undefined;
@@ -902,6 +948,14 @@ export async function runTraceReplayedMetaLoop(
   }> => {
     const expectedRule =
       typeof task.initialState.expectedRule === "string" ? task.initialState.expectedRule : "";
+    const original = task.sourceSessionId ? byId.get(task.sourceSessionId) : undefined;
+    const trigger = original?.events.find((e) => e.kind === "inbound_trigger");
+    // Let topology changes exercise their own routing. Otherwise compare the
+    // patch on the same owner and work item that produced the recording.
+    const owner =
+      synth.targetKind === "fleet_topology"
+        ? undefined
+        : topology?.agents.find((a) => a.id === original?.activeAgentId);
     const trialKey = `${task.id}:${runIndex}`;
     const baselineWrites = Number(task.initialState.baselineWrites ?? 0);
     const armFiles = arm === "candidate" ? patchedHarnessFiles : baseHarnessFiles;
@@ -911,7 +965,7 @@ export async function runTraceReplayedMetaLoop(
 
     // Isolated per-trial virtual workspace (PLAN.md, MEMORY.md, BACKLOG.json, memory/agents/*.md)
     // so Day 2+ cycles see Day 1's persisted state without ever touching live dataDir.
-    const replayWorkspaceDir = createIsolatedReplayWorkspace({ liveCrewDir, armFiles });
+    const replayWorkspaceDir = createWorkspace(armFiles);
     let programHarness: ReplayProgramHarness | null = null;
 
     let cumulativeCostUsd = 0;
@@ -948,7 +1002,7 @@ export async function runTraceReplayedMetaLoop(
             : "";
 
         // Hybrid Dispatcher Phase A parity in replay: when evaluating an autonomous $0 Python
-        // FleetProgram on the candidate arm, execute it directly through a scrubbed loopback
+        // FleetProgram on the candidate arm, use the networkless container and Unix-socket
         // HorizonProxyServer backed by `world.asToolTransport()` BEFORE waking an LLM.
         let programEscalationNote: string | undefined;
         let handledByZeroCostProgram = false;
@@ -958,15 +1012,24 @@ export async function runTraceReplayedMetaLoop(
               synth.pinnedAllowedTools && synth.pinnedAllowedTools.length > 0
                 ? synth.pinnedAllowedTools
                 : replayTools.filter((t) => t.effect === "read").map((t) => t.name);
-            programHarness = await createReplayProgramHarness({
-              crewId: input.crew.id,
-              targetPath: synth.targetPath,
-              source: synth.content,
-              allowedTools: allowedReadTools,
-              replayTools,
-              replayTransport: world.asToolTransport(),
-              nowMs: () => world.nowMs(),
-            });
+            if (!driver || !image) throw new Error("Missing isolated replay sandbox");
+            try {
+              programHarness = await createReplayProgramHarness({
+                driver,
+                image,
+                crewId: input.crew.id,
+                targetPath: synth.targetPath,
+                source: synth.content,
+                allowedTools: allowedReadTools,
+                replayTools,
+                replayTransport: world.asToolTransport(),
+                nowMs: () => world.nowMs(),
+              });
+            } catch {
+              anyCycleFailed = true;
+              cycleScores.push(0);
+              break;
+            }
           }
           const progOut = await programHarness.run(cycleTriggerPayload);
           allToolCallEvents.push(...progOut.toolCalls);
@@ -989,8 +1052,30 @@ export async function runTraceReplayedMetaLoop(
             // no exogenous stakeholder event requires LLM judgment, the $0 FleetProgram
             // handles the entire cycle at $0 LLM cost without waking an agent.
             if (baselineWrites === 0 && isQuietScheduleCycle) {
-              const baseScore = Number(task.initialState.baselineScore ?? 0.85);
-              cycleScores.push(Math.max(0.85, baseScore));
+              // A script printing "complete" is not evidence that it did the work. Only
+              // credit a quiet poll if it reproduced the recorded reads successfully,
+              // even when the control model skipped its tools on this particular trial.
+              const expectedReads = Object.keys(task.cassettes ?? {});
+              const actualReads = new Set(
+                progOut.toolCalls
+                  .filter(
+                    (call) =>
+                      call.effect === "read" &&
+                      call.resolutionTier === "exact_recorded" &&
+                      emptyPoll(call.result),
+                  )
+                  .map((call) => `${call.tool}:${JSON.stringify(call.args)}`),
+              );
+              if (
+                !expectedReads.length ||
+                !Object.values(task.cassettes ?? {}).every(emptyPoll) ||
+                !expectedReads.every((key) => actualReads.has(key))
+              ) {
+                anyCycleFailed = true;
+                cycleScores.push(0);
+                break;
+              }
+              cycleScores.push(Number(task.initialState.baselineScore));
               handledByZeroCostProgram = true;
             }
           } else {
@@ -999,7 +1084,12 @@ export async function runTraceReplayedMetaLoop(
         }
 
         if (!handledByZeroCostProgram) {
-          const combinedFeedback = [expectedRule, worldEventFeedback, programEscalationNote ?? ""]
+          // The expected rule belongs only to the judge. Restore what the agent saw.
+          const feedback = cycleIdx === 0 ? trigger?.payload.feedbackText : worldEventFeedback;
+          const combinedFeedback = [
+            typeof feedback === "string" ? feedback : "",
+            programEscalationNote ?? "",
+          ]
             .filter(Boolean)
             .join("\n");
           const out = await executeCrewRun({
@@ -1023,12 +1113,22 @@ export async function runTraceReplayedMetaLoop(
             replayWorkspaceDir,
             replayTools,
             harnessFiles: armFiles,
+            ...(owner ? { routedAgent: owner } : {}),
+            ...(original?.workItemId ? { focusWorkItemId: original.workItemId } : {}),
             maxSteps: synth.targetKind === "agent" ? 6 : 4,
             trigger: {
-              triggerKind: cycleIdx === 0 ? "event" : (primaryEvent?.triggerKind ?? "event"),
-              actor: cycleIdx === 0 ? "replay-harness" : (primaryEvent?.actor ?? "world-scheduler"),
+              triggerKind:
+                cycleIdx === 0
+                  ? (trigger?.triggerKind ?? "event")
+                  : (primaryEvent?.triggerKind ?? "event"),
+              actor:
+                cycleIdx === 0
+                  ? (trigger?.actor ?? "replay-harness")
+                  : (primaryEvent?.actor ?? "world-scheduler"),
               topic:
-                cycleIdx === 0 ? `replay.${task.source}` : (primaryEvent?.topic ?? "world.event"),
+                cycleIdx === 0
+                  ? (trigger?.topic ?? `replay.${task.source}`)
+                  : (primaryEvent?.topic ?? "world.event"),
               payload: cycleTriggerPayload,
               ...(combinedFeedback ? { feedbackText: combinedFeedback } : {}),
             },
@@ -1045,17 +1145,8 @@ export async function runTraceReplayedMetaLoop(
           const cScore =
             out.session.outcome?.primaryScore ?? (out.session.outcome?.passed ? 0.5 : 0.25);
           cycleScores.push(cScore);
-          // Live runs report actual measured LLM token cost for both arms (never fabricated savings);
-          // offline unit tests without a live LLM model a compiled script replacing the stub turn.
           totalMetaCostUsd += out.costUsd;
-          const cycleCostUsd = live
-            ? out.costUsd
-            : synth.targetKind === "script" && arm === "candidate"
-              ? 0
-              : out.costUsd > 0
-                ? out.costUsd
-                : 0.004;
-          cumulativeCostUsd += cycleCostUsd;
+          cumulativeCostUsd += out.costUsd;
         }
 
         if (cycleIdx + 1 >= effectiveMaxCycles) {
@@ -1162,18 +1253,27 @@ export async function runTraceReplayedMetaLoop(
     if (arm === "control") {
       controlToolCallsByTrial.set(trialKey, totalToolCalls);
     }
-    // Behavioral Zero-Tool Regression Guard: if the unpatched control arm executed real
-    // tool calls on this task and the candidate patch (including a no-op $0 FleetProgram)
-    // executed 0 tool calls, unconditionally reject the candidate.
-    const controlTools = controlToolCallsByTrial.get(trialKey) ?? 0;
-    const handledPurelyByProgram =
-      arm === "candidate" &&
-      isAutonomousPythonProgram &&
-      programRunsAtZeroCost === totalCycles &&
-      !anyCycleFailed &&
-      (controlTools === 0 || totalToolCalls > 0);
+    // Even a control that skipped a recorded action cannot authorize the
+    // candidate to skip it. A passing guard also preserves its external effects.
+    const recordedCalls = (original?.events ?? []).filter((e) => e.kind === "tool_call");
+    const lostEffect =
+      task.role === "guard" &&
+      recordedCalls.some(
+        (e) =>
+          e.effect === "write" &&
+          isExternalWriteTool(e.tool) &&
+          !toolResultFailed(e.result) &&
+          e.provenance.some((p) => p.kind === "recorded") &&
+          !allToolCallEvents.some(
+            (call) =>
+              call.effect === "write" && call.tool === e.tool && !toolResultFailed(call.result),
+          ),
+      );
     const zeroToolRegression =
-      arm === "candidate" && !handledPurelyByProgram && totalToolCalls === 0 && controlTools > 0;
+      arm === "candidate" &&
+      (lostEffect ||
+        (totalToolCalls === 0 &&
+          (recordedCalls.length > 0 || (controlToolCallsByTrial.get(trialKey) ?? 0) > 0)));
 
     // Grade strictly against observable execution output & tool behavior across the full
     // multi-day trajectory via the typed JSON LLM trace judge — NEVER against static harness text.
@@ -1214,7 +1314,7 @@ export async function runTraceReplayedMetaLoop(
   const verdict = await evaluateWithControlArm({
     proposalId,
     configVersion: nextVersion,
-    tasks,
+    tasks: pairedTasks,
     runsPerCase,
     recordedSessions: input.sessions,
     ...(toolMock ? { toolMock } : {}),
@@ -1235,30 +1335,9 @@ export async function runTraceReplayedMetaLoop(
     version: nextVersion,
     ...(synth.expandsWritePermissions ? { expandsWritePermissions: true } : {}),
   };
-  const decision = evaluatePromotionGate(
-    patch,
-    verdict,
-    { minTargetPassRate: 0.75, maxAllowedCounterMetric: 0.05, minHoldoutAccuracy: 0.7 },
-    input.nowMs,
-  );
-  const costDeltaMonthlyUsd = Number(
-    (
-      (verdict.avgCostUsd - verdict.controlAvgCostUsd) *
-      Math.max(1, input.sessions.length) *
-      30
-    ).toFixed(2),
-  );
-  const crewRootDir = join(input.dataDir, "crews", crewSlug(input.crew.id));
-  const targetDiskFile = join(crewRootDir, synth.targetPath.replace(/^\/+/, ""));
-  const previousContent = existsSync(targetDiskFile) ? readFileSync(targetDiskFile, "utf8") : null;
-  const companionFilesWithSnapshots = synth.companionFiles?.map((cf) => {
-    const cfDisk = join(crewRootDir, cf.path.replace(/^\/+/, ""));
-    return {
-      path: cf.path,
-      content: cf.content,
-      previousContent: existsSync(cfDisk) ? readFileSync(cfDisk, "utf8") : null,
-    };
-  });
+  let decision = evaluatePromotionGate(patch, verdict, livePromotionPolicy, input.nowMs);
+  // The trace window has no known monthly workload. Report the measured
+  // difference per replayed case rather than projecting this sample onto a month.
   const proposal: MetaProposal = {
     id: proposalId,
     crewId: input.crew.id,
@@ -1268,8 +1347,8 @@ export async function runTraceReplayedMetaLoop(
     rationale: synth.rationale,
     targetPath: synth.targetPath,
     simPassRate: Number((verdict.targetPassRate * 100).toFixed(1)),
-    costDeltaMonthlyUsd,
-    metricImpact: `${Math.round(verdict.targetPassRate * 100)}% target · ${Math.round(verdict.guardPassRate * 100)}% guard · ${costDeltaMonthlyUsd < 0 ? `-$${Math.abs(costDeltaMonthlyUsd).toFixed(2)}/mo` : "$0/mo"}`,
+    costDeltaMonthlyUsd: 0,
+    metricImpact: `${Math.round(verdict.targetPassRate * 100)}% target · ${Math.round(verdict.guardPassRate * 100)}% guard · replay $${verdict.controlAvgCostUsd.toFixed(4)} → $${verdict.avgCostUsd.toFixed(4)}`,
     diffPreview: synth.diffPreview,
     status: "ready_to_promote",
     targetKind: synth.targetKind,
@@ -1335,30 +1414,21 @@ export async function runTraceReplayedMetaLoop(
   }
   if (decision.outcome === "promote") {
     const slug = crewSlug(input.crew.id);
-    const persisted = await persistHarnessPatchToDisk({
-      dataDir: input.dataDir,
-      crewId: input.crew.id,
-      targetKind: synth.targetKind,
-      targetPath: synth.targetPath,
-      content: synth.content,
-      ...(proposal.companionFiles ? { companionFiles: proposal.companionFiles } : {}),
-      allowSandboxExec: input.allowLiveCli,
-    });
-    // Re-read fresh state again after optional sandbox verification
-    const postVerify = input.getState();
-    nextState = recordReplayVerdict(
-      { ...postVerify, metaProposals: [proposal, ...postVerify.metaProposals] },
-      decision,
-    );
-    nextState = promoteMetaPatch(nextState, proposalId);
-    const applied = applyMaterializedHarnessPatch({
+    const applied = materializePromotedHarnessPatch({
       state: nextState,
-      proposal,
-      persisted,
-      content: synth.content,
+      proposalId,
+      dataDir: input.dataDir,
       orgModel: input.orgModel,
-      artifactIdSuffix: String(input.cycleNumber),
+      approval: "automatic",
     });
+    if (!applied) {
+      decision = {
+        ...decision,
+        outcome: "revise",
+        reason: "The harness changed during replay. Re-evaluate on the new base.",
+      };
+      return { ...skip(decision.reason), nextState: recordReplayVerdict(nextState, decision) };
+    }
     nextState = applied.nextState;
     input.wiki.writePage(`playbooks/meta-${slug}-${input.cycleNumber}`, {
       title: `Promoted ${nextVersion} (${input.crew.name}) — ${AGENT_LABELS[kind]}`,

@@ -53,7 +53,11 @@ export class BudgetLedger {
     const account = this.getOrCreate(runId);
     // Small epsilon guards binary float representation (e.g. 0.1 + 0.2 > 0.3)
     const EPSILON = 1e-9;
-    if (account.spentUsd + account.reservedUsd + estimatedMaxUsd > capUsd + EPSILON) {
+    // A zero-cap capability permits tools only, even if a client estimates a free model call.
+    if (
+      capUsd <= 0 ||
+      account.spentUsd + account.reservedUsd + estimatedMaxUsd > capUsd + EPSILON
+    ) {
       throw new BudgetExceededError({
         runId,
         spentUsd: account.spentUsd,

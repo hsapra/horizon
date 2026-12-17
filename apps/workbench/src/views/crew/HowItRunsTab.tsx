@@ -8,14 +8,16 @@ import {
   type SessionRecord,
   crewCodeShare,
 } from "@horizon/core";
-import { ChevronDown, ChevronRight, Code2, Shield, Sparkles, Zap } from "lucide-react";
+import { ChevronDown, ChevronRight, Code2, Monitor, Shield, Sparkles, Zap } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { DiffReview, parseDiff } from "../../components/DiffReview";
 import { ExpandableText } from "../../components/ExpandableText";
 import { LineChart } from "../../components/LineChart";
+import { AgentDesktopDialog } from "./AgentDesktopDialog";
 import { FilesPanel } from "./FilesPanel";
-import { PersistentFleetPanel } from "./PersistentFleetPanel";
+import { PersistentFleetPanel, type TraceTarget } from "./PersistentFleetPanel";
 import { TraceViewer } from "./TraceViewer";
 
 const TARGET_SURFACE_LABELS: Partial<Record<PatchTargetKind, string>> = {
@@ -38,6 +40,7 @@ interface HowItRunsTabProps {
   readonly onRollbackPatch: (proposalId: string) => void;
   readonly onRollbackCanary: (canaryId: string) => void;
   readonly onRunMetaLoop: () => void | Promise<void>;
+  readonly api?: ControlPlane;
   readonly onLoadSessions?: () => Promise<readonly SessionRecord[]>;
   readonly initialSessionId?: string;
   readonly traceRevision?: number;
@@ -121,9 +124,26 @@ export function HowItRunsTab({
   onRollbackCanary,
   onRunMetaLoop,
   onLoadSessions,
+  api,
   initialSessionId,
   traceRevision = 0,
 }: HowItRunsTabProps) {
+  const [desktopAgentId, setDesktopAgentId] = useState<string | null>(null);
+  const [traceTarget, setTraceTarget] = useState<TraceTarget | undefined>(
+    initialSessionId ? { sessionId: initialSessionId } : undefined,
+  );
+  const tracesRef = useRef<HTMLElement | null>(null);
+  const desktopAction = (agentId: string) =>
+    api ? (
+      <button
+        type="button"
+        onClick={() => setDesktopAgentId(agentId)}
+        className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:underline"
+      >
+        <Monitor aria-hidden="true" className="h-3.5 w-3.5" />
+        Open desktop
+      </button>
+    ) : null;
   const [showFiles, setShowFiles] = useState(false);
   const [focusFilePath, setFocusFilePath] = useState<string | null>(null);
   const [sessions, setSessions] = useState<readonly SessionRecord[]>([]);
@@ -141,7 +161,9 @@ export function HowItRunsTab({
     filesSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
+  const request = useRef(0);
   const loadTraces = useCallback(async (silent = false) => {
+    const id = ++request.current;
     const loader = loadSessionsRef.current;
     if (!loader) {
       return;
@@ -150,9 +172,10 @@ export function HowItRunsTab({
       setLoadingTraces(true);
     }
     try {
-      setSessions(await loader());
+      const loaded = await loader();
+      if (request.current === id) setSessions(loaded);
     } finally {
-      if (!silent) {
+      if (request.current === id) {
         setLoadingTraces(false);
       }
     }
@@ -165,6 +188,9 @@ export function HowItRunsTab({
     }
   }, [crew.id, hasSessionLoader, loadTraces, traceRevision]);
   const fleet = crew.fleet;
+  const desktopAgent = fleet?.topology?.agents.find(
+    (a) => a.id === desktopAgentId && a.status === "active",
+  );
   const code = crewCodeShare(crew);
   const history = crew.codeShareHistory ?? [];
   const historyTimestamps =
@@ -208,12 +234,13 @@ export function HowItRunsTab({
           detail: detailParts.join(" · "),
           rolledBack: p.status === "rolled_back",
           needsReview: p.status === "needs_review",
-          revised: p.status === "dismissed",
+          dismissed: p.status === "dismissed",
           targetPath: p.targetPath,
           companionPaths: (p.companionFiles ?? []).map((f) => f.path),
           diffPreview: p.diffPreview,
           verdict: p.replayVerdict,
-          rollback: () => onRollbackPatch(p.id),
+          rollback:
+            p.candidateVersion === crew.harnessVersion ? () => onRollbackPatch(p.id) : undefined,
         };
       }),
     ...(crew.canaries ?? []).map((c) => ({
@@ -223,7 +250,7 @@ export function HowItRunsTab({
       detail: `${c.trafficPercent}% of traffic · ${c.metric}`,
       rolledBack: c.status === "rolled_back",
       needsReview: false,
-      revised: false,
+      dismissed: false,
       targetPath: undefined as string | undefined,
       companionPaths: [] as readonly string[],
       diffPreview: undefined as string | undefined,
@@ -246,14 +273,18 @@ export function HowItRunsTab({
           />
           <Step
             icon={<Code2 className="h-3.5 w-3.5" />}
-            title={`Deterministic code · ${code}%`}
+            title={history.length ? `Code · ${code}%` : "Code"}
             items={fleet?.scripts.map((s) => s.path) ?? []}
             mono
           />
           <Step
             icon={<Sparkles className="h-3.5 w-3.5" />}
-            title={`AI agents · ${100 - code}%`}
-            items={fleet?.agents.map((a) => a.name) ?? []}
+            title={history.length ? `AI agents · ${100 - code}%` : "AI agents"}
+            items={
+              fleet?.topology?.agents.filter((a) => a.status === "active").map((a) => a.name) ??
+              fleet?.agents.map((a) => a.name) ??
+              []
+            }
           />
           <Step
             icon={<Shield className="h-3.5 w-3.5" />}
@@ -267,7 +298,44 @@ export function HowItRunsTab({
         </ol>
       </section>
 
-      <PersistentFleetPanel crew={crew} onOpenFile={openHarnessFile} />
+      {onLoadSessions ? (
+        <section
+          ref={tracesRef}
+          aria-labelledby="traces-heading"
+          className="scroll-mt-16 space-y-3"
+        >
+          <h2 id="traces-heading" className="text-[13px] font-semibold">
+            Execution traces
+          </h2>
+          <TraceViewer
+            sessions={sessions}
+            loading={loadingTraces}
+            onRefresh={() => void loadTraces()}
+            desktopAction={desktopAction}
+            {...(fleet?.topology ? { fleetTopology: fleet.topology } : {})}
+            {...(traceTarget ? { traceTarget } : {})}
+          />
+        </section>
+      ) : null}
+      <PersistentFleetPanel
+        crew={crew}
+        onOpenFile={openHarnessFile}
+        desktopAction={desktopAction}
+        sessions={sessions}
+        onInspect={(target) => {
+          setTraceTarget(target);
+          tracesRef.current?.scrollIntoView({ block: "start" });
+        }}
+      />
+      {desktopAgent && api ? (
+        <AgentDesktopDialog
+          api={api}
+          crewId={crew.id}
+          agentId={desktopAgent.id}
+          agentName={desktopAgent.name}
+          onClose={() => setDesktopAgentId(null)}
+        />
+      ) : null}
 
       <section aria-labelledby="improve-heading">
         <div className="flex items-center justify-between gap-4">
@@ -286,21 +354,18 @@ export function HowItRunsTab({
             {optimizing ? "Optimizing…" : "Run optimization"}
           </Button>
         </div>
-        <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-          Changes that passed simulation go live on their own. Roll any of them back in one click.
-        </p>
         {history.length > 1 && history.some((v) => v > 0) ? (
           <div className="mt-4">
             <div className="mb-2 flex items-baseline justify-between gap-4">
               <span className="text-[12.5px] font-medium text-[var(--ink)]">
-                Share of runs handled by $0 deterministic code
+                Share of decisions made without model calls
               </span>
               <span className="tabular-nums text-[12px] text-[var(--muted)]">
                 {code}% code · {100 - code}% AI
               </span>
             </div>
             <LineChart
-              label="Share of runs handled by $0 deterministic code"
+              label="Share of decisions made without model calls"
               points={history.map((value, i) => ({
                 value,
                 label: historyLabels[i] ?? `Run ${i + 1}`,
@@ -311,12 +376,7 @@ export function HowItRunsTab({
               height={150}
             />
           </div>
-        ) : (
-          <p className="mt-3 text-[12.5px] text-[var(--muted)]">
-            Share of runs handled by $0 deterministic code: 0% (all runs so far used AI reasoning;
-            this tracks the shift to $0 code once repeated steps run deterministically).
-          </p>
-        )}
+        ) : null}
         <ul className="mt-4 divide-y divide-[var(--border)] border-y border-[var(--border)]">
           {improvements.map((item) => {
             const open = expandedProposalId === item.id;
@@ -343,8 +403,12 @@ export function HowItRunsTab({
                     <span className="shrink-0 text-[12px] text-[var(--muted)]">Rolled back</span>
                   ) : item.needsReview ? (
                     <span className="shrink-0 text-[12px] text-[var(--muted)]">In Inbox</span>
-                  ) : item.revised ? (
-                    <span className="shrink-0 text-[12px] text-[var(--muted)]">Revised</span>
+                  ) : item.dismissed ? (
+                    <span className="shrink-0 text-[12px] text-[var(--muted)]">Dismissed</span>
+                  ) : !item.rollback ? (
+                    <span className="shrink-0 text-[12px] text-[var(--muted)]">
+                      Earlier version
+                    </span>
                   ) : (
                     <Button
                       variant="ghost"
@@ -443,26 +507,6 @@ export function HowItRunsTab({
         ) : null}
       </section>
 
-      {onLoadSessions ? (
-        <section aria-labelledby="traces-heading">
-          <h2 id="traces-heading" className="text-[13px] font-semibold">
-            Execution traces
-          </h2>
-          <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-            Every model turn, tool call, and decision recorded in this crew’s runs.
-          </p>
-          <div className="mt-3">
-            <TraceViewer
-              sessions={sessions}
-              loading={loadingTraces}
-              onRefresh={() => void loadTraces()}
-              {...(fleet?.topology ? { fleetTopology: fleet.topology } : {})}
-              {...(initialSessionId ? { initialSessionId } : {})}
-            />
-          </div>
-        </section>
-      ) : null}
-
       <section ref={filesSectionRef}>
         <button
           type="button"
@@ -479,7 +523,7 @@ export function HowItRunsTab({
         </button>
         {showFiles ? (
           <div className="mt-3">
-            <FilesPanel artifacts={artifacts} focusPath={focusFilePath} />
+            <FilesPanel artifacts={artifacts} sessions={sessions} focusPath={focusFilePath} />
           </div>
         ) : null}
       </section>

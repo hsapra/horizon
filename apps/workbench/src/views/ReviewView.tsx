@@ -293,8 +293,7 @@ export function ReviewView({
             item={current}
             patch={
               current.category === "meta_proposal"
-                ? (proposals.find((p) => p.id === current.proposalId) ??
-                  proposals.find((p) => current.contextEntity.includes(p.targetPath)))
+                ? proposals.find((p) => p.id === current.proposalId && p.crewId === current.crewId)
                 : undefined
             }
             onOpenCrew={onOpenCrew}
@@ -333,11 +332,10 @@ function Message({
   readonly onSkip: () => void;
 }) {
   const question = item.category === "known_unknown";
-  const [reply, setReply] = useState(question ? "" : item.proposedAction);
+  const [reply, setReply] = useState("");
   const [saveRule, setSaveRule] = useState(question);
   const [submitting, setSubmitting] = useState<"approve" | "reject" | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
-  const edited = !question && reply.trim() !== item.proposedAction;
 
   async function send(declined: boolean) {
     if (submitting) {
@@ -350,12 +348,10 @@ function Message({
     setSubmitting(declined ? "reject" : "approve");
     const text = reply.trim();
     const note = declined
-      ? `Declined${text && text !== item.proposedAction ? `: ${text}` : ""}`
+      ? `Declined${text ? `: ${text}` : ""}`
       : question
         ? text
-        : edited
-          ? `Approved with edits: ${text}`
-          : `Approved: ${item.proposedAction}`;
+        : `Approved: ${item.proposedAction}${text ? `\nNote: ${text}` : ""}`;
     try {
       const result = await onResolve({
         itemId: item.id,
@@ -419,6 +415,12 @@ function Message({
               {paragraph}
             </p>
           ))}
+        {!question && item.proposedAction ? (
+          <div>
+            <h3 className="text-[12px] font-medium text-[var(--muted)]">Proposed action</h3>
+            <p className="whitespace-pre-wrap break-words">{item.proposedAction}</p>
+          </div>
+        ) : null}
         {!patch && item.previewDiff ? (
           <DiffReview title={item.previewDiff.title} lines={parseDiff(item.previewDiff.content)} />
         ) : null}
@@ -461,7 +463,9 @@ function Message({
           }}
         >
           <label className="block">
-            <span className="sr-only">{question ? "Your answer" : "Reply or edit the action"}</span>
+            <span className="mb-2 block text-[13px] font-medium">
+              {question ? "Your answer" : "Decision note (optional)"}
+            </span>
             <textarea
               value={reply}
               disabled={submitting !== null}
@@ -476,7 +480,7 @@ function Message({
               placeholder={
                 question
                   ? "Answer in plain English. The crew follows it from now on."
-                  : "Edit what the crew should do"
+                  : "This note won’t change the proposed action."
               }
               className="w-full resize-y rounded-[10px] border border-[var(--border)] bg-[var(--surface-panel-strong)] px-3 py-2.5 text-[14px] leading-[1.55] outline-none transition-[border-color] duration-150 placeholder:text-[var(--faint)] focus:border-[var(--accent)] disabled:opacity-60"
             />
@@ -523,12 +527,12 @@ function Message({
               ) : question ? (
                 "Send reply"
               ) : (
-                "Approve & send"
+                "Approve action"
               )}
             </Button>
           </div>
           <p className="mt-2 text-right text-[11.5px] text-[var(--muted)]">
-            Press <kbd className="font-mono-code">⌘Enter</kbd> to send
+            Press <kbd className="font-mono-code">⌘Enter</kbd> to {question ? "send" : "approve"}
           </p>
         </form>
       )}

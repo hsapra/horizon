@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import {
   DEFAULT_SANDBOX_IMAGE,
@@ -128,18 +129,35 @@ export function containerLaunchEnv(options: SandboxStartOptions): NodeJS.Process
 }
 
 export function createContainerDriver(kind: LocalSandboxKind, binary: string): SandboxDriver {
+  const stale = new WeakSet<SandboxHandle>();
   return {
     kind,
     binary,
 
     async start(options): Promise<SandboxHandle> {
-      const args = buildContainerRunArgs(kind, options);
+      const args = [...buildContainerRunArgs(kind, options)];
       const containerName = args[args.indexOf("--name") + 1] ?? `horizon-sb-${options.sandboxId}`;
-      await execFileAsync(binary, [...args], {
+      // Reattach only an exact launch match (including bind mounts, image and
+      // isolation flags), never a container carrying another run's credentials.
+      if (kind === "oci" && !options.accessToken && !options.refreshToken) {
+        const label = `io.horizon.launch=${createHash("sha256").update(JSON.stringify(args)).digest("hex")}`;
+        const { stdout } = await execFileAsync(
+          binary,
+          ["ps", "--filter", `label=${label}`, "--format", "{{.Names}}"],
+          { timeout: 5_000 },
+        );
+        if (stdout.trim() === containerName) return { id: options.sandboxId, kind, containerName };
+        args.splice(1, 0, "--label", label);
+      }
+      await execFileAsync(binary, args, {
         timeout: 15_000,
         env: containerLaunchEnv(options),
       });
       return { id: options.sandboxId, kind, containerName };
+    },
+
+    async isAlive(handle) {
+      return !stale.has(handle);
     },
 
     async exec(
@@ -173,6 +191,14 @@ export function createContainerDriver(kind: LocalSandboxKind, binary: string): S
           stdout?: string;
           stderr?: string;
         };
+        if (kind === "oci" && !e.killed) {
+          // A failed user command alone does not imply expiry.
+          const list = await execFileAsync(binary, ["ps", "--format", "{{.Names}}"], {
+            timeout: 5_000,
+          }).catch(() => undefined);
+          if (list && !list.stdout.trim().split("\n").includes(handle.containerName))
+            stale.add(handle);
+        }
         return {
           exitCode: typeof e.code === "number" ? e.code : 1,
           stdout: e.stdout ?? "",
@@ -183,6 +209,7 @@ export function createContainerDriver(kind: LocalSandboxKind, binary: string): S
     },
 
     async stop(handle): Promise<void> {
+      if (stale.has(handle)) return;
       try {
         await execFileAsync(binary, ["rm", "-f", handle.containerName], { timeout: 10_000 });
       } catch {

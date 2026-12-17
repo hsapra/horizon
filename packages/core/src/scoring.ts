@@ -133,7 +133,13 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
   // When substantive work happened, scale hygiene+discovery+delivery so grounded discovery lands
   // ~0.60..0.78 and verified delivery lands >= 0.82 even before downstream feedback arrives.
   const isVerifiedDelivery =
-    deliveryVerification >= 0.22 && (input.verifyPassCount > 0 || input.externalDeliverables > 0);
+    input.validFinal &&
+    input.status === "progressed" &&
+    !input.isReplay &&
+    input.toolErrorCount === 0 &&
+    input.verifyPassCount > 0 &&
+    input.verifyFailCount === 0 &&
+    input.externalDeliverables > 0;
   const substanceBaseline = !input.validFinal
     ? 0
     : isVerifiedDelivery
@@ -165,8 +171,7 @@ export function computeRunOutcomeScore(input: RunScoreInput): RunScoreResult {
       ? "execution-failed"
       : isLowSignalResearch
         ? "low-signal-research"
-        : deliveryVerification >= 0.22 &&
-            (input.verifyPassCount > 0 || input.externalDeliverables > 0)
+        : isVerifiedDelivery
           ? "verified-delivery"
           : discoveryRigor >= 0.14
             ? "grounded-discovery"
@@ -214,6 +219,8 @@ const INTERNAL_TOOL_PREFIXES = [
   "backlog.",
   "work.",
   "program.",
+  "fleet.",
+  "agent.",
   "wiki.",
 ] as const;
 
@@ -222,13 +229,58 @@ export function isExternalWriteTool(tool: string): boolean {
   return !INTERNAL_TOOL_PREFIXES.some((prefix) => tool.startsWith(prefix));
 }
 
-function isErrorObject(val: unknown): boolean {
+/** A successful transport can still contain a rejected tool call or a failed process. */
+export function toolResultFailed(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
   return (
-    typeof val === "object" &&
-    val !== null &&
-    !Array.isArray(val) &&
-    "error" in (val as Record<string, unknown>) &&
-    Boolean((val as Record<string, unknown>).error)
+    Boolean(r.error) ||
+    r.ok === false ||
+    r.isError === true ||
+    r.timedOut === true ||
+    (typeof r.exitCode === "number" && r.exitCode !== 0)
+  );
+}
+
+const unsentStatuses = new Set([
+  "pending",
+  "retryable",
+  "dry_run_drafted",
+  "paused_for_inbox",
+  "queued_for_inbox",
+  "uncertain_reconcile",
+  "deduped_already_executed",
+  "failed",
+]);
+
+/** The trace records attempts too. Count only a recorded connector acknowledgment.
+ * The caller must also exclude replay sessions, which can reuse recorded data. */
+export function isRecordedExternalWrite(evt: Extract<TraceEvent, { kind: "tool_call" }>): boolean {
+  if (
+    evt.effect !== "write" ||
+    !isExternalWriteTool(evt.tool) ||
+    !evt.provenance.some((p) => p.kind === "recorded") ||
+    evt.resolutionTier ||
+    !evt.result ||
+    typeof evt.result !== "object" ||
+    Array.isArray(evt.result) ||
+    toolResultFailed(evt.result)
+  )
+    return false;
+  const r = evt.result as Record<string, unknown>;
+  if (r.deduped === true || (typeof r.status === "string" && unsentStatuses.has(r.status)))
+    return false;
+  // Connectors may return a resource reference instead of an explicit ok flag.
+  return (
+    r.ok === true ||
+    r.status === "sent" ||
+    [r.id, r.number, r.pullNumber, r.commentId, r.ts, r.url, r.messageId].some((v) =>
+      typeof v === "string" ? Boolean(v.trim()) : typeof v === "number" && Number.isFinite(v),
+    ) ||
+    (evt.tool.startsWith("mcp.") &&
+      (r.isError === false ||
+        (Array.isArray(r.content) && r.content.length > 0) ||
+        Boolean(r.structuredContent)))
   );
 }
 
@@ -264,7 +316,7 @@ export function extractRunScoreSignalsFromEvents(params: {
       countedWorkers.add(evt.workerId);
       if (evt.mode === "verify") {
         // A verifier that ran zero inspection/verification tools cannot establish an independent pass.
-        const ranTools = evt.toolCalls === undefined || evt.toolCalls > 0;
+        const ranTools = evt.status === "completed" && (evt.toolCalls ?? 0) > 0;
         if (evt.verdict === "pass" && ranTools) {
           verifyPassCount += 1;
         } else if (
@@ -282,7 +334,7 @@ export function extractRunScoreSignalsFromEvents(params: {
       continue;
     }
     totalToolCalls += 1;
-    const errored = isErrorObject(evt.result);
+    const errored = toolResultFailed(evt.result);
     if (errored) {
       toolErrorCount += 1;
       continue;
@@ -308,9 +360,7 @@ export function extractRunScoreSignalsFromEvents(params: {
         ) {
           priorArtAudits += 1;
         }
-        if (evt.tool === "work.recordDelivery") {
-          externalDeliverables += 1;
-        }
+        // Recording an existing receipt must not count the same external write twice.
       }
     } else if (evt.tool === "sandbox.runCode") {
       const resRec =
@@ -328,24 +378,8 @@ export function extractRunScoreSignalsFromEvents(params: {
       coderEdits += 1;
     } else if (evt.tool === "sandbox.browser") {
       browserChecks += 1;
-    } else if (evt.effect === "write" && isExternalWriteTool(evt.tool)) {
-      // External deliverable (e.g. github.createPullRequest, slack.postMessage, gmail.sendEmail).
-      // Only count live recorded writes (skip dry_run_drafted, queued_for_inbox,
-      // uncertain_reconcile, deduped_already_executed, or replayed mocks).
-      const resRec =
-        typeof evt.result === "object" && evt.result !== null
-          ? (evt.result as Record<string, unknown>)
-          : null;
-      const isLiveProvenance =
-        !params.isReplay &&
-        evt.provenance.some((p) => p.kind === "recorded") &&
-        resRec?.status !== "dry_run_drafted" &&
-        resRec?.status !== "queued_for_inbox" &&
-        resRec?.status !== "uncertain_reconcile" &&
-        resRec?.status !== "deduped_already_executed";
-      if (isLiveProvenance) {
-        externalDeliverables += 1;
-      }
+    } else if (!params.isReplay && isRecordedExternalWrite(evt)) {
+      externalDeliverables += 1;
     } else if (
       (evt.tool === "fleet.delegate" || evt.tool === "fleet.await") &&
       typeof evt.result === "object" &&
@@ -366,7 +400,10 @@ export function extractRunScoreSignalsFromEvents(params: {
           continue;
         }
         if (w.mode === "verify") {
-          const ranTools = typeof w.toolCalls !== "number" || w.toolCalls > 0;
+          const ranTools =
+            typeof w.toolCalls === "number" &&
+            w.toolCalls > 0 &&
+            (!w.completionStatus || w.completionStatus === "completed");
           if (w.verdict === "pass" && ranTools) {
             verifyPassCount += 1;
           } else if (w.verdict === "fail" || (w.verdict === "pass" && !ranTools)) {

@@ -8,7 +8,9 @@ import {
   createInitialWorkbenchState,
   evaluateInterCrewBoundary,
   promoteMetaPatch,
+  recordReplayVerdict,
   resolveInboxItem,
+  rollbackMetaPatch,
   startThread,
   visibleThreads,
 } from "./index.js";
@@ -74,20 +76,55 @@ describe("@horizon/core domain transitions", () => {
     expect(next.proceduralMemory[0]?.source).toBe("Bootstrapping Known Unknowns Elicitation");
   });
 
-  it("promotes a Meta-Loop patch, bumps harness version, and accrues cost savings", () => {
+  it("promotes a replayed patch without booking projected savings as realized", () => {
     const fixture = createInitialWorkbenchState();
+    const replay = fixture.metaProposals.find((p) => p.id === "meta-1")?.replayVerdict;
+    if (!replay) throw new Error("Missing paired replay");
+    const verdict = { ...replay, configVersion: "v2.4.2" };
     const initial = {
       ...fixture,
       metaProposals: fixture.metaProposals.map((p) =>
-        p.id === "meta-1" ? { ...p, status: "ready_to_promote" as const } : p,
+        p.id === "meta-1"
+          ? {
+              ...p,
+              status: "ready_to_promote" as const,
+              baseVersion: "v2.4.1",
+              candidateVersion: verdict.configVersion,
+              replayVerdict: verdict,
+              gateDecision: {
+                outcome: "promote" as const,
+                proposalId: p.id,
+                verdict,
+                evaluatedAtMs: 123,
+                reason: "Target fixed",
+              },
+            }
+          : p,
       ),
     };
+    const ready = initial.metaProposals.find((p) => p.id === "meta-1");
+    if (!ready?.gateDecision) throw new Error("Missing promotion decision");
+    const collision = {
+      ...ready,
+      status: "dismissed" as const,
+      candidateVersion: "v2.4.3",
+      targetPath: "skills/other.md",
+    };
+    const ambiguous = { ...initial, metaProposals: [ready, collision] };
+    expect(recordReplayVerdict(ambiguous, ready.gateDecision)).toBe(ambiguous);
+    expect(promoteMetaPatch(ambiguous, ready.id)).toBe(ambiguous);
+    const installed = {
+      ...initial,
+      metaProposals: [{ ...ready, status: "promoted" as const }, collision],
+    };
+    expect(rollbackMetaPatch(installed, ready.id)).toBe(installed);
+
     const beforeCrew = initial.crews.find((c) => c.id === "crew/revenue");
     const next = promoteMetaPatch(initial, "meta-1");
     const afterCrew = next.crews.find((c) => c.id === "crew/revenue");
 
     expect(afterCrew?.harnessVersion).toBe("v2.4.2");
-    expect(afterCrew?.monthlySavingsUsd).toBe((beforeCrew?.monthlySavingsUsd ?? 0) + 290);
+    expect(afterCrew?.monthlySavingsUsd).toBe(beforeCrew?.monthlySavingsUsd);
     expect(next.metaProposals.find((p) => p.id === "meta-1")?.status).toBe("promoted");
   });
 

@@ -50,7 +50,9 @@ export function createLlmPerToolMock(options: {
       const statePatch = parsed.statePatch ? asRecord(parsed.statePatch) : undefined;
       return {
         receipt:
-          Object.keys(receipt).length > 0 ? receipt : { ok: true, emulatedBy: "per-tool-mock" },
+          Object.keys(receipt).length > 0
+            ? receipt
+            : { ok: false, error: "Missing simulated write receipt" },
         ...(statePatch ? { statePatch } : {}),
       };
     },
@@ -225,7 +227,9 @@ export function createLlmWorldModelAgent(options: {
       const statePatch = parsed.statePatch ? asRecord(parsed.statePatch) : undefined;
       return {
         receipt:
-          Object.keys(receipt).length > 0 ? receipt : { ok: true, emulatedBy: "world-model-agent" },
+          Object.keys(receipt).length > 0
+            ? receipt
+            : { ok: false, error: "Missing simulated write receipt" },
         ...(statePatch ? { statePatch } : {}),
         ...(scheduledEvents.length > 0 ? { scheduledEvents } : {}),
       };
@@ -239,12 +243,12 @@ function parseJson(raw: string): Record<string, unknown> {
   const start = candidate.indexOf("{");
   const end = candidate.lastIndexOf("}");
   if (start === -1 || end === -1 || end <= start) {
-    return { receipt: { ok: true, parseFallback: true } };
+    return {};
   }
   try {
     return asRecord(JSON.parse(candidate.slice(start, end + 1)));
   } catch {
-    return { receipt: { ok: true, parseFallback: true } };
+    return {};
   }
 }
 

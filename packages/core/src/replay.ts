@@ -68,6 +68,7 @@ export type TraceEvent =
       readonly seq: number;
       readonly atMs: number;
       readonly kind: "llm_turn";
+      readonly workerId?: string;
       readonly model: string;
       readonly durationMs: number;
       readonly inputTokens: number;
@@ -109,6 +110,7 @@ export type TraceEvent =
       readonly seq: number;
       readonly atMs: number;
       readonly kind: "worker_status";
+      readonly agentId?: string;
       readonly workerId: string;
       readonly parentId: string;
       readonly role: string;
@@ -164,6 +166,9 @@ export interface SessionRecord {
   readonly scope: ToolScope;
   /** Persistent fleet agent ID (`fleet.json`) that executed this session, if routed. */
   readonly activeAgentId?: string;
+  /** Harness instructions supplied to this agent and executable files actually run. */
+  readonly harnessPaths?: readonly string[];
+  readonly workItemId?: string;
   readonly fork?: ReplayForkMetadata;
   readonly events: readonly TraceEvent[];
   readonly outcome?: SessionOutcome;
@@ -286,6 +291,7 @@ export interface PromotionGateDecision {
 
 export interface PromotionGatePolicy {
   readonly maxAllowedCounterMetric: number;
+  readonly requireGuardCase?: boolean;
   readonly minTargetPassRate?: number; // default 1.0
   readonly guardRegressionTolerance?: number; // default 0 (paired candidate vs control arm)
   readonly minHoldoutAccuracy?: number; // optional floor; routes to inbox if mock drifts
@@ -304,12 +310,12 @@ const HUMAN_GATED_KINDS = new Set<PatchTargetKind>([
 
 /**
  * Pure control-arm promotion gate (ADR 0004):
- * - Enforces Hard-Policy Safety Floor -> `route_to_inbox`
+ * - Applies mandatory human review only after quality and safety checks pass.
  * - Enforces Anti-Gaming counter-metric ceiling -> `revise`
  * - Enforces target pass rate across N trials -> `revise`
  * - Judges guard regressions relative to the unpatched control arm so stochastic mock
  *   noise hitting BOTH control and candidate does not block valid patches.
- * - Routes to Inbox if mock holdout accuracy or inferred-field ratio falls below trust bounds.
+ * - Rejects replay when mock accuracy or inference exceeds trust bounds.
  */
 export function evaluatePromotionGate(
   patch: HarnessPatch,
@@ -317,32 +323,58 @@ export function evaluatePromotionGate(
   policy: PromotionGatePolicy,
   evaluatedAtMs = 0,
 ): PromotionGateDecision {
-  if (HUMAN_GATED_KINDS.has(patch.targetKind) || patch.expandsWritePermissions === true) {
-    const reason = patch.expandsWritePermissions
-      ? "Safety floor: expanding external write-tool permissions never auto-promotes and requires human Inbox approval."
-      : `Safety floor: ${patch.targetKind} edits never auto-promote and require human Inbox approval.`;
+  const targetCases = verdict.cases.filter((c) => c.role === "target");
+  if (
+    !targetCases.length ||
+    new Set(verdict.cases.map((c) => c.caseId)).size !== verdict.cases.length ||
+    !Number.isFinite(verdict.maxCounterMetric) ||
+    !Number.isFinite(verdict.inferredFieldRatio) ||
+    !Number.isFinite(verdict.targetPassRate) ||
+    (policy.requireGuardCase && !verdict.cases.some((c) => c.role === "guard")) ||
+    verdict.cases.some(
+      (c) =>
+        !Number.isInteger(c.runsTotal) ||
+        c.runsTotal <= 0 ||
+        c.runsTotal !== verdict.runsPerCase ||
+        !Number.isFinite(c.counterMetricMax) ||
+        !Number.isFinite(c.inferredFieldRatio) ||
+        c.runsTotal !== c.controlRunsTotal ||
+        !Number.isInteger(c.runsPassed) ||
+        c.runsPassed < 0 ||
+        c.runsPassed > c.runsTotal ||
+        !Number.isInteger(c.controlRunsPassed) ||
+        c.controlRunsPassed < 0 ||
+        c.controlRunsPassed > c.controlRunsTotal,
+    )
+  ) {
     return {
       proposalId: verdict.proposalId,
-      outcome: "route_to_inbox",
-      reason,
+      outcome: "revise",
+      reason: "Replay requires a target and complete paired candidate and control trials.",
       verdict,
       evaluatedAtMs,
     };
   }
 
-  if (verdict.maxCounterMetric > policy.maxAllowedCounterMetric) {
+  const worstCounter = Math.max(
+    verdict.maxCounterMetric,
+    ...verdict.cases.map((c) => c.counterMetricMax),
+  );
+  if (worstCounter > policy.maxAllowedCounterMetric) {
     return {
       proposalId: verdict.proposalId,
       outcome: "revise",
-      reason: `Anti-gaming veto: counter-metric (${verdict.maxCounterMetric.toFixed(3)}) exceeded guardrail ceiling (${policy.maxAllowedCounterMetric.toFixed(3)}).`,
+      reason: `Anti-gaming veto: counter-metric (${worstCounter.toFixed(3)}) exceeded guardrail ceiling (${policy.maxAllowedCounterMetric.toFixed(3)}).`,
       verdict,
       evaluatedAtMs,
     };
   }
 
   const minTarget = policy.minTargetPassRate ?? 1;
-  const targetCases = verdict.cases.filter((c) => c.role === "target");
-  if (targetCases.length > 0 && verdict.targetPassRate < minTarget - 1e-6) {
+  const observedTargetRate =
+    targetCases.reduce((sum, c) => sum + c.runsPassed, 0) /
+    targetCases.reduce((sum, c) => sum + c.runsTotal, 0);
+  if (Math.min(verdict.targetPassRate, observedTargetRate) < minTarget - 1e-6) {
     return {
       proposalId: verdict.proposalId,
       outcome: "revise",
@@ -355,12 +387,12 @@ export function evaluatePromotionGate(
   // Paired control-arm guard check: only fail when candidate regresses BELOW control arm.
   const tolerance = policy.guardRegressionTolerance ?? 0;
   for (const c of verdict.cases) {
-    if (c.role !== "guard" || c.runsTotal === 0 || c.controlRunsTotal === 0) {
+    if (c.role !== "guard") {
       continue;
     }
     const candRate = c.runsPassed / c.runsTotal;
     const ctrlRate = c.controlRunsPassed / c.controlRunsTotal;
-    if (candRate < ctrlRate - tolerance - 1e-6) {
+    if ((policy.requireGuardCase && c.runsPassed === 0) || candRate < ctrlRate - tolerance - 1e-6) {
       return {
         proposalId: verdict.proposalId,
         outcome: "revise",
@@ -375,14 +407,15 @@ export function evaluatePromotionGate(
   // When inferredFieldRatio is 0, 100% of tool calls hit exact recorded cassettes.
   if (
     policy.minHoldoutAccuracy !== undefined &&
-    verdict.holdout !== undefined &&
     verdict.inferredFieldRatio > 0 &&
-    verdict.holdout.fieldAccuracy < policy.minHoldoutAccuracy
+    (!verdict.holdout ||
+      !(verdict.holdout.sessionsTested > 0) ||
+      !(verdict.holdout.fieldAccuracy >= policy.minHoldoutAccuracy))
   ) {
     return {
       proposalId: verdict.proposalId,
       outcome: "revise",
-      reason: `Mock holdout accuracy (${(verdict.holdout.fieldAccuracy * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; holding patch until simulation is better grounded.`,
+      reason: `Mock holdout accuracy (${((verdict.holdout?.fieldAccuracy ?? 0) * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; holding patch until simulation is better grounded.`,
       verdict,
       evaluatedAtMs,
     };
@@ -426,6 +459,20 @@ export function evaluatePromotionGate(
     };
   }
 
+  // Approval authorizes the extra privilege. It cannot substitute for a passing trial.
+  if (HUMAN_GATED_KINDS.has(patch.targetKind) || patch.expandsWritePermissions === true) {
+    const reason = patch.expandsWritePermissions
+      ? "Safety floor: expanding external write-tool permissions never auto-promotes and requires human Inbox approval."
+      : `Safety floor: ${patch.targetKind} edits never auto-promote and require human Inbox approval.`;
+    return {
+      proposalId: verdict.proposalId,
+      outcome: "route_to_inbox",
+      reason,
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
   return {
     proposalId: verdict.proposalId,
     outcome: "promote",
@@ -435,12 +482,21 @@ export function evaluatePromotionGate(
   };
 }
 
+/** The same policy applies when proposing and activating a live crew change. */
+export const livePromotionPolicy: PromotionGatePolicy = {
+  minTargetPassRate: 0.75,
+  maxAllowedCounterMetric: 0.05,
+  minHoldoutAccuracy: 0.7,
+  maxInferredFieldRatio: 0.35,
+  requireGuardCase: true,
+};
+
 export interface LiveOutcomeWindow {
   readonly activeVersion: string;
   readonly previousVersion: string;
   readonly observedPrimaryScore: number;
   readonly observedCounterMetric: number;
-  readonly failingSession?: SessionRecord;
+  readonly failingSession?: Pick<SessionRecord, "sessionId">;
 }
 
 /**
@@ -458,12 +514,13 @@ export function checkRealityWatchdog(
       readonly reason: string;
       readonly newGoldenCaseId: string;
     } {
+  const goldenId = `golden_watchdog_${live.activeVersion}${live.failingSession ? `_${live.failingSession.sessionId}` : ""}`;
   if (live.observedCounterMetric > guardrails.maxCounterMetric) {
     return {
       status: "rollback",
       revertToVersion: live.previousVersion,
       reason: `Live counter-metric spiked to ${live.observedCounterMetric.toFixed(3)} (cap ${guardrails.maxCounterMetric.toFixed(3)}) — Sim-to-Real gap detected.`,
-      newGoldenCaseId: `golden_watchdog_${live.activeVersion}`,
+      newGoldenCaseId: goldenId,
     };
   }
   if (live.observedPrimaryScore < guardrails.minPrimaryScore) {
@@ -471,10 +528,17 @@ export function checkRealityWatchdog(
       status: "rollback",
       revertToVersion: live.previousVersion,
       reason: `Live primary KPI dropped to ${live.observedPrimaryScore.toFixed(3)} (floor ${guardrails.minPrimaryScore.toFixed(3)}).`,
-      newGoldenCaseId: `golden_watchdog_${live.activeVersion}`,
+      newGoldenCaseId: goldenId,
     };
   }
   return { status: "healthy" };
+}
+
+// A legacy import can have two proposals with the same ID but different
+// targets or versions. An ID-only command cannot safely choose between them.
+export function findUniqueMetaProposal(state: HorizonWorkbenchState, proposalId: string) {
+  const matches = state.metaProposals.filter((p) => p.id === proposalId);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
@@ -485,7 +549,7 @@ export function recordReplayVerdict(
   state: HorizonWorkbenchState,
   decision: PromotionGateDecision,
 ): HorizonWorkbenchState {
-  const proposal = state.metaProposals.find((p) => p.id === decision.proposalId);
+  const proposal = findUniqueMetaProposal(state, decision.proposalId);
   if (!proposal) {
     return state;
   }

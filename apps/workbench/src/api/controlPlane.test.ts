@@ -98,24 +98,29 @@ describe("control plane client", () => {
     expect((await up.probe())?.crews).toBe(5);
   });
 
-  it("merges server-owned daemon and status fields without dropping local-only edits", () => {
+  it("uses the server roster and settings after a refresh while retaining streamed events", () => {
     const local = createInitialWorkbenchState();
     const baseServer = updateCrewSettings(createInitialWorkbenchState(), "crew/risk", {
       status: "paused",
+      dailyBudgetUsd: 40,
     });
     const server = {
       ...baseServer,
-      crews: baseServer.crews.map((c) =>
-        c.id === "crew/risk" ? { ...c, harnessVersion: "v99.0" } : c,
-      ),
+      replayCases: [],
+      crews: baseServer.crews
+        .filter((c) => c.id === "crew/risk")
+        .map((c) => ({ ...c, harnessVersion: "v99.0" })),
     };
     const localEdited = updateCrewSettings(local, "crew/risk", { dailyBudgetUsd: 99 });
     const merged = mergeServerState(localEdited, server);
     const risk = merged.crews.find((c) => c.id === "crew/risk");
     expect(risk?.status).toBe("paused");
     expect(risk?.harnessVersion).toBe("v99.0");
-    expect(risk?.dailyBudgetUsd).toBe(99);
+    expect(risk?.dailyBudgetUsd).toBe(40);
+    expect(merged.crews).toEqual(server.crews);
+    expect(merged.busEvents).toBe(localEdited.busEvents);
     expect(merged.inbox).toBe(server.inbox);
+    expect(merged.replayCases).toBe(server.replayCases);
   });
 
   it("maps a bus frame to an activity event", () => {

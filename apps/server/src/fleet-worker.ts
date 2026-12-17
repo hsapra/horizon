@@ -7,7 +7,12 @@ import {
 import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import { formatBacklogDigest, readBacklog, recordWorkVerification } from "./crew-backlog.js";
 import { buildAuthoritativeCrewBrief } from "./crew-policy.js";
-import { computeWorkspaceFingerprint, formatEvidenceLedgerDigest } from "./evidence-ledger.js";
+import {
+  beginReview,
+  computeWorkspaceFingerprint,
+  currentReviewRevision,
+  formatEvidenceLedgerDigest,
+} from "./evidence-ledger.js";
 import { readAgentCraftMemory } from "./fleet-topology-store.js";
 import { WORKER_STEP_JSON_SCHEMA, boundJsonValue, invokeOrgModel } from "./llm-adapter.js";
 import {
@@ -44,6 +49,7 @@ export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
 export type WorkerCompletionStatus = "completed" | "malformed" | "exhausted" | "failed";
 
 export const MAX_DELEGATION_DEPTH = 3;
+export const MAX_PARALLEL_WORKERS = 4;
 export const DEFAULT_WORKER_STEPS = 8;
 export const MAX_WORKER_STEPS = 16;
 export const MAX_WORKER_ADAPTIVE_STEPS = 28;
@@ -93,9 +99,13 @@ export interface BackgroundWorkerHandle {
 }
 
 export interface BackgroundWorkerPool {
-  register(handle: BackgroundWorkerHandle, promise: Promise<DelegatedWorkerResult>): void;
+  fork(): BackgroundWorkerPool;
+  register(
+    handle: BackgroundWorkerHandle,
+    promise: Promise<DelegatedWorkerResult>,
+  ): Promise<DelegatedWorkerResult>;
   drainCompleted(): readonly DelegatedWorkerResult[];
-  activeHandles(): readonly BackgroundWorkerHandle[];
+  activeHandles(scope?: "run"): readonly BackgroundWorkerHandle[];
   awaitWorkers(options?: {
     readonly mode?: "any" | "all";
     readonly workerIds?: readonly string[];
@@ -105,7 +115,10 @@ export interface BackgroundWorkerPool {
   }>;
 }
 
-export function createBackgroundWorkerPool(): BackgroundWorkerPool {
+// Managers have private completion queues but share one run-wide concurrency limit.
+export function createBackgroundWorkerPool(
+  running = new Set<BackgroundWorkerHandle>(),
+): BackgroundWorkerPool {
   const active = new Map<
     string,
     { readonly handle: BackgroundWorkerHandle; readonly promise: Promise<DelegatedWorkerResult> }
@@ -119,39 +132,36 @@ export function createBackgroundWorkerPool(): BackgroundWorkerPool {
     return completedQueue.splice(0, completedQueue.length);
   };
 
-  const activeHandles = (): readonly BackgroundWorkerHandle[] =>
-    [...active.values()].map((entry) => entry.handle);
+  const activeHandles = (scope?: "run"): readonly BackgroundWorkerHandle[] =>
+    scope === "run" ? [...running] : [...active.values()].map((entry) => entry.handle);
 
   return {
+    fork: () => createBackgroundWorkerPool(running),
     register(handle, promise) {
+      running.add(handle);
       const tracked = promise
-        .then((res) => {
-          const tagged = { ...res, workerId: handle.workerId };
-          active.delete(handle.workerId);
-          completedQueue.push(tagged);
-          return tagged;
-        })
-        .catch((err) => {
-          const fallback: DelegatedWorkerResult = {
-            workerId: handle.workerId,
-            role: handle.role,
-            mode: handle.mode,
-            depth: handle.depth,
+        .catch(
+          (err): DelegatedWorkerResult => ({
+            ...handle,
             tier: "specialist",
             model: "worker",
             stepsUsed: 0,
             completionStatus: "failed",
             toolCalls: 0,
             costUsd: 0,
-            ...(handle.entityKey ? { entityKey: handle.entityKey } : {}),
             verdict: "fail",
             output: `Worker error: ${err instanceof Error ? err.message : String(err)}`,
-          };
+          }),
+        )
+        .then((res) => {
+          const tagged = { ...res, workerId: handle.workerId };
+          running.delete(handle);
           active.delete(handle.workerId);
-          completedQueue.push(fallback);
-          return fallback;
+          completedQueue.push(tagged);
+          return tagged;
         });
       active.set(handle.workerId, { handle, promise: tracked });
+      return tracked;
     },
     drainCompleted,
     activeHandles,
@@ -221,12 +231,9 @@ function workerModeIncludes(tool: string, mode: WorkerMode, depth: number): bool
     tool === "sandbox.devEnv" ||
     tool === "sandbox.worktree" ||
     tool === "sandbox.status" ||
-    tool === "sandbox.exec" ||
-    tool === "sandbox.runCode" ||
     tool === "work.list" ||
     tool === "work.upsert" ||
     tool === "work.recordAttempt" ||
-    tool === "work.recordDelivery" ||
     tool === "work.recordOutcome" ||
     tool === "work.getEvidence" ||
     tool === "backlog.list" ||
@@ -243,6 +250,9 @@ function workerModeIncludes(tool: string, mode: WorkerMode, depth: number): bool
   ) {
     return true;
   }
+  // Commands and scripts can mutate the workspace even when their tool effect is read.
+  if (tool === "sandbox.exec" || tool === "sandbox.runCode") return mode !== "read_only";
+  if (tool === "work.recordDelivery") return mode === "coder";
   if (tool === "sandbox.repoSync" || tool === "workspace.writeFile") {
     return mode === "coder" || mode === "manager";
   }
@@ -289,6 +299,45 @@ export function isToolAllowedForWorker(
     return targetPath.startsWith("agents/");
   }
   return true;
+}
+
+/**
+ * The primary route determines who receives work. It must not turn every
+ * specialist into a coordinator. Resolve the same envelope for discovery
+ * (no args) and dispatch (including the requested operation).
+ */
+export function fleetToolPolicy(
+  agent: PersistentAgentNode | undefined,
+  mode: WorkerMode | "coordinator" | undefined,
+  depth: number,
+  connectorEffect: (tool: string) => "read" | "write" | undefined,
+) {
+  const allows = (tool: string, args?: Record<string, unknown>): boolean => {
+    if (!passesRosterAllowlist(tool, agent)) return false;
+    if (!mode || mode === "coordinator") return true;
+    // Replays include historical built-in calls in connector metadata. Their
+    // recorded effect cannot override current operation-level permissions.
+    const effect =
+      Object.hasOwn(builtInDescriptions, tool) || tool.startsWith("backlog.")
+        ? undefined
+        : connectorEffect(tool);
+    if (effect) {
+      // Only the primary owner can submit writes to the host Action Firewall.
+      return effect === "read" || (depth === 0 && mode === "coder");
+    }
+    return args === undefined
+      ? workerModeIncludes(tool, mode, depth)
+      : isToolAllowedForWorker(tool, args, mode, depth);
+  };
+  return {
+    allows,
+    catalog: (tools: readonly ToolDescription[]) =>
+      tools
+        .filter(({ name }) => allows(name))
+        .map((tool) =>
+          !mode || mode === "coordinator" ? tool : describeWorkerTool(tool, mode, depth),
+        ),
+  };
 }
 
 let cachedCanonicalToolIds: ReadonlySet<string> | null = null;
@@ -356,9 +405,10 @@ export function validateWorkerAssignment(input: {
   }
 
   const allowed = (tool: string, mode: WorkerMode) =>
-    passesRosterAllowlist(tool, spec.persistentAgent) &&
     hasToolRuntime(tool, hasSandbox, input.hasRepoTools) &&
-    (workerModeIncludes(tool, mode, depth) || Boolean(readOnlyConnectorNames?.has(tool)));
+    fleetToolPolicy(spec.persistentAgent, mode, depth, (name) =>
+      readOnlyConnectorNames?.has(name) ? "read" : undefined,
+    ).allows(tool);
   const disallowed = [...requested].filter((tool) => !allowed(tool, spec.mode));
   if (disallowed.length === 0) {
     return { ok: true, disallowedTools: [] };
@@ -379,68 +429,56 @@ export function validateWorkerAssignment(input: {
   };
 }
 
-function workerToolCatalog(
-  spec: DelegatedWorkerSpec,
+function describeWorkerTool(
+  { name, description }: ToolDescription,
+  mode: WorkerMode,
   depth: number,
-  ctx: BuiltInToolContext,
-): ToolDescription[] {
-  const { mode } = spec;
-  const builtIns = builtInToolCatalog(
-    !ctx.isReplay && Boolean(ctx.sandboxManager),
-    ctx.hasRepoTools ?? true,
-  )
-    .filter(({ name }) => workerModeIncludes(name, mode, depth))
-    .map(({ name, description }) => {
-      if (name === "sandbox.fs" && mode !== "coder") {
-        return {
-          name,
-          description:
-            '(read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
-        };
-      }
-      if (name === "sandbox.worktree" && mode === "read_only") {
-        return {
-          name,
-          description:
-            '(read-only) — List existing worktrees | args: { op: "list", repoDir: string }',
-        };
-      }
-      if (name === "sandbox.devEnv") {
-        return {
-          name,
-          description:
-            mode === "coder"
-              ? '— Inspect/bootstrap deps & synthetic data, start persistent local dev services, check status, and tail service/worker logs | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, services?: [{ id, name, command, cwd?, port?, healthUrl? }], serviceId?: string, tailLines?: number }'
-              : mode === "read_only"
-                ? '(read-only) — Inspect dev stack readiness, service status, or service logs | args: { op: "inspect"|"status"|"logs", repoDir?: string, serviceId?: string, tailLines?: number }'
-                : '— Inspect dev stack readiness, check active services, tail service/worker logs, or discover/healthcheck full-stack PR preview environments | args: { op: "inspect"|"status"|"logs"|"preview", repoDir?: string, serviceId?: string, tailLines?: number, repo?: string, prNumber?: number, branch?: string }',
-        };
-      }
-      if (name === "workspace.writeFile" && mode === "manager") {
-        return {
-          name,
-          description:
-            "(agents/* only) — Persist a reusable specialist blueprint under agents/<role>.md | args: { path: string, content: string }",
-        };
-      }
-      if (name === "fleet.delegate") {
-        return {
-          name,
-          description: `— Spawn 1-4 parallel child workers (${depth + 1 < MAX_DELEGATION_DEPTH ? "manager, " : ""}read_only, coder, or verify; set async: true to run non-blocking) with optional entityKey continuity | args: { specialists: [{ role: string, mode?: "${depth + 1 < MAX_DELEGATION_DEPTH ? 'manager"|"read_only' : "read_only"}"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }`,
-        };
-      }
-      if (name === "fleet.extendTurns") {
-        return {
-          name,
-          description:
-            "— Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
-        };
-      }
-      return { name, description };
-    });
-  return [...builtIns, ...(ctx.readOnlyConnectors?.tools ?? [])].filter(({ name }) =>
-    passesRosterAllowlist(name, spec.persistentAgent),
-  );
+): ToolDescription {
+  if (name === "sandbox.fs" && mode !== "coder") {
+    return {
+      name,
+      description:
+        '(read-only) — list, read, or search files inside /workspace | args: { op: "list"|"read"|"search", path?: string, startLine?: number, endLine?: number, query?: string }',
+    };
+  }
+  if (name === "sandbox.worktree" && mode === "read_only") {
+    return {
+      name,
+      description: '(read-only) — List existing worktrees | args: { op: "list", repoDir: string }',
+    };
+  }
+  if (name === "sandbox.devEnv") {
+    return {
+      name,
+      description:
+        mode === "coder"
+          ? '— Inspect/bootstrap deps & synthetic data, start persistent local dev services, check status, and tail service/worker logs | args: { op: "inspect"|"bootstrap"|"start"|"status"|"logs", repoDir?: string, installBrowser?: boolean, runSeed?: boolean, services?: [{ id, name, command, cwd?, port?, healthUrl? }], serviceId?: string, tailLines?: number }'
+          : mode === "read_only"
+            ? '(read-only) — Inspect dev stack readiness, service status, or service logs | args: { op: "inspect"|"status"|"logs", repoDir?: string, serviceId?: string, tailLines?: number }'
+            : '— Inspect dev stack readiness, check active services, tail service/worker logs, or discover/healthcheck full-stack PR preview environments | args: { op: "inspect"|"status"|"logs"|"preview", repoDir?: string, serviceId?: string, tailLines?: number, repo?: string, prNumber?: number, branch?: string }',
+    };
+  }
+  if (name === "workspace.writeFile" && mode === "manager") {
+    return {
+      name,
+      description:
+        "(agents/* only) — Persist a reusable specialist blueprint under agents/<role>.md | args: { path: string, content: string }",
+    };
+  }
+  if (name === "fleet.delegate") {
+    return {
+      name,
+      description: `— Spawn 1-${MAX_PARALLEL_WORKERS} parallel child workers (subject to available slots across the run) (${depth + 1 < MAX_DELEGATION_DEPTH ? "manager, " : ""}read_only, coder, or verify; set async: true to run non-blocking) with optional entityKey continuity | args: { specialists: [{ role: string, mode?: "${depth + 1 < MAX_DELEGATION_DEPTH ? 'manager"|"read_only' : "read_only"}"|"coder"|"verify", tier?: "lead"|"specialist"|"fast", entityKey?: string, task: string, maxSteps?: number }], async?: boolean }`,
+    };
+  }
+  if (name === "fleet.extendTurns" && depth > 0) {
+    return {
+      name,
+      description:
+        "— Request up to +6 extra turns (max 2 extensions, ceiling 28 steps) if you are actively making concrete progress toward your goal and need more steps to finish/verify (gated by live daily budget & progress) | args: { extraSteps: number, reason: string }",
+    };
+  }
+  return { name, description };
 }
 
 function parseWorkerAction(raw: string): WorkerAction {
@@ -506,11 +544,18 @@ export async function runDelegatedWorker(
   preallocated?: { readonly workerId: string; readonly spawnSeq: number },
 ): Promise<DelegatedWorkerResult> {
   const model = ctx.fleetModels[spec.tier];
-  const catalog = workerToolCatalog(spec, depth, ctx);
+  const policy = fleetToolPolicy(spec.persistentAgent, spec.mode, depth, (name) =>
+    ctx.readOnlyConnectors?.has(name) ? "read" : undefined,
+  );
+  const catalog = policy.catalog([
+    ...builtInToolCatalog(!ctx.isReplay && Boolean(ctx.sandboxManager), ctx.hasRepoTools ?? true),
+    ...(ctx.readOnlyConnectors?.tools ?? []),
+  ]);
   const nativeTools =
     !ctx.isReplay && supportsNativeTools(ctx.orgModel)
       ? buildNativeTools(catalog, WORKER_STEP_JSON_SCHEMA)
       : undefined;
+  const offers = (name: string) => catalog.some((tool) => tool.name === name);
   const canUseWorkspaceDisk = !ctx.isReplay || Boolean(ctx.hasReplayWorkspace);
   const spawnSeq = preallocated?.spawnSeq ?? ctx.nextSeq();
   const workerId = preallocated?.workerId ?? `w_${depth}_${spawnSeq}`;
@@ -522,7 +567,7 @@ export async function runDelegatedWorker(
     read_only:
       "You are a READ-ONLY investigator. Inspect real files, data, wiki pages, or docs directly with your tools, then return a compressed, exact report with concrete citations and zero filler. Never mutate files.",
     coder:
-      "You are the PERSISTENT DELIVERABLE OWNER for this work item from end to end. Inspect current state, sync/refresh upstream sources if needed (e.g. sandbox.repoSync), implement the complete solution cleanly, run automated checks (reusing recorded passing checks at unchanged revisions), resolve any open verification findings directly when resumed, commit/prepare the final deliverable cleanly, and return exact modified paths, revision state, and verification evidence. Do not split your own deliverable into extra handoffs.",
+      "You are the PERSISTENT DELIVERABLE OWNER for this work item from end to end. Inspect current state, sync/refresh upstream sources if needed, implement the complete solution cleanly, run automated checks (reusing recorded passing checks at unchanged revisions), resolve any open verification findings directly when resumed, commit/prepare the final deliverable cleanly, and return exact modified paths, revision state, and verification evidence. Do not split your own deliverable into extra handoffs.",
     verify:
       'You are an INDEPENDENT VERIFIER in a fresh context window (incremental verification). You did NOT author the changes. First check Recorded Execution & Verification Evidence and Verification Freshness: reuse recorded passing checks whose revision matches the current state, and focus verification strictly on what changed or remains unverified. Verify guardrails, correctness, and zero bloat, then return strictly verdict "pass" or "fail" with concrete findings and `verifiedScopes` so the same owner can fix targeted issues if anything fails. Never edit files.',
     manager: `You are an OPTIONAL PARALLEL COORDINATOR (depth ${depth}) ONLY for multiple genuinely independent deliverables. NEVER delegate single-deliverable step chains (no separate author -> editor -> rebaser -> verifier micro-agents on one item). Assign at most ONE persistent owner per independent deliverable, reuse recorded check receipts instead of re-running completed checks, and synthesize final results cleanly.`,
@@ -541,8 +586,13 @@ export async function runDelegatedWorker(
       : `You are "${spec.role}", a specialized worker in a Horizon crew fleet.`,
     nativeTools
       ? nativeToolInstructions
-      : "IMPORTANT TOOL PROTOCOL: Tools listed below are executed by the Horizon host proxy (NOT native CLI function tools). Never claim you lack sandbox/tool access and NEVER emit XML <invoke> tags — reply with strictly ONE raw JSON object in the tool_call format below; Horizon runs it relative to your workspace root (cloned repos live under repos/<repo>, worktrees under worktrees/<name> — use relative paths, never literal /workspace/...) and returns the JSON observation on the next turn.",
-    "OPERATING DISCIPLINE: (1) Follow Authoritative Operating Brief precedence — active human steering & learned Inbox rulings ALWAYS supersede conflicting older thresholds/notes in PLAN.md, MEMORY.md, KPI descriptions, or agents/*.md. (2) Inspect discovered SKILL.md files and preloaded Durable Work Queue state before starting; respect the anti-reopen gate on closed (`already_covered`/`rejected`/`delivered`/`completed`) items. (3) Audit existing prior art before building anything new and record `existingPriorArt` via `work.upsert`. (4) REUSE Recorded Execution Evidence: never re-run identical passing checks/tests on an unchanged revision — inspect recorded receipts (`work.getEvidence`) and only verify what changed. (5) For recurring data joins or checks, author reusable Python software under `software/` (`import horizon_rpc`) and run via `sandbox.runCode`.",
+      : "The host executes the listed tools. Reply with one raw JSON object per turn. Use workspace-relative paths (repos/<repo>, worktrees/<name>).",
+    "Follow current human steering and Inbox decisions over older notes. Check prior work and reuse passing checks at the same revision. Use only tools offered to you. If a dependency is missing, report it once with the relevant evidence.",
+    ...(spec.mode === "coder" && offers("sandbox.runCode")
+      ? [
+          "Reuse programs under software/ for recurring checks. Use horizon_rpc for authenticated calls.",
+        ]
+      : []),
     modeInstructions[spec.mode],
     ...(spec.mode === "verify" && ctx.verifierAgentSpec?.prompt
       ? [
@@ -552,11 +602,9 @@ export async function runDelegatedWorker(
         ]
       : []),
     ...(spec.mode === "verify" && evalHarnessPaths.length > 0
-      ? [
-          `Automated crew regression evals to execute via sandbox.runCode: ${evalHarnessPaths.join(", ")}`,
-        ]
+      ? [`Crew regression checks: ${evalHarnessPaths.join(", ")}`]
       : []),
-    ...(playbookPaths.length > 0
+    ...(offers("workspace.readFile") && playbookPaths.length > 0
       ? [
           `Available crew skills & routines (inspect via workspace.readFile when relevant): ${playbookPaths.slice(0, 8).join(", ")}`,
         ]
@@ -600,9 +648,8 @@ export async function runDelegatedWorker(
   const evidenceDigest = canUseWorkspaceDisk
     ? formatEvidenceLedgerDigest(ctx.crewDir, spec.entityKey, 8)
     : "";
-  const currentRevisionFingerprint = canUseWorkspaceDisk
-    ? computeWorkspaceFingerprint(ctx.crewDir)
-    : undefined;
+  const review =
+    spec.mode === "verify" && canUseWorkspaceDisk ? beginReview(ctx.crewDir) : undefined;
   let verifierFreshnessNote = "";
   if (canUseWorkspaceDisk && spec.mode === "verify" && spec.entityKey) {
     const matchedItem = readBacklog(ctx.crewDir).find(
@@ -610,7 +657,10 @@ export async function runDelegatedWorker(
     );
     if (matchedItem) {
       const freshness = evaluateVerificationFreshness(matchedItem.verificationReceipts, {
-        ...(currentRevisionFingerprint ? { currentRevisionFingerprint } : {}),
+        currentRevisionFingerprint: currentReviewRevision(
+          ctx.crewDir,
+          matchedItem.verificationReceipts.at(-1),
+        ),
         ...(spec.changedScopes ? { changedScopes: spec.changedScopes } : {}),
       });
       verifierFreshnessNote = `INCREMENTAL VERIFICATION FRESHNESS (${matchedItem.id}): status=${freshness.status} — ${freshness.reason}${
@@ -665,7 +715,7 @@ export async function runDelegatedWorker(
         authoritativeBrief,
         ...(agentCraftMemory
           ? [
-              `Your Persistent Agent Craft Memory (${spec.persistentAgent?.memoryPath ?? "memory/agents"} — update via agent.updateMemory when learning durable patterns):\n${agentCraftMemory}`,
+              `Your Persistent Agent Craft Memory (${spec.persistentAgent?.memoryPath ?? "memory/agents"}):\n${agentCraftMemory}`,
             ]
           : []),
         ...(boundSkillBlocks.length > 0
@@ -690,17 +740,13 @@ export async function runDelegatedWorker(
   let finalVerdict: "pass" | "fail" | undefined;
   let finalOutput = "";
   const modelLabel = `${model} · ${spec.role} [${spec.mode}${depth > 1 ? ` d${depth}` : ""}]`;
-  // Each manager owns its own scoped BackgroundWorkerPool (structured concurrency):
-  // child completions never leak to the parent pool, and all children settle before this manager exits.
-  const scopedPool =
-    spec.mode === "manager" && depth < MAX_DELEGATION_DEPTH
-      ? createBackgroundWorkerPool()
-      : undefined;
+  const scopedPool = ctx.workerPool;
 
   ctx.recordEvent({
     seq: spawnSeq,
     atMs: ctx.nowMs(),
     kind: "worker_status",
+    ...(spec.persistentAgent ? { agentId: spec.persistentAgent.id } : {}),
     workerId,
     parentId,
     role: spec.role,
@@ -796,6 +842,7 @@ export async function runDelegatedWorker(
       seq: ctx.nextSeq(),
       atMs: turnStart,
       kind: "llm_turn",
+      workerId,
       model: modelLabel,
       durationMs: Math.max(0, turnEnd - turnStart),
       inputTokens: res.inputTokens,
@@ -837,7 +884,8 @@ export async function runDelegatedWorker(
     const toolStartMs = ctx.nowMs();
     let observation: unknown;
     let effect: "read" | "write" = "read";
-    if (action.tool === "fleet.extendTurns") {
+    const permitted = policy.allows(action.tool, action.args);
+    if (permitted && action.tool === "fleet.extendTurns") {
       const requested = Math.floor(Number(action.args.extraSteps ?? 4));
       const reason = typeof action.args.reason === "string" ? action.args.reason.trim() : "";
       const budget = ctx.getLiveBudgetStatus?.();
@@ -891,11 +939,7 @@ export async function runDelegatedWorker(
         };
       }
     } else {
-      const isAllowed =
-        passesRosterAllowlist(action.tool, spec.persistentAgent) &&
-        (isToolAllowedForWorker(action.tool, action.args, spec.mode, depth) ||
-          Boolean(ctx.readOnlyConnectors?.has(action.tool)));
-      if (!isAllowed) {
+      if (!permitted) {
         observation = {
           error: "tool_disallowed_for_worker_mode",
           tool: action.tool,
@@ -910,9 +954,8 @@ export async function runDelegatedWorker(
           delegationDepth: depth,
           parentWorkerId: workerId,
           ...(spec.entityKey ? { activeEntityKey: spec.entityKey } : {}),
-          ...(spec.persistentAgent ? { activeAgentNode: spec.persistentAgent } : {}),
+          activeAgentNode: spec.persistentAgent,
           activeActor: `${spec.role} (${spec.mode})`,
-          ...(scopedPool ? { workerPool: scopedPool } : { workerPool: undefined }),
         };
         const outcome = await dispatchBuiltIn(childCtx, {
           tool: action.tool,
@@ -936,6 +979,7 @@ export async function runDelegatedWorker(
       }
     }
 
+    review?.inspect(action.tool, effect, observation);
     toolCalls += 1;
     const toolEndMs = ctx.nowMs();
     ctx.recordEvent({
@@ -972,7 +1016,9 @@ export async function runDelegatedWorker(
         ? ` (${activeChildren.length} child worker(s) still running: ${activeChildren.map((w) => w.role).join(", ")})`
         : "";
     const canExtend =
-      extensionsUsed < MAX_WORKER_TURN_EXTENSIONS && currentMaxSteps < MAX_WORKER_ADAPTIVE_STEPS;
+      offers("fleet.extendTurns") &&
+      extensionsUsed < MAX_WORKER_TURN_EXTENSIONS &&
+      currentMaxSteps < MAX_WORKER_ADAPTIVE_STEPS;
     const extendHint = canExtend
       ? " Or call fleet.extendTurns if actively finishing an unmet goal step."
       : "";
@@ -994,10 +1040,14 @@ export async function runDelegatedWorker(
   if (!finalOutput) {
     finalOutput = `Completed ${stepsUsed}/${currentMaxSteps} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
-  // An independent verifier that executed ZERO inspection/verification tools cannot claim "pass".
-  if (spec.mode === "verify" && finalVerdict === "pass" && toolCalls === 0) {
+  const result = review?.finish();
+  if (spec.mode === "verify" && completedWithFinal && !finalVerdict) {
     finalVerdict = "fail";
-    finalOutput = `Verification rejected: verifier declared "pass" without executing any inspection/verification tool.\n${finalOutput}`;
+    finalOutput = "Verification rejected: no verdict returned.";
+  }
+  if (spec.mode === "verify" && finalVerdict === "pass" && (!toolCalls || result?.error)) {
+    finalVerdict = "fail";
+    finalOutput = `Verification rejected: ${result?.error ?? "No successful inspection."}`;
   }
   const completionStatus: WorkerCompletionStatus = exitedMalformed
     ? "malformed"
@@ -1005,12 +1055,15 @@ export async function runDelegatedWorker(
       ? "failed"
       : hitStepLimit
         ? "exhausted"
-        : "completed";
+        : completedWithFinal
+          ? "completed"
+          : "failed";
 
-  if (canUseWorkspaceDisk && spec.entityKey && !exitedMalformed) {
+  if (canUseWorkspaceDisk && spec.entityKey && completedWithFinal) {
     const finishNow = ctx.nowMs();
     const stamp = new Date(finishNow).toISOString().slice(0, 19);
-    const endRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
+    const endRevisionFingerprint =
+      result?.revisionFingerprint ?? computeWorkspaceFingerprint(ctx.crewDir);
     appendEntityMemory(
       ctx.crewDir,
       spec.entityKey,
@@ -1018,7 +1071,11 @@ export async function runDelegatedWorker(
     );
     // Persist owner continuity for end-to-end deliverable owners so future follow-ups or
     // verification failures resume this SAME owner with full working context.
-    if (spec.mode === "coder" || spec.mode === "manager" || spec.mode === "read_only") {
+    if (
+      spec.mode === "coder" ||
+      spec.mode === "manager" ||
+      (spec.mode === "read_only" && !readPersistentOwnerState(ctx.crewDir, spec.entityKey))
+    ) {
       savePersistentOwnerCheckpoint(ctx.crewDir, {
         entityKey: spec.entityKey,
         ownerRole: spec.role,
@@ -1036,14 +1093,16 @@ export async function runDelegatedWorker(
         ctx.crewDir,
         {
           id: spec.entityKey,
-          verifier: spec.role,
+          verifier: spec.persistentAgent?.id ?? spec.role,
           verdict: finalVerdict,
           summary: finalOutput.slice(0, 400),
           provenance: ctx.isReplay ? "replayed" : "recorded",
           revisionFingerprint: endRevisionFingerprint,
-          ...(spec.changedScopes && spec.changedScopes.length > 0
-            ? { verifiedScopes: spec.changedScopes }
-            : {}),
+          ...(result?.verifiedScopes.length
+            ? { verifiedScopes: result.verifiedScopes }
+            : spec.changedScopes?.length
+              ? { verifiedScopes: spec.changedScopes }
+              : {}),
         },
         finishNow,
       );
@@ -1062,14 +1121,14 @@ export async function runDelegatedWorker(
     seq: ctx.nextSeq(),
     atMs: ctx.nowMs(),
     kind: "worker_status",
+    ...(spec.persistentAgent ? { agentId: spec.persistentAgent.id } : {}),
     workerId,
     parentId,
     role: spec.role,
     mode: spec.mode,
     depth,
     model,
-    status:
-      completionStatus === "malformed" || completionStatus === "failed" ? "failed" : "completed",
+    status: completionStatus === "completed" ? "completed" : "failed",
     completionStatus,
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
     stepsUsed,

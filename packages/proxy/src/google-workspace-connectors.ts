@@ -1,6 +1,6 @@
 import type { ConnectorOptions } from "./connectors.js";
 import { listOAuthAccountsFromSecret, resolveOAuthAccessToken } from "./gmail-connector.js";
-import type { RpcToolDefinition } from "./types.js";
+import { type RpcToolDefinition, connectorWriteError } from "./types.js";
 
 const GCAL_API_BASE = "https://www.googleapis.com/calendar/v3";
 const GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
@@ -213,7 +213,7 @@ export function createGoogleCalendarConnectorTools(
           account,
         );
         if (!res.ok) {
-          throw new Error(`Google Calendar createEvent failed (HTTP ${res.status})`);
+          throw connectorWriteError("Google Calendar createEvent", res.status);
         }
         const created = (await res.json()) as { id?: string; htmlLink?: string };
         return {
@@ -265,7 +265,7 @@ export function createGoogleCalendarConnectorTools(
           account,
         );
         if (!res.ok) {
-          throw new Error(`Google Calendar updateEvent failed (HTTP ${res.status})`);
+          throw connectorWriteError("Google Calendar updateEvent", res.status);
         }
         const updated = (await res.json()) as { id?: string; htmlLink?: string; summary?: string };
         return {
@@ -297,7 +297,7 @@ export function createGoogleCalendarConnectorTools(
           account,
         );
         if (!res.ok && res.status !== 204) {
-          throw new Error(`Google Calendar deleteEvent failed (HTTP ${res.status})`);
+          throw connectorWriteError("Google Calendar deleteEvent", res.status);
         }
         return { ok: true, deleted: true, eventId, calendarId };
       },
@@ -501,7 +501,7 @@ export function createGoogleDriveConnectorTools(
           account,
         );
         if (!res.ok) {
-          throw new Error(`Google Drive createDoc failed (HTTP ${res.status})`);
+          throw connectorWriteError("Google Drive createDoc", res.status);
         }
         const created = (await res.json()) as { id?: string; name?: string; webViewLink?: string };
         return {

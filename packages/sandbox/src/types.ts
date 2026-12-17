@@ -44,6 +44,8 @@ export interface SandboxDriver {
     timeoutMs?: number,
     extraEnv?: Readonly<Record<string, string>>,
   ): Promise<ExecResult>;
+  /** False only on confirmed expiry. Transport uncertainty must never retry a command. */
+  isAlive?(handle: SandboxHandle): Promise<boolean>;
   pause?(handle: SandboxHandle): Promise<void>;
   resume?(handle: SandboxHandle): Promise<void>;
   stop(handle: SandboxHandle): Promise<void>;

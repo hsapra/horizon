@@ -176,6 +176,26 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+// A suggested measure can be useful without a goalpost. A target can stop
+// dispatch, so keep the approved value or require a literal from the brief.
+function planMetrics(raw: unknown, brief: string, existing: CrewPlan["kpis"] = []) {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const label = asNonEmptyString(entry.label);
+    if (!label) return [];
+    const proposed = asNonEmptyString(entry.target);
+    const prior = existing.find((m) => m.label === label)?.target;
+    if (!proposed || proposed === prior) return [{ label, target: prior ?? "Tracked" }];
+    const literal = proposed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const supplied = new RegExp(
+      `(?<![\\p{L}\\p{N}.,$€£<>≤≥=])${literal}(?![\\p{L}\\p{N}%]|[.,]\\d)`,
+      "u",
+    ).test(brief);
+    return [{ label, target: supplied ? proposed : (prior ?? "Tracked") }];
+  });
+}
+
 function normalizePlan(
   raw: Record<string, unknown>,
   goal: string,
@@ -190,18 +210,7 @@ function normalizePlan(
     ? (raw.domain as CrewDomain)
     : fallback.domain;
 
-  const rawKpis = Array.isArray(raw.kpis) ? raw.kpis : [];
-  const kpis = rawKpis
-    .flatMap((k) => {
-      if (!k || typeof k !== "object") {
-        return [];
-      }
-      const rec = k as Record<string, unknown>;
-      const label = asNonEmptyString(rec.label);
-      const target = asNonEmptyString(rec.target);
-      return label && target ? [{ label, target }] : [];
-    })
-    .slice(0, 3);
+  const kpis = planMetrics(raw.kpis, goal).slice(0, 3);
 
   const rawSources = Array.isArray(raw.sources)
     ? raw.sources
@@ -405,7 +414,7 @@ export async function planCrewWithModel(
             "Synthesize a concrete, domain-accurate Horizon CrewPlan as ONE JSON object (no markdown prose outside JSON) with these exact keys:",
             '- "name": short clean crew name (2-5 words, NOT the raw prompt)',
             '- "domain": one of "revenue" | "account-management" | "recruiting" | "procurement" | "risk" (use "risk" for security/engineering/incident triage)',
-            '- "kpis": array of 2-3 objects { "label": string, "target": string } matching the exact targets requested (e.g. "< 20m", "≥ 95%", "≥ 80%")',
+            '- "kpis": choose useful outcome measures as [{"label":string,"target":string}]. Copy targets verbatim from the brief. If no threshold was requested use "Tracked".',
             '- "sources": array of 1-3 real context sources actually connected or referenced above',
             '- "trigger": { "kind": "webhook" | "schedule" | "event" | "slack", "label": string }',
             '- "scripts": array of reusable deterministic software modules this crew will build & maintain under software/ ({ "path": "software/...", "does": "short 6-10 word description" }) — include as many or as few as the goal genuinely warrants',
@@ -510,6 +519,7 @@ export async function refineCrewPlanWithModel(
               "Rules:",
               "- Only use `ownerId` and `collaboratorIds` values from the provided Org Members list.",
               "- When modifying `collaboratorIds`, `channels`, `kpis`, or `guardrails`, return the complete updated array for that field (preserving existing untouched entries).",
+              '- Preserve existing targets. Quote new targets verbatim from the request or use "Tracked".',
               "- Never invent fake member IDs or disconnected channels not asked for by the user.",
             ].join("\n"),
           },
@@ -592,17 +602,7 @@ export async function refineCrewPlanWithModel(
       };
     }
     if (Array.isArray(parsed.kpis)) {
-      const nextKpis = parsed.kpis
-        .filter(
-          (k): k is Record<string, unknown> =>
-            typeof k === "object" && k !== null && !Array.isArray(k),
-        )
-        .map((k) => ({
-          label: typeof k.label === "string" ? k.label.trim() : "",
-          target: typeof k.target === "string" && k.target.trim() ? k.target.trim() : "Tracked",
-        }))
-        .filter((k) => k.label.length > 0)
-        .slice(0, 8);
+      const nextKpis = planMetrics(parsed.kpis, cleanMsg, plan.kpis).slice(0, 8);
       if (nextKpis.length > 0) {
         next = { ...next, kpis: nextKpis };
       }

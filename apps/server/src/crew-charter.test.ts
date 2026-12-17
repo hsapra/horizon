@@ -784,7 +784,16 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
     const { cp, baseUrl } = await bootServer({
       fetchImpl: async (_input, init) => {
         requests.push(new Headers(init?.headers).get("authorization"));
-        return scriptedOpenAiReply(init, JSON.stringify({ name: "Invoice Review" }));
+        return scriptedOpenAiReply(
+          init,
+          JSON.stringify({
+            name: "Invoice Review",
+            kpis: [
+              { label: "Missing orders", target: "10%" },
+              { label: "Review time", target: "< 5m" },
+            ],
+          }),
+        );
       },
     });
     const headers = authHeaders(cp.adminToken);
@@ -797,16 +806,30 @@ describe("crew charter ownership, team scoping, and two-way Slack Inbox", () => 
       const res = await fetch(`${baseUrl}/api/crews/plan`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ goal: "Review invoices for missing purchase orders" }),
+        body: JSON.stringify({
+          goal: "Review invoices for missing purchase orders in < 5m. Include amounts up to 110% of estimate.",
+        }),
       });
       expect(res.status).toBe(200);
       return res.json();
     };
-    expect(await plan()).toMatchObject({ source: "fallback" });
+    expect(await plan()).toMatchObject({
+      source: "fallback",
+      plan: { kpis: [{ target: "Tracked" }] },
+    });
     expect(requests).toEqual([]);
 
     cp.secretVault.setNamed("llm:openai", "test-planner");
-    expect(await plan()).toMatchObject({ source: "llm", plan: { name: "Invoice Review" } });
+    expect(await plan()).toMatchObject({
+      source: "llm",
+      plan: {
+        name: "Invoice Review",
+        kpis: [
+          { label: "Missing orders", target: "Tracked" },
+          { label: "Review time", target: "< 5m" },
+        ],
+      },
+    });
     expect(requests).toEqual(["Bearer test-planner"]);
   });
 

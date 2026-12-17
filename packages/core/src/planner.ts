@@ -129,7 +129,7 @@ export function draftCrewPlan(goalText: string): CrewPlan {
     goal,
     ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
     ...(channels.length > 0 ? { channels } : {}),
-    kpis: [{ label: "Goal completion rate", target: "≥ 95%" }],
+    kpis: [{ label: "Goal completion rate", target: "Tracked" }],
     sources: ["connected workspace context", "recorded execution history", "org-wiki playbooks"],
     trigger: { kind: "event", label: "Inbound event or scheduled goal check" },
     scripts: [

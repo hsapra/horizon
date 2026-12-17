@@ -485,7 +485,7 @@ export async function handleMutatingCrewRoutes(
     if (resolveScopedConnectorSecret(ctx.secretVault, "slack", caller.userId)) {
       connectedConnectors.push("Slack");
     }
-    for (const s of ctx.getMcpServers()) {
+    for (const s of ctx.getMcpServers(caller.userId)) {
       if (s.status === "connected") {
         connectedConnectors.push(s.name);
       }

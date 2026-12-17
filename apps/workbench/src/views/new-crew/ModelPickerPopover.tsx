@@ -317,9 +317,8 @@ export function ModelPickerPopover({
   const [railTab, setRailTab] = useState<"favorites" | ModelProvider>(activeMatch.providerId);
   const [query, setQuery] = useState("");
   const [favorites, setFavorites] = useState<readonly string[]>(() => loadFavorites());
-  const [focusedKey, setFocusedKey] = useState<string | null>(
-    active ? (activeMatch.family?.key ?? null) : null,
-  );
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLLIElement>>(new Map());
 
   function toggleFavorite(key: string) {
     setFavorites((prev) => {
@@ -356,43 +355,76 @@ export function ModelPickerPopover({
       : source;
   }, [railTab, allConnectedFamilies, favorites, selectedProvider, query]);
 
-  const focusedFamily =
-    visibleFamilies.find((f) => f.key === focusedKey) ??
-    (activeMatch.family && visibleFamilies.some((f) => f.key === activeMatch.family?.key)
-      ? activeMatch.family
-      : visibleFamilies[0]) ??
-    null;
-
-  const focusedProvider = focusedFamily
-    ? (providers.find((p) => p.id === focusedFamily.providerId) ?? null)
-    : selectedProvider;
+  const reasoningFamily = activeMatch.family;
+  const reasoningProvider = reasoningFamily
+    ? (providers.find((p) => p.id === reasoningFamily.providerId) ?? null)
+    : null;
 
   const currentSpeed: SpeedMode = active?.speedMode ?? "standard";
 
-  // Keyboard shortcuts: Cmd+1..Cmd+9 pick visible models directly while popover is open
+  // Keyboard shortcuts: Cmd+1..Cmd+9 pick visible models directly; ArrowUp/ArrowDown highlight rows
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const num = Number(e.key);
+        if (num >= 1 && num <= 9) {
+          const fam = visibleFamilies[num - 1];
+          if (!fam) {
+            return;
+          }
+          const prov = providers.find((p) => p.id === fam.providerId);
+          if (prov?.connected) {
+            e.preventDefault();
+            const eff =
+              fam.efforts.find((opt) => opt.effort === activeMatch.effort) ?? fam.efforts[0];
+            void onSelect(prov, eff?.modelId ?? fam.defaultModelId, eff?.effort, currentSpeed);
+          }
+        }
         return;
       }
-      const num = Number(e.key);
-      if (num >= 1 && num <= 9) {
-        const fam = visibleFamilies[num - 1];
-        if (!fam) {
-          return;
+      if (e.metaKey || e.ctrlKey || e.altKey || visibleFamilies.length === 0) {
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const currentIdx = visibleFamilies.findIndex((f) => f.key === highlightedKey);
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          currentIdx === -1
+            ? delta > 0
+              ? 0
+              : visibleFamilies.length - 1
+            : (currentIdx + delta + visibleFamilies.length) % visibleFamilies.length;
+        const nextFam = visibleFamilies[nextIdx];
+        if (nextFam) {
+          setHighlightedKey(nextFam.key);
+          rowRefs.current.get(nextFam.key)?.scrollIntoView({ block: "nearest" });
         }
-        const prov = providers.find((p) => p.id === fam.providerId);
-        if (prov?.connected) {
+      } else if (
+        e.key === "Enter" &&
+        e.target instanceof HTMLInputElement &&
+        highlightedKey !== null
+      ) {
+        const fam = visibleFamilies.find((f) => f.key === highlightedKey);
+        const prov = fam ? providers.find((p) => p.id === fam.providerId) : null;
+        if (fam && prov?.connected) {
           e.preventDefault();
-          const eff =
-            fam.efforts.find((opt) => opt.effort === activeMatch.effort) ?? fam.efforts[0];
-          void onSelect(prov, eff?.modelId ?? fam.defaultModelId, eff?.effort, currentSpeed);
+          const matched =
+            fam.efforts.find((opt) => opt.effort === activeMatch.effort) ??
+            fam.efforts.find((opt) => opt.effort === "medium") ??
+            fam.efforts[0];
+          void onSelect(
+            prov,
+            matched?.modelId ?? fam.defaultModelId,
+            matched?.effort,
+            currentSpeed,
+          );
         }
       }
     }
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [visibleFamilies, providers, activeMatch.effort, currentSpeed, onSelect]);
+  }, [visibleFamilies, providers, activeMatch.effort, currentSpeed, highlightedKey, onSelect]);
 
   function pickFamily(fam: ModelFamily, effortOverride?: ReasoningEffort) {
     const prov = providers.find((p) => p.id === fam.providerId);
@@ -408,7 +440,7 @@ export function ModelPickerPopover({
   }
 
   function setSpeed(nextSpeed: SpeedMode) {
-    const targetFam = focusedFamily ?? activeMatch.family;
+    const targetFam = activeMatch.family;
     const prov = targetFam
       ? providers.find((p) => p.id === targetFam.providerId)
       : connectedProviders[0];
@@ -423,7 +455,8 @@ export function ModelPickerPopover({
   }
 
   const showReasoningPane =
-    (railTab === "favorites" || selectedProvider?.status === "connected") && Boolean(focusedFamily);
+    (railTab === "favorites" || selectedProvider?.status === "connected") &&
+    Boolean(reasoningFamily && reasoningProvider?.connected);
   const favoritesStillLoading =
     railTab === "favorites" &&
     favorites.length > 0 &&
@@ -580,16 +613,23 @@ export function ModelPickerPopover({
               <ul className="space-y-0.5">
                 {visibleFamilies.map((fam, idx) => {
                   const isActive = activeMatch.family?.key === fam.key;
-                  const isFocused = focusedFamily?.key === fam.key;
+                  const isHighlighted = highlightedKey === fam.key;
                   const isFav = favorites.includes(fam.key);
                   return (
                     <li
                       key={fam.key}
-                      onMouseEnter={() => setFocusedKey(fam.key)}
+                      ref={(el) => {
+                        if (el) {
+                          rowRefs.current.set(fam.key, el);
+                        } else {
+                          rowRefs.current.delete(fam.key);
+                        }
+                      }}
+                      data-highlighted={isHighlighted ? "true" : undefined}
                       className={`group flex items-center gap-1 rounded-[7px] pr-1.5 transition-colors duration-150 ${
                         isActive
                           ? "bg-[var(--accent-soft)] text-[var(--ink)]"
-                          : isFocused
+                          : isHighlighted
                             ? "bg-[var(--surface-hover)] text-[var(--ink)]"
                             : "text-[var(--ink)] hover:bg-[var(--surface-hover)]"
                       }`}
@@ -597,7 +637,7 @@ export function ModelPickerPopover({
                       <button
                         type="button"
                         disabled={saving}
-                        onFocus={() => setFocusedKey(fam.key)}
+                        onFocus={() => setHighlightedKey(fam.key)}
                         onClick={() => pickFamily(fam)}
                         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left disabled:cursor-not-allowed"
                       >
@@ -637,26 +677,24 @@ export function ModelPickerPopover({
           </div>
         </div>
 
-        {/* Right pane: granular Reasoning Effort selector */}
-        {showReasoningPane && focusedFamily ? (
+        {/* Right pane: granular Reasoning Effort selector for the currently selected model */}
+        {showReasoningPane && reasoningFamily ? (
           <div className="flex w-[184px] shrink-0 flex-col border-l border-[var(--border)]">
             <div className="flex items-baseline justify-between gap-2 border-b border-[var(--border)] px-3 py-2 text-[12px]">
               <span className="font-medium text-[var(--muted)]">Reasoning</span>
-              <span className="truncate text-[var(--faint)]">{focusedFamily.shortLabel}</span>
+              <span className="truncate text-[var(--faint)]">{reasoningFamily.shortLabel}</span>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-              {focusedFamily.efforts.length > 0 ? (
+              {reasoningFamily.efforts.length > 0 ? (
                 <ul className="space-y-0.5">
-                  {focusedFamily.efforts.map((opt) => {
-                    const isCurrent =
-                      activeMatch.family?.key === focusedFamily.key &&
-                      activeMatch.effort === opt.effort;
+                  {reasoningFamily.efforts.map((opt) => {
+                    const isCurrent = activeMatch.effort === opt.effort;
                     return (
                       <li key={opt.effort}>
                         <button
                           type="button"
-                          disabled={saving || !focusedProvider?.connected}
-                          onClick={() => pickFamily(focusedFamily, opt.effort)}
+                          disabled={saving || !reasoningProvider?.connected}
+                          onClick={() => pickFamily(reasoningFamily, opt.effort)}
                           className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[13px] transition-colors duration-150 disabled:cursor-not-allowed ${
                             isCurrent
                               ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"

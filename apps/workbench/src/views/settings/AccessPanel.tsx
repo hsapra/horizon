@@ -204,7 +204,6 @@ export function AccessPanel({
           doctor={doctor}
           controlPlaneUrl={effectiveUrl}
           activeUserId={activeMember?.id}
-          activeUserName={activeMember?.name}
           activeUserRole={activeUserRole}
           onConnectorChanged={(id, isConnected) => {
             if (id === "slack") {
@@ -367,12 +366,11 @@ export function AccessPanel({
           Connector access by crew
         </h2>
         <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-          Service and team accounts run shared work. Personal connectors only exist inside their
-          owner's sub-session, and promotion to shared context follows each crew's policy.
+          Each crew uses its owner's connected accounts and the workspace Slack bot.
         </p>
         {crews.length === 0 ? (
           <p className="mt-4 border-y border-[var(--border)] py-3 text-[13px] text-[var(--muted)]">
-            No crews yet. Each crew's service accounts and personal connectors show up here.
+            No crews yet.
           </p>
         ) : (
           <div className="mt-4 overflow-x-auto">
@@ -456,7 +454,7 @@ export function AccessPanel({
                     {" · "}
                     {member.personalConnectors.length > 0
                       ? member.personalConnectors.join(", ")
-                      : "No personal connectors"}
+                      : "No connected accounts"}
                     {member.slackUserId ? " · Slack linked" : ""}
                   </div>
                 </div>

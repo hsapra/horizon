@@ -223,7 +223,7 @@ export type ConnectorId =
   | "stripe"
   | "resend";
 
-export type ConnectorScope = "service" | "team" | "personal";
+export type ConnectorScope = "service" | "personal";
 
 export interface OAuthConnectedAccount {
   readonly id: string;
@@ -778,66 +778,36 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       readonly monthlyCapUsd?: number;
       readonly wikiModel?: ModelSelection | null;
     }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
-    getConnectorStatus: (opts?: { readonly scope?: ConnectorScope; readonly teamId?: string }) => {
-      if (!opts?.scope || opts.scope === "service") {
-        return call<{ readonly connected: Record<ConnectorId, ConnectorStatusEntry> }>(
-          "/api/connectors/status",
-        );
-      }
-      const qs = new URLSearchParams({
-        scope: opts.scope,
-        ...(opts.teamId ? { teamId: opts.teamId } : {}),
-      });
-      return call<{
-        readonly scope?: ConnectorScope;
-        readonly teamId?: string;
+    getConnectorStatus: () =>
+      call<{
         readonly userId?: string;
         readonly connected: Record<ConnectorId, ConnectorStatusEntry>;
-      }>(`/api/connectors/status?${qs.toString()}`);
-    },
-    connectGitHubCli: (opts?: { readonly scope?: ConnectorScope; readonly teamId?: string }) =>
+      }>("/api/connectors/status"),
+    connectGitHubCli: () =>
       post<CheckResult>("/api/connectors/test", {
         connector: "github",
         mode: "cli",
-        ...(opts?.scope && opts.scope !== "service" ? { scope: opts.scope } : {}),
-        ...(opts?.teamId ? { teamId: opts.teamId } : {}),
       }),
-    testConnector: (
-      connector: ConnectorId,
-      secret: string,
-      opts?: { readonly scope?: ConnectorScope; readonly teamId?: string },
-    ) =>
+    testConnector: (connector: ConnectorId, secret: string) =>
       post<CheckResult>("/api/connectors/test", {
         connector,
         token: secret,
-        ...(opts?.scope && opts.scope !== "service" ? { scope: opts.scope } : {}),
-        ...(opts?.teamId ? { teamId: opts.teamId } : {}),
       }),
-    disconnectConnector: (
-      connector: ConnectorId,
-      opts?: { readonly scope?: ConnectorScope; readonly teamId?: string },
-    ) =>
+    disconnectConnector: (connector: ConnectorId) =>
       post<{
         readonly ok: true;
         readonly disconnected: boolean;
         readonly connector: ConnectorId;
         readonly scope: ConnectorScope;
-        readonly teamId?: string;
       }>("/api/connectors/disconnect", {
         connector,
-        ...(opts?.scope && opts.scope !== "service" ? { scope: opts.scope } : {}),
-        ...(opts?.teamId ? { teamId: opts.teamId } : {}),
       }),
-    listOAuthProviders: (scope: ConnectorScope = "service", userId?: string, teamId?: string) => {
-      const qs = new URLSearchParams({
-        scope,
-        ...(userId ? { userId } : {}),
-        ...(teamId ? { teamId } : {}),
-      });
+    listOAuthProviders: (userId?: string) => {
+      const qs = userId ? `?${new URLSearchParams({ userId }).toString()}` : "";
       return call<{
         readonly providers: readonly OAuthProviderStatus[];
         readonly gmailPoller: GmailPollerStatus;
-      }>(`/api/oauth/providers?${qs.toString()}`);
+      }>(`/api/oauth/providers${qs}`);
     },
     saveOAuthConfig: (providerId: string, clientId: string, clientSecret: string) =>
       post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>("/api/oauth/config", {
@@ -849,9 +819,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       providerId: string,
       opts?: {
         readonly services?: readonly ConnectorId[];
-        readonly scope?: ConnectorScope;
         readonly userId?: string;
-        readonly teamId?: string;
         readonly label?: string;
       },
     ) =>
@@ -866,9 +834,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       providerId: string,
       input: {
         readonly accountId: string;
-        readonly scope?: ConnectorScope;
         readonly userId?: string;
-        readonly teamId?: string;
       },
     ) =>
       post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
@@ -880,9 +846,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       input: {
         readonly accountId: string;
         readonly label: string;
-        readonly scope?: ConnectorScope;
         readonly userId?: string;
-        readonly teamId?: string;
       },
     ) =>
       patch<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
@@ -892,9 +856,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     disconnectOAuth: (
       providerId: string,
       opts?: {
-        readonly scope?: ConnectorScope;
         readonly userId?: string;
-        readonly teamId?: string;
         readonly accountId?: string;
       },
     ) =>

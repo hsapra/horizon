@@ -584,7 +584,9 @@ describe("@horizon/server live control plane integration", () => {
     const rawBody = await testRes.text();
     expect(rawBody).not.toContain("gho_secret_cli_token");
     expect(JSON.parse(rawBody)).toMatchObject({ healthy: true, account: "octocat-ops" });
-    expect(cp.secretVault.getNamed("github")).toBe("gho_secret_cli_token");
+    const ownerId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:github`)).toBe("gho_secret_cli_token");
+    expect(cp.secretVault.getNamed("github")).toBeUndefined();
 
     const afterStatus = (await (await fetch(`${baseUrl}/api/connectors/status`)).json()) as {
       connected: Record<string, { connected: boolean; account?: string }>;
@@ -790,6 +792,7 @@ describe("@horizon/server live control plane integration", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ connector: "github", token: "ghp_mock_token" }),
     });
+    cp.secretVault.setNamed("github", "ghp_mock_token");
     await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -1110,6 +1113,7 @@ describe("@horizon/server live control plane integration", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ connector: "github", token: "ghp_mock" }),
     });
+    cp.secretVault.setNamed("github", "ghp_mock");
     const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
     await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}`, {
       method: "PATCH",
@@ -1840,17 +1844,17 @@ describe("@horizon/server live control plane integration", () => {
     expect(statusBody.orgModel.model).toBe("qwen2.5:14b");
     expect(statusBody.orgModel.wikiModel?.model).toBe("qwen2.5:7b-wiki");
 
-    // Connecting GitHub automatically triggers incremental wiki sync using wikiModel
+    // Connecting Slack (org-level bot) automatically triggers incremental wiki sync using wikiModel
     const connRes = await fetch(`${baseUrl1}/api/connectors/test`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ connector: "github", token: "ghp_test_auto" }),
+      body: JSON.stringify({ connector: "slack", token: "xoxb-test-auto" }),
     });
     expect(connRes.status).toBe(200);
     // Drain the librarian queue deterministically via lint()
     await cp1.wikiLibrarian.lint();
-    expect(cp1.wiki.hasRaw("onboarding/github.md")).toBe(true);
-    expect(seenConnectorReads).toContain("github:repos");
+    expect(cp1.wiki.hasRaw("onboarding/slack.md")).toBe(true);
+    expect(seenConnectorReads).toContain("slack:channels");
     expect(seenWikiModels).toContain("qwen2.5:7b-wiki");
     expect(seenWikiModels).not.toContain("qwen2.5:14b");
 
@@ -1863,8 +1867,8 @@ describe("@horizon/server live control plane integration", () => {
     const resetBody = (await resetRes.json()) as { orgModel: { wikiModel?: unknown } };
     expect(resetBody.orgModel.wikiModel).toBeUndefined();
 
-    // Add Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
-    cp1.secretVault.setNamed("slack", "xoxb-test-boot");
+    // Add GitHub secret to vault without archiving raw/onboarding/github.md, then reboot server
+    cp1.secretVault.setNamed("github", "ghp_test_boot");
     await cp1.close();
 
     seenConnectorReads.length = 0;
@@ -1880,10 +1884,10 @@ describe("@horizon/server live control plane integration", () => {
     await cp2.listen(0);
     await cp2.wikiLibrarian.lint();
 
-    // Boot auto-sync fetched missing Slack snapshot and did NOT redundantly re-fetch GitHub
-    expect(cp2.wiki.hasRaw("onboarding/slack.md")).toBe(true);
-    expect(seenConnectorReads).toContain("slack:channels");
-    expect(seenConnectorReads).not.toContain("github:repos");
+    // Boot auto-sync fetched missing GitHub snapshot and did NOT redundantly re-fetch Slack
+    expect(cp2.wiki.hasRaw("onboarding/github.md")).toBe(true);
+    expect(seenConnectorReads).toContain("github:repos");
+    expect(seenConnectorReads).not.toContain("slack:channels");
   });
 
   it("runs tool-using workers (read_only, manager depth-2, verify) and surfaces worker telemetry to Meta-Loop forensics", async () => {
@@ -2711,16 +2715,18 @@ describe("@horizon/server live control plane integration", () => {
     expect(authorizeUrl).toContain("calendar");
     expect(authorizeUrl).toContain("drive");
 
-    // 3. Complete OAuth callback -> verifies PKCE, stores encrypted bundles for gmail/gcal/gdrive
+    // 3. Complete OAuth callback -> verifies PKCE, stores encrypted bundles under caller's personal key
     const cbRes = await fetch(
       `${baseUrl}/api/oauth/google/callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
     );
     expect(cbRes.status).toBe(200);
     expect(await cbRes.text()).toContain("alex@northstar.dev");
     expect(exchangedCodeVerifier.length).toBeGreaterThan(20);
-    expect(cp.secretVault.getNamed("gmail")).toBeDefined();
-    expect(cp.secretVault.getNamed("gcal")).toBeDefined();
-    expect(cp.secretVault.getNamed("gdrive")).toBeDefined();
+    const ownerId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gmail`)).toBeDefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gcal`)).toBeDefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gdrive`)).toBeDefined();
+    expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
 
     // Reusing the same OAuth state must fail closed
     const replayCb = await fetch(
@@ -2739,7 +2745,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(p2.historyId).toBe("505");
     const gmailEvents = cp.bus.replay(1).filter((e) => e.topic === "webhook.gmail");
     expect(gmailEvents).toHaveLength(1);
-    expect(gmailEvents[0]?.targetScope).toBe("email/alex@northstar.dev/thread/th_77");
+    expect(gmailEvents[0]?.targetScope).toBe(`personal/${ownerId}`);
 
     // Pub/Sub push webhook marks push active
     const pubsubData = Buffer.from(
@@ -2761,16 +2767,14 @@ describe("@horizon/server live control plane integration", () => {
       body: JSON.stringify({}),
     });
     expect(discRes.status).toBe(200);
-    expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
-    expect(cp.secretVault.getNamed("gcal")).toBeUndefined();
-    expect(cp.secretVault.getNamed("gdrive")).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gmail`)).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gcal`)).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gdrive`)).toBeUndefined();
   }, 15_000);
 
-  it("supports multiple accounts per person AND multiple org shared accounts with strict user isolation", async () => {
+  it("supports multiple personal accounts per person with strict user isolation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-multi-oauth-"));
     const codeToEmail: Record<string, string> = {
-      code_support: "support@acme.dev",
-      code_sales: "sales@acme.dev",
       code_h_work: "hritik@acme.dev",
       code_h_pers: "hritik@gmail.com",
       code_s_work: "sarah@acme.dev",
@@ -2821,10 +2825,7 @@ describe("@horizon/server live control plane integration", () => {
       }),
     });
 
-    const connectOne = async (
-      code: string,
-      opts: { scope: "service" | "personal"; userId?: string; label?: string },
-    ) => {
+    const connectOne = async (code: string, opts: { userId: string; label?: string }) => {
       const start = await fetch(`${baseUrl}/api/oauth/start`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -2837,46 +2838,34 @@ describe("@horizon/server live control plane integration", () => {
       expect(cb.status).toBe(200);
     };
 
-    // 2 org shared accounts + 2 personal accounts for Hritik + 1 personal account for Sarah
-    await connectOne("code_support", { scope: "service", label: "support" });
-    await connectOne("code_sales", { scope: "service", label: "sales" });
-    await connectOne("code_h_work", { scope: "personal", userId: "usr_hritik", label: "work" });
-    await connectOne("code_h_pers", { scope: "personal", userId: "usr_hritik", label: "personal" });
-    await connectOne("code_s_work", { scope: "personal", userId: "usr_sarah", label: "work" });
+    // 2 personal accounts for Hritik + 1 personal account for Sarah
+    await connectOne("code_h_work", { userId: "usr_hritik", label: "work" });
+    await connectOne("code_h_pers", { userId: "usr_hritik", label: "personal" });
+    await connectOne("code_s_work", { userId: "usr_sarah", label: "work" });
 
-    const orgList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=service`)
-    ).json()) as {
-      providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
-    };
     const hritikList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_hritik`)
+      await fetch(`${baseUrl}/api/oauth/providers?userId=usr_hritik`)
     ).json()) as {
       providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
     };
     const sarahList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_sarah`)
+      await fetch(`${baseUrl}/api/oauth/providers?userId=usr_sarah`)
     ).json()) as {
       providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
     };
 
-    expect(orgList.providers[0]?.accounts.map((a) => a.email)).toEqual([
-      "support@acme.dev",
-      "sales@acme.dev",
-    ]);
     expect(hritikList.providers[0]?.accounts.map((a) => a.email)).toEqual([
       "hritik@acme.dev",
       "hritik@gmail.com",
     ]);
     expect(sarahList.providers[0]?.accounts.map((a) => a.email)).toEqual(["sarah@acme.dev"]);
 
-    // Switch Hritik's default personal account & rename label
+    // Switch Hritik's default personal account
     const defRes = await fetch(`${baseUrl}/api/oauth/google/default`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         accountId: "hritik@gmail.com",
-        scope: "personal",
         userId: "usr_hritik",
       }),
     });
@@ -2888,19 +2877,18 @@ describe("@horizon/server live control plane integration", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         accountId: "hritik@acme.dev",
-        scope: "personal",
         userId: "usr_hritik",
       }),
     });
     expect(rmRes.status).toBe(200);
 
     const hritikAfter = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_hritik`)
+      await fetch(`${baseUrl}/api/oauth/providers?userId=usr_hritik`)
     ).json()) as {
       providers: { accounts: { email: string; isDefault: boolean }[] }[];
     };
     expect(hritikAfter.providers[0]?.accounts.map((a) => a.email)).toEqual(["hritik@gmail.com"]);
-    expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(4);
+    expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(2);
   }, 15_000);
 
   it("enforces read/write auth, persists adminToken & pool configs, enforces signed webhooks, and polls GitHub with ETags", async () => {

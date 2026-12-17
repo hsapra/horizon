@@ -136,7 +136,7 @@ export interface OrgSetupInput {
 
 export type ModelProvider = "anthropic" | "openai" | "gemini" | "ollama" | "openrouter";
 export type ModelMode = "cli" | "api_key" | "local";
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 export type SpeedMode = "standard" | "fast";
 type CliProvider = "anthropic" | "openai" | "gemini";
 

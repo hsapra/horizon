@@ -178,9 +178,9 @@ export async function synthesizePatch(
 
     const synthesisOrgModel: OrgModelConfig = {
       ...input.orgModel,
-      ...(input.orgModel.reasoningEffort === "high" ||
-      input.orgModel.reasoningEffort === "xhigh" ||
-      input.orgModel.reasoningEffort === "max"
+      ...(input.orgModel.reasoningEffort &&
+      input.orgModel.reasoningEffort !== "low" &&
+      input.orgModel.reasoningEffort !== "medium"
         ? { reasoningEffort: "medium" }
         : {}),
     };

@@ -44,6 +44,8 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   high: "High",
   xhigh: "Extra High",
   max: "Max",
+  ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 const FULL_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];

@@ -11,6 +11,7 @@ import { readBacklog } from "./crew-backlog.js";
 import { crewSlug } from "./daemon-helpers.js";
 import type { LiveRunSnapshot } from "./daemon.js";
 import { readFleetTopology } from "./fleet-topology-store.js";
+import { REASONING_EFFORTS } from "./llm-adapter.js";
 import type { RouteContext } from "./routes/context.js";
 import { readCrewMemory, readCrewPlan, trimClean } from "./runner-helpers.js";
 import { type AuthenticatedSession, filterStateForCaller } from "./sessions.js";
@@ -628,7 +629,7 @@ export function buildSystemPrompt(
     '- {"type":"trigger_crew_run","crewId":"<existing crew id>","reason":"optional reason"}',
     '- {"type":"trigger_meta_loop","crewId":"<existing crew id>"}',
     '- {"type":"rollback_proposal","crewId":"<existing crew id>","proposalId":"<existing promoted proposal id>"}',
-    '- {"type":"update_org_settings","monthlyCapUsd":500,"model":"sonnet","reasoningEffort":"low"|"medium"|"high"|"xhigh"|"max","speedMode":"standard"|"fast","defaultSandboxPoolId":"<existing pool id>"}  (include only changed fields)',
+    `- {"type":"update_org_settings","monthlyCapUsd":500,"model":"sonnet","reasoningEffort":${REASONING_EFFORTS.map((e) => `"${e}"`).join("|")},"speedMode":"standard"|"fast","defaultSandboxPoolId":"<existing pool id>"}  (include only changed fields)`,
     '- {"type":"resolve_inbox_item","itemId":"<existing open inbox item id>","decision":"approve"|"decline","note":"optional note"}',
     "",
     "Valid reference routes for `references`: `#home`, `#inbox`, `#knowledge`, `#activity`, `#settings`, `#settings/sandboxes`, `#settings/models`, `#settings/access`, `#crew/<crewId>/live`, `#crew/<crewId>/controls`, `#crew/<crewId>/runs`.",

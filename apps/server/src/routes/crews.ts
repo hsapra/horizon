@@ -18,6 +18,7 @@ import {
   archiveCrew,
   assignCrewToSandbox,
   checkRealityWatchdog,
+  crewStatus,
   deriveCrewSharedTeams,
   normalizeChannelList,
   normalizeCollaboratorIds,
@@ -681,8 +682,11 @@ export async function handleMutatingCrewRoutes(
     ctx.setState(state);
     ctx.persist();
     const updatedCrew = state.crews.find((c) => c.id === crewId);
-    if (budgetRaised && updatedCrew && (updatedCrew.status ?? "active") !== "paused") {
-      ctx.daemon.wake(crewId);
+    const switchedToActive = status === "active" && crewStatus(existing) !== "active";
+    const isBudgetIncrease =
+      budgetRaised && (dailyBudgetUsd === 0 || dailyBudgetUsd > prevDailyCap);
+    if ((budgetRaised || switchedToActive) && updatedCrew && crewStatus(updatedCrew) !== "paused") {
+      ctx.daemon.wake(crewId, { force: isBudgetIncrease || switchedToActive });
     }
     await ctx.bus.publish({
       topic: "crew.settings.updated",
@@ -708,7 +712,7 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const crewId = decodeURIComponent(tickMatch[1]);
-    const session = await ctx.daemon.tickCrew(crewId);
+    const session = await ctx.daemon.tickCrew(crewId, undefined, { force: true });
     if (!session) {
       const current = ctx.getState().crews.find((c) => c.id === crewId);
       const dailyCap = current?.dailyBudgetUsd ?? 25;
@@ -767,7 +771,7 @@ export async function handleMutatingCrewRoutes(
       payload: { status, revokedRuns: revokedCount },
     });
     if (status !== "paused") {
-      ctx.daemon.wake(crewId);
+      ctx.daemon.wake(crewId, { force: status === "active" });
     }
     sendJson(res, 200, { ok: true, status, revokedRuns: revokedCount });
     return true;

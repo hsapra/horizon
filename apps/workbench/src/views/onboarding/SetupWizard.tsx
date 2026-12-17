@@ -51,7 +51,7 @@ interface SetupWizardProps {
     readonly plan: CrewPlan;
     readonly modelTier?: CrewModelTier;
     readonly dailyBudgetUsd?: number;
-  }) => void;
+  }) => Promise<{ readonly ok: boolean; readonly error?: string }>;
   readonly onExit: () => void;
 }
 

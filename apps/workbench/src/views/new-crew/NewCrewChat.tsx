@@ -60,7 +60,7 @@ interface NewCrewChatProps {
     readonly plan: CrewPlan;
     readonly modelTier?: CrewModelTier;
     readonly dailyBudgetUsd?: number;
-  }) => void;
+  }) => Promise<{ readonly ok: boolean; readonly error?: string }>;
 }
 
 const SURFACE_NAMES = {
@@ -116,6 +116,8 @@ export function NewCrewChat({
   const [modelTier, setModelTier] = useState<CrewModelTier>("balanced");
   const [dailyBudgetUsd, setDailyBudgetUsd] = useState(25);
   const [showLaunch, setShowLaunch] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
   const [connected, setConnected] = useState<readonly ConnectedIntegration[]>([]);
   const [slackChannels, setSlackChannels] = useState<readonly SlackDirectoryChannel[]>([]);
   const nextId = useRef(1);
@@ -323,15 +325,34 @@ export function NewCrewChat({
     void refineFromMessage(plan, message);
   }
 
-  function launchNow(mode: CrewMode) {
-    if (!plan) {
+  const pendingCount = plan ? plan.scenarios.filter((s) => s.status === "pending").length : 0;
+
+  async function launchNow(mode: CrewMode) {
+    if (!plan || launching) {
       return;
     }
-    const readyPlan = plan.scenarios.reduce(
-      (acc, sc) => (sc.status === "pending" ? approvePlanScenario(acc, sc.id) : acc),
-      plan,
-    );
-    onLaunch({ name: name.trim(), mode, plan: readyPlan, modelTier, dailyBudgetUsd });
+    if (pendingCount > 0) {
+      setLaunchError(
+        `Approve or edit all ${pendingCount} pending launch ${pendingCount === 1 ? "check" : "checks"} before launching.`,
+      );
+      return;
+    }
+    setLaunchError(null);
+    setLaunching(true);
+    try {
+      const result = await onLaunch({
+        name: name.trim(),
+        mode,
+        plan,
+        modelTier,
+        dailyBudgetUsd,
+      });
+      if (result && !result.ok) {
+        setLaunchError(result.error ?? "Launch was rejected by the control plane.");
+      }
+    } finally {
+      setLaunching(false);
+    }
   }
 
   const nameTaken = takenNames.some((t) => t.toLowerCase() === name.trim().toLowerCase());
@@ -388,8 +409,14 @@ export function NewCrewChat({
                 onNameChange={setName}
                 onOwnerChange={(memberId) => setPlan(setPlanOwner(plan, memberId))}
                 onAddKpi={(label, target) => setPlan(addPlanKpi(plan, label, target))}
-                onUpdateKpi={(idx, patch) => setPlan(updatePlanKpi(plan, idx, patch))}
-                onRemoveKpi={(idx) => setPlan(removePlanKpi(plan, idx))}
+                onUpdateKpi={(idx, patch) => {
+                  setLaunchError(null);
+                  setPlan(updatePlanKpi(plan, idx, patch));
+                }}
+                onRemoveKpi={(idx) => {
+                  setLaunchError(null);
+                  setPlan(removePlanKpi(plan, idx));
+                }}
                 onToggleGuardrail={(id) => setPlan(togglePlanGuardrail(plan, id))}
                 onEditGuardrail={(id, text) => setPlan(updatePlanGuardrail(plan, id, text))}
                 onRemoveGuardrail={(id) => setPlan(removePlanGuardrail(plan, id))}
@@ -397,8 +424,14 @@ export function NewCrewChat({
                 onToggleCollaborator={(memberId) => setPlan(togglePlanCollaborator(plan, memberId))}
                 onAddChannel={(ch) => setPlan(addPlanChannel(plan, ch))}
                 onRemoveChannel={(ch) => setPlan(removePlanChannel(plan, ch))}
-                onApproveScenario={(id) => setPlan(approvePlanScenario(plan, id))}
-                onCorrectScenario={(id, note) => correctScenario(plan, id, note)}
+                onApproveScenario={(id) => {
+                  setLaunchError(null);
+                  setPlan(approvePlanScenario(plan, id));
+                }}
+                onCorrectScenario={(id, note) => {
+                  setLaunchError(null);
+                  correctScenario(plan, id, note);
+                }}
               />
             );
           })}
@@ -407,14 +440,22 @@ export function NewCrewChat({
               <LaunchBar
                 name={name}
                 nameTaken={nameTaken}
-                pending={0}
+                pending={pendingCount}
                 modelTier={modelTier}
                 dailyBudgetUsd={dailyBudgetUsd}
                 hideNameInput
-                onName={setName}
+                launching={launching}
+                launchError={launchError}
+                onName={(nextName) => {
+                  setLaunchError(null);
+                  setName(nextName);
+                }}
                 onModelTier={setModelTier}
-                onDailyBudget={setDailyBudgetUsd}
-                onLaunch={launchNow}
+                onDailyBudget={(usd) => {
+                  setLaunchError(null);
+                  setDailyBudgetUsd(usd);
+                }}
+                onLaunch={(mode) => void launchNow(mode)}
               />
             </CardBubble>
           ) : null}

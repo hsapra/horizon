@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
-import type { RunStepStatus } from "@horizon/core";
+import type { KpiReadingRecord, RunStepStatus } from "@horizon/core";
 
 export const DEFAULT_CHECKPOINT_STEPS = 15;
 const COMPACT_RECENT_MESSAGES = 14;
@@ -25,11 +25,7 @@ const IGNORED_WORKSPACE_DIRS = new Set([
   "build",
 ]);
 
-export type KpiReadingEntry = {
-  readonly value: number;
-  readonly display?: string;
-  readonly evidence: string;
-};
+export type KpiReadingEntry = KpiReadingRecord;
 
 export type RunnerStep =
   | {
@@ -597,6 +593,72 @@ export function parseRunnerStep(raw: string): RunnerStep {
         typeof parsed.inboxQuestion === "string" && parsed.inboxQuestion.trim()
           ? parsed.inboxQuestion.trim()
           : undefined;
+      const parseReadingObject = (rec: Record<string, unknown>): KpiReadingEntry | null => {
+        const value =
+          typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
+        const ev = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
+        if (!Number.isFinite(value) || !ev) {
+          return null;
+        }
+        const display =
+          typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
+        const unit = typeof rec.unit === "string" && rec.unit.trim() ? rec.unit.trim() : undefined;
+        const measuredAtMs =
+          typeof rec.measuredAtMs === "number" && Number.isFinite(rec.measuredAtMs)
+            ? Math.round(rec.measuredAtMs)
+            : undefined;
+        const sampleSize =
+          typeof rec.sampleSize === "number" &&
+          Number.isFinite(rec.sampleSize) &&
+          rec.sampleSize >= 0
+            ? Math.round(rec.sampleSize)
+            : undefined;
+        const populationSize =
+          typeof rec.populationSize === "number" &&
+          Number.isFinite(rec.populationSize) &&
+          rec.populationSize >= 0
+            ? Math.round(rec.populationSize)
+            : undefined;
+        const coverage =
+          typeof rec.coverage === "number" && Number.isFinite(rec.coverage)
+            ? rec.coverage
+            : undefined;
+        const source =
+          typeof rec.source === "string" && rec.source.trim() ? rec.source.trim() : undefined;
+        const sourceRevision =
+          typeof rec.sourceRevision === "string" && rec.sourceRevision.trim()
+            ? rec.sourceRevision.trim()
+            : undefined;
+        let guardrailReadings: Record<string, number> | undefined;
+        if (
+          rec.guardrailReadings &&
+          typeof rec.guardrailReadings === "object" &&
+          !Array.isArray(rec.guardrailReadings)
+        ) {
+          const gr: Record<string, number> = {};
+          for (const [gk, gv] of Object.entries(rec.guardrailReadings as Record<string, unknown>)) {
+            if (typeof gv === "number" && Number.isFinite(gv)) {
+              gr[gk] = gv;
+            }
+          }
+          if (Object.keys(gr).length > 0) {
+            guardrailReadings = gr;
+          }
+        }
+        return {
+          value,
+          evidence: ev.slice(0, 260),
+          ...(display ? { display: display.slice(0, 40) } : {}),
+          ...(unit ? { unit: unit.slice(0, 32) } : {}),
+          ...(measuredAtMs !== undefined ? { measuredAtMs } : {}),
+          ...(sampleSize !== undefined ? { sampleSize } : {}),
+          ...(populationSize !== undefined ? { populationSize } : {}),
+          ...(coverage !== undefined ? { coverage } : {}),
+          ...(source ? { source: source.slice(0, 120) } : {}),
+          ...(sourceRevision ? { sourceRevision: sourceRevision.slice(0, 120) } : {}),
+          ...(guardrailReadings ? { guardrailReadings } : {}),
+        };
+      };
       const kpiReadings: Record<string, KpiReadingEntry> = {};
       if (Array.isArray(parsed.kpiReadings)) {
         for (const item of parsed.kpiReadings) {
@@ -612,17 +674,9 @@ export function parseRunnerStep(raw: string): RunnerStep {
                 : typeof rec.label === "string"
                   ? rec.label.trim()
                   : "";
-          const value =
-            typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
-          const ev = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
-          const display =
-            typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
-          if (key && Number.isFinite(value) && ev) {
-            kpiReadings[key] = {
-              value,
-              evidence: ev.slice(0, 260),
-              ...(display ? { display: display.slice(0, 40) } : {}),
-            };
+          const entry = parseReadingObject(rec);
+          if (key && entry) {
+            kpiReadings[key] = entry;
           }
         }
       } else if (
@@ -637,18 +691,9 @@ export function parseRunnerStep(raw: string): RunnerStep {
           if (!key || !rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) {
             continue;
           }
-          const rec = rawVal as Record<string, unknown>;
-          const value =
-            typeof rec.value === "number" && Number.isFinite(rec.value) ? rec.value : Number.NaN;
-          const ev = typeof rec.evidence === "string" ? rec.evidence.trim() : "";
-          const display =
-            typeof rec.display === "string" && rec.display.trim() ? rec.display.trim() : undefined;
-          if (Number.isFinite(value) && ev) {
-            kpiReadings[key] = {
-              value,
-              evidence: ev.slice(0, 260),
-              ...(display ? { display: display.slice(0, 40) } : {}),
-            };
+          const entry = parseReadingObject(rawVal as Record<string, unknown>);
+          if (entry) {
+            kpiReadings[key] = entry;
           }
         }
       }

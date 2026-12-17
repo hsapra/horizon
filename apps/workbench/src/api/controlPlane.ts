@@ -604,6 +604,8 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       extras?: {
         readonly artifacts?: readonly HarnessArtifact[];
         readonly scenarios?: readonly RefiningScenario[];
+        readonly launchApproved?: boolean;
+        readonly requireLaunchApproval?: boolean;
       },
     ) => post<{ ok: true; crew: Crew }>("/api/crews", { crew, ...extras }),
     setDefaultSandbox: (poolId: string) =>

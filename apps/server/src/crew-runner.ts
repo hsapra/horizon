@@ -1719,9 +1719,22 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 : "Completed run",
   });
 
-  const hadToolCall = events.some((e) => e.kind === "tool_call");
+  const hadReadObservation = events.some(
+    (e) =>
+      e.kind === "tool_call" &&
+      (e.effect === "read" ||
+        e.tool === "sandbox.runCode" ||
+        e.tool === "sandbox.exec" ||
+        e.tool.startsWith("program:")) &&
+      !(
+        typeof e.result === "object" &&
+        e.result !== null &&
+        "error" in (e.result as Record<string, unknown>) &&
+        Boolean((e.result as Record<string, unknown>).error)
+      ),
+  );
   const groundedReadings =
-    hadToolCall && finalStep?.kpiReadings && Object.keys(finalStep.kpiReadings).length > 0
+    hadReadObservation && finalStep?.kpiReadings && Object.keys(finalStep.kpiReadings).length > 0
       ? finalStep.kpiReadings
       : undefined;
 

@@ -199,7 +199,50 @@ function normalizePlan(
       const rec = k as Record<string, unknown>;
       const label = asNonEmptyString(rec.label);
       const target = asNonEmptyString(rec.target);
-      return label && target ? [{ label, target }] : [];
+      if (!label || !target) {
+        return [];
+      }
+      const id = asNonEmptyString(rec.id) ?? undefined;
+      const direction: "higher_is_better" | "lower_is_better" | undefined =
+        rec.direction === "higher_is_better" || rec.direction === "lower_is_better"
+          ? rec.direction
+          : undefined;
+      const targetValue =
+        typeof rec.targetValue === "number" && Number.isFinite(rec.targetValue)
+          ? rec.targetValue
+          : undefined;
+      const unit = asNonEmptyString(rec.unit) ?? undefined;
+      const baselineValue =
+        typeof rec.baselineValue === "number" && Number.isFinite(rec.baselineValue)
+          ? rec.baselineValue
+          : undefined;
+      const source = asNonEmptyString(rec.source) ?? undefined;
+      const population = asNonEmptyString(rec.population) ?? undefined;
+      const window = asNonEmptyString(rec.window) ?? undefined;
+      const minCoverage =
+        typeof rec.minCoverage === "number" && Number.isFinite(rec.minCoverage)
+          ? rec.minCoverage
+          : undefined;
+      const maxAgeMs =
+        typeof rec.maxAgeMs === "number" && Number.isFinite(rec.maxAgeMs)
+          ? rec.maxAgeMs
+          : undefined;
+      return [
+        {
+          ...(id ? { id } : {}),
+          label,
+          target,
+          ...(direction ? { direction } : {}),
+          ...(targetValue !== undefined ? { targetValue } : {}),
+          ...(unit ? { unit } : {}),
+          ...(baselineValue !== undefined ? { baselineValue } : {}),
+          ...(source ? { source } : {}),
+          ...(population ? { population } : {}),
+          ...(window ? { window } : {}),
+          ...(minCoverage !== undefined ? { minCoverage } : {}),
+          ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
+        },
+      ];
     })
     .slice(0, 3);
 
@@ -345,6 +388,7 @@ export async function planCrewWithModel(
   options?: {
     readonly orgName?: string;
     readonly connectedConnectors?: readonly string[];
+    readonly apiKey?: string;
     readonly githubToken?: string;
     readonly fetchImpl?: typeof fetch;
     readonly allowLiveCli?: boolean;
@@ -417,6 +461,7 @@ export async function planCrewWithModel(
       ],
     },
     {
+      ...(options?.apiKey ? { apiKey: options.apiKey } : {}),
       ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       allowLiveCli: options?.allowLiveCli ?? false,
     },

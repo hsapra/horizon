@@ -1029,6 +1029,8 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                             summary,
                             c.goal?.nextStep,
                             todayKey,
+                            undefined,
+                            finishedAt,
                           )
                         : c,
                     );
@@ -1054,17 +1056,29 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                   nowMs: options.nowMs,
                   async observeGoals() {
                     const goalProgress = activeCrew.goal?.progress ?? 0;
-                    const goals: { goalId: string; current: number; target: number }[] = [
+                    const guardrailBreached = Boolean(activeCrew.goal?.guardrailBreached);
+                    const goals: {
+                      goalId: string;
+                      current: number;
+                      target: number;
+                      guardrailBreached?: boolean;
+                    }[] = [
                       {
                         goalId: "actionable-work-items",
                         current: 0,
                         target: refreshedActionable.length,
+                        ...(guardrailBreached ? { guardrailBreached: true } : {}),
                       },
                       { goalId: "pending-nudges", current: 0, target: hasPendingNudges ? 1 : 0 },
                     ];
                     // Only request fresh discovery via primary-goal when no parked backlog already covers work.
                     if (!allWorkItemsParked) {
-                      goals.push({ goalId: "primary-goal", current: goalProgress, target: 1 });
+                      goals.push({
+                        goalId: "primary-goal",
+                        current: goalProgress,
+                        target: 1,
+                        ...(guardrailBreached ? { guardrailBreached: true } : {}),
+                      });
                     }
                     return goals;
                   },
@@ -1073,6 +1087,18 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                   },
                 });
                 const reconcileReport = await reconciler.tick();
+                if (reconcileReport.status === "guardrail_paused") {
+                  await options.bus.publish({
+                    topic: "crew.dispatch.guardrail_paused",
+                    sourcePrincipal: crewId,
+                    targetScope: crewId,
+                    payload: {
+                      reason:
+                        activeCrew.goal?.blocker ?? "Guardrail breached; risky automation paused",
+                    },
+                  });
+                  return null;
+                }
                 if (reconcileReport.status === "on_target") {
                   await options.bus.publish({
                     topic: "crew.dispatch.skipped_idle",
@@ -1403,6 +1429,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                   runOut.nextStep,
                   todayKey,
                   authoritativeTodaySpend,
+                  finishedAt,
                 );
                 const fleetModelsForSync = resolveFleetModels(
                   modelConfig,

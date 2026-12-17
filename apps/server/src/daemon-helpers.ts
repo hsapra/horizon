@@ -9,14 +9,19 @@ import {
   type FleetProgramTrigger,
   type HarnessArtifact,
   type HorizonWorkbenchState,
+  type KpiReadingRecord,
   type MetaProposal,
   type ModelRoute,
   type PatchTargetKind,
   type ResponsibilityMetric,
   type SessionRecord,
+  evaluateResponsibilityMetric,
+  extractObservedNumbers,
+  normalizeMetricValue,
   parseAgentHarnessSpec,
   parseFleetTopologyJson,
   rollbackMetaPatch,
+  selectPrimaryMetric,
 } from "@horizon/core";
 import { readFleetTopology, syncCrewFleetFromTopology } from "./fleet-topology-store.js";
 import { type OrgModelConfig, resolveFleetModels } from "./llm-adapter.js";
@@ -243,37 +248,140 @@ export function summarizeEmpiricalSessions(
 }
 
 function matchKpiReading(
-  metricLabel: string,
-  readings: NonNullable<NonNullable<SessionRecord["outcome"]>["kpiReadings"]>,
-): { readonly value: number; readonly display?: string; readonly evidence: string } | undefined {
-  const target = metricLabel.trim().toLowerCase();
+  metric: ResponsibilityMetric,
+  readings: Readonly<Record<string, KpiReadingRecord>>,
+): KpiReadingRecord | undefined {
+  // Priority 1: strict metric ID binding
+  if (metric.id && Object.prototype.hasOwnProperty.call(readings, metric.id)) {
+    return readings[metric.id];
+  }
+  // Priority 2: exact case-insensitive label match (legacy compatibility without substring collisions)
+  const targetLabel = metric.label.trim().toLowerCase();
   for (const [k, v] of Object.entries(readings)) {
-    const norm = k.trim().toLowerCase();
-    if (norm === target || norm.includes(target) || target.includes(norm)) {
+    if (k.trim().toLowerCase() === targetLabel) {
       return v;
     }
   }
   return undefined;
 }
 
+function isSuccessfulObservationToolCall(
+  evt: SessionRecord["events"][number],
+): evt is Extract<SessionRecord["events"][number], { readonly kind: "tool_call" }> {
+  if (evt.kind !== "tool_call") {
+    return false;
+  }
+  if (
+    evt.result &&
+    typeof evt.result === "object" &&
+    !Array.isArray(evt.result) &&
+    "error" in (evt.result as Record<string, unknown>) &&
+    Boolean((evt.result as Record<string, unknown>).error)
+  ) {
+    return false;
+  }
+  return (
+    evt.effect === "read" ||
+    evt.tool === "sandbox.runCode" ||
+    evt.tool === "sandbox.exec" ||
+    evt.tool.startsWith("program:")
+  );
+}
+
+function readingSupportedByObservedNumbers(
+  reading: KpiReadingRecord,
+  metric: ResponsibilityMetric,
+  observed: ReadonlySet<number>,
+): boolean {
+  if (observed.size === 0) {
+    return true;
+  }
+  const candidates = new Set<number>([reading.value]);
+  const unit = reading.unit ?? metric.unit;
+  for (const altUnit of ["seconds", "minutes", "hours", "days"]) {
+    const converted = normalizeMetricValue(reading.value, unit, altUnit);
+    if (converted !== null) {
+      candidates.add(converted);
+    }
+  }
+  for (const candidate of candidates) {
+    for (const num of observed) {
+      if (Math.abs(candidate - num) <= Math.max(1e-3, Math.abs(num) * 1e-4)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isReadingGroundedInSession(
+  session: SessionRecord,
+  reading: KpiReadingRecord,
+  metric: ResponsibilityMetric,
+): boolean {
+  const observationCalls = session.events.filter(isSuccessfulObservationToolCall);
+  // A reading reported with zero successful read/observation tools is fabricated and rejected.
+  if (observationCalls.length === 0) {
+    return false;
+  }
+  if (metric.source?.trim()) {
+    const reqSource = metric.source.trim().toLowerCase();
+    const matchingCalls = observationCalls.filter((evt) => {
+      const toolLower = evt.tool.toLowerCase();
+      return (
+        toolLower === reqSource ||
+        toolLower.startsWith(`${reqSource}.`) ||
+        toolLower === `program:${reqSource}`
+      );
+    });
+    if (matchingCalls.length === 0) {
+      return false;
+    }
+    const observed = new Set<number>();
+    for (const call of matchingCalls) {
+      extractObservedNumbers(call.result, 0, observed);
+    }
+    if (!readingSupportedByObservedNumbers(reading, metric, observed)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function updateMetricFromTraces(
   metric: ResponsibilityMetric,
   stats: EmpiricalCrewSummary,
   sessions: readonly SessionRecord[],
+  crewOwner: string,
+  nowMs: number,
+  responsibilityId: string,
 ): ResponsibilityMetric {
   if (stats.runsCompleted === 0) {
-    return { ...metric, current: "—", delta: "no runs yet" };
+    const emptyEval = evaluateResponsibilityMetric(metric, undefined, nowMs);
+    return {
+      ...metric,
+      responsibilityId,
+      current: "—",
+      delta: "no runs yet",
+      status: emptyEval.status,
+      evaluation: { ...emptyEval, owner: crewOwner },
+    };
   }
   const recentSessions = sessions.slice(-28);
   const groundedPoints = recentSessions.flatMap((s) => {
     const reading = s.outcome?.kpiReadings
-      ? matchKpiReading(metric.label, s.outcome.kpiReadings)
+      ? matchKpiReading(metric, s.outcome.kpiReadings)
       : undefined;
-    if (!reading) {
+    if (!reading || !isReadingGroundedInSession(s, reading, metric)) {
       return [];
     }
+    const enrichedReading: KpiReadingRecord = {
+      ...reading,
+      ...(reading.measuredAtMs === undefined ? { measuredAtMs: s.startedAtMs } : {}),
+    };
     return [
       {
+        reading: enrichedReading,
         value: reading.value,
         display: reading.display,
         note: reading.evidence || s.outcome?.summary || "Measured during run.",
@@ -287,11 +395,24 @@ function updateMetricFromTraces(
 
   if (groundedPoints.length > 0) {
     const latest = groundedPoints.at(-1);
+    const evaluation = evaluateResponsibilityMetric(
+      metric,
+      latest
+        ? {
+            reading: latest.reading,
+            owner: crewOwner,
+          }
+        : undefined,
+      nowMs,
+    );
     return {
       ...rest,
+      responsibilityId,
       current: latest?.display ?? String(latest?.value ?? "—"),
       delta,
-      status: stats.passRatePct >= 80 ? "on_track" : "watch",
+      status: evaluation.status,
+      evaluation,
+      ...(latest?.reading.sourceRevision ? { sourceRevision: latest.reading.sourceRevision } : {}),
       series: groundedPoints.map((p) => p.value),
       seriesNotes: groundedPoints.map((p) => p.note),
       seriesSessionIds: groundedPoints.map((p) => p.sessionId),
@@ -300,43 +421,25 @@ function updateMetricFromTraces(
 
   const runNotes = recentSessions.map((s) => s.outcome?.summary ?? "Completed run.");
   const runIds = recentSessions.map((s) => s.sessionId);
+  const unknownEval = evaluateResponsibilityMetric(metric, undefined, nowMs);
 
-  // Never fabricate domain KPI values or charts from internal run-counter/crash-rate stats.
-  // A KPI stays unmeasured until the crew directly observes and reports a grounded `kpiReadings` entry.
+  // Never fabricate domain KPI values or mark unmeasured/ungrounded KPIs healthy.
   const { series: _oldSeries, ...withoutSeries } = rest;
   return {
     ...withoutSeries,
+    responsibilityId,
     current: "—",
-    delta: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · unmeasured (waiting for first grounded reading)`,
-    // Unmeasured business KPIs must NEVER be marked "on_track" from execution pass rate alone.
-    status: "watch",
+    delta: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · unmeasured (waiting for verified source reading)`,
+    status: unknownEval.status,
+    evaluation: { ...unknownEval, owner: crewOwner },
     seriesNotes: runNotes,
     seriesSessionIds: runIds,
   };
 }
 
-function computePrimaryGoalProgress(metric: ResponsibilityMetric | undefined): number {
-  const latestVal = metric?.series?.at(-1);
-  if (latestVal === undefined || !metric) {
-    return 0;
-  }
-  const targetMatch = metric.target.match(/[\d.]+/);
-  const targetNum = targetMatch ? Number(targetMatch[0]) : Number.NaN;
-  if (!Number.isFinite(targetNum) || targetNum <= 0) {
-    return latestVal > 0 ? 1 : 0;
-  }
-  const lowerIsBetter = metric.target.trim().startsWith("<");
-  const ratio = lowerIsBetter
-    ? latestVal <= targetNum
-      ? 1
-      : targetNum / Math.max(latestVal, 1e-6)
-    : latestVal / targetNum;
-  return Number(Math.max(0, Math.min(1, ratio)).toFixed(2));
-}
-
 /**
  * Derives live crew KPIs, script ratio, spend, and sparkline series strictly
- * from recorded `SessionRecord` traces — never synthetic per-tick stepping.
+ * from recorded `SessionRecord` traces — never synthetic per-tick stepping or pass-rate proxies.
  */
 export function applyEmpiricalCrewMetrics(
   crew: Crew,
@@ -346,7 +449,9 @@ export function applyEmpiricalCrewMetrics(
   nextStep?: string,
   spentDate?: string,
   authoritativeSpentTodayUsd?: number,
+  nowMs?: number,
 ): Crew {
+  const effectiveNowMs = nowMs ?? sessions.at(-1)?.startedAtMs ?? Date.now();
   const baseSpent =
     spentDate && crew.spentDate && crew.spentDate !== spentDate ? 0 : (crew.spentTodayUsd ?? 0);
   const spentTodayUsd =
@@ -358,14 +463,29 @@ export function applyEmpiricalCrewMetrics(
     ...r,
     deterministicRatio: stats.scriptRatioPct,
     ...(idx === 0 ? { latest: { headline: latestSummary, at: "just now" } } : {}),
-    metrics: r.metrics.map((m) => updateMetricFromTraces(m, stats, sessions)),
+    metrics: r.metrics.map((m) =>
+      updateMetricFromTraces(m, stats, sessions, crew.access.owner, effectiveNowMs, r.id),
+    ),
   }));
-  const primaryMetric = updatedResponsibilities[0]?.metrics[0];
+
+  const crewWithMetrics: Crew = { ...crew, responsibilities: updatedResponsibilities };
+  const primaryMetric = selectPrimaryMetric(crewWithMetrics);
+  const primaryEval = primaryMetric?.evaluation;
   const primaryCurrent = primaryMetric?.current ?? "—";
-  const progress = computePrimaryGoalProgress(primaryMetric);
+  const progress = primaryEval?.progress ?? 0;
+
+  const derivedNextStep =
+    nextStep ??
+    (primaryEval?.status === "breached"
+      ? `Paused risky action — ${primaryEval.blocker ?? "guardrail breached"}`
+      : primaryEval?.status === "missed"
+        ? `Target missed (${primaryCurrent} vs ${primaryMetric?.target ?? ""}) — change intervention`
+        : primaryEval?.status === "on_track" || primaryEval?.status === "exceeding"
+          ? "Target met — schedule sustain check"
+          : undefined);
 
   return {
-    ...crew,
+    ...crewWithMetrics,
     spentTodayUsd,
     ...(spentDate ? { spentDate } : crew.spentDate ? { spentDate: crew.spentDate } : {}),
     evalPassRate: stats.runsCompleted > 0 ? stats.passRatePct : crew.evalPassRate,
@@ -379,15 +499,31 @@ export function applyEmpiricalCrewMetrics(
       ? {
           goal: {
             ...crew.goal,
+            ...(primaryMetric && !crew.goal.primaryMetricId
+              ? { primaryMetricId: primaryMetric.id }
+              : {}),
+            ...(primaryMetric
+              ? { kpiLabel: primaryMetric.label, targetLabel: primaryMetric.target }
+              : {}),
             progress,
             currentLabel: primaryCurrent,
+            ...(primaryEval
+              ? { status: primaryEval.status, nextAction: primaryEval.nextAction }
+              : {}),
+            ...(primaryEval?.coverage !== undefined ? { coverage: primaryEval.coverage } : {}),
+            ...(primaryEval?.freshnessOk !== undefined
+              ? { freshnessOk: primaryEval.freshnessOk }
+              : {}),
+            ...(primaryEval?.evidence ? { evidence: primaryEval.evidence } : {}),
+            owner: primaryEval?.owner ?? crew.access.owner,
+            ...(primaryEval?.blocker ? { blocker: primaryEval.blocker } : {}),
+            guardrailBreached: primaryEval?.status === "breached",
             secondary: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · ${stats.scriptRatioPct}% code · $${spentTodayUsd.toFixed(2)} today`,
             progressSummary: latestSummary,
-            ...(nextStep !== undefined ? { nextStep } : {}),
+            ...(derivedNextStep !== undefined ? { nextStep: derivedNextStep } : {}),
           },
         }
       : {}),
-    responsibilities: updatedResponsibilities,
   };
 }
 

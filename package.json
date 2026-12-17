@@ -19,7 +19,8 @@
     "typecheck": "npm run build:libs && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "bench:outcomes": "node scripts/bench-outcomes.mjs",
-    "audit:reachability": "node scripts/audit-reachability.mjs"
+    "audit:reachability": "node scripts/audit-reachability.mjs",
+    "test:e2e:browser": "node scripts/e2e-browser-outcomes.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

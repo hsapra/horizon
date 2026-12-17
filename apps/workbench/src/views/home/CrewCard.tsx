@@ -9,6 +9,7 @@ import {
 import { CrewEmblem, MODE_LABEL } from "../../components/CrewEmblem";
 import { LiveSpinner } from "../../components/LiveSpinner";
 import { Sparkline } from "../../components/Sparkline";
+import { formatMetricStatus, metricStatusTone } from "../crew/metricFormat";
 
 interface CrewCardProps {
   readonly crew: Crew;
@@ -76,6 +77,11 @@ export function CrewCard({
               {crew.goal.currentLabel}
             </span>{" "}
             / {crew.goal.targetLabel} {crew.goal.kpiLabel}
+            {crew.goal.status ? (
+              <span className={`ml-1.5 text-[11.5px] ${metricStatusTone(crew.goal.status)}`}>
+                · {formatMetricStatus(crew.goal.status)}
+              </span>
+            ) : null}
           </div>
           {series ? (
             <Sparkline

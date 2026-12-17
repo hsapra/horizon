@@ -12,7 +12,58 @@ export type AutonomyTier = "shadow" | "propose" | "guarded" | "autonomous";
 
 export type CrewDomain = "revenue" | "account-management" | "recruiting" | "procurement" | "risk";
 
-export type MetricStatus = "on_track" | "watch" | "exceeding";
+export type MetricStatus =
+  | "on_track"
+  | "watch"
+  | "exceeding"
+  | "missed"
+  | "unknown"
+  | "stale"
+  | "breached";
+
+export type MetricDirection = "lower_is_better" | "higher_is_better";
+
+export type MetricNextAction =
+  | "sustain_check"
+  | "change_intervention"
+  | "pause_risky_action"
+  | "collect_evidence";
+
+export interface MetricGuardrail {
+  readonly id: string;
+  readonly label: string;
+  readonly metricId?: string;
+  readonly direction: MetricDirection;
+  readonly threshold: number;
+  readonly unit?: string;
+}
+
+export interface MetricEvaluationSnapshot {
+  readonly measuredValue?: number;
+  readonly unit?: string;
+  readonly targetValue?: number;
+  readonly baselineValue?: number;
+  readonly progress: number;
+  readonly status: MetricStatus;
+  readonly coverage?: number;
+  readonly sampleSize?: number;
+  readonly populationSize?: number;
+  readonly measuredAtMs?: number;
+  readonly freshnessOk?: boolean;
+  readonly sourceRevision?: string;
+  readonly evidence?: string;
+  readonly owner?: string;
+  readonly blocker?: string;
+  readonly guardrailBreached?: {
+    readonly guardrailId: string;
+    readonly label: string;
+    readonly observedValue: number;
+    readonly threshold: number;
+    readonly unit?: string;
+  };
+  readonly nextAction: MetricNextAction;
+  readonly reason: string;
+}
 
 export interface MetricDistributionBucket {
   readonly label: string;
@@ -22,10 +73,26 @@ export interface MetricDistributionBucket {
 export interface ResponsibilityMetric {
   readonly id: string;
   readonly label: string;
+  /** Explicit association back to the owning responsibility ID. */
+  readonly responsibilityId?: string;
   readonly current: string;
   readonly target: string;
   readonly delta: string;
   readonly status: MetricStatus;
+  readonly direction?: MetricDirection;
+  readonly targetValue?: number;
+  readonly unit?: string;
+  readonly baselineValue?: number;
+  readonly source?: string;
+  readonly sourceRevision?: string;
+  readonly population?: string;
+  readonly window?: string;
+  /** Minimum fraction (0..1) of population coverage required before a reading is treated as measured. */
+  readonly minCoverage?: number;
+  /** Maximum age in ms before a reading is classified as stale. */
+  readonly maxAgeMs?: number;
+  readonly guardrails?: readonly MetricGuardrail[];
+  readonly evaluation?: MetricEvaluationSnapshot;
   readonly distribution?: readonly MetricDistributionBucket[];
   readonly series?: readonly number[];
   readonly seriesStart?: string;
@@ -149,9 +216,19 @@ export interface CanaryExperiment {
 export interface CrewGoal {
   readonly headline: string;
   readonly kpiLabel: string;
+  /** Explicit primary metric ID — never inferred from array position or session pass rate. */
+  readonly primaryMetricId?: string;
   readonly currentLabel: string;
   readonly targetLabel: string;
   readonly progress: number; // 0..1, share of target reached
+  readonly status?: MetricStatus;
+  readonly coverage?: number;
+  readonly freshnessOk?: boolean;
+  readonly evidence?: string;
+  readonly owner?: string;
+  readonly blocker?: string;
+  readonly nextAction?: MetricNextAction;
+  readonly guardrailBreached?: boolean;
   readonly secondary?: string;
   readonly progressSummary?: string;
   readonly nextStep?: string;

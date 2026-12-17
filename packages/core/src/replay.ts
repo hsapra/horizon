@@ -137,6 +137,20 @@ export interface ReplayForkMetadata {
 
 export type RunStepStatus = "progressed" | "waiting" | "blocked" | "needs_human_input";
 
+export interface KpiReadingRecord {
+  readonly value: number;
+  readonly display?: string;
+  readonly evidence: string;
+  readonly unit?: string;
+  readonly measuredAtMs?: number;
+  readonly sampleSize?: number;
+  readonly populationSize?: number;
+  readonly coverage?: number;
+  readonly source?: string;
+  readonly sourceRevision?: string;
+  readonly guardrailReadings?: Readonly<Record<string, number>>;
+}
+
 export interface SessionOutcome {
   readonly passed: boolean;
   readonly status?: RunStepStatus;
@@ -155,16 +169,7 @@ export interface SessionOutcome {
   readonly scoreBreakdown?: RunScoreBreakdown;
   readonly outcomeAxes?: RunOutcomeAxes;
   readonly scoreLabel?: string;
-  readonly kpiReadings?: Readonly<
-    Record<
-      string,
-      {
-        readonly value: number;
-        readonly display?: string;
-        readonly evidence: string;
-      }
-    >
-  >;
+  readonly kpiReadings?: Readonly<Record<string, KpiReadingRecord>>;
 }
 
 export interface SessionRecord {

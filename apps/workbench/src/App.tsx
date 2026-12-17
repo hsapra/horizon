@@ -360,13 +360,13 @@ export function App() {
     notify(`Switched to ${member?.name ?? "member"}'s sub-session.`);
   }
 
-  function handleLaunch(input: {
+  async function handleLaunch(input: {
     readonly name: string;
     readonly mode: CrewMode;
     readonly plan: CrewPlan;
     readonly modelTier?: CrewModelTier;
     readonly dailyBudgetUsd?: number;
-  }) {
+  }): Promise<{ readonly ok: boolean; readonly error?: string }> {
     const slug = input.name
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
@@ -378,18 +378,44 @@ export function App() {
     const created = next.crews.find((c) => c.id === crewId);
     const createdArtifacts = next.artifacts.filter((a) => a.crewId === crewId);
     const createdScenarios = next.refiningScenarios.filter((s) => s.crewId === crewId);
-    setState(next);
+    const launchApproved =
+      input.plan.scenarios.every((s) => s.status !== "pending") &&
+      createdScenarios.every((s) => s.status !== "needs_review");
     if (live && created) {
-      void api
-        .createCrew(created, { artifacts: createdArtifacts, scenarios: createdScenarios })
-        .then((r) => {
-          if (!r.ok && r.error !== "not_found") {
-            notify("Couldn't save the crew to the control plane.");
-          }
+      const r = await api.createCrew(created, {
+        artifacts: createdArtifacts,
+        scenarios: createdScenarios,
+        launchApproved,
+        requireLaunchApproval: true,
+      });
+      if (!r.ok) {
+        const errMsg = r.message ?? "Launch definition was rejected by the control plane.";
+        notify(errMsg);
+        return { ok: false, error: errMsg };
+      }
+      const latest = await api.getState();
+      if (latest.ok) {
+        setState((prev) => mergeServerState(prev, latest.data));
+      } else {
+        setState({
+          ...next,
+          crews: next.crews.map((c) => (c.id === r.data.crew.id ? r.data.crew : c)),
         });
+      }
+      go({ kind: "home" });
+      notify(
+        input.mode === "dry_run"
+          ? `${input.name} launched in dry run.`
+          : `${input.name} is running.`,
+      );
+      return { ok: true };
     }
+    setState(next);
     go({ kind: "home" });
-    notify(`${input.name} is running.`);
+    notify(
+      input.mode === "dry_run" ? `${input.name} launched in dry run.` : `${input.name} is running.`,
+    );
+    return { ok: true };
   }
 
   function openInboxItem(itemId: string) {

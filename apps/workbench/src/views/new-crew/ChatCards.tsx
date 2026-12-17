@@ -184,6 +184,8 @@ interface LaunchBarProps {
   readonly modelTier: CrewModelTier;
   readonly dailyBudgetUsd: number;
   readonly hideNameInput?: boolean;
+  readonly launching?: boolean;
+  readonly launchError?: string | null;
   readonly onName: (name: string) => void;
   readonly onModelTier: (tier: CrewModelTier) => void;
   readonly onDailyBudget: (usd: number) => void;
@@ -191,8 +193,14 @@ interface LaunchBarProps {
 }
 
 export function LaunchBar(props: LaunchBarProps) {
-  const ready = props.pending === 0 && props.name.trim().length > 0 && !props.nameTaken;
+  const ready =
+    !props.launching && props.pending === 0 && props.name.trim().length > 0 && !props.nameTaken;
   const activeTier = MODEL_TIERS.find((t) => t.id === props.modelTier) ?? MODEL_TIERS[1];
+  const helperText = props.nameTaken
+    ? "A crew with this name already exists."
+    : props.pending > 0
+      ? `Approve or edit ${props.pending} pending launch ${props.pending === 1 ? "check" : "checks"} above before launching.`
+      : "Dry run drafts without sending. Active works continuously within your budget and guardrails.";
 
   return (
     <div className="space-y-4">
@@ -262,25 +270,22 @@ export function LaunchBar(props: LaunchBarProps) {
             />
           </label>
         ) : (
-          <p className="min-w-0 flex-1 text-[12px] text-[var(--muted)]">
-            {props.nameTaken
-              ? "A crew with this name already exists."
-              : "Dry run drafts without sending. Active works continuously within your budget and guardrails."}
-          </p>
+          <p className="min-w-0 flex-1 text-[12px] text-[var(--muted)]">{helperText}</p>
         )}
         <div className="flex shrink-0 items-center gap-2">
           <Button disabled={!ready} onClick={() => props.onLaunch("dry_run")}>
-            Dry run
+            {props.launching ? "Validating…" : "Dry run"}
           </Button>
           <Button variant="primary" disabled={!ready} onClick={() => props.onLaunch("guarded")}>
-            Launch <ArrowRight className="h-3.5 w-3.5" />
+            {props.launching ? "Launching…" : "Launch"} <ArrowRight className="h-3.5 w-3.5" />
           </Button>
         </div>
         {!props.hideNameInput ? (
-          <p className="w-full text-[12px] text-[var(--muted)]">
-            {props.nameTaken
-              ? "A crew with this name already exists."
-              : "Dry run drafts without sending. Active works continuously toward the goal within your budget and guardrails."}
+          <p className="w-full text-[12px] text-[var(--muted)]">{helperText}</p>
+        ) : null}
+        {props.launchError ? (
+          <p role="alert" className="w-full text-[12.5px] font-medium text-[var(--danger)]">
+            {props.launchError}
           </p>
         ) : null}
       </div>

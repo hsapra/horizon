@@ -353,6 +353,50 @@ export function evaluatePromotionGate(
     };
   }
 
+  const { cases, runsPerCase } = verdict;
+  const targetCases = cases.filter((c) => c.role === "target");
+  const validCount = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= runsPerCase;
+  const targetPasses = targetCases.reduce((sum, c) => sum + c.runsPassed, 0);
+  if (
+    patch.id !== verdict.proposalId ||
+    patch.version !== verdict.configVersion ||
+    !Number.isSafeInteger(runsPerCase) ||
+    runsPerCase < 1 ||
+    !targetCases.length ||
+    new Set(cases.map((c) => c.caseId)).size !== cases.length ||
+    cases.some(
+      (c) =>
+        !c.caseId ||
+        (c.role !== "target" && c.role !== "guard") ||
+        c.runsTotal !== runsPerCase ||
+        c.controlRunsTotal !== runsPerCase ||
+        !validCount(c.runsPassed) ||
+        !validCount(c.controlRunsPassed) ||
+        !Number.isFinite(c.counterMetricMax) ||
+        c.counterMetricMax > verdict.maxCounterMetric,
+    ) ||
+    verdict.targetPassRate !== targetPasses / (targetCases.length * runsPerCase) ||
+    ![
+      verdict.avgPrimaryScore,
+      verdict.controlAvgPrimaryScore,
+      verdict.avgCostUsd,
+      verdict.controlAvgCostUsd,
+      verdict.maxCounterMetric,
+      verdict.inferredFieldRatio,
+      policy.maxAllowedCounterMetric,
+    ].every(Number.isFinite) ||
+    verdict.avgCostUsd < 0 ||
+    verdict.controlAvgCostUsd < 0
+  ) {
+    return {
+      proposalId: patch.id,
+      outcome: "revise",
+      reason: "Incomplete or inconsistent paired evidence for this candidate version.",
+      verdict,
+      evaluatedAtMs,
+    };
+  }
+
   if (verdict.maxCounterMetric > policy.maxAllowedCounterMetric) {
     return {
       proposalId: verdict.proposalId,
@@ -364,8 +408,7 @@ export function evaluatePromotionGate(
   }
 
   const minTarget = policy.minTargetPassRate ?? 1;
-  const targetCases = verdict.cases.filter((c) => c.role === "target");
-  if (targetCases.length > 0 && verdict.targetPassRate < minTarget - 1e-6) {
+  if (verdict.targetPassRate < minTarget - 1e-6) {
     return {
       proposalId: verdict.proposalId,
       outcome: "revise",
@@ -378,7 +421,7 @@ export function evaluatePromotionGate(
   // Paired control-arm guard check: only fail when candidate regresses BELOW control arm.
   const tolerance = policy.guardRegressionTolerance ?? 0;
   for (const c of verdict.cases) {
-    if (c.role !== "guard" || c.runsTotal === 0 || c.controlRunsTotal === 0) {
+    if (c.role !== "guard") {
       continue;
     }
     const candRate = c.runsPassed / c.runsTotal;

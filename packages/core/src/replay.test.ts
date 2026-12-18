@@ -144,3 +144,30 @@ describe("@horizon/core control-arm promotion gate & verdict transition", () => 
     expect(decision.outcome).toBe("promote");
   });
 });
+
+it("never promotes another version, an incomplete pair or a false summary", () => {
+  const verdict = makeVerdict();
+  const target = verdict.cases[0];
+  if (!target) throw new Error("Missing target fixture");
+  for (const override of [
+    { proposalId: "other" },
+    { configVersion: "next" },
+    { cases: [] },
+    { cases: [target, target] },
+    { cases: [{ ...target, controlRunsTotal: 0 }] },
+    { cases: [{ ...target, runsPassed: 2 }] },
+    { cases: [{ ...target, counterMetricMax: 1 }] },
+    { maxCounterMetric: Number.NaN },
+    { avgCostUsd: -1 },
+  ]) {
+    expect(
+      evaluatePromotionGate(
+        SKILL_PATCH,
+        { ...verdict, ...override },
+        {
+          maxAllowedCounterMetric: 0.05,
+        },
+      ).outcome,
+    ).toBe("revise");
+  }
+});

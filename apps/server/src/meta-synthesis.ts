@@ -5,6 +5,7 @@ import {
   type MetaAgentKind,
   canonicalHarnessPath,
   diffFleetTopologyWritePermissions,
+  extractFirstJsonObject,
   isExternalWriteTool,
   parseFleetTopologyJson,
   serializeFleetTopology,
@@ -22,7 +23,6 @@ import {
 import { buildForensicDigest, makeDiff, verifyScriptSyntax } from "./meta-forensics.js";
 import type { MetaLoopRunInput } from "./meta-runner.js";
 import { normalizeProgramTriggers } from "./program-runner.js";
-import { extractFirstJsonObject } from "./runner-helpers.js";
 
 export const AGENT_LABELS: Record<MetaAgentKind, string> = {
   "eval-synthesizer": "Eval Synthesizer",

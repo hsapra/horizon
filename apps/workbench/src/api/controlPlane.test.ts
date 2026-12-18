@@ -20,6 +20,30 @@ const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("control plane client", () => {
+  it("uses the signed-in owner and sends only intent and the reviewed revision for goals", async () => {
+    const { calls, fetchImpl } = fakeFetch(() => json(200, []));
+    const api = createControlPlane("http://cp", fetchImpl);
+    api.setToken("owner-token");
+    await api.listGoals();
+    await api.createGoal("Reduce response time");
+    const goal = { id: "goal/one", revision: 3, readings: [{ value: 0 }] };
+    await api.updateGoal(goal, "revise", "Check daily");
+    await api.updateGoal(goal, "approve");
+    expect(calls.map((c) => c.url)).toEqual([
+      "http://cp/api/goals",
+      "http://cp/api/goals",
+      "http://cp/api/goals/goal%2Fone/revise",
+      "http://cp/api/goals/goal%2Fone/approve",
+    ]);
+    for (const { init } of calls)
+      expect(init?.headers).toMatchObject({ authorization: "Bearer owner-token" });
+    expect(calls.slice(1).map(({ init }) => JSON.parse(String(init?.body)))).toEqual([
+      { objective: "Reduce response time" },
+      { revision: 3, feedback: "Check daily" },
+      { revision: 3 },
+    ]);
+  });
+
   it("hydrates state from GET /api/state", async () => {
     const state = createInitialWorkbenchState();
     const { calls, fetchImpl } = fakeFetch(() => json(200, state));

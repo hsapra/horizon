@@ -211,6 +211,67 @@ describe("@horizon/server live control plane integration", () => {
     expect(cp.bus.replay(1).some((e) => e.topic === "meta.watchdog.rollback")).toBe(true);
   });
 
+  it("refuses damaged workspace state instead of reopening first-run setup", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-state-"));
+    const file = join(dataDir, "workbench-state.json");
+    try {
+      for (const data of ["{", '{"state":{},"org":{}}']) {
+        writeFileSync(file, data);
+        expect(() => createHorizonControlPlane({ dataDir })).toThrow(/workbench-state.json/);
+        expect(readFileSync(file, "utf8")).toBe(data);
+      }
+      expect(existsSync(join(dataDir, "vault.key"))).toBe(false);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not keep a second copy of each rotated credential", () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-vault-"));
+    try {
+      const vault = createEncryptedHostVault(dir);
+      const size = () => readFileSync(join(dir, "vault.enc")).length;
+      vault.setNamed("connector", "first");
+      const initial = size();
+      for (let i = 0; i < 10; i++) vault.setNamed("connector", `next${i}`);
+      expect(size()).toBe(initial);
+      expect(createEncryptedHostVault(dir).getNamed("connector")).toBe("next9");
+      vault.deleteNamed("connector");
+      expect(createEncryptedHostVault(dir).getNamed("connector")).toBeUndefined();
+      expect(size()).toBeLessThan(initial);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never replaces a missing, invalid or mismatched key for an existing vault", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-vault-"));
+    const keyPath = join(dataDir, "vault.key");
+    const encPath = join(dataDir, "vault.enc");
+    try {
+      createEncryptedHostVault(dataDir).setNamed("test", "retained");
+      const key = readFileSync(keyPath);
+      const original = readFileSync(encPath);
+      rmSync(keyPath);
+      expect(() => createHorizonControlPlane({ dataDir })).toThrow(/vault.key/);
+      expect(existsSync(keyPath)).toBe(false);
+      for (const badKey of ["truncated", "00".repeat(32)]) {
+        writeFileSync(keyPath, badKey);
+        expect(() => createHorizonControlPlane({ dataDir })).toThrow(/vault/);
+        expect(readFileSync(keyPath, "utf8")).toBe(badKey);
+        expect(readFileSync(encPath)).toEqual(original);
+      }
+      writeFileSync(keyPath, key);
+      writeFileSync(encPath, "{");
+      expect(() => createHorizonControlPlane({ dataDir })).toThrow(/vault.enc/);
+      expect(readFileSync(encPath, "utf8")).toBe("{");
+      writeFileSync(encPath, original);
+      expect(createEncryptedHostVault(dataDir).getNamed("test")).toBe("retained");
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("handles one-time org setup, atomic persistence across restarts, Bearer auth, 413 cap, connectors, providers & static SPA", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-persist-"));
     const staticDir = mkdtempSync(join(tmpdir(), "horizon-ui-"));

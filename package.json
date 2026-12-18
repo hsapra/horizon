@@ -7,7 +7,7 @@
   "type": "module",
   "workspaces": ["packages/*", "apps/*"],
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.13.0 || >=23.4.0"
   },
   "scripts": {
     "dev": "npm --workspace @horizon/workbench run dev",

@@ -11,3 +11,4 @@ Every load-bearing architectural decision in Horizon is recorded here before run
 | [0005](./0005-onboarding-and-two-tier-model-auth.md) | Appliance Onboarding, Two-Tier Model Auth & Deferred Full IoR Entity Graph | Accepted |
 | [0006](./0006-org-llm-wiki-and-code-mode.md) | Organizational LLM Wiki & Code-Mode Hybrid Execution | Accepted |
 | [0007](./0007-multiplayer-access-auth-and-desktop-architecture.md) | Self-Hosted Multiplayer Access, Auth & Decoupled Desktop/Web Architecture | Accepted |
+| [0008](./0008-measured-goals.md) | Approval and evidence for persistent goals | Proposed |

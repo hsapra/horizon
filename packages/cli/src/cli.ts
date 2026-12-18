@@ -1,12 +1,11 @@
 #!/usr/bin/env node
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectLocalSandboxDriver } from "@horizon/sandbox";
-import { createHorizonControlPlane } from "@horizon/server";
-import { runCreateCrew } from "./create-crew.js";
-import { runEngineeringCrewDemo } from "./demo.js";
+import { goalUsage, runGoalCommand } from "./goals.js";
 
 export interface DoctorReport {
   readonly nodeVersion: string;
@@ -16,7 +15,6 @@ export interface DoctorReport {
 }
 
 export async function runDoctor(): Promise<DoctorReport> {
-  const major = Number(process.versions.node.split(".")[0]);
   const driver = await detectLocalSandboxDriver();
   let ollamaReachable = false;
   try {
@@ -29,7 +27,7 @@ export async function runDoctor(): Promise<DoctorReport> {
   }
   return {
     nodeVersion: process.versions.node,
-    nodeOk: major >= 22,
+    nodeOk: isBuiltin("node:sqlite"),
     sandbox: driver ? { kind: driver.kind, binary: driver.binary } : null,
     ollamaReachable,
   };
@@ -46,6 +44,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "start") {
+    const { createHorizonControlPlane } = await import("@horizon/server");
     const readFlag = (name: string): string | undefined => {
       const idx = rest.indexOf(name);
       return idx >= 0 && rest[idx + 1] ? rest[idx + 1] : undefined;
@@ -90,13 +89,17 @@ async function main(): Promise<void> {
     if (staticDir) {
       process.stdout.write(`Workbench UI served at ${url}\n`);
     }
-    process.stdout.write(`Admin Bearer token: ${cp.adminToken}\n`);
-    process.stdout.write(
-      `Admin sign-in link: ${url.replace(/\/$/, "")}/#signin=${encodeURIComponent(cp.adminToken)}\n`,
-    );
+    if (process.send) {
+      process.send(cp.adminToken);
+    } else if (process.stdout.isTTY && !process.env.HORIZON_ADMIN_TOKEN?.trim()) {
+      process.stdout.write(
+        `Admin sign-in link: ${url.replace(/\/$/, "")}/#signin=${encodeURIComponent(cp.adminToken)}\n`,
+      );
+    }
 
     const shutdown = async () => {
-      const timer = setTimeout(() => process.exit(0), 2_000);
+      // Let an accepted subscription turn settle before closing SQLite.
+      const timer = setTimeout(() => process.exit(1), 150_000);
       timer.unref();
       try {
         await cp.close();
@@ -116,56 +119,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "demo") {
-    const useDocker = !rest.includes("--local");
-    const goalIdx = rest.indexOf("--goal");
-    const goal =
-      (goalIdx >= 0 && rest[goalIdx + 1]) ||
-      "Implement a token-bucket rate limiter in limiter.py with unit tests in test_limiter.py";
-    const modelIdx = rest.indexOf("--model");
-    const model = (modelIdx >= 0 && rest[modelIdx + 1]) || "haiku";
-    await runEngineeringCrewDemo({ goal, useDocker, model });
-    return;
-  }
-
-  if (cmd === "create") {
-    const modelIdx = rest.indexOf("--model");
-    const model = (modelIdx >= 0 && rest[modelIdx + 1]) || "haiku";
-    const daysIdx = rest.indexOf("--days");
-    const horizonDays = daysIdx >= 0 ? Number(rest[daysIdx + 1]) : 14;
-    const briefParts: string[] = [];
-    for (let i = 0; i < rest.length; i += 1) {
-      const arg = rest[i];
-      if (!arg) {
-        continue;
-      }
-      if (arg === "--model" || arg === "--days") {
-        i += 1;
-        continue;
-      }
-      briefParts.push(arg);
-    }
-    const brief = briefParts.join(" ").trim();
-    if (!brief) {
-      process.stderr.write(
-        'Usage: horizon create "<natural-language crew brief>" [--days 14] [--model haiku]\n',
-      );
+  if (cmd === "create" || cmd === "goals" || cmd === "goal") {
+    try {
+      const output = await runGoalCommand(cmd, rest);
+      process.stdout.write(`${output}\n`);
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : "Goal command failed"}\n`);
       process.exitCode = 1;
-      return;
     }
-    await runCreateCrew({
-      brief,
-      model,
-      horizonDays: Number.isFinite(horizonDays) && horizonDays > 0 ? horizonDays : 14,
-    });
     return;
   }
 
-  process.stdout.write(
-    'Usage: horizon <doctor | start [--port 4310] | demo [--local] | create "<brief>" [--days 14] [--model haiku]>\n',
-  );
+  process.stdout.write(`horizon doctor | start [--port 4310]\n${goalUsage}\n`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   void main();
 }

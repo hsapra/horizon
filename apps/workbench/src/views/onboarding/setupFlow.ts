@@ -257,7 +257,7 @@ export interface HostCheck {
 export function hostChecks(doctor: Doctor | null, connection: Connection): readonly HostCheck[] {
   if (connection === "probing") {
     return [
-      ["node", "Node 22+"],
+      ["node", "Node 22.13+"],
       ["sandbox", "Local sandbox runtime"],
       ["proxy", "Local proxy"],
     ].map(([id = "", label = ""]) => ({
@@ -271,7 +271,7 @@ export function hostChecks(doctor: Doctor | null, connection: Connection): reado
   return [
     {
       id: "node",
-      label: "Node 22+",
+      label: "Node 22.13+",
       state: doctor?.nodeOk ? "ok" : "failed",
       detail: doctor ? `Node ${doctor.nodeVersion}` : unknown,
     },

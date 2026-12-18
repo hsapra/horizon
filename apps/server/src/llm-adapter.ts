@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { CrewModelTier } from "@horizon/core";
@@ -10,18 +11,20 @@ import { apiToolOptions, readApiToolCall } from "./native-api-tools.js";
 import type { NativeTool } from "./native-tools.js";
 
 const execFileAsync = promisify(execFile);
+const claudePrint = ["-p", "--output-format", "json", "--no-session-persistence", "--tools", ""];
 
 function runClaudeCli(
   bin: string,
   args: readonly string[],
   stdinText: string,
   timeoutMs: number,
-  turnEnv?: NodeJS.ProcessEnv,
-  maxBytes = 2 * 1024 * 1024,
+  options: { turnEnv?: NodeJS.ProcessEnv; isolated?: { env: NodeJS.ProcessEnv; cwd: string } },
 ): Promise<ClaudeCliJson> {
+  const { turnEnv, isolated } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       ...(turnEnv ? { env: { ...process.env, ...turnEnv } } : {}),
+      ...isolated,
       stdio: ["pipe", "pipe", "pipe"],
     });
     const outChunks: Buffer[] = [];
@@ -43,7 +46,7 @@ function runClaudeCli(
 
     child.stdout.on("data", (chunk: Buffer) => {
       totalOut += chunk.length;
-      if (totalOut <= maxBytes) {
+      if (totalOut <= 2 * 1024 * 1024) {
         outChunks.push(chunk);
       }
     });
@@ -60,6 +63,11 @@ function runClaudeCli(
       // own follow-up. Claude reports this boundary with exit 1 and usage.
       try {
         const parsed = JSON.parse(stdout) as ClaudeCliJson;
+        // A failed print turn (including a budget overrun) can still carry a bill.
+        if (isolated) {
+          done(() => resolve(code === 0 ? parsed : { ...parsed, is_error: true }));
+          return;
+        }
         const turnLimit =
           turnEnv &&
           code === 1 &&
@@ -75,7 +83,7 @@ function runClaudeCli(
       done(() =>
         reject(
           new Error(
-            (!turnEnv && stderr) ||
+            (!turnEnv && !isolated && stderr) ||
               `Claude CLI returned no usable result (exit ${code ?? "unknown"})`,
           ),
         ),
@@ -421,6 +429,149 @@ export function resolveWriterModel(config: OrgModelConfig): string | undefined {
   return config.model;
 }
 
+/** A single subscription turn. LiveModelUnavailableError means no inference was dispatched. */
+export async function invokeGoalModel(
+  config: OrgModelConfig,
+  request: LlmChatRequest,
+): Promise<LlmChatResponse> {
+  const model = config.model?.trim() || "sonnet";
+  const cap = request.estimatedMaxCostUsd;
+  if (
+    config.provider !== "anthropic" ||
+    config.mode !== "cli" ||
+    !/^[a-z0-9][a-z0-9.-]*(?:\[1m\])?$/i.test(model)
+  ) {
+    throw new LiveModelUnavailableError("Measured goals require a Claude CLI subscription.");
+  }
+  const { system, turns } = splitSystemMessages(request.messages);
+  const prompt = turns.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join("\n\n");
+  if (
+    !Number.isFinite(cap) ||
+    cap <= 0 ||
+    !prompt ||
+    Buffer.byteLength(prompt) + Buffer.byteLength(system) > 65_536
+  ) {
+    throw new LiveModelUnavailableError("Invalid goal model budget or prompt size.");
+  }
+
+  // Managed hooks survive both safe mode and disableAllHooks.
+  const policyDir =
+    process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code";
+  if (
+    !["darwin", "linux"].includes(process.platform) ||
+    ["managed-settings.json", "managed-settings.d", "managed-mcp.json"].some((file) =>
+      existsSync(join(policyDir, file)),
+    ) ||
+    [
+      "/Library/Managed Preferences",
+      join("/Library/Managed Preferences", process.env.USER ?? ""),
+    ].some((dir) => existsSync(join(dir, "com.anthropic.claudecode.plist")))
+  ) {
+    throw new LiveModelUnavailableError("Measured goals require an unmanaged local Claude CLI.");
+  }
+
+  // --bare disables subscription auth. Allow only the home/keychain identity through.
+  const bin = resolveCliBin("claude");
+  const cwd = await mkdtemp(join(tmpdir(), "horizon-goal-"));
+  const isolated = {
+    cwd,
+    env: {
+      HOME: homedir(),
+      USER: process.env.USER,
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "2048",
+    },
+  };
+  const flags = [
+    "--safe-mode",
+    "--restricted",
+    "--setting-sources",
+    "",
+    "--settings",
+    '{"disableAllHooks":true}',
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--no-chrome",
+    "--permission-mode",
+    "dontAsk",
+    "--permission-prompts",
+    "none",
+  ];
+  try {
+    const auth = await execFileAsync(bin, [...flags, "auth", "status", "--json"], {
+      ...isolated,
+      timeout: 10_000,
+      maxBuffer: 65_536,
+    })
+      .then(({ stdout }) => JSON.parse(stdout))
+      .catch(() => null);
+    if (
+      auth?.loggedIn !== true ||
+      auth.authMethod !== "claude.ai" ||
+      auth.apiProvider !== "firstParty" ||
+      !["pro", "max"].includes(auth.subscriptionType)
+    ) {
+      throw new LiveModelUnavailableError("Sign in to Claude CLI with a Pro or Max subscription.");
+    }
+    const result = await runClaudeCli(
+      bin,
+      [
+        ...flags,
+        ...claudePrint,
+        "--disallowedTools",
+        "mcp__*",
+        "--max-turns",
+        "1",
+        "--max-budget-usd",
+        String(cap),
+        "--model",
+        model,
+        "--system-prompt",
+        system,
+      ],
+      prompt,
+      120_000,
+      { isolated },
+    ).catch(() => {
+      throw new Error("Claude CLI did not provide a usable receipt.");
+    });
+    return goalTurnReceipt(result);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
+function goalTurnReceipt(result: ClaudeCliJson): LlmChatResponse {
+  const { total_cost_usd: actualCostUsd, usage } = result;
+  const inputTokens = usage?.input_tokens;
+  const outputTokens = usage?.output_tokens;
+  if (
+    typeof actualCostUsd !== "number" ||
+    !Number.isFinite(actualCostUsd) ||
+    actualCostUsd < 0 ||
+    typeof inputTokens !== "number" ||
+    !Number.isSafeInteger(inputTokens) ||
+    inputTokens < 0 ||
+    typeof outputTokens !== "number" ||
+    !Number.isSafeInteger(outputTokens) ||
+    outputTokens < 0
+  ) {
+    throw new Error("Claude CLI returned incomplete usage.");
+  }
+  const content =
+    !result.is_error && result.subtype === "success" && typeof result.result === "string"
+      ? result.result.trim()
+      : "";
+  return {
+    content,
+    actualCostUsd,
+    inputTokens,
+    outputTokens,
+    ...(!content ? { toolError: "Claude CLI did not complete the goal turn." } : {}),
+  };
+}
+
 /**
  * Unified host-side model adapter used by `@horizon/proxy`, crew runs, and Meta-Loops.
  * Honors `role: "system"` uniformly across local CLI (`claude`), local Ollama,
@@ -741,15 +892,10 @@ export async function invokeOrgModel(
       (request.model !== "default" ? request.model : "haiku");
     const effort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
     const args = [
-      "-p",
-      "--output-format",
-      "json",
-      "--no-session-persistence",
+      ...claudePrint,
       "--setting-sources",
       "",
       "--strict-mcp-config",
-      "--tools",
-      "",
       "--system-prompt",
       system,
       model,
@@ -765,13 +911,9 @@ export async function invokeOrgModel(
     const bridge = tools?.length ? await openClaudeToolBridge(tools) : undefined;
     try {
       if (bridge) args.push(...bridge.args);
-      const parsed = await runClaudeCli(
-        resolveCliBin("claude"),
-        args,
-        prompt,
-        timeoutMs,
-        bridge?.env,
-      );
+      const parsed = await runClaudeCli(resolveCliBin("claude"), args, prompt, timeoutMs, {
+        turnEnv: bridge?.env,
+      });
       const structured =
         parsed.structured_output && typeof parsed.structured_output === "object"
           ? JSON.stringify(parsed.structured_output)

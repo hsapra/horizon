@@ -152,6 +152,7 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [connection, setConnection] = useState<Connection>("probing");
   const [wikiRevision, setWikiRevision] = useState(0);
+  const [goalsRevision, setGoalsRevision] = useState(0);
   const [traceRevision, setTraceRevision] = useState(0);
   const [pendingThreadId, setPendingThreadId] = useState<string | null>(null);
   const [appliedThreadNudges, setAppliedThreadNudges] = useState<Readonly<Record<string, string>>>(
@@ -190,6 +191,10 @@ export function App() {
       return;
     }
     return api.subscribe((evt) => {
+      if (evt.topic === "goal.updated") {
+        setGoalsRevision((n) => n + 1);
+        return;
+      }
       setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
       if (evt.topic === "wiki.page.updated") {
         setWikiRevision((n) => n + 1);
@@ -1330,6 +1335,11 @@ export function App() {
           {route.kind === "home" ? (
             <CrewsHome
               state={state}
+              api={api}
+              goalsRevision={
+                live && authenticated && authenticatedRole !== "member" ? goalsRevision : null
+              }
+              onRefreshGoals={() => setGoalsRevision((n) => n + 1)}
               activeUserRole={authenticatedRole}
               onOpenCrew={(crewId) => openCrew(crewId)}
               onOpenInboxItem={openInboxItem}
@@ -1445,6 +1455,9 @@ export function App() {
               host={host}
               onOpenSettings={() => go({ kind: "settings" })}
               onPlanGoal={handlePlanGoal}
+              onGoalCreated={
+                authenticatedRole !== "member" ? () => go({ kind: "home" }) : undefined
+              }
               onLaunch={handleLaunch}
             />
           ) : null}

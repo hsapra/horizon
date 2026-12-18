@@ -3,7 +3,11 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { type GlobalEventBus, createGlobalEventBus } from "@horizon/bus";
-import { type HorizonWorkbenchState, createInitialWorkbenchState } from "@horizon/core";
+import {
+  type HorizonWorkbenchState,
+  createInitialWorkbenchState,
+  memberTeams,
+} from "@horizon/core";
 import {
   type ConnectedMcpServer,
   DEFAULT_CONNECTOR_REGISTRY,
@@ -35,7 +39,6 @@ import {
   type RouteContext,
   applyCorsHeaders,
   createInviteSigner,
-  isBearerAuthorized,
   sendJson,
 } from "./routes/context.js";
 import {
@@ -43,14 +46,14 @@ import {
   handlePublicCrewRoutes,
   handleWebhookRoutes,
 } from "./routes/crews.js";
+import { createGoalRoutes } from "./routes/goals.js";
 import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oauth.js";
-import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
+import { handleMutatingOrgRoutes, handlePublicOrgRoutes, roleFromLabel } from "./routes/org.js";
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
 import { resolveScopedConnectorSecret } from "./runner-connectors.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import {
-  type AuthenticatedSession,
   type SessionStore,
   createSessionStore,
   extractRequestToken,
@@ -181,7 +184,12 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     secretVault.setNamed("webhook:generic", process.env.HORIZON_WEBHOOK_SECRET.trim());
   }
   const bus = createGlobalEventBus(nowMs);
-  const store = createRuntimeStore(join(options.dataDir, "runtime-state.json"));
+  const legacy = createRuntimeStore(join(options.dataDir, "runtime-state.json"));
+  const store: RuntimeStore = {
+    ...legacy,
+    spentTotalSince: (since) =>
+      legacy.spentTotalSince(since) + goals.committedSince(since) / 1_000_000,
+  };
   const wiki = createOrgWiki(join(options.dataDir, "org-wiki"));
   wiki.ensureSchema(orgMeta.orgName);
   const wikiLibrarian = createWikiLibrarian({
@@ -310,38 +318,23 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     adminToken,
     nowMs,
     getAdminSession: () => {
-      const adminMember = state.orgMembers[0];
+      // Setup creates usr_admin. The bundled sample workspace predates setup
+      // and uses usr-1. Member ordering must never transfer personal authority.
+      const adminMember =
+        state.orgMembers.find((m) => m.id === "usr_admin") ??
+        state.orgMembers.find((m) => m.id === "usr-1");
+      if (!adminMember && orgMeta.initialized) return null;
+      const role = adminMember?.id === "usr_admin" ? roleFromLabel(adminMember.role) : "admin";
       return {
         userId: adminMember?.id ?? "usr_admin",
         name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
-        role: "admin",
-        teams: orgMeta.teams,
+        role,
+        teams: adminMember && role !== "admin" ? memberTeams(adminMember) : orgMeta.teams,
         createdAtMs: 0,
       };
     },
   });
-  const validSessionTokens = new Set<string>([adminToken]);
-  const resolveCaller = (
-    req: IncomingMessage,
-    queryToken?: string | null,
-  ): AuthenticatedSession | null => {
-    const resolved = sessionStore.resolveRequest(req, queryToken);
-    if (resolved) {
-      return resolved;
-    }
-    // Backwards compatibility if a test manually inserted into validSessionTokens.
-    if (isBearerAuthorized(req, validSessionTokens, queryToken)) {
-      const adminMember = state.orgMembers[0];
-      return {
-        userId: adminMember?.id ?? "usr_admin",
-        name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
-        role: "admin",
-        teams: orgMeta.teams,
-        createdAtMs: 0,
-      };
-    }
-    return null;
-  };
+  const resolveCaller = sessionStore.resolveRequest;
   let server: Server | null = null;
   const DOCTOR_CACHE_TTL_MS = 60_000;
   let doctorCache: { readonly report: HostDoctorReport; readonly fetchedAtMs: number } | null =
@@ -440,7 +433,6 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     activeRunsByCrew,
     pendingWrites,
     sessionStore,
-    validSessionTokens,
     usedInvites,
     resolveCaller,
     readGitHubCliToken: options.readGitHubCliToken ?? readGitHubCliToken,
@@ -540,6 +532,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     verifyInvite: inviteSigner.verify,
   };
 
+  const goals = createGoalRoutes(ctx);
+
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -610,6 +604,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         return;
       }
 
+      if (path === "/api/goals" || path.startsWith("/api/goals/")) {
+        await goals.handle(req, res, method, path);
+        return;
+      }
       if (method === "GET" && path === "/api/state") {
         sendJson(res, 200, filterStateForCaller(state, caller));
         return;
@@ -709,6 +707,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         };
       }
       if (options.autoStartDaemon) {
+        goals.start();
         daemon.start();
         if (options.enableEventPoller !== false) {
           eventPoller.start();
@@ -725,6 +724,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       eventPoller.stop();
       daemon.stop();
       await daemon.waitForIdleMetaLoops();
+      await goals.close();
       await sandboxManager.disposeAll();
       await codeModeBridge.close();
       for (const client of sseClients.keys()) {

@@ -1,14 +1,19 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-export type OutboxStatus = "pending" | "sent" | "retryable" | "uncertain_reconcile";
+// Old "pending" and "retryable" records may already have reached the provider.
+export type OutboxStatus =
+  | "awaiting_approval"
+  | "pending"
+  | "sent"
+  | "retryable"
+  | "uncertain_reconcile";
 
 export interface OutboxRecord {
   readonly idempotencyKey: string;
   readonly runId: string;
   readonly stepKey: string;
   readonly actionType: string;
-  readonly idempotent: boolean;
   readonly status: OutboxStatus;
   readonly result?: unknown;
   readonly error?: string;

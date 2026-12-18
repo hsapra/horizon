@@ -395,6 +395,27 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
       }
     }
 
+    const label = crew.responsibilities[0]?.metrics[0]?.label;
+    if (!label) throw new Error("Missing fixture metric");
+    for (const key of [label, `${label} extra`]) {
+      const claims = { [key]: { value: 10, evidence: "I hit the target" } };
+      const estimated = applyEmpiricalCrewMetrics(
+        crew,
+        [
+          {
+            ...session,
+            outcome: { passed: true, primaryScore: 1, counterMetric: 0, kpiReadings: claims },
+          },
+        ],
+        0,
+        "Done",
+      );
+      const metric = estimated.responsibilities[0]?.metrics[0];
+      expect(metric?.status).toBe("watch");
+      expect(metric?.current).toBe(key === label ? "10" : "—");
+      expect(estimated.goal?.progress).toBe(0);
+    }
+
     // Synthetic events: coder claiming verdict=pass + zero-tool verifier claiming pass + queued_for_inbox PR
     const fakeEvents: TraceEvent[] = [
       {

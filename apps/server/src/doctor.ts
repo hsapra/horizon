@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -274,8 +275,6 @@ export async function runHostDoctor(
   fetchImpl: typeof fetch = fetch,
   skipCliProbes = false,
 ): Promise<HostDoctorReport> {
-  const major = Number(process.versions.node.split(".")[0]);
-
   const probeOllama = async (): Promise<{
     readonly reachable: boolean;
     readonly models: readonly string[];
@@ -380,7 +379,7 @@ export async function runHostDoctor(
 
   return {
     nodeVersion: process.versions.node,
-    nodeOk: major >= 22,
+    nodeOk: isBuiltin("node:sqlite"),
     sandbox: driver ? { kind: driver.kind, binary: driver.binary } : null,
     ollamaReachable: ollama.reachable,
     ollamaModels: ollama.models,

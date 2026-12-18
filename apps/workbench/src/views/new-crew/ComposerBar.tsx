@@ -216,17 +216,17 @@ export function ComposerBar({
             }}
             rows={2}
             placeholder={placeholder}
-            className="max-h-40 w-full resize-none bg-transparent text-[14px] leading-[1.45] outline-none placeholder:text-[var(--faint)]"
+            className="min-h-10 max-h-40 w-full resize-none field-sizing-content bg-transparent text-[14px] leading-[1.45] outline-none placeholder:text-[var(--faint)]"
           />
         </label>
 
-        <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-1 pb-2">
           <button
             ref={toolsTriggerRef}
             type="button"
             aria-expanded={popover === "tools"}
             onClick={() => setPopover(popover === "tools" ? null : "tools")}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2 text-[12px] transition-colors duration-150 ${
+            className={`inline-flex h-7 min-w-0 items-center gap-1.5 rounded-[8px] px-2 text-[12px] transition-colors duration-150 ${
               popover === "tools"
                 ? "bg-[var(--accent-soft)] text-[var(--ink)]"
                 : "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
@@ -239,7 +239,7 @@ export function ComposerBar({
                     <ProviderMark key={`${t.id}-${t.name}`} id={t.id} size={14} />
                   ))}
                 </span>
-                <span className="tabular-nums">
+                <span className="tabular-nums truncate">
                   {connectedTools.length === 1
                     ? connectedTools[0]?.account
                       ? `${connectedTools[0].name} (${connectedTools[0].account})`
@@ -256,13 +256,13 @@ export function ComposerBar({
             <ChevronDown aria-hidden="true" className="h-3 w-3 text-[var(--muted)]" />
           </button>
 
-          <div className="flex items-center gap-1.5">
+          <div className="ml-auto flex min-w-0 items-center gap-1.5">
             <button
               ref={modelsTriggerRef}
               type="button"
               aria-expanded={popover === "models"}
               onClick={toggleModelsPopover}
-              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 text-[12px] font-medium transition-colors duration-150 ${
+              className={`inline-flex h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 text-[12px] font-medium transition-colors duration-150 ${
                 popover === "models"
                   ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]"
                   : "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink)] hover:bg-[var(--surface-hover)]"

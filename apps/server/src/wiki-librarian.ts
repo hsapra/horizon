@@ -1,4 +1,5 @@
 import type { GlobalEventBus } from "@horizon/bus";
+import { extractFirstJsonObject } from "@horizon/core";
 import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import type { OrgWiki, WikiLintReport, WikiPage } from "@horizon/wiki";
 import {
@@ -8,7 +9,6 @@ import {
   resolveWikiModelConfig,
 } from "./llm-adapter.js";
 import { resolveScopedConnectorSecret } from "./runner-connectors.js";
-import { extractFirstJsonObject } from "./runner-helpers.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 export interface WikiLibrarianDeps {

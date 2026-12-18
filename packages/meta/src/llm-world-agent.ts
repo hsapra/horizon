@@ -1,5 +1,5 @@
 import type { WorldEvent, WorldSchedulerDecision } from "@horizon/core";
-import type { PerToolMock, ScheduledWorldEvent, WorldModelAgent, WorldScheduler } from "./world.js";
+import type { PerToolMock, WorldScheduler } from "./world.js";
 
 export type WorldLlmFn = (prompt: string) => Promise<string>;
 
@@ -182,53 +182,6 @@ export function createLlmWorldScheduler(options: {
         nextIdleJumpMs,
         ...(typeof parsed.rationale === "string" ? { rationale: parsed.rationale } : {}),
       } satisfies WorldSchedulerDecision;
-    },
-  };
-}
-
-/**
- * Backward-compatible combined WorldModelAgent facade delegating to the
- * separated Per-Tool Mock + World-Scheduler primitives.
- */
-export function createLlmWorldModelAgent(options: {
-  readonly callLlm: WorldLlmFn;
-  readonly companyContext: string;
-}): WorldModelAgent {
-  return {
-    async onCounterfactualWrite({ nowMs, tool, args, state, personas }) {
-      const personaLines = personas.map((p) => `- ${p.name} (${p.role}): ${p.traits}`).join("\n");
-      const prompt = [
-        "You are Horizon's Counterfactual World Simulator (emulating company systems & human personas).",
-        `Company context: ${options.companyContext}`,
-        `Current virtual time (ms): ${nowMs}`,
-        `Active personas:\n${personaLines || "- General team member"}`,
-        `Current observable world state JSON:\n${JSON.stringify(state)}`,
-        `The crew just executed external write tool "${tool}" with arguments:\n${JSON.stringify(args)}`,
-        "Simulate how the external tool and relevant personas realistically react.",
-        "Return ONLY valid JSON with shape:",
-        '{"receipt":{"ok":true},"statePatch":{},"scheduledEvents":[{"delayHours":24,"topic":"teams.reply","actor":"Maya","payload":{"message":"...","sentiment":"positive|neutral|frustrated"}}]}',
-      ].join("\n\n");
-
-      const parsed = parseJson(await options.callLlm(prompt));
-      const rawEvents = Array.isArray(parsed.scheduledEvents) ? parsed.scheduledEvents : [];
-      const scheduledEvents: ScheduledWorldEvent[] = rawEvents
-        .map((e) => asRecord(e))
-        .filter((e) => typeof e.topic === "string" && typeof e.actor === "string")
-        .map((e) => ({
-          atMs: nowMs + Math.max(1, Number(e.delayHours ?? 24)) * HOUR_MS,
-          topic: String(e.topic),
-          actor: String(e.actor),
-          payload: asRecord(e.payload),
-        }));
-
-      const receipt = asRecord(parsed.receipt);
-      const statePatch = parsed.statePatch ? asRecord(parsed.statePatch) : undefined;
-      return {
-        receipt:
-          Object.keys(receipt).length > 0 ? receipt : { ok: true, emulatedBy: "world-model-agent" },
-        ...(statePatch ? { statePatch } : {}),
-        ...(scheduledEvents.length > 0 ? { scheduledEvents } : {}),
-      };
     },
   };
 }

@@ -1,36 +1,31 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 interface VaultPayload {
   readonly byName: Record<string, string>;
+  // Preserve legacy envelopes for rollback. Never archive new credentials by ID.
   readonly byId: Record<string, string>;
 }
 
 export interface EncryptedHostVault {
-  setNamed(name: string, secret: string): string;
+  setNamed(name: string, secret: string): void;
   getNamed(name: string): string | undefined;
   deleteNamed(name: string): boolean;
-  getById(secretId: string): string | undefined;
-  listSecretIds(): readonly string[];
 }
 
-function loadOrCreateMasterKey(dataDir: string): Buffer {
+function loadOrCreateMasterKey(dataDir: string, encPath: string): Buffer {
   mkdirSync(dataDir, { recursive: true });
   const keyPath = join(dataDir, "vault.key");
   if (existsSync(keyPath)) {
-    const raw = Buffer.from(readFileSync(keyPath, "utf8").trim(), "hex");
-    if (raw.byteLength === 32) {
-      return raw;
-    }
+    const raw = readFileSync(keyPath, "utf8").trim();
+    if (!/^[0-9a-f]{64}$/i.test(raw))
+      throw new Error("Invalid vault.key. Restore the matching key.");
+    return Buffer.from(raw, "hex");
   }
+  if (existsSync(encPath)) throw new Error("Missing vault.key. Restore it alongside vault.enc.");
   const key = randomBytes(32);
-  writeFileSync(keyPath, key.toString("hex"), { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(keyPath, 0o600);
-  } catch {
-    // Ignore on platforms that do not support POSIX chmod.
-  }
+  writeFileSync(keyPath, key.toString("hex"), { mode: 0o600, flag: "wx" });
   return key;
 }
 
@@ -40,8 +35,8 @@ function loadOrCreateMasterKey(dataDir: string): Buffer {
  * survives Mac mini restarts, and never exposes raw credentials to sandboxes or browsers.
  */
 export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
-  const key = loadOrCreateMasterKey(dataDir);
   const encPath = join(dataDir, "vault.enc");
+  const key = loadOrCreateMasterKey(dataDir, encPath);
 
   let payload: VaultPayload = { byName: {}, byId: {} };
   if (existsSync(encPath)) {
@@ -57,13 +52,14 @@ export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
         decipher.update(Buffer.from(raw.data, "hex")),
         decipher.final(),
       ]).toString("utf8");
-      const parsed = JSON.parse(plain) as Partial<VaultPayload>;
-      payload = {
-        byName: parsed.byName ?? {},
-        byId: parsed.byId ?? {},
-      };
+      payload = JSON.parse(plain) as VaultPayload;
+      for (const map of [payload.byName, payload.byId]) {
+        if (!map || typeof map !== "object" || Array.isArray(map)) throw new Error();
+      }
     } catch {
-      payload = { byName: {}, byId: {} };
+      throw new Error(
+        "Cannot open vault.enc. Restore vault.enc and vault.key from the same backup.",
+      );
     }
   }
 
@@ -87,22 +83,12 @@ export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
 
   return {
     setNamed(name, secret) {
-      const slug =
-        name
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "_")
-          .slice(0, 16) || "key";
-      const secretId = `sec_${slug}_${randomBytes(6).toString("hex")}`;
-      payload = {
-        byName: { ...payload.byName, [name]: secret },
-        byId: { ...payload.byId, [secretId]: secret },
-      };
+      payload = { ...payload, byName: { ...payload.byName, [name]: secret } };
       flush();
-      return secretId;
     },
-    getNamed: (name) => payload.byName[name],
+    getNamed: (name) => (Object.hasOwn(payload.byName, name) ? payload.byName[name] : undefined),
     deleteNamed(name) {
-      if (!(name in payload.byName)) {
+      if (!Object.hasOwn(payload.byName, name)) {
         return false;
       }
       const nextByName = { ...payload.byName };
@@ -111,7 +97,5 @@ export function createEncryptedHostVault(dataDir: string): EncryptedHostVault {
       flush();
       return true;
     },
-    getById: (id) => payload.byId[id],
-    listSecretIds: () => Object.keys(payload.byId),
   };
 }

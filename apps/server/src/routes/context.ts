@@ -15,12 +15,7 @@ import type { OrgModelConfig } from "../llm-adapter.js";
 import type { OAuthManager } from "../oauth.js";
 import type { OrgConnectorId, PersistedOrgMeta } from "../persistence.js";
 import type { SandboxManager } from "../sandbox-manager.js";
-import {
-  type AuthenticatedSession,
-  type SessionRole,
-  type SessionStore,
-  teamSlug,
-} from "../sessions.js";
+import type { AuthenticatedSession, SessionRole, SessionStore } from "../sessions.js";
 import type { EncryptedHostVault } from "../vault.js";
 import type { WikiLibrarian } from "../wiki-librarian.js";
 
@@ -57,7 +52,6 @@ export interface RouteContext {
   readonly activeRunsByCrew: Map<string, Set<string>>;
   readonly pendingWrites: Map<string, PendingToolWrite>;
   readonly sessionStore: SessionStore;
-  readonly validSessionTokens: Set<string>;
   readonly usedInvites: Set<string>;
   resolveCaller(req: IncomingMessage, queryToken?: string | null): AuthenticatedSession | null;
   readonly readGitHubCliToken: () => Promise<string | null>;
@@ -180,28 +174,6 @@ export function createInviteSigner(secret: Buffer) {
   };
 }
 
-export function isBearerAuthorized(
-  req: IncomingMessage,
-  validTokens: ReadonlySet<string>,
-  queryToken?: string | null,
-): boolean {
-  const auth = req.headers.authorization;
-  const rawToken = auth?.startsWith("Bearer ")
-    ? auth.slice("Bearer ".length).trim()
-    : (queryToken?.trim() ?? "");
-  if (!rawToken) {
-    return false;
-  }
-  const candidate = Buffer.from(rawToken);
-  for (const valid of validTokens) {
-    const expected = Buffer.from(valid);
-    if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Enforces server-side RBAC on a route.
  * Requires a valid Bearer session AND matching role (`401`/`403`).
@@ -225,11 +197,6 @@ export function requireRole(
 }
 
 export type CrewMutationKind = "steer" | "pause" | "archive" | "assign_owner";
-
-export function isCrewOwner(crew: Crew, userId: string): boolean {
-  const ownerId = crew.ownerId?.trim();
-  return Boolean(ownerId && ownerId === userId);
-}
 
 /**
  * Checks whether an authenticated caller can steer or mutate a crew:
@@ -286,35 +253,6 @@ export function requireCrewOwner(
     return null;
   }
   return { caller, crew };
-}
-
-/**
- * Enforces strict server-side Team ACL on a route.
- * Only members belonging to `teamId` (case/slug-normalized) or org admins are allowed.
- */
-export function requireTeamAccess(
-  ctx: RouteContext,
-  req: IncomingMessage,
-  res: ServerResponse,
-  teamId: string,
-): AuthenticatedSession | null {
-  const cleanTeam = teamId.trim();
-  const targetSlug = teamSlug(cleanTeam);
-  if (!targetSlug) {
-    sendJson(res, 400, { error: "team_required" });
-    return null;
-  }
-  const session = ctx.resolveCaller(req);
-  if (!session) {
-    sendJson(res, 401, { error: "unauthorized" });
-    return null;
-  }
-  const allowed = session.role === "admin" || session.teams.some((t) => teamSlug(t) === targetSlug);
-  if (!allowed) {
-    sendJson(res, 403, { error: "team_access_denied", teamId: cleanTeam });
-    return null;
-  }
-  return session;
 }
 
 export function applyCorsHeaders(

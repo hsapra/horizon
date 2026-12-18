@@ -7,13 +7,13 @@ import {
   type TraceEvent,
   crewMode,
   crewStatus,
+  extractFirstJsonObject,
 } from "@horizon/core";
 import type { OrgWiki } from "@horizon/wiki";
 import { crewSlug } from "./daemon-helpers.js";
 import type { LiveRunSnapshot } from "./daemon.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 import {
-  extractFirstJsonObject,
   listEntityMemorySummaries,
   readCrewMemory,
   readCrewPlan,

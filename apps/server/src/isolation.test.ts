@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Crew, createInitialWorkbenchState } from "@horizon/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPersistedData, savePersistedData } from "./persistence.js";
 import { buildLiveConnectorTools, invokeLiveTool } from "./runner-connectors.js";
 import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
@@ -121,6 +121,55 @@ async function bootAuthServer(opts?: {
 }
 
 describe("multi-user session isolation & RBAC enforcement", () => {
+  it("keeps the host token bound to the setup account through demotion and removal", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-iso-bootstrap-"));
+    cleanups.push(async () => rmSync(dataDir, { recursive: true, force: true }));
+    savePersistedData(dataDir, {
+      org: { initialized: false, orgName: "", teams: [] },
+      state: { ...createInitialWorkbenchState(), orgMembers: [] },
+    });
+    const { cp, baseUrl } = await bootAuthServer({ dataDir });
+    const list = (url: string, token: string) =>
+      fetch(`${url}/api/goals`, { headers: authHeaders(token) });
+    const me = await fetch(`${baseUrl}/api/auth/me`, { headers: authHeaders(cp.adminToken) });
+    expect(await me.json()).toMatchObject({ session: { userId: "usr_admin", role: "admin" } });
+    const setup = await fetch(`${baseUrl}/api/org/setup`, {
+      method: "POST",
+      headers: authHeaders(cp.adminToken),
+      body: JSON.stringify({ orgName: "Acme", adminName: "Dana" }),
+    });
+    expect(setup.status).toBe(200);
+    const builder = await inviteAndJoin(baseUrl, cp.adminToken, {
+      name: "Builder",
+      role: "builder",
+      team: "Engineering",
+    });
+    const second = await inviteAndJoin(baseUrl, cp.adminToken, {
+      name: "Second admin",
+      role: "admin",
+      team: "Engineering",
+    });
+    const demoted = await fetch(`${baseUrl}/api/org/members/usr_admin`, {
+      method: "PATCH",
+      headers: authHeaders(second.token),
+      body: JSON.stringify({ role: "member", teams: ["Engineering"] }),
+    });
+    expect(demoted.status).toBe(200);
+    expect((await list(baseUrl, cp.adminToken)).status).toBe(403);
+    const removed = await fetch(`${baseUrl}/api/org/members/usr_admin`, {
+      method: "DELETE",
+      headers: authHeaders(second.token),
+    });
+    expect(removed.status).toBe(200);
+    expect(cp.getState().orgMembers[0]?.id).toBe(builder.userId);
+    expect((await list(baseUrl, cp.adminToken)).status).toBe(401);
+    await cp.close();
+    const restarted = await bootAuthServer({ dataDir });
+    expect((await list(restarted.baseUrl, restarted.cp.adminToken)).status).toBe(401);
+    expect((await list(restarted.baseUrl, builder.token)).status).toBe(200);
+    expect((await list(restarted.baseUrl, second.token)).status).toBe(200);
+  });
+
   it("persists sessions across restarts, registers teammates in orgMembers, and revokes on logout", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-iso-persist-"));
     cleanups.push(async () => {
@@ -1263,8 +1312,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     }
   });
 
-  it("deduplicates repeated open Inbox items by contextEntity and keeps item open on write failure", async () => {
-    let failGithubWrite = true;
+  async function queueComments(post: () => Promise<Response>) {
     let tickCall = 0;
     const fakeFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -1309,37 +1357,13 @@ describe("multi-user session isolation & RBAC enforcement", () => {
         });
       }
       if (url.includes("api.github.com")) {
-        if (init?.method === "POST") {
-          if (failGithubWrite) {
-            return new Response(JSON.stringify({ message: "Branch protection blocked push" }), {
-              status: 422,
-            });
-          }
-          return new Response(
-            JSON.stringify({ html_url: "https://github.com/acme/app/issues/7#issuecomment-1" }),
-            { status: 201 },
-          );
-        }
-        return new Response(JSON.stringify([]), { status: 200 });
+        if (init?.method === "POST") return post();
+        return Response.json([]);
       }
-      return new Response(JSON.stringify({}), { status: 200 });
+      return Response.json({});
     };
 
-    const dir = mkdtempSync(join(tmpdir(), "horizon-iso-inbox-"));
-    cleanups.push(async () => {
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    const cp = createHorizonControlPlane({
-      dataDir: dir,
-      skipCliProbes: true,
-      fetchImpl: fakeFetch,
-    });
-    const baseUrl = await cp.listen(0);
-    cleanups.push(async () => {
-      await cp.close();
-    });
-
+    const { cp, baseUrl, dataDir } = await bootAuthServer({ fetchImpl: fakeFetch });
     // Configure Anthropic API key + owner's personal GitHub token + propose-mode crew
     const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
     cp.secretVault.setNamed("llm:anthropic", "sk-ant-test");
@@ -1372,58 +1396,74 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     // Deduplicated: still exactly ONE open approval item (updated in place with latest write)
     expect(openForCrew).toHaveLength(1);
     const dedupItem = openForCrew[0];
-    expect(dedupItem).toBeDefined();
-    if (!dedupItem) {
-      return;
-    }
-
-    // First approval attempt fails upstream (GitHub 422) -> server returns 422 write_failed
-    // AND keeps the Inbox item OPEN so the user never loses their message or edits!
-    const failedResolve = await fetch(
-      `${baseUrl}/api/inbox/${encodeURIComponent(dedupItem.id)}/resolve`,
-      {
+    if (!dedupItem) throw new Error("Missing comment approval");
+    const path = `/api/inbox/${encodeURIComponent(dedupItem.id)}/resolve`;
+    const resolve = (decision: "approve" | "reject", token = cp.adminToken) =>
+      fetch(baseUrl + path, {
         method: "POST",
-        headers: authHeaders(cp.adminToken),
-        body: JSON.stringify({
-          decision: "approve",
-          resolutionNote: "Approved comment",
-          crystallizeToMemory: false,
-          addToEvalSuite: false,
-        }),
-      },
-    );
-    expect(failedResolve.status).toBe(422);
-    expect(await failedResolve.json()).toMatchObject({ error: "write_failed" });
-    expect(cp.getState().inbox.find((i) => i.id === dedupItem.id)?.status).toBe("open");
+        headers: authHeaders(token),
+        body: JSON.stringify({ decision, resolutionNote: "Comment decision" }),
+      });
+    const item = () => cp.getState().inbox.find((i) => i.id === dedupItem.id);
+    return { cp, baseUrl, dataDir, path, resolve, item, fakeFetch };
+  }
 
-    // Retry once upstream succeeds -> executes the migrated pending write and resolves cleanly!
-    failGithubWrite = false;
-    const okResolve = await fetch(
-      `${baseUrl}/api/inbox/${encodeURIComponent(dedupItem.id)}/resolve`,
-      {
-        method: "POST",
-        headers: authHeaders(cp.adminToken),
-        body: JSON.stringify({
-          decision: "approve",
-          resolutionNote: "Approved comment",
-          crystallizeToMemory: false,
-          addToEvalSuite: false,
+  it("merges repeated proposals, retries a confirmed rejection and locks the write while approving", async () => {
+    let finish!: (response: Response) => void;
+    const post = vi
+      .fn<() => Promise<Response>>()
+      .mockResolvedValueOnce(new Response(null, { status: 422 }))
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
         }),
-      },
-    );
+      );
+    const { resolve, item, baseUrl, cp } = await queueComments(post);
+    const other = await inviteAndJoin(baseUrl, cp.adminToken, {
+      name: "Other",
+      role: "builder",
+      team: "Engineering",
+    });
+    expect((await resolve("approve", other.token)).status).toBe(403);
+    expect(post).not.toHaveBeenCalled();
+    const failed = await resolve("approve");
+    expect(failed.status).toBe(422);
+    expect(await failed.json()).toMatchObject({ error: "write_failed" });
+    expect(item()?.status).toBe("open");
+
+    const retry = resolve("approve");
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    expect((await resolve("approve")).status).toBe(409);
+    expect((await resolve("reject")).status).toBe(409);
+    const url = "https://github.com/acme/app/issues/7#issuecomment-1";
+    finish(Response.json({ html_url: url }, { status: 201 }));
+    const okResolve = await retry;
     expect(okResolve.status).toBe(200);
-    const resolvedBody = (await okResolve.json()) as {
-      ok: boolean;
-      executedSummary?: string;
-    };
-    expect(resolvedBody.ok).toBe(true);
-    expect(resolvedBody.executedSummary).toContain(
-      "https://github.com/acme/app/issues/7#issuecomment-1",
-    );
-    const finalItem = cp.getState().inbox.find((i) => i.id === dedupItem.id);
-    expect(finalItem?.status).toBe("resolved");
-    expect(finalItem?.resolutionNote).toContain(
-      "https://github.com/acme/app/issues/7#issuecomment-1",
-    );
+    expect(await okResolve.json()).toMatchObject({
+      ok: true,
+      executedSummary: expect.stringContaining(url),
+    });
+    expect(item()).toMatchObject({
+      status: "resolved",
+      resolutionNote: expect.stringContaining(url),
+    });
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not resend an approved comment after a transport failure or a server restart", async () => {
+    const post = vi.fn().mockRejectedValue(new Error("Socket closed after dispatch"));
+    const { cp, resolve, item, dataDir, fakeFetch, path } = await queueComments(post);
+    expect((await resolve("approve")).status).toBe(422);
+    expect((await resolve("approve")).status).toBe(409);
+    expect(item()?.status).toBe("open");
+    await cp.close();
+    const restarted = await bootAuthServer({ dataDir, fetchImpl: fakeFetch });
+    const approval = await fetch(restarted.baseUrl + path, {
+      method: "POST",
+      headers: authHeaders(restarted.cp.adminToken),
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(approval.status).toBe(409);
+    expect(post).toHaveBeenCalledTimes(1);
   });
 });

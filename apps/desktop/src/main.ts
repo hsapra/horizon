@@ -35,7 +35,6 @@ let resolveTokenWaiter: (() => void) | null = null;
 
 const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
 const RESTART_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
-const ADMIN_TOKEN_PATTERN = /^Admin Bearer token:\s*(\S+)\s*$/;
 
 function isTrustedWorkbenchOrigin(url: string | undefined): boolean {
   if (!url) {
@@ -46,18 +45,6 @@ function isTrustedWorkbenchOrigin(url: string | undefined): boolean {
   }
   const devUrl = process.env.HORIZON_UI_URL?.trim().replace(/\/$/, "");
   return Boolean(devUrl && (url === devUrl || url.startsWith(`${devUrl}/`)));
-}
-
-function captureDaemonStdoutLine(dataDir: string, line: string): void {
-  const match = ADMIN_TOKEN_PATTERN.exec(line.trim());
-  if (match?.[1]) {
-    adminToken = match[1];
-    resolveTokenWaiter?.();
-    resolveTokenWaiter = null;
-    appendDaemonLog(dataDir, "Admin Bearer token: [redacted]\n");
-    return;
-  }
-  appendDaemonLog(dataDir, `${line}\n`);
 }
 
 function appendDaemonLog(dataDir: string, line: string): void {
@@ -151,27 +138,19 @@ async function startDaemon(): Promise<DaemonStatus> {
           GIT_TERMINAL_PROMPT: "0",
           GCM_INTERACTIVE: "never",
         },
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
       },
     );
     if (daemon.pid) {
       writeFileSync(join(dataDir, "daemon.pid"), String(daemon.pid), "utf8");
     }
-    let stdoutBuffer = "";
-    daemon.stdout?.on("data", (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString("utf8");
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() ?? "";
-      for (const line of lines) {
-        captureDaemonStdoutLine(dataDir, line);
-      }
+    daemon.once("message", (token) => {
+      if (typeof token !== "string" || !token) return;
+      adminToken = token;
+      resolveTokenWaiter?.();
+      resolveTokenWaiter = null;
     });
-    daemon.stdout?.once("end", () => {
-      if (stdoutBuffer) {
-        captureDaemonStdoutLine(dataDir, stdoutBuffer);
-        stdoutBuffer = "";
-      }
-    });
+    daemon.stdout?.on("data", (chunk: Buffer) => appendDaemonLog(dataDir, chunk.toString("utf8")));
     daemon.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       process.stderr.write(`[horizon-daemon] ${text}`);

@@ -32,7 +32,7 @@ const TITLES: Record<SetupStep, readonly [string, string]> = {
     "Connect your accounts and invite your team",
     "Crews you own act as you. Everything here is optional.",
   ],
-  crew: ["Launch your first crew", "Describe a goal. It simulates before it acts."],
+  crew: ["Launch your first crew", "Describe a goal and review the proposal."],
 };
 
 interface SetupWizardProps {
@@ -189,6 +189,7 @@ export function SetupWizard(props: SetupWizardProps) {
             )
           }
           {...(props.onPlanGoal ? { onPlanGoal: props.onPlanGoal } : {})}
+          onGoalCreated={props.onExit}
           onLaunch={props.onLaunch}
         />
       ) : (

@@ -1,44 +1,20 @@
-import {
-  type CaseRunSummary,
-  type HarnessPatch,
-  type LiveOutcomeWindow,
-  type MockHoldoutReport,
-  type PatchTargetKind,
-  type PromotionGateDecision,
-  type PromotionGatePolicy,
-  type ReplayCaseOrigin,
-  type ReplayCaseRole,
-  type ReplayForkMetadata,
-  type ReplayVerdict,
-  type SessionRecord,
-  type TrajectorySummary,
-  checkRealityWatchdog,
-  evaluatePromotionGate,
+import type {
+  CaseRunSummary,
+  MockHoldoutReport,
+  ReplayCaseOrigin,
+  ReplayCaseRole,
+  ReplayVerdict,
+  SessionRecord,
+  TrajectorySummary,
 } from "@horizon/core";
 import {
   type CounterfactualWorld,
   type PerToolMock,
   type PersonaSpec,
-  type WorldModelAgent,
   type WorldScheduler,
   type WorldSnapshot,
   createCounterfactualWorld,
 } from "./world.js";
-
-export type {
-  CaseRunSummary,
-  HarnessPatch,
-  LiveOutcomeWindow,
-  MockHoldoutReport,
-  PatchTargetKind,
-  PromotionGateDecision,
-  PromotionGatePolicy,
-  ReplayCaseOrigin,
-  ReplayCaseRole,
-  ReplayVerdict,
-  TrajectorySummary,
-};
-export { checkRealityWatchdog, evaluatePromotionGate };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -61,96 +37,6 @@ export interface SimTask {
   };
 }
 
-export interface PassKEvalSummary {
-  readonly k: number;
-  readonly totalTasks: number;
-  readonly passKRate: number;
-  readonly avgPrimaryScore: number;
-  readonly avgCounterMetric: number;
-  readonly avgCostUsd: number;
-}
-
-function buildWorldForTask(
-  task: SimTask,
-  worldAgent: WorldModelAgent | undefined,
-  fork?: ReplayForkMetadata,
-  extra?: {
-    readonly toolMock?: PerToolMock;
-    readonly worldScheduler?: WorldScheduler;
-    readonly recordedSessions?: readonly SessionRecord[];
-  },
-): CounterfactualWorld {
-  return createCounterfactualWorld({
-    startMs: task.startMs,
-    initialState: task.initialState,
-    ...(task.cassettes ? { cassettes: task.cassettes } : {}),
-    ...(task.personas ? { personas: task.personas } : {}),
-    ...(worldAgent ? { worldAgent } : {}),
-    ...(extra?.toolMock ? { toolMock: extra.toolMock } : {}),
-    ...(extra?.worldScheduler ? { worldScheduler: extra.worldScheduler } : {}),
-    ...(extra?.recordedSessions ? { recordedSessions: extra.recordedSessions } : {}),
-    ...(fork ? { fork } : {}),
-  });
-}
-
-/**
- * Runs k independent cloned-world trials per task and grades final world state.
- */
-export async function evaluatePassK(
-  tasks: readonly SimTask[],
-  worldAgent: WorldModelAgent | undefined,
-  runTrial: (
-    world: CounterfactualWorld,
-    task: SimTask,
-    trialIndex: number,
-  ) => Promise<{ readonly costUsd: number }>,
-  k = 3,
-): Promise<PassKEvalSummary> {
-  if (tasks.length === 0) {
-    return {
-      k,
-      totalTasks: 0,
-      passKRate: 1,
-      avgPrimaryScore: 0,
-      avgCounterMetric: 0,
-      avgCostUsd: 0,
-    };
-  }
-
-  let tasksPassedAllK = 0;
-  let totalPrimary = 0;
-  let totalCounter = 0;
-  let totalCost = 0;
-  const totalTrials = tasks.length * k;
-
-  for (const task of tasks) {
-    let allPassed = true;
-    for (let trial = 0; trial < k; trial += 1) {
-      const world = buildWorldForTask(task, worldAgent);
-      const { costUsd } = await runTrial(world, task, trial);
-      const grade = task.gradeOutcome(world.snapshot());
-      if (!grade.passed) {
-        allPassed = false;
-      }
-      totalPrimary += grade.primaryScore;
-      totalCounter += grade.negativeCounterMetric;
-      totalCost += costUsd;
-    }
-    if (allPassed) {
-      tasksPassedAllK += 1;
-    }
-  }
-
-  return {
-    k,
-    totalTasks: tasks.length,
-    passKRate: tasksPassedAllK / tasks.length,
-    avgPrimaryScore: totalPrimary / totalTrials,
-    avgCounterMetric: totalCounter / totalTrials,
-    avgCostUsd: totalCost / totalTrials,
-  };
-}
-
 export interface ControlArmTrialResult {
   readonly costUsd: number;
   readonly totalCycles?: number;
@@ -162,7 +48,6 @@ export interface ControlArmEvalOptions {
   readonly configVersion: string;
   readonly tasks: readonly SimTask[];
   readonly runsPerCase?: number;
-  readonly worldAgent?: WorldModelAgent;
   readonly toolMock?: PerToolMock;
   readonly worldScheduler?: WorldScheduler;
   readonly recordedSessions?: readonly SessionRecord[];
@@ -227,21 +112,19 @@ export async function evaluateWithControlArm(
         caseId: task.id,
         runIndex,
       };
-      const worldExtra = {
-        ...(options.toolMock ? { toolMock: options.toolMock } : {}),
-        ...(options.worldScheduler ? { worldScheduler: options.worldScheduler } : {}),
-        ...(options.recordedSessions ? { recordedSessions: options.recordedSessions } : {}),
+      const worldOptions = {
+        startMs: task.startMs,
+        initialState: task.initialState,
+        cassettes: task.cassettes,
+        personas: task.personas,
+        toolMock: options.toolMock,
+        worldScheduler: options.worldScheduler,
+        recordedSessions: options.recordedSessions,
       };
-      const ctrlWorld = buildWorldForTask(
-        task,
-        options.worldAgent,
-        {
-          ...baseFork,
-          configVersion: "control",
-          arm: "control",
-        },
-        worldExtra,
-      );
+      const ctrlWorld = createCounterfactualWorld({
+        ...worldOptions,
+        fork: { ...baseFork, configVersion: "control", arm: "control" },
+      });
       const ctrlRes = await options.runControl(ctrlWorld, task, runIndex);
       const ctrlGrade = task.gradeOutcome(ctrlWorld.snapshot());
       if (ctrlGrade.passed) {
@@ -250,16 +133,10 @@ export async function evaluateWithControlArm(
       ctrlPrimarySum += ctrlGrade.primaryScore;
       ctrlCostSum += ctrlRes.costUsd;
 
-      const candWorld = buildWorldForTask(
-        task,
-        options.worldAgent,
-        {
-          ...baseFork,
-          configVersion: options.configVersion,
-          arm: "candidate",
-        },
-        worldExtra,
-      );
+      const candWorld = createCounterfactualWorld({
+        ...worldOptions,
+        fork: { ...baseFork, configVersion: options.configVersion, arm: "candidate" },
+      });
       const candRes = await options.runCandidate(candWorld, task, runIndex);
       const candSnap = candWorld.snapshot();
       const candGrade = task.gradeOutcome(candSnap);
@@ -334,168 +211,5 @@ export async function evaluateWithControlArm(
     inferredFieldRatio: inferredSum / totalTrials,
     ...(options.holdout ? { holdout: options.holdout } : {}),
     ...(trajectorySummary ? { trajectorySummary } : {}),
-  };
-}
-
-export interface RecordedStepSample {
-  readonly stepName: string;
-  readonly signature: string;
-  readonly costUsd: number;
-}
-
-export interface CompressionCandidate {
-  readonly stepName: string;
-  readonly sampleCount: number;
-  readonly agreementRate: number;
-  readonly estimatedMonthlySavingsUsd: number;
-  readonly proposedPatch: HarnessPatch;
-}
-
-/** Cost & Script Compressor: spots repeated costly deterministic AI steps -> $0 script patch. */
-export function findCompressionCandidates(
-  samples: readonly RecordedStepSample[],
-  minRuns = 10,
-): readonly CompressionCandidate[] {
-  const byStep = new Map<string, RecordedStepSample[]>();
-  for (const s of samples) {
-    const list = byStep.get(s.stepName) ?? [];
-    list.push(s);
-    byStep.set(s.stepName, list);
-  }
-
-  const out: CompressionCandidate[] = [];
-  for (const [stepName, list] of byStep.entries()) {
-    if (list.length < minRuns) {
-      continue;
-    }
-    const counts = new Map<string, number>();
-    let totalCost = 0;
-    for (const item of list) {
-      totalCost += item.costUsd;
-      counts.set(item.signature, (counts.get(item.signature) ?? 0) + 1);
-    }
-    const topCount = Math.max(...counts.values());
-    const agreementRate = topCount / list.length;
-    const avgCost = totalCost / list.length;
-    if (agreementRate >= 0.95 && avgCost > 0) {
-      out.push({
-        stepName,
-        sampleCount: list.length,
-        agreementRate,
-        estimatedMonthlySavingsUsd: Number((avgCost * list.length * 10).toFixed(2)),
-        proposedPatch: {
-          id: `patch_compress_${stepName}`,
-          targetKind: "script",
-          targetPath: `scripts/${stepName}.py`,
-          summary: `Compile ${stepName} into $0 deterministic script (${(agreementRate * 100).toFixed(1)}% agreement)`,
-          version: "next",
-        },
-      });
-    }
-  }
-  return out;
-}
-
-/** UCB1 Multi-Armed Bandit balancing exploration vs. exploitation across strategy arms. */
-export class BanditRouter {
-  private readonly stats = new Map<string, { pulls: number; rewardSum: number }>();
-  private totalPulls = 0;
-
-  constructor(armIds: readonly string[]) {
-    for (const id of armIds) {
-      this.stats.set(id, { pulls: 0, rewardSum: 0 });
-    }
-  }
-
-  selectArm(): string {
-    for (const [id, st] of this.stats.entries()) {
-      if (st.pulls === 0) {
-        return id;
-      }
-    }
-    let bestId = "";
-    let bestUcb = Number.NEGATIVE_INFINITY;
-    for (const [id, st] of this.stats.entries()) {
-      const mean = st.rewardSum / st.pulls;
-      const bonus = Math.sqrt((2 * Math.log(this.totalPulls)) / st.pulls);
-      const score = mean + bonus;
-      if (score > bestUcb) {
-        bestUcb = score;
-        bestId = id;
-      }
-    }
-    return bestId;
-  }
-
-  recordReward(armId: string, reward: number): void {
-    const st = this.stats.get(armId);
-    if (!st) {
-      throw new Error(`Unknown bandit arm: ${armId}`);
-    }
-    st.pulls += 1;
-    st.rewardSum += reward;
-    this.totalPulls += 1;
-  }
-
-  meanReward(armId: string): number {
-    const st = this.stats.get(armId);
-    return st && st.pulls > 0 ? st.rewardSum / st.pulls : 0;
-  }
-}
-
-export interface PromotionDecision {
-  readonly decision: "promote" | "reject" | "route_to_inbox";
-  readonly reason: string;
-}
-
-/**
- * Legacy adapter over `@horizon/core`'s canonical `evaluatePromotionGate` for callers
- * passing a flat `PassKEvalSummary`. Prefer `evaluateWithControlArm` + `evaluatePromotionGate`.
- */
-export function decidePromotion(
-  patch: HarnessPatch,
-  candidate: PassKEvalSummary,
-  baseline: {
-    readonly avgPrimaryScore: number;
-    readonly maxAllowedCounterMetric: number;
-    readonly avgCostUsd: number;
-  },
-): PromotionDecision {
-  const verdict: ReplayVerdict = {
-    proposalId: patch.id,
-    configVersion: patch.version,
-    runsPerCase: candidate.k,
-    cases: [
-      {
-        caseId: "suite_aggregate",
-        role: "target",
-        runsTotal: Math.max(1, candidate.totalTasks),
-        runsPassed: Math.round(candidate.passKRate * Math.max(1, candidate.totalTasks)),
-        controlRunsTotal: Math.max(1, candidate.totalTasks),
-        controlRunsPassed: Math.round(candidate.passKRate * Math.max(1, candidate.totalTasks)),
-        inferredFieldRatio: 0,
-        counterMetricMax: candidate.avgCounterMetric,
-        sampleSessionIds: [],
-      },
-    ],
-    targetPassRate: candidate.passKRate,
-    guardPassRate: 1,
-    controlGuardPassRate: 1,
-    avgPrimaryScore: candidate.avgPrimaryScore,
-    controlAvgPrimaryScore: baseline.avgPrimaryScore,
-    avgCostUsd: candidate.avgCostUsd,
-    controlAvgCostUsd: baseline.avgCostUsd,
-    maxCounterMetric: candidate.avgCounterMetric,
-    inferredFieldRatio: 0,
-  };
-
-  const gate = evaluatePromotionGate(patch, verdict, {
-    maxAllowedCounterMetric: baseline.maxAllowedCounterMetric,
-    minTargetPassRate: 1,
-  });
-
-  return {
-    decision: gate.outcome === "revise" ? "reject" : gate.outcome,
-    reason: gate.reason,
   };
 }

@@ -5,7 +5,6 @@ import {
 } from "@horizon/core";
 import { describe, expect, it } from "vitest";
 import { mineRecurringToolPatterns } from "./meta-forensics.js";
-import { evaluateRecordedSessionsCounterfactual } from "./replay-benchmark.js";
 
 function makeSession(
   id: string,
@@ -29,7 +28,7 @@ function makeSession(
   };
 }
 
-describe("PR #33: 3-Axis Outcome Scoring, Full Meta-Harness Mining & Counterfactual Replay Benchmark", () => {
+describe("Recorded session scoring and pattern mining", () => {
   it("separates Execution, Live Delivery (0 during replay), and Objective Impact cleanly", () => {
     const events: SessionRecord["events"] = [
       {
@@ -204,14 +203,5 @@ describe("PR #33: 3-Axis Outcome Scoring, Full Meta-Harness Mining & Counterfact
     expect(patterns.unverifiedDeliverySessions).toBe(1);
     expect(patterns.softwareCandidates[0]?.tools).toEqual(["github.listPullRequests"]);
     expect(patterns.softwareCandidates[0]?.suggestedTrigger).toBe("schedule");
-
-    const report = evaluateRecordedSessionsCounterfactual(sessions);
-    expect(report.legacy.idleWakeupSessions).toBe(3);
-    expect(report.legacy.falseHighScoreIdleSessions).toBe(3);
-    expect(report.treatment.idleWakeupsAvoided).toBe(3);
-    expect(report.treatment.projectedSavingsUsd).toBe(0.36);
-    expect(report.treatment.duplicateWritesBlockedByOutbox).toBe(1);
-    expect(report.treatment.unverifiedDeliveriesBlockedByGate).toBe(1);
-    expect(report.treatment.liveVerifiedDeliverySessions).toBe(1);
   });
 });

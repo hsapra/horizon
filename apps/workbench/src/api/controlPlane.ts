@@ -7,6 +7,8 @@ import type {
   CrewPlan,
   CrewStatus,
   GlobalBusEvent,
+  Goal,
+  GoalAction,
   HarnessArtifact,
   HorizonWorkbenchState,
   InboxResolutionInput,
@@ -560,6 +562,13 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       return result.ok ? result.data : null;
     },
     getState: () => call<HorizonWorkbenchState>("/api/state"),
+    listGoals: () => call<readonly Goal[]>("/api/goals"),
+    createGoal: (objective: string) => post<Goal>("/api/goals", { objective }),
+    updateGoal: (
+      { id, revision }: Pick<Goal, "id" | "revision">,
+      action: GoalAction,
+      feedback?: string,
+    ) => post<Goal>(`/api/goals/${encodeURIComponent(id)}/${action}`, { revision, feedback }),
     setStatus: (crewId: string, status: CrewStatus) => post(crewPath(crewId, "status"), { status }),
     patchCrew: (crewId: string, body: CrewPatch) =>
       patch<{ ok: true }>(`/api/crews/${encodeURIComponent(crewId)}`, body),

@@ -4,6 +4,7 @@ import {
   type TraceEvent,
   crewMode,
   evaluateVerificationFreshness,
+  extractFirstJsonObject,
 } from "@horizon/core";
 import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import { formatBacklogDigest, readBacklog, recordWorkVerification } from "./crew-backlog.js";
@@ -26,7 +27,6 @@ import {
 import {
   appendEntityMemory,
   appendUserNotice,
-  extractFirstJsonObject,
   readCrewMemory,
   readCrewPlan,
   readEntityMemory,

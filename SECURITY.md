@@ -1,14 +1,22 @@
 # Security Policy
 
-## Architectural Security Model
+## Operating boundaries
 
-Horizon is designed around a strict separation between the **Host Control Plane** and **Isolated Execution Sandboxes** (see [ADR 0002](./docs/adr/0002-sandbox-drivers-rpc-and-llm-proxy.md)):
-
-- **Zero Secrets in Sandboxes:** Crew-authored scripts never receive raw API keys, OAuth tokens, or `.env` files. Upstream credentials remain strictly in the host vault inside `@horizon/proxy` and are injected only on the host immediately prior to approved outbound requests.
-- **Zero Direct Internet in Local Sandboxes:** Local Apple Container / OCI sandboxes run with `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges` and communicate solely through the host-mounted Unix domain socket proxy using short-lived (15-minute) Ed25519 capability JWTs.
-- **Personal vs. Service Isolation:** Background crews run in `service-only` mode and cannot access personal user connectors. Background replay & Meta-Loops exclude `scope: "personal"` recordings by default (see [ADR 0004](./docs/adr/0004-meta-loops-bandit-and-canary-rollback.md)).
-- **Hard-Policy Safety Floor:** Automated Meta-Agents may never auto-promote edits to hard firewall policies, spend caps, or connector scopes — those always route to human Inbox approval.
-- **Exposing Horizon Beyond Localhost:** Always pass `--require-auth` and configure `allowedOrigins` when exposing `horizon start` over a Tailscale Serve or Cloudflare Tunnel endpoint.
+- Treat the data directory, its backups, sign-in links, bearer tokens and host
+  login as secrets. Use one dedicated host account. Vault encryption does not
+  protect credentials against an attacker with the adjacent vault key.
+- Complete first setup privately on loopback. Use TLS and a strict origin
+  allowlist for team access. Verify webhook signatures and avoid logging query
+  strings, which can carry session credentials. See [deployment](docs/DEPLOYMENT.md).
+- Measured goals use the host's Claude subscription. The provider sees objectives,
+  feedback, prior findings and scoped session or workflow metadata. Repository
+  reads require the creator's personal GitHub credential. The gateway offers no writes or model tools.
+  Usage is an estimate. A missing receipt holds the reservation. Never delete
+  the database to retry an uncertain action.
+- Existing general crews have broader capabilities. Review connector scopes,
+  [sandbox isolation](docs/SANDBOX_PLUGINS.md) and human approval policies
+  before enabling them. Legacy providers have different metering and isolation
+  behavior. Keep untrusted code away from host credentials and network access.
 
 ## Reporting a Vulnerability
 

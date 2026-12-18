@@ -13,12 +13,12 @@ horizon/
 ├── packages/
 │   ├── core/          # Pure TypeScript domain models, replay contracts, control-arm gate & state transitions (ZERO React or Node-only runtime side effects)
 │   ├── proxy/         # Fail-closed RPC & LLM proxy, Ed25519 capability JWTs, host secret vault, TraceEvent recorder, GitHub/Slack connectors
-│   ├── runtime/       # Durable step checkpoints, transactional outbox, per-entity mailbox, GoalReconciler, FleetKernel
+│   ├── runtime/       # Measured goal owner, SQLite journal, scheduler and gateway. Legacy checkpoints and mailbox
 │   ├── sandbox/       # Apple Container / OCI drivers, plug-and-play SandboxProviderRegistry (E2B, Daytona, HTTP MicroVM, Remote Runner), Python Code-Mode SDK
 │   ├── bus/           # Monotonic replayable Global Event Bus & Two-Layer Inter-Crew NL Delegation
 │   ├── wiki/          # Git-versioned Markdown Org LLM Wiki with deterministic frontmatter RBAC
-│   ├── meta/          # CounterfactualWorld (4-tier mock + separate WorldScheduler), control-arm replay, case mining, mock holdout test, NL bootstrap loop
-│   └── cli/           # Horizon CLI (doctor, start, create, demo)
+│   ├── meta/          # CounterfactualWorld (4-tier mock + separate WorldScheduler), control-arm replay and case mining
+│   └── cli/           # Horizon CLI (doctor, start, create, goals, goal)
 ├── apps/
 │   ├── server/        # Headless local Control Plane HTTP + SSE server, persistence, Bearer auth, static Workbench serving
 │   ├── desktop/       # Thin native desktop IPC bridge contract
@@ -34,6 +34,8 @@ horizon/
 ---
 
 ## 2. Non-Negotiable Architectural Invariants
+
+[ADR 0008](docs/adr/0008-measured-goals.md) applies to measured goals. Keep personal source receipts and approvals in the owner-scoped SQLite journal. Never export them to shared wiki, crew state or replay by default. CLI, Workbench and simulations use the same goal runtime. Maintain the [invariant tests](INVARIANTS.md) and require owner review before changing protected semantics. The existing general crew rules follow.
 
 1. **Recordable, Auditable Execution First:** Every tool call, inbound trigger, human Inbox resolution, and cross-crew delegation MUST flow through the recordable boundary (`TraceEvent` / `SessionRecord` + Global Event Bus) and persist durable institutional knowledge in the git-versioned Org Wiki (`org-wiki/`), so every decision is auditable and replayable.
 2. **Dual-Plane Hybrid Execution:** Crews combine deterministic code (`scripts/`, `routines/`) with bounded AI skills (`skills/`). Deterministic scripts execute inside isolated, pluggable sandboxes (`SandboxProviderPlugin`) with zero raw credentials or unrestricted internet — all tool and LLM calls route through the fail-closed host proxy (`@horizon/proxy`) using short-lived Ed25519 capability JWTs.
@@ -75,7 +77,7 @@ Which enforces:
 
 ## 4. UI & Design System Rules (`apps/workbench`)
 
-- **Information architecture:** Three layers. *Org* (Inbox, Activity), *Crews* as the hero objects, and *Workspace settings* (sandboxes, models, connectors, team) at the bottom. Home is the Crews board: one card per crew with its goal/KPI progress, what it is executing now, and its guardrails; a guardrail-paused item links straight to that Inbox message. The Inbox is an email-style split pane (filters, unread dots, `j`/`k`, reply composer that auto-advances). New crews are created in a chat, never a form. Every crew has one reversible status in its header (`Active` / `Dry run` / `Paused`) and exactly three tabs: **Live** (nudge bar, waiting on you, goals & KPIs, working now, up next), **Guardrails & Controls** (autonomy mode, guardrails + rule tests, budget & access, collapsed Advanced), and **How it runs** (execution strip, self-improvement with rollback, collapsed harness files). No internal schema IDs or enum names in the main UI.
+- **Information architecture:** Three layers. *Org* (Inbox, Activity), *Crews* as the hero objects, and *Workspace settings* (sandboxes, models, connectors, team) at the bottom. Home is the Crews board: one card per crew with its goal/KPI progress, what it is executing now, and its guardrails; a guardrail-paused item links straight to that Inbox message. The Inbox is an email-style split pane (filters, unread dots, `j`/`k`, reply composer that auto-advances). New crew starts with a measurable objective. General crew setup uses the existing chat. Every crew has one reversible status in its header (`Active` / `Dry run` / `Paused`) and exactly three tabs: **Live** (nudge bar, waiting on you, goals & KPIs, working now, up next), **Guardrails & Controls** (autonomy mode, guardrails + rule tests, budget & access, collapsed Advanced), and **How it runs** (execution strip, self-improvement with rollback, collapsed harness files). No internal schema IDs or enum names in the main UI.
 - **Palette (calm neutrals, one accent):** Pure white canvas, whisper-cool neutrals matching the sidebar (`--sidebar`, `--surface-*`, `--border*`, `--ink*`, `--muted`, `--faint`), near-black `--primary` buttons. Hierarchy comes from type weight, gray steps, and hairlines, not hue. Color is a rare signal, never decoration: `--accent` (warm orange) for data visualization (chart and sparkline lines with a soft fill), unread/needs-you dots, and focus rings; `--live` only for the single running status dot; `--danger` only for blocked/error. Code diffs always use the red/green convention (`--diff-add`, `--diff-del` + `-ink`). Interactive state uses the accent: selected rows and tabs (`--accent-soft` fill / `--accent` underline), on-toggles, checkboxes, and counts; running spinners use `--live`. Static content and callouts stay neutral. No tinted callout boxes, no colored progress bars. Code vs AI agent is icon + type (`script · $0` vs `agent`). Crew emblems are monochrome tiles. Tokens live in `apps/workbench/src/styles/tokens.css`, OKLCH only, no raw hex in components.
 - **Layout:** Sticky sidebar, breadcrumb top bar (`⌘K`, active user), hairline-divided lists over boxed cards, card radius ≤ 12px, shadows only on overlays. First-run appliance onboarding (`#setup`: Org creation + plug-and-play sandboxes, CLI/API models, Slack/GitHub connectors, first crew chat) and teammate invite join (`#join`) run in a calm sidebar-free single-column shell. Shared primitives in `apps/workbench/src/components/`: `Button`, `Tabs`, `PageHeader`, `StatusDot`, `LiveSpinner`, `Sparkline`, `LineChart`, `Switch`, `DiffReview`, `Count`, `CopyField`, `CrewEmblem`, `ProviderLogo`, `Choice`, `SettingRow`.
 - **Product Register:** Dense, calm, high-contrast operational clarity. Tabular numerals (`tabular-nums`) for all metrics, latencies, costs, and IDs.
@@ -94,4 +96,4 @@ Which enforces:
 | `make lint-fix` | Auto-fix safe Biome lint & formatting issues |
 | `make doctor` | Verify local Node/npm toolchain & workspace health |
 | `node packages/cli/dist/cli.js start --port 4310` | Start local Control Plane + built Workbench UI on one port |
-| `node packages/cli/dist/cli.js create "<brief>"` | Auto-bootstrap a crew + counterfactual world + Meta-Loop from plain English |
+| `node packages/cli/dist/cli.js create "<brief>"` | Request a read-only measurement proposal through the server |

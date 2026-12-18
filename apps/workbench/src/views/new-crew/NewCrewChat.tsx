@@ -3,6 +3,7 @@ import {
   type CrewModelTier,
   type CrewPlan,
   type OrgMember,
+  TURN_BUDGET_MICRO_USD,
   addPlanChannel,
   addPlanGuardrail,
   addPlanKpi,
@@ -22,6 +23,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ControlPlane, SlackDirectoryChannel } from "../../api/controlPlane";
 import type { MentionOption } from "../../components/MentionInput";
+import { Tabs } from "../../components/Tabs";
 import type { HostInfo } from "../shared/useHostInfo";
 import { CardBubble, CrewBubble, ProgressBubble, UserBubble } from "./ChatBubbles";
 import { LaunchBar } from "./ChatCards";
@@ -56,6 +58,7 @@ interface NewCrewChatProps {
   readonly host?: HostInfo;
   readonly onOpenSettings?: () => void;
   readonly onPlanGoal?: (goal: string) => Promise<CrewPlan | null>;
+  readonly onGoalCreated?: () => void;
   readonly onLaunch: (input: {
     readonly name: string;
     readonly mode: CrewMode;
@@ -109,12 +112,15 @@ export function NewCrewChat({
   host,
   onOpenSettings,
   onPlanGoal,
+  onGoalCreated,
   onLaunch,
 }: NewCrewChatProps) {
   const [entries, setEntries] = useState<readonly Entry[]>([]);
   const [plan, setPlan] = useState<CrewPlan | null>(null);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState("");
+  const [crewType, setCrewType] = useState<"goal" | "general">("goal");
+  const [discoveryError, setDiscoveryError] = useState("");
   const [name, setName] = useState("");
   const [modelTier, setModelTier] = useState<CrewModelTier>("balanced");
   const [dailyBudgetUsd, setDailyBudgetUsd] = useState(25);
@@ -133,7 +139,7 @@ export function NewCrewChat({
     void Promise.all([
       api.getConnectorStatus(),
       api.listMcpServers(),
-      api.getSlackDirectory(),
+      crewType === "general" ? api.getSlackDirectory() : null,
     ]).then(([connRes, mcpRes, slackRes]) => {
       if (cancelled) {
         return;
@@ -171,14 +177,14 @@ export function NewCrewChat({
         }
       }
       setConnected(items);
-      if (slackRes.ok && slackRes.data.connected) {
+      if (slackRes?.ok && slackRes.data.connected) {
         setSlackChannels(slackRes.data.channels);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [api, offline]);
+  }, [api, offline, crewType]);
 
   useEffect(() => {
     if (entries.length > 0) {
@@ -313,9 +319,25 @@ export function NewCrewChat({
     push({ kind: "crew", text: reply });
   }
 
-  function send(text: string) {
+  async function send(text: string) {
     const message = text.trim();
     if (!message || busy) {
+      return;
+    }
+    if (crewType === "goal") {
+      if (!api || offline || !onGoalCreated) {
+        setDiscoveryError("Connect to the workspace as an admin or builder to create a goal.");
+        return;
+      }
+      setBusy(true);
+      setDiscoveryError("");
+      const result = await api.createGoal(message);
+      setBusy(false);
+      if (result.ok) {
+        onGoalCreated();
+      } else {
+        setDiscoveryError(result.message ?? "Couldn’t create the goal. Try again.");
+      }
       return;
     }
     setDraft("");
@@ -338,30 +360,40 @@ export function NewCrewChat({
   }
 
   const nameTaken = takenNames.some((t) => t.toLowerCase() === name.trim().toLowerCase());
-  const placeholder = !plan
-    ? "Describe the goal, like you'd text a teammate"
-    : "Add a guardrail, #channel, teammate, or key result…";
+  const Heading = embedded ? "h2" : "h1";
 
   return (
-    <div className="mx-auto flex min-h-[calc(100vh-48px)] w-full max-w-[740px] flex-col px-6 pt-10">
+    <div className="mx-auto flex min-h-[calc(100vh-48px)] w-full max-w-[740px] flex-col justify-center px-6 pt-10">
       {entries.length === 0 ? (
-        <div className="flex flex-1 flex-col justify-center pb-8">
-          {embedded ? (
-            <h2 className="text-[20px] font-semibold tracking-[-0.02em]">
-              What company goal should this crew own?
-            </h2>
-          ) : (
-            <h1 className="text-[24px] font-semibold tracking-[-0.02em]">
-              What company goal should this crew own?
-            </h1>
-          )}
-          <p className="mt-2 max-w-[52ch] text-[14px] text-[var(--muted)]">
-            Describe it like you'd text a teammate. The crew drafts its charter, guardrails, and
-            team collaborators so you can review everything in one place before it goes live.
-          </p>
-          <div className="mt-6">
+        <div className="space-y-4 pb-2">
+          <Heading className="text-[22px] font-semibold tracking-[-0.02em]">
+            {crewType === "goal" ? "What should this crew improve?" : "What should this crew do?"}
+          </Heading>
+          <fieldset disabled={busy}>
+            <Tabs
+              label="Crew type"
+              tabs={[
+                { id: "goal", label: "Measured goal" },
+                { id: "general", label: "General crew" },
+              ]}
+              active={crewType}
+              onChange={setCrewType}
+            />
+          </fieldset>
+          {crewType === "general" ? (
             <StarterRecipes connected={connected} onPick={send} />
-          </div>
+          ) : (
+            <p aria-live="polite" className="text-[13px] text-[var(--muted)]">
+              {busy
+                ? "Looking for a way to measure progress…"
+                : `Claude CLI · Up to $${TURN_BUDGET_MICRO_USD / 1_000_000} of subscription usage per model call. Monitoring starts after approval.`}
+            </p>
+          )}
+          {crewType === "goal" && discoveryError && (
+            <p role="alert" className="text-[var(--danger)]">
+              {discoveryError}
+            </p>
+          )}
         </div>
       ) : (
         <div className="flex-1 space-y-5 pb-10" aria-live="polite">
@@ -427,7 +459,13 @@ export function NewCrewChat({
 
       <ComposerBar
         draft={draft}
-        placeholder={placeholder}
+        placeholder={
+          plan
+            ? "Add a guardrail, #channel, teammate, or key result…"
+            : crewType === "goal"
+              ? "Describe the outcome you want and what should stay protected."
+              : "Describe the work you want this crew to do."
+        }
         busy={busy}
         composerRef={composerRef}
         api={api}

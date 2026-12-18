@@ -23,6 +23,7 @@ import {
   type ToolTransport,
   type TraceEvent,
   evaluatePromotionGate,
+  extractFirstJsonObject,
   memberTeams,
   promoteMetaPatch,
   recordReplayVerdict,
@@ -62,7 +63,7 @@ import { composeInboxBrief } from "./inbox-writer.js";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 import { collectSignals, verifyScriptSyntax } from "./meta-forensics.js";
 import { AGENT_LABELS, hasLiveModel, synthesizePatch } from "./meta-synthesis.js";
-import { extractFirstJsonObject, readCrewMemory, readCrewPlan } from "./runner-helpers.js";
+import { readCrewMemory, readCrewPlan } from "./runner-helpers.js";
 import type { SandboxManager } from "./sandbox-manager.js";
 import type { EncryptedHostVault } from "./vault.js";
 

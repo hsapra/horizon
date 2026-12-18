@@ -242,20 +242,6 @@ export function summarizeEmpiricalSessions(
   };
 }
 
-function matchKpiReading(
-  metricLabel: string,
-  readings: NonNullable<NonNullable<SessionRecord["outcome"]>["kpiReadings"]>,
-): { readonly value: number; readonly display?: string; readonly evidence: string } | undefined {
-  const target = metricLabel.trim().toLowerCase();
-  for (const [k, v] of Object.entries(readings)) {
-    const norm = k.trim().toLowerCase();
-    if (norm === target || norm.includes(target) || target.includes(norm)) {
-      return v;
-    }
-  }
-  return undefined;
-}
-
 function updateMetricFromTraces(
   metric: ResponsibilityMetric,
   stats: EmpiricalCrewSummary,
@@ -265,10 +251,8 @@ function updateMetricFromTraces(
     return { ...metric, current: "—", delta: "no runs yet" };
   }
   const recentSessions = sessions.slice(-28);
-  const groundedPoints = recentSessions.flatMap((s) => {
-    const reading = s.outcome?.kpiReadings
-      ? matchKpiReading(metric.label, s.outcome.kpiReadings)
-      : undefined;
+  const estimates = recentSessions.flatMap((s) => {
+    const reading = s.outcome?.kpiReadings?.[metric.label];
     if (!reading) {
       return [];
     }
@@ -276,7 +260,7 @@ function updateMetricFromTraces(
       {
         value: reading.value,
         display: reading.display,
-        note: reading.evidence || s.outcome?.summary || "Measured during run.",
+        note: reading.evidence || s.outcome?.summary || "Reported during run.",
         sessionId: s.sessionId,
       },
     ];
@@ -285,16 +269,16 @@ function updateMetricFromTraces(
   const delta = `${stats.runsCompleted} runs · ${stats.toolObservations} tool calls · ${stats.medianDurationSec}s median`;
   const { seriesStart: _s, seriesEnd: _e, ...rest } = metric;
 
-  if (groundedPoints.length > 0) {
-    const latest = groundedPoints.at(-1);
+  if (estimates.length > 0) {
+    const latest = estimates.at(-1);
     return {
       ...rest,
       current: latest?.display ?? String(latest?.value ?? "—"),
-      delta,
-      status: stats.passRatePct >= 80 ? "on_track" : "watch",
-      series: groundedPoints.map((p) => p.value),
-      seriesNotes: groundedPoints.map((p) => p.note),
-      seriesSessionIds: groundedPoints.map((p) => p.sessionId),
+      delta: `Crew estimate · ${delta}`,
+      status: "watch",
+      series: estimates.map((p) => p.value),
+      seriesNotes: estimates.map((p) => p.note),
+      seriesSessionIds: estimates.map((p) => p.sessionId),
     };
   }
 
@@ -302,36 +286,16 @@ function updateMetricFromTraces(
   const runIds = recentSessions.map((s) => s.sessionId);
 
   // Never fabricate domain KPI values or charts from internal run-counter/crash-rate stats.
-  // A KPI stays unmeasured until the crew directly observes and reports a grounded `kpiReadings` entry.
   const { series: _oldSeries, ...withoutSeries } = rest;
   return {
     ...withoutSeries,
     current: "—",
-    delta: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · unmeasured (waiting for first grounded reading)`,
+    delta: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · unmeasured (waiting for first estimate)`,
     // Unmeasured business KPIs must NEVER be marked "on_track" from execution pass rate alone.
     status: "watch",
     seriesNotes: runNotes,
     seriesSessionIds: runIds,
   };
-}
-
-function computePrimaryGoalProgress(metric: ResponsibilityMetric | undefined): number {
-  const latestVal = metric?.series?.at(-1);
-  if (latestVal === undefined || !metric) {
-    return 0;
-  }
-  const targetMatch = metric.target.match(/[\d.]+/);
-  const targetNum = targetMatch ? Number(targetMatch[0]) : Number.NaN;
-  if (!Number.isFinite(targetNum) || targetNum <= 0) {
-    return latestVal > 0 ? 1 : 0;
-  }
-  const lowerIsBetter = metric.target.trim().startsWith("<");
-  const ratio = lowerIsBetter
-    ? latestVal <= targetNum
-      ? 1
-      : targetNum / Math.max(latestVal, 1e-6)
-    : latestVal / targetNum;
-  return Number(Math.max(0, Math.min(1, ratio)).toFixed(2));
 }
 
 /**
@@ -362,7 +326,6 @@ export function applyEmpiricalCrewMetrics(
   }));
   const primaryMetric = updatedResponsibilities[0]?.metrics[0];
   const primaryCurrent = primaryMetric?.current ?? "—";
-  const progress = computePrimaryGoalProgress(primaryMetric);
 
   return {
     ...crew,
@@ -379,7 +342,8 @@ export function applyEmpiricalCrewMetrics(
       ? {
           goal: {
             ...crew.goal,
-            progress,
+            // Session estimates have no independent acceptance evidence.
+            progress: 0,
             currentLabel: primaryCurrent,
             secondary: `${stats.runsCompleted} ${stats.runsCompleted === 1 ? "run" : "runs"} · ${stats.scriptRatioPct}% code · $${spentTodayUsd.toFixed(2)} today`,
             progressSummary: latestSummary,

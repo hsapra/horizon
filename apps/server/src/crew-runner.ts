@@ -1228,24 +1228,24 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             entry.def.name,
             writeArgs,
           );
-          const crossSessionIdempotencyKey = canonicalIdempotencyKey({
+          const idempotencyKey = canonicalIdempotencyKey({
             crewId: input.crew.id,
             logicalOpKey,
             actionType: entry.def.name,
             args: identityArgs,
           });
-          const priorOutbox = input.store.getOutbox(crossSessionIdempotencyKey);
+          const priorOutbox = input.store.getOutbox(idempotencyKey);
           if (priorOutbox?.status === "sent") {
             observation = {
               status: "deduped_already_executed",
-              idempotencyKey: crossSessionIdempotencyKey,
+              idempotencyKey,
               tool: entry.def.name,
               cachedResult: priorOutbox.result,
             };
-          } else if (priorOutbox?.status === "uncertain_reconcile") {
+          } else if (priorOutbox && priorOutbox.status !== "awaiting_approval") {
             observation = {
               status: "uncertain_reconcile",
-              idempotencyKey: crossSessionIdempotencyKey,
+              idempotencyKey,
               tool: entry.def.name,
               error: priorOutbox.error ?? "Prior attempt had uncertain delivery status",
             };
@@ -1255,6 +1255,8 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               pausedBy = `Tool "${entry.def.name}" is configured as Ask Inbox and requires explicit human approval`;
             } else if (input.crew.autonomy === "propose") {
               pausedBy = "Propose mode requires approval before external writes";
+            } else if (priorOutbox) {
+              pausedBy = "This write requires explicit approval before dispatch";
             } else if (mode === "guarded") {
               const gate = await evaluateWriteGuardrails({
                 crewName: input.crew.name,
@@ -1278,9 +1280,11 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
               }
             }
 
-            if (pausedBy) {
+            // The guardrail may yield long enough for another caller to claim this key.
+            if (!priorOutbox && input.store.getOutbox(idempotencyKey)) {
+              observation = { error: "write_state_changed", tool: entry.def.name };
+            } else if (pausedBy) {
               const itemId = `inb_write_${slug}_${stepAtMs}_${stepIdx}`;
-              const idempotencyKey = crossSessionIdempotencyKey;
               input.pendingWrites.set(itemId, {
                 itemId,
                 idempotencyKey,
@@ -1288,15 +1292,14 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 crewId: input.crew.id,
                 tool: entry.def.name,
                 args: writeArgs,
-                createdAtMs: stepAtMs,
+                ownerId,
               });
               input.store.saveOutbox({
                 idempotencyKey,
                 runId: input.runId,
                 stepKey: itemId,
                 actionType: entry.def.name,
-                idempotent: true,
-                status: "pending",
+                status: "awaiting_approval",
                 updatedAt: stepAtMs,
               });
               const lowerRule = pausedBy.toLowerCase();
@@ -1355,15 +1358,6 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
             ) {
               observation = { error: "daily_budget_exceeded", tool: entry.def.name };
             } else {
-              input.store.saveOutbox({
-                idempotencyKey: crossSessionIdempotencyKey,
-                runId: input.runId,
-                stepKey: `step_${stepIdx}`,
-                actionType: entry.def.name,
-                idempotent: true,
-                status: "pending",
-                updatedAt: stepAtMs,
-              });
               const invoked = await invokeLiveTool({
                 def: entry.def,
                 runId: input.runId,
@@ -1373,20 +1367,16 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 secretVault: input.secretVault,
                 nowSec: Math.floor(stepAtMs / 1000),
                 ...(ownerId ? { userId: ownerId } : {}),
+                write: {
+                  store: input.store,
+                  idempotencyKey,
+                  stepKey: `step_${stepIdx}`,
+                  nowMs: input.nowMs,
+                },
               });
               if (invoked.ok) {
                 deliveryTelemetry.externalDeliveries += 1;
-                observation = boundJsonValue(invoked.result, 40, 6_000);
-                input.store.saveOutbox({
-                  idempotencyKey: crossSessionIdempotencyKey,
-                  runId: input.runId,
-                  stepKey: `step_${stepIdx}`,
-                  actionType: entry.def.name,
-                  idempotent: true,
-                  status: "sent",
-                  result: observation,
-                  updatedAt: stepAtMs,
-                });
+                observation = invoked.result;
               } else {
                 if (invoked.error.startsWith("missing_credential:")) {
                   await surfaceMissingCredentialInbox(
@@ -1396,17 +1386,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                     eventSeq,
                   );
                 }
-                observation = { error: invoked.error };
-                input.store.saveOutbox({
-                  idempotencyKey: crossSessionIdempotencyKey,
-                  runId: input.runId,
-                  stepKey: `step_${stepIdx}`,
-                  actionType: entry.def.name,
-                  idempotent: true,
-                  status: "retryable",
+                observation = {
                   error: invoked.error,
-                  updatedAt: stepAtMs,
-                });
+                  ...(invoked.status ? { status: invoked.status } : {}),
+                };
               }
             }
           }

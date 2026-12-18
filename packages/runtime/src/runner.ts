@@ -1,202 +1,36 @@
 import { createHash } from "node:crypto";
-import type { ToolEffect, ToolScope, TraceEvent } from "@horizon/core";
 import type { EntityMailbox } from "./mailbox.js";
-import type { OutboxStatus, RuntimeStore } from "./store.js";
+import type { RuntimeStore } from "./store.js";
 
-export interface OutboxActionInput<TResult = unknown> {
-  readonly stepKey: string;
-  /**
-   * Stable cross-session logical operation identity (e.g. "pr:owner/repo:branch" or "work:wi_123:deliver").
-   * When provided, deduplication spans across distinct `runId` sessions so crew restarts never
-   * repeat an already-sent external side effect.
-   */
-  readonly logicalOpKey?: string;
-  readonly actionType: string;
-  readonly args: Record<string, unknown>;
-  /** True if upstream supports safe retry with the idempotency key (e.g. Stripe/CRM upsert). */
-  readonly idempotent: boolean;
-  readonly effect?: ToolEffect;
-  readonly scope?: ToolScope;
-  readonly execute: (idempotencyKey: string) => Promise<TResult>;
-}
-
-export interface OutboxReceipt<TResult = unknown> {
-  readonly idempotencyKey: string;
-  readonly status: OutboxStatus;
-  readonly deduped: boolean;
-  readonly result?: TResult;
-  readonly error?: string;
-}
-
-export interface DurableStepContext {
-  readonly runId: string;
-  readonly crewId: string;
-  readonly entityKey: string;
-  step<T>(stepKey: string, fn: () => Promise<T>): Promise<T>;
-  outboxAction<T>(input: OutboxActionInput<T>): Promise<OutboxReceipt<T>>;
-}
-
-export interface DurableRunSpec {
-  readonly runId: string;
-  readonly crewId: string;
-  readonly entityKey: string;
-  readonly nowMs?: () => number;
-  readonly onUncertainAction?: (receipt: OutboxReceipt) => void;
-  readonly onTraceEvent?: (event: TraceEvent) => void;
-}
-
+// A write's identity survives restarts and separate crew sessions.
 export function canonicalIdempotencyKey(parts: {
   readonly crewId: string;
-  readonly runId?: string;
-  readonly stepKey?: string;
-  readonly logicalOpKey?: string;
+  readonly logicalOpKey: string;
   readonly actionType: string;
   readonly args: Record<string, unknown>;
 }): string {
-  // When logicalOpKey is present, omit ephemeral runId/stepKey so deduplication
-  // survives across crew restarts and separate sessions.
-  const payload = parts.logicalOpKey
-    ? {
-        crewId: parts.crewId,
-        logicalOpKey: parts.logicalOpKey,
-        actionType: parts.actionType,
-        args: parts.args,
-      }
-    : {
-        crewId: parts.crewId,
-        runId: parts.runId ?? "",
-        stepKey: parts.stepKey ?? "",
-        actionType: parts.actionType,
-        args: parts.args,
-      };
-  const canonical = stableStringify(payload);
+  const { crewId, logicalOpKey, actionType, args } = parts;
+  const canonical = stableStringify({ crewId, logicalOpKey, actionType, args });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-/**
- * Executes a crew workflow inside its per-entity serialized mailbox with
- * persisted step checkpoints and a crash-safe transactional outbox.
- */
 export function runDurable<T>(
   store: RuntimeStore,
   mailbox: EntityMailbox,
-  spec: DurableRunSpec,
-  workflow: (ctx: DurableStepContext) => Promise<T>,
+  spec: { readonly runId: string; readonly entityKey: string },
+  workflow: (ctx: { step<U>(key: string, fn: () => Promise<U>): Promise<U> }) => Promise<T>,
 ): Promise<T> {
-  const nowMs = spec.nowMs ?? (() => Date.now());
-  let traceSeq = 0;
-
-  return mailbox.enqueue(spec.entityKey, async () => {
-    const ctx: DurableStepContext = {
-      runId: spec.runId,
-      crewId: spec.crewId,
-      entityKey: spec.entityKey,
-
-      async step<TOut>(stepKey: string, fn: () => Promise<TOut>): Promise<TOut> {
-        const cached = store.getStep(spec.runId, stepKey);
-        if (cached.found) {
-          return cached.value as TOut;
-        }
+  return mailbox.enqueue(spec.entityKey, () =>
+    workflow({
+      async step<U>(key: string, fn: () => Promise<U>) {
+        const cached = store.getStep(spec.runId, key);
+        if (cached.found) return cached.value as U;
         const value = await fn();
-        store.saveStep(spec.runId, stepKey, value);
+        store.saveStep(spec.runId, key, value);
         return value;
       },
-
-      async outboxAction<TOut>(input: OutboxActionInput<TOut>): Promise<OutboxReceipt<TOut>> {
-        const idempotencyKey = canonicalIdempotencyKey({
-          crewId: spec.crewId,
-          runId: spec.runId,
-          stepKey: input.stepKey,
-          ...(input.logicalOpKey ? { logicalOpKey: input.logicalOpKey } : {}),
-          actionType: input.actionType,
-          args: input.args,
-        });
-
-        const existing = store.getOutbox(idempotencyKey);
-        if (existing?.status === "sent") {
-          return {
-            idempotencyKey,
-            status: "sent",
-            deduped: true,
-            result: existing.result as TOut,
-          };
-        }
-        // Never blindly resend a non-idempotent action whose prior attempt crashed mid-flight.
-        if (existing?.status === "uncertain_reconcile") {
-          return {
-            idempotencyKey,
-            status: "uncertain_reconcile",
-            deduped: true,
-            ...(existing.error !== undefined ? { error: existing.error } : {}),
-          };
-        }
-
-        // Commit intent BEFORE touching the external API.
-        store.saveOutbox({
-          idempotencyKey,
-          runId: spec.runId,
-          stepKey: input.stepKey,
-          actionType: input.actionType,
-          idempotent: input.idempotent,
-          status: "pending",
-          updatedAt: nowMs(),
-        });
-
-        try {
-          const result = await input.execute(idempotencyKey);
-          const sentAt = nowMs();
-          store.saveOutbox({
-            idempotencyKey,
-            runId: spec.runId,
-            stepKey: input.stepKey,
-            actionType: input.actionType,
-            idempotent: input.idempotent,
-            status: "sent",
-            result,
-            updatedAt: sentAt,
-          });
-          traceSeq += 1;
-          spec.onTraceEvent?.({
-            seq: traceSeq,
-            atMs: sentAt,
-            kind: "tool_call",
-            tool: input.actionType,
-            effect: input.effect ?? "write",
-            scope: input.scope ?? "service",
-            args: input.args,
-            result,
-            provenance: [{ path: "/", kind: "recorded" }],
-          });
-          return { idempotencyKey, status: "sent", deduped: false, result };
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          const nextStatus: OutboxStatus = input.idempotent ? "retryable" : "uncertain_reconcile";
-          store.saveOutbox({
-            idempotencyKey,
-            runId: spec.runId,
-            stepKey: input.stepKey,
-            actionType: input.actionType,
-            idempotent: input.idempotent,
-            status: nextStatus,
-            error: message,
-            updatedAt: nowMs(),
-          });
-          const receipt: OutboxReceipt<TOut> = {
-            idempotencyKey,
-            status: nextStatus,
-            deduped: false,
-            error: message,
-          };
-          if (nextStatus === "uncertain_reconcile") {
-            spec.onUncertainAction?.(receipt);
-          }
-          return receipt;
-        }
-      },
-    };
-
-    return workflow(ctx);
-  });
+    }),
+  );
 }
 
 function stableStringify(value: unknown): string {

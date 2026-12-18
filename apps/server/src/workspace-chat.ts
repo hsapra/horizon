@@ -1,6 +1,6 @@
+import { extractFirstJsonObject } from "@horizon/core";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 import type { RouteContext } from "./routes/context.js";
-import { extractFirstJsonObject } from "./runner-helpers.js";
 import { type AuthenticatedSession, filterStateForCaller } from "./sessions.js";
 import { executeValidatedAction } from "./workspace-chat-actions.js";
 import { buildSystemPrompt, buildWorkspaceChatSnapshot } from "./workspace-chat-snapshot.js";

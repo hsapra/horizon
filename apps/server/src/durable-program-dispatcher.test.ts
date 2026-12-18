@@ -255,7 +255,7 @@ describe("PR #32: Durable Runtime Dispatcher, Autonomous $0 FleetPrograms & Cros
     expect(updatedCrew2?.fleet?.scripts[0]?.health?.totalEscalations).toBe(1);
   });
 
-  it("skips waking the LLM ($0 tokens) via durable GoalReconciler when goal is on target and no actionable WorkItems exist", async () => {
+  it("skips waking the LLM ($0 tokens) when a legacy goal is on target and no actionable WorkItems exist", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-idle-skip-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -314,94 +314,98 @@ describe("PR #32: Durable Runtime Dispatcher, Autonomous $0 FleetPrograms & Cros
     expect(skippedEvents).toHaveLength(1);
   });
 
-  it("deduplicates identical live external writes across separate crew run sessions via cross-session logicalOpKey", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "horizon-cross-session-dedupe-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  it.each(["sent", "timeout", "pending", "retryable"] as const)(
+    "does not replay a %s Slack post after restart, even with reordered arguments",
+    async (delivery) => {
+      const dir = mkdtempSync(join(tmpdir(), "horizon-cross-session-dedupe-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
-    const crew = makeTestCrew({ id: "crew_dedupe_writes", ownerId: "usr_alex" });
-    const vault = createEncryptedHostVault(dir);
-    vault.setNamed("llm:openai", "sk-test-dedupe");
-    vault.setNamed("slack", "xoxb-test-token");
-    const store = createRuntimeStore(join(dir, "runtime.json"));
-    const wiki = createOrgWiki(join(dir, "org-wiki"));
+      const crew = makeTestCrew({ id: "crew_dedupe_writes", ownerId: "usr_alex" });
+      const vault = createEncryptedHostVault(dir);
+      vault.setNamed("llm:openai", "sk-test-dedupe");
+      vault.setNamed("slack", "xoxb-test-token");
+      const path = join(dir, "runtime.json");
+      // The key in existing on-disk receipts must survive runtime upgrades.
+      const idempotencyKey = "baab4864ffc06f55fd0f15459768b68b339a0a7566180a78e605f7de11ca578c";
+      const wiki = createOrgWiki(join(dir, "org-wiki"));
 
-    let slackPostCalls = 0;
-    const sessionObservations: string[] = [];
-
-    const makeFetch = (): typeof fetch => {
-      let turn = 0;
-      return async (url, init) => {
-        const u = String(url);
-        if (u.includes("slack.com/api/chat.postMessage")) {
-          slackPostCalls += 1;
-          return Response.json({ ok: true, channel: "C_OPS", ts: "1765000000.000100" });
-        }
-        const body = JSON.parse(String(init?.body ?? "{}")) as {
-          messages?: { role: string; content: string }[];
-        };
-        const lastMsg = body.messages?.at(-1)?.content ?? "";
-        sessionObservations.push(lastMsg);
-        turn += 1;
-        if (turn === 1) {
+      let slackPostCalls = 0;
+      const run = (runId: string, args: Record<string, string>) => {
+        let turn = 0;
+        const fetchImpl: typeof fetch = async (url, init) => {
+          if (String(url).includes("slack.com/api/chat.postMessage")) {
+            slackPostCalls += 1;
+            if (delivery === "timeout") throw new Error("Timed out after sending the request");
+            return Response.json({ ok: true, channel: "C_OPS", ts: "1765000000.000100" });
+          }
+          turn += 1;
+          if (turn === 1) {
+            return scriptedOpenAiReply(
+              init,
+              JSON.stringify({
+                type: "tool_call",
+                tool: "slack.postMessage",
+                reason: "Send weekly ops summary",
+                args,
+              }),
+            );
+          }
           return scriptedOpenAiReply(
             init,
             JSON.stringify({
-              type: "tool_call",
-              tool: "slack.postMessage",
-              reason: "Send weekly ops summary",
-              args: { channel: "C_OPS", text: "Weekly Ops Digest #42" },
+              type: "final",
+              status: "progressed",
+              action: "Posted weekly digest",
+              summary: "Done",
+              nextCheckSeconds: 60,
             }),
           );
-        }
-        return scriptedOpenAiReply(
-          init,
-          JSON.stringify({
-            type: "final",
-            status: "progressed",
-            action: "Posted weekly digest",
-            summary: "Done",
-            nextCheckSeconds: 60,
-          }),
-        );
+        };
+        return executeCrewRun({
+          runId,
+          crew,
+          assignee: { name: "Alex", role: "Lead" },
+          dataDir: dir,
+          nowMs: () => 1_765_000_000_000,
+          store: createRuntimeStore(path),
+          wiki,
+          secretVault: vault,
+          pendingWrites: new Map(),
+          mcpServers: [],
+          orgModel: { ...DEFAULT_ORG_MODEL, provider: "openai", mode: "api_key", model: "gpt-4.1" },
+          fetchImpl,
+          allowLiveCli: false,
+          maxSteps: 4,
+        });
       };
-    };
 
-    await executeCrewRun({
-      runId: "sess_dedupe_1",
-      crew,
-      assignee: { name: "Alex", role: "Lead" },
-      dataDir: dir,
-      nowMs: () => 1_765_000_000_000,
-      store,
-      wiki,
-      secretVault: vault,
-      pendingWrites: new Map(),
-      mcpServers: [],
-      orgModel: { ...DEFAULT_ORG_MODEL, provider: "openai", mode: "api_key", model: "gpt-4.1" },
-      fetchImpl: makeFetch(),
-      allowLiveCli: false,
-      maxSteps: 4,
-    });
-
-    // Separate session (different runId) attempts the exact same Slack post!
-    await executeCrewRun({
-      runId: "sess_dedupe_2",
-      crew,
-      assignee: { name: "Alex", role: "Lead" },
-      dataDir: dir,
-      nowMs: () => 1_765_000_060_000,
-      store,
-      wiki,
-      secretVault: vault,
-      pendingWrites: new Map(),
-      mcpServers: [],
-      orgModel: { ...DEFAULT_ORG_MODEL, provider: "openai", mode: "api_key", model: "gpt-4.1" },
-      fetchImpl: makeFetch(),
-      allowLiveCli: false,
-      maxSteps: 4,
-    });
-
-    expect(slackPostCalls).toBe(1);
-    expect(sessionObservations.some((o) => o.includes("deduped_already_executed"))).toBe(true);
-  });
+      const legacy = delivery === "pending" || delivery === "retryable";
+      if (legacy) {
+        createRuntimeStore(path).saveOutbox({
+          idempotencyKey,
+          runId: "first",
+          stepKey: "step_1",
+          actionType: "slack.postMessage",
+          status: delivery,
+          updatedAt: 1_765_000_000_000,
+        });
+      } else {
+        await run("first", { channel: "C_OPS", text: "Weekly Ops Digest #42" });
+        expect(createRuntimeStore(path).getOutbox(idempotencyKey)?.status).toBe(
+          delivery === "sent" ? "sent" : "uncertain_reconcile",
+        );
+      }
+      const { session } = await run("second", { text: "Weekly Ops Digest #42", channel: "C_OPS" });
+      expect(slackPostCalls).toBe(legacy ? 0 : 1);
+      expect(
+        session.events.find((e) => e.kind === "tool_call" && e.tool === "slack.postMessage"),
+      ).toMatchObject({
+        result: {
+          status: delivery === "sent" ? "deduped_already_executed" : "uncertain_reconcile",
+          idempotencyKey,
+          ...(delivery === "sent" ? { cachedResult: { ts: "1765000000.000100" } } : {}),
+        },
+      });
+    },
+  );
 });

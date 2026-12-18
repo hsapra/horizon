@@ -1,7 +1,10 @@
 .git
 .github
-.horizon
-node_modules
+**/.horizon
+**/.env*
+**/*.sqlite*
+**/*.db
+**/node_modules
 **/dist
 **/*.log
 .DS_Store

@@ -18,7 +18,6 @@ import type { ConnectedMcpServer } from "@horizon/proxy";
 import {
   EntityMailbox,
   type RuntimeStore,
-  createGoalReconciler,
   runDurable,
   utcDayStartMs,
   utcMonthStartMs,
@@ -590,12 +589,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     return runDurable(
       options.store,
       mailbox,
-      {
-        runId: dispatchRunId,
-        crewId,
-        entityKey: crewId,
-        nowMs: options.nowMs,
-      },
+      { runId: dispatchRunId, entityKey: crewId },
       async (durableCtx) => {
         activeRunningCrews.add(crewId);
         let pendingSchedule: CrewScheduleAction = { mode: "none" };
@@ -898,33 +892,11 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             }
           }
 
-          // --- Hybrid Dispatcher Phase B: Durable GoalReconciler idle-skip gate ($0 LLM when idle) ---
+          // Legacy crews may idle only with no pending work or explicit wake.
           if (!effectiveTrigger) {
-            const refreshedActionable = selectActionableWorkItems(readBacklog(crewDir), 8);
-            const hasPendingNudges = (activeCrew.nudges ?? []).some((n) => n.trim().length > 0);
-            const reconciler = createGoalReconciler({
-              crewId,
-              dailyBudgetUsd: dailyCap > 0 ? dailyCap : Number.MAX_SAFE_INTEGER,
-              store: options.store,
-              nowMs: options.nowMs,
-              async observeGoals() {
-                const goalProgress = activeCrew.goal?.progress ?? 0;
-                return [
-                  {
-                    goalId: "actionable-work-items",
-                    current: 0,
-                    target: refreshedActionable.length,
-                  },
-                  { goalId: "pending-nudges", current: 0, target: hasPendingNudges ? 1 : 0 },
-                  { goalId: "primary-goal", current: goalProgress, target: 1 },
-                ];
-              },
-              async dispatchWork() {
-                // Execution dispatched durably below
-              },
-            });
-            const reconcileReport = await reconciler.tick();
-            if (reconcileReport.status === "on_target") {
+            const hasWork = selectActionableWorkItems(readBacklog(crewDir), 1).length > 0;
+            const hasNudges = activeCrew.nudges?.some((n) => n.trim().length > 0);
+            if (!hasWork && !hasNudges && activeCrew.goal?.progress === 1) {
               if (initialParkState) {
                 writeCrewParkState(crewId, null);
               }

@@ -22,7 +22,7 @@ function roleLabelFor(role: SessionRole): string {
   return role === "admin" ? "Org Admin" : role === "builder" ? "Crew Builder" : "Team Member";
 }
 
-function roleFromLabel(label: string): SessionRole {
+export function roleFromLabel(label: string): SessionRole {
   const lower = label.trim().toLowerCase();
   if (lower.includes("admin") || lower.includes("owner")) {
     return "admin";
@@ -143,28 +143,46 @@ export async function resolveInboxItemServerSide(
   const wasOpen = item?.status === "open";
 
   let executedWrite: ExecutedWriteOutcome | null = null;
-  if (decision === "approve" && ctx.pendingWrites.has(input.itemId)) {
-    try {
-      executedWrite = await executeApprovedWrite({
-        itemId: input.itemId,
-        crew,
-        dataDir: ctx.dataDir,
-        pendingWrites: ctx.pendingWrites,
-        store: ctx.store,
-        secretVault: ctx.secretVault,
-        mcpServers: ctx.getMcpServers(crew?.ownerId),
-        fetchImpl: ctx.fetchImpl,
-        nowMs: ctx.nowMs,
-      });
-    } catch (err) {
-      return {
-        ok: false,
-        status: 422,
-        error: "write_failed",
-        message: err instanceof Error ? err.message : String(err),
-      };
+  const pending = ctx.pendingWrites.get(input.itemId);
+  if (pending || input.itemId.startsWith("inb_write_")) {
+    if (!crew || !wasOpen || item?.category !== "approval" || !decision) {
+      return { ok: false, status: 409, error: "invalid_write_approval" };
     }
-  } else if (decision === "reject" && ctx.pendingWrites.has(input.itemId)) {
+    const status = pending && ctx.store.getOutbox(pending.idempotencyKey)?.status;
+    if (
+      pending &&
+      status !== "awaiting_approval" &&
+      !(status === "sent" && decision === "approve")
+    ) {
+      return { ok: false, status: 409, error: "write_in_progress_or_uncertain" };
+    }
+    if (decision === "approve") {
+      if (!pending || item.sourceSessionId !== pending.runId) {
+        return { ok: false, status: 409, error: "write_proposal_unavailable" };
+      }
+      try {
+        executedWrite = await executeApprovedWrite({
+          pending,
+          crew,
+          store: ctx.store,
+          secretVault: ctx.secretVault,
+          mcpServers: ctx.getMcpServers(crew.ownerId),
+          fetchImpl: ctx.fetchImpl,
+          nowMs: ctx.nowMs,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          status: 422,
+          error: "write_failed",
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+      state = ctx.getState();
+      if (ctx.pendingWrites.get(input.itemId) !== pending) {
+        return { ok: false, status: 409, error: "write_proposal_changed" };
+      }
+    }
     ctx.pendingWrites.delete(input.itemId);
   }
 

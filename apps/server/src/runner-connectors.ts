@@ -7,10 +7,12 @@ import {
   type ConnectedMcpServer,
   DEFAULT_CONNECTOR_REGISTRY,
   type RpcToolDefinition,
+  WriteRejectedError,
   createMcpProxyTools,
 } from "@horizon/proxy";
-import type { RuntimeStore } from "@horizon/runtime";
+import type { OutboxRecord, RuntimeStore } from "@horizon/runtime";
 import { crewSlug } from "./daemon-helpers.js";
+import { boundJsonValue } from "./llm-adapter.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 /**
@@ -41,7 +43,7 @@ export interface PendingToolWrite {
   readonly crewId: string;
   readonly tool: string;
   readonly args: Record<string, unknown>;
-  readonly createdAtMs: number;
+  readonly ownerId?: string;
 }
 
 export interface ExecutedWriteOutcome {
@@ -138,8 +140,16 @@ export async function invokeLiveTool(params: {
   readonly secretVault: EncryptedHostVault;
   readonly nowSec: number;
   readonly userId?: string;
+  readonly write?: {
+    readonly store: RuntimeStore;
+    readonly idempotencyKey: string;
+    readonly stepKey: string;
+    readonly approved?: boolean;
+    readonly nowMs: () => number;
+  };
 }): Promise<
-  { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly error: string }
+  | { readonly ok: true; readonly result: unknown }
+  | { readonly ok: false; readonly error: string; readonly status?: "uncertain_reconcile" }
 > {
   const effectiveUserId = params.userId ?? params.crew?.ownerId;
   const secret =
@@ -156,10 +166,47 @@ export async function invokeLiveTool(params: {
     params.nowSec,
     effectiveUserId,
   );
+  const { write } = params;
+  if (!write && params.def.effect !== "read") {
+    return { ok: false, error: "missing_write_intent" };
+  }
+  let intent: OutboxRecord | undefined;
+  if (write) {
+    // Reserve synchronously before the first await. A crash after this point is ambiguous.
+    const prior = write.store.getOutbox(write.idempotencyKey);
+    const canDispatch = write.approved
+      ? prior?.status === "awaiting_approval" && prior.runId === params.runId
+      : !prior;
+    if (!canDispatch) {
+      return { ok: false, error: "Write is no longer available for dispatch." };
+    }
+    intent = {
+      idempotencyKey: write.idempotencyKey,
+      runId: params.runId,
+      stepKey: write.stepKey,
+      actionType: params.def.name,
+      status: "pending",
+      updatedAt: write.nowMs(),
+    };
+    write.store.saveOutbox(intent);
+  }
   try {
-    const result = await params.def.handler({ claims, injectedSecret: secret, args: params.args });
+    const raw = await params.def.handler({ claims, injectedSecret: secret, args: params.args });
+    const result = write ? boundJsonValue(raw, 40, 6_000) : raw;
+    if (write && intent) {
+      write.store.saveOutbox({ ...intent, status: "sent", result, updatedAt: write.nowMs() });
+    }
     return { ok: true, result };
   } catch (err) {
+    if (write && intent) {
+      if (!(err instanceof WriteRejectedError)) {
+        const error = "Delivery unknown. Check the provider before attempting another write.";
+        const status = "uncertain_reconcile";
+        write.store.saveOutbox({ ...intent, status, error, updatedAt: write.nowMs() });
+        return { ok: false, error, status };
+      }
+      write.store.saveOutbox({ ...intent, status: "awaiting_approval", updatedAt: write.nowMs() });
+    }
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
@@ -382,69 +429,53 @@ export function collectRecentVerificationEvidence(
   return [...verifyLines.slice(-12), ...execLines.slice(-6)];
 }
 
-/**
- * Executes a queued guarded write tool ONCE (idempotently backed by `RuntimeStore` outbox)
- * after human Inbox approval.
- */
 export async function executeApprovedWrite(params: {
-  readonly itemId: string;
-  readonly crew: Crew | undefined;
-  readonly dataDir?: string;
-  readonly pendingWrites: Map<string, PendingToolWrite>;
+  readonly pending: PendingToolWrite;
+  readonly crew: Crew;
   readonly store: RuntimeStore;
   readonly secretVault: EncryptedHostVault;
   readonly mcpServers: readonly ConnectedMcpServer[];
   readonly fetchImpl: typeof fetch;
   readonly nowMs: () => number;
-}): Promise<ExecutedWriteOutcome | null> {
-  const pending = params.pendingWrites.get(params.itemId);
-  if (!pending) {
-    return null;
+}): Promise<ExecutedWriteOutcome> {
+  const { pending, crew, store, nowMs } = params;
+  const ownerId = crew.ownerId?.trim();
+  if (!ownerId || pending.ownerId !== ownerId || pending.crewId !== crew.id) {
+    throw new Error("The crew or owner has changed. Request a new approval.");
   }
-  const existing = params.store.getOutbox(pending.idempotencyKey);
+  const existing = store.getOutbox(pending.idempotencyKey);
   if (existing?.status === "sent") {
-    params.pendingWrites.delete(params.itemId);
     return { tool: pending.tool, result: existing.result, alreadyExecuted: true };
   }
-  const ownerId = params.crew?.ownerId;
   const tools = buildLiveConnectorTools({
     secretVault: params.secretVault,
     mcpServers: params.mcpServers,
     fetchImpl: params.fetchImpl,
     allowAskInbox: true,
-    ...(ownerId ? { userId: ownerId } : {}),
+    userId: ownerId,
   });
   const entry = tools.get(pending.tool);
-  if (!entry) {
+  if (entry?.def.effect !== "write") {
     throw new Error(`Approved write tool "${pending.tool}" is not connected`);
   }
-  const resolvedArgs =
-    pending.tool === "github.createPullRequest" && params.dataDir
-      ? hydratePrFilesFromSandbox(params.dataDir, pending.crewId, pending.args)
-      : pending.args;
+  // Use the exact files reviewed in the Inbox, even if the sandbox has since changed.
   const invoked = await invokeLiveTool({
     def: entry.def,
     runId: pending.runId,
-    crew: params.crew,
-    crewId: pending.crewId,
-    args: resolvedArgs,
+    crew,
+    crewId: crew.id,
+    args: pending.args,
     secretVault: params.secretVault,
-    nowSec: Math.floor(params.nowMs() / 1000),
-    ...(ownerId ? { userId: ownerId } : {}),
+    nowSec: Math.floor(nowMs() / 1000),
+    userId: ownerId,
+    write: {
+      store,
+      idempotencyKey: pending.idempotencyKey,
+      stepKey: pending.itemId,
+      approved: true,
+      nowMs,
+    },
   });
-  if (!invoked.ok) {
-    throw new Error(invoked.error);
-  }
-  params.store.saveOutbox({
-    idempotencyKey: pending.idempotencyKey,
-    runId: pending.runId,
-    stepKey: pending.itemId,
-    actionType: pending.tool,
-    idempotent: true,
-    status: "sent",
-    result: invoked.result,
-    updatedAt: params.nowMs(),
-  });
-  params.pendingWrites.delete(params.itemId);
+  if (!invoked.ok) throw new Error(invoked.error);
   return { tool: pending.tool, result: invoked.result, alreadyExecuted: false };
 }

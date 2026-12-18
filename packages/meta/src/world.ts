@@ -92,21 +92,6 @@ export interface WorldScheduler {
   }): Promise<WorldSchedulerDecision>;
 }
 
-/** Backward-compatible combined adapter (prefer `toolMock` + `worldScheduler`). */
-export interface WorldModelAgent {
-  onCounterfactualWrite(input: {
-    readonly nowMs: number;
-    readonly tool: string;
-    readonly args: Record<string, unknown>;
-    readonly state: Readonly<Record<string, unknown>>;
-    readonly personas: readonly PersonaSpec[];
-  }): Promise<{
-    readonly receipt: Record<string, unknown>;
-    readonly statePatch?: Record<string, unknown>;
-    readonly scheduledEvents?: readonly ScheduledWorldEvent[];
-  }>;
-}
-
 export interface CounterfactualWorldOptions {
   readonly startMs: number;
   readonly crewId?: string;
@@ -120,7 +105,6 @@ export interface CounterfactualWorldOptions {
   readonly fork?: ReplayForkMetadata;
   readonly toolMock?: PerToolMock;
   readonly worldScheduler?: WorldScheduler;
-  readonly worldAgent?: WorldModelAgent;
 }
 
 export interface CounterfactualWorld {
@@ -552,20 +536,6 @@ export function createCounterfactualWorld(
       receipt = { ok: true, dryRun: true, ...res.receipt };
       resolutionTier = "inferred";
       applyStatePatch(res.statePatch);
-    } else if (options.worldAgent) {
-      const reaction = await options.worldAgent.onCounterfactualWrite({
-        nowMs: clockMs,
-        tool: input.tool,
-        args: input.args,
-        state: overlay,
-        personas,
-      });
-      receipt = { ok: true, dryRun: true, ...reaction.receipt };
-      resolutionTier = "inferred";
-      applyStatePatch(reaction.statePatch);
-      for (const evt of reaction.scheduledEvents ?? []) {
-        pendingEvents.push(evt);
-      }
     }
 
     const writeProv = buildFieldProvenance(receipt, "overlay");

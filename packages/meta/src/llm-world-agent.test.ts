@@ -1,38 +1,34 @@
-import { describe, expect, it } from "vitest";
-import { createLlmWorldModelAgent } from "./llm-world-agent.js";
+import { describe, expect, it, vi } from "vitest";
+import { createLlmPerToolMock, createLlmWorldScheduler } from "./llm-world-agent.js";
 import { createCounterfactualWorld } from "./world.js";
 
-describe("createLlmWorldModelAgent", () => {
-  it("translates LLM persona/connector JSON into world state mutations and virtual-clock events", async () => {
-    const promptsSeen: string[] = [];
-    const agent = createLlmWorldModelAgent({
-      companyContext: "B2B SaaS engineering & product org using MS Teams and Linear.",
-      async callLlm(prompt) {
-        promptsSeen.push(prompt);
-        return JSON.stringify({
-          receipt: { messageId: "teams_42" },
-          statePatch: { teamNoiseCount: 1, ticketStatus: "triaged" },
-          scheduledEvents: [
-            {
-              delayHours: 18,
-              topic: "teams.reply",
-              actor: "Devon (Staff Eng)",
-              payload: {
-                message: "Needs a repro trace before I pick it up.",
-                sentiment: "neutral",
-              },
-            },
-          ],
-        });
-      },
-    });
-
-    const startMs = 1_750_000_000_000;
+describe("replay tool and scheduler adapters", () => {
+  it("applies the write immediately and schedules the persona reply on the virtual clock", async () => {
+    const companyContext = "B2B SaaS engineering team";
+    const write = vi.fn(async (_prompt: string) =>
+      JSON.stringify({
+        receipt: { messageId: "teams_42" },
+        statePatch: { ticketStatus: "triaged" },
+      }),
+    );
+    const schedule = vi.fn(async (_prompt: string) =>
+      JSON.stringify({
+        scheduled: [
+          {
+            delayHours: 18,
+            topic: "teams.reply",
+            actor: "Devon (Staff Eng)",
+            payload: { message: "Needs a repro trace." },
+          },
+        ],
+      }),
+    );
     const world = createCounterfactualWorld({
-      startMs,
-      initialState: { teamNoiseCount: 0, ticketStatus: "open" },
-      personas: [{ id: "devon", name: "Devon", role: "Staff Eng", traits: "Direct, hates fluff" }],
-      worldAgent: agent,
+      startMs: 1_750_000_000_000,
+      initialState: { ticketStatus: "open" },
+      personas: [{ id: "devon", name: "Devon", role: "Staff Eng", traits: "Direct" }],
+      toolMock: createLlmPerToolMock({ companyContext, callLlm: write }),
+      worldScheduler: createLlmWorldScheduler({ companyContext, callLlm: schedule }),
     });
 
     const receipt = await world.callTool({
@@ -41,13 +37,13 @@ describe("createLlmWorldModelAgent", () => {
       args: { channel: "#eng-triage", text: "Acme Bio hit webhook timeouts on v2." },
     });
 
+    expect(write).toHaveBeenCalledWith(expect.stringContaining("teams.postMessage"));
     expect(receipt.messageId).toBe("teams_42");
     expect(world.getState("ticketStatus")).toBe("triaged");
-    // Advancing 12h is too early; advancing another 12h (24h total) fires Devon's 18h reply!
+    expect(schedule).toHaveBeenCalledWith(expect.stringContaining('"ticketStatus":"triaged"'));
     expect(world.advanceTime(12 * 3600 * 1000)).toHaveLength(0);
     const fired = world.advanceTime(12 * 3600 * 1000);
     expect(fired).toHaveLength(1);
     expect(fired[0]?.actor).toBe("Devon (Staff Eng)");
-    expect(promptsSeen[0]).toContain("teams.postMessage");
   });
 });

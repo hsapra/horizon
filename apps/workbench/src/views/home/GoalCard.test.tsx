@@ -1,0 +1,213 @@
+import type { Goal } from "@horizon/core";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { createControlPlane } from "../../api/controlPlane";
+import { NewCrewChat } from "../new-crew/NewCrewChat";
+import { GoalCard } from "./GoalCard";
+
+const evidence = (a: number, b: number) => [
+  { id: `raw-${a}`, label: `Review ${a}`, href: `https://example.org/reviews/${a}` },
+  { id: `raw-${b}`, label: `Review ${b}` },
+];
+const baseline = { seq: 1, observedAt: 1000, value: 50, guardValue: 18, evidence: evidence(4, 3) };
+const draft: Goal = {
+  id: "goal",
+  objective: "Reduce corrections without hurting quality",
+  source: {
+    id: "internal-source",
+    label: "Support reviews",
+    metrics: {
+      correctionRate: { label: "Corrections", unit: "%", direction: "lower", aggregate: "mean" },
+      quality: { label: "QA score", unit: "points", direction: "higher", aggregate: "median" },
+    },
+  },
+  revision: 1,
+  state: "draft",
+  health: "unknown",
+  spentMicroUsd: 25_000,
+  heldMicroUsd: 0,
+  proposal: {
+    metric: "correctionRate",
+    target: 0,
+    guard: "quality",
+    guardTarget: 15,
+    intervalHours: 6,
+    sampleSize: 2,
+    rationale: "Check repeat corrections.",
+  },
+  readings: [baseline],
+};
+function render(goal: Goal) {
+  return renderToStaticMarkup(
+    <GoalCard goal={goal} api={createControlPlane()} onRefresh={() => {}} />,
+  );
+}
+
+describe("measured goals", () => {
+  it("starts with a single objective and keeps general crew planning opt-in", () => {
+    const html = renderToStaticMarkup(
+      <NewCrewChat
+        api={createControlPlane()}
+        takenNames={[]}
+        onLaunch={() => {}}
+        onGoalCreated={() => {}}
+      />,
+    );
+    expect(html).toMatch(/aria-selected="true"[^>]*>Measured goal/);
+    expect(html).toMatch(/aria-selected="false"[^>]*>General crew/);
+    expect(html).toContain("<textarea");
+    expect(html).not.toMatch(/owner\/repository|GitHub Actions|<input/);
+  });
+
+  it("asks for feedback without offering approval when discovery needs a source", () => {
+    const html = render({
+      ...draft,
+      source: null,
+      proposal: null,
+      readings: [],
+      blocker: "Which reviews?",
+    });
+    expect(html).toContain("Which reviews?");
+    expect(html).toContain("Requested changes");
+    expect(html).not.toMatch(/Approve|Evidence|Baseline/);
+  });
+
+  it("renders untrusted links as plain evidence labels", () => {
+    const sample = { id: "raw", label: "Private note", href: "javascript:alert(1)" };
+    const html = render({ ...draft, readings: [{ ...baseline, evidence: [sample] }] });
+    expect(html).toContain(">Private note</span>");
+    expect(html).not.toContain("javascript:");
+  });
+
+  it("shows the proposed target and prevents approval without a guard reading", () => {
+    const html = render({ ...draft, readings: [{ ...baseline, guardValue: null }] });
+    expect(html).toContain("Proposed ≤ 0%");
+    expect(html).toContain("Unknown");
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Approve &amp; monitor/);
+    expect(html).not.toContain("Check now");
+  });
+
+  it("shows a real zero and the breached guard without implying completion", () => {
+    const html = render({
+      ...draft,
+      state: "active",
+      health: "guard_breached",
+      readings: [
+        baseline,
+        { seq: 2, observedAt: 2000, value: 0, guardValue: 12, evidence: evidence(6, 5) },
+      ],
+    });
+    expect(html).toContain("Guard breached");
+    expect(html).toContain("Baseline 50%");
+    expect(html).toContain("Support reviews");
+    expect(html).toContain("Corrections (mean)");
+    expect(html).toContain("QA score (median) ≥ 15 points (last 12 points)");
+    expect(html).toContain(">Review 5</span>");
+    expect(html).not.toMatch(/internal-source|raw-/);
+    expect(html).toContain('aria-valuenow="0"');
+    expect(html).toContain("https://example.org/reviews/6");
+    expect(html).toContain("Pause");
+    expect(html).not.toContain("Approve");
+  });
+
+  it("keeps a verified guard breach visible when the model cannot explain it", () => {
+    const html = render({
+      ...draft,
+      state: "active",
+      health: "guard_breached",
+      checkedAt: 2000,
+      blocker: "Model unavailable",
+      readings: [
+        baseline,
+        { seq: 2, observedAt: 2000, value: 0, guardValue: 12, evidence: evidence(6, 5) },
+      ],
+    });
+    expect(html).toContain("Active · Guard breached");
+    expect(html).toContain("Blocked");
+    expect(html).toContain("Model unavailable");
+    expect(html).toContain("Last check");
+    expect(html).not.toContain("Last known result");
+  });
+
+  it("keeps small improvements visible in the chart and summary", () => {
+    const html = render({
+      ...draft,
+      state: "active",
+      readings: [
+        { ...baseline, value: 0.00455 },
+        { ...baseline, seq: 2, value: 0.0022 },
+      ],
+    });
+    expect(html).toContain("Baseline 0.00455%");
+    expect(html).toContain('aria-valuemax="0.00455"');
+    expect(html).toContain("0.0022%");
+  });
+
+  it("shows delegated questions and results without repeating the main finding", () => {
+    const root = {
+      id: 3511,
+      parent: null,
+      status: "done" as const,
+      objective: "Review corrections",
+      result: "Root finding",
+    };
+    expect(render({ ...draft, tasks: [root] })).not.toContain("Crew assignments");
+    const html = render({
+      ...draft,
+      state: "active",
+      readings: [{ ...baseline, finding: root.result }],
+      tasks: [
+        root,
+        { id: 3512, parent: root.id, objective: "Which team?", status: "done", result: "Support" },
+      ],
+    });
+    expect(html).toContain("Crew assignments · 2");
+    expect(html).toContain("Which team?");
+    expect(html).toContain(">done</span>");
+    expect(html).toContain(">Support</p>");
+    expect(html.match(/Root finding/g)).toHaveLength(1);
+    expect(html).not.toMatch(/3511|3512/);
+  });
+
+  it("distinguishes observations in the same minute even if both values match", () => {
+    const html = render({
+      ...draft,
+      state: "active",
+      readings: [baseline, { ...baseline, seq: 2, observedAt: 2000, evidence: evidence(6, 5) }],
+    });
+    const labels = [...html.matchAll(/<option [^>]*>([^<]+)/g)].map((match) => match[1]);
+    expect(new Set(labels).size).toBe(2);
+  });
+
+  it("selects the latest journal entry when two windows share a source timestamp", () => {
+    const html = render({
+      ...draft,
+      state: "active",
+      readings: [baseline, { ...baseline, seq: 8, evidence: evidence(6, 5) }],
+    });
+    expect(html).toContain('<option value="8" selected="">');
+    expect(html).toContain("/reviews/6");
+    expect(html).not.toContain("/reviews/4");
+  });
+
+  it("retains evidence and outstanding usage after cancellation without offering new actions", () => {
+    const html = render({ ...draft, state: "closed", heldMicroUsd: 1_000_000 });
+    expect(html).toContain("Evidence");
+    expect(html).toContain("$1 held");
+    expect(html).not.toContain("<button");
+  });
+
+  it("keeps the original finding and labels an expired observation as historical", () => {
+    const html = render({
+      ...draft,
+      state: "active",
+      blocker: "Check source access",
+      nextCheckAt: 3000,
+    });
+    expect(html).toContain("Check repeat corrections.");
+    expect(html).toContain("Last known result");
+    expect(html).toContain("Check source access");
+    expect(html).toContain("Next check");
+    expect(html).not.toContain("On track");
+  });
+});

@@ -6,8 +6,8 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages ./packages
 COPY apps ./apps
 
-RUN npm ci
-RUN npm run build
+RUN ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --no-audit --no-fund
+RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
@@ -28,7 +28,7 @@ ENV NODE_ENV=production \
     HORIZON_HOST=0.0.0.0 \
     HORIZON_PORT=4310 \
     HORIZON_DATA_DIR=/data \
-    HORIZON_REQUIRE_AUTH=true \
+    HORIZON_REQUIRE_SIGNED_WEBHOOKS=true \
     GIT_TERMINAL_PROMPT=0 \
     GCM_INTERACTIVE=never
 

@@ -11,6 +11,7 @@ import {
   draftCrewPlan,
   extractChannels,
   extractDailyBudgetUsd,
+  extractFirstJsonObject,
   normalizeChannelList,
   normalizeCollaboratorIds,
   setPlanOwner,
@@ -159,15 +160,10 @@ function asNonEmptyString(val: unknown): string | null {
 }
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1] ?? raw;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start < 0 || end <= start) {
-    return null;
-  }
+  const json = extractFirstJsonObject(raw);
+  if (!json) return null;
   try {
-    const parsed: unknown = JSON.parse(candidate.slice(start, end + 1));
+    const parsed: unknown = JSON.parse(json);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;

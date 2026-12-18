@@ -6,14 +6,14 @@ SHELL := /usr/bin/env bash
 help: ## Show available Horizon tasks
 	@awk 'BEGIN {FS = ":.*##"; printf "\nHorizon Open-Source Harness\n\nUsage:\n  make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*?##/ { printf "  %-14s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-doctor: ## Check local toolchain prerequisites (Node 22+, npm, git)
+doctor: ## Check local toolchain prerequisites (Node with built-in SQLite, npm, git)
 	@echo "Checking Horizon toolchain..."
-	@node -e 'const major = Number(process.versions.node.split(".")[0]); if (major < 22) { console.error("Node 22+ required, found " + process.version); process.exit(1); } console.log("node:", process.version);'
+	@node -e 'if (!require("node:module").isBuiltin("node:sqlite")) { console.error("Node 22.13+ with built-in SQLite required, found " + process.version); process.exit(1); } console.log("node:", process.version);'
 	@echo "npm: $$(npm -v)"
 	@echo "git: $$(git --version)"
 
 setup: doctor ## Install dependencies across all workspaces
-	npm install
+	npm ci
 
 dev: ## Start the Horizon Workbench UI on http://localhost:5173
 	npm run dev

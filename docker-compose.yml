@@ -4,14 +4,14 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 155s
     ports:
-      - "${HORIZON_PORT:-4310}:4310"
+      - "127.0.0.1:${HORIZON_PORT:-4310}:4310"
     environment:
       HORIZON_HOST: "0.0.0.0"
       HORIZON_PORT: "4310"
       HORIZON_DATA_DIR: "/data"
-      HORIZON_REQUIRE_AUTH: "${HORIZON_REQUIRE_AUTH:-true}"
-      HORIZON_ADMIN_TOKEN: "${HORIZON_ADMIN_TOKEN:-}"
+      HORIZON_ADMIN_TOKEN: "${HORIZON_ADMIN_TOKEN:?Set an admin token in the host environment}"
       HORIZON_PUBLIC_URL: "${HORIZON_PUBLIC_URL:-}"
       HORIZON_ALLOWED_ORIGINS: "${HORIZON_ALLOWED_ORIGINS:-}"
       HORIZON_REQUIRE_SIGNED_WEBHOOKS: "${HORIZON_REQUIRE_SIGNED_WEBHOOKS:-true}"

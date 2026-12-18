@@ -5,11 +5,13 @@ Thank you for contributing to **Horizon**! Horizon is licensed under **Apache 2.
 ## Quickstart
 
 ```bash
-make doctor     # Verify Node 22+, npm, git
-make setup      # Install dependencies across workspaces
-make dev        # Launch Horizon Workbench at http://localhost:5173
+make doctor     # Check for Node with built-in SQLite, npm and Git
+npm ci          # Install the lockfile
+make build      # Build the control plane, CLI, desktop and Workbench
 make check      # Run static lints, typechecks, unit tests & production build
 ```
+
+For a working server follow the [local walkthrough](README.md). The Vite dev server alone does not run the scheduler. The [validation record](docs/reports/V2-VALIDATION.md) separates deterministic checks from opt-in subscription experiments. Keep CI free of paid calls.
 
 ## Architectural & Code Standards
 

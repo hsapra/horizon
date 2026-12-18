@@ -7,10 +7,12 @@ import {
   type Goal,
   type GoalLesson,
   evaluatePromotionGate,
+  summarizeReplayCases,
 } from "@horizon/core";
 import type { LlmChatRequest } from "@horizon/proxy";
 import { type GoalTool, openGoalRuntime } from "@horizon/runtime";
 import { expect, it } from "vitest";
+import { DEFAULT_ORG_MODEL, goalModelSelection } from "./llm-adapter.js";
 import { runTrial } from "./test/goal-trial.js";
 import records from "./test/retention-failure.json" with { type: "json" };
 import { retention, retentionBrief, retentionContract, retentionSource } from "./test/retention.js";
@@ -81,6 +83,66 @@ function scopedBook(world: ReturnType<typeof retention>, failed?: ReturnType<typ
   };
 }
 
+function normalize() {
+  const ids = new Map<string, number>();
+  function identity(id: string) {
+    if (!ids.has(id)) ids.set(id, ids.size);
+    return ids.get(id);
+  }
+  return (request: LlmChatRequest) => {
+    const messages = request.messages.map((message, index) => {
+      if (index !== 1) return message;
+      const context = JSON.parse(message.content);
+      if (context.principal) context.principal = identity(context.principal);
+      // Never normalize IDs nested in a connector's untrusted result.
+      for (const call of [
+        ...(context.observations ?? []),
+        ...(context.previousObservations ?? []),
+        context.previousAction,
+      ]) {
+        if (call?.operationId) call.operationId = identity(call.operationId);
+      }
+      return { ...message, content: JSON.stringify(context) };
+    });
+    return JSON.stringify({ ...request, messages });
+  };
+}
+
+it("preserves the model selection, message roles and evidence during replay", () => {
+  const input: LlmChatRequest = {
+    model: "sonnet",
+    estimatedMaxCostUsd: 1,
+    messages: [
+      { role: "system", content: "review" },
+      {
+        role: "user",
+        content: JSON.stringify({
+          principal: "worker",
+          observations: [{ operationId: "op", result: { principal: "source" } }],
+        }),
+      },
+    ],
+  };
+  const baseline = normalize()(input);
+  expect(normalize()({ ...input, model: "other" })).not.toBe(baseline);
+  expect(
+    normalize()({ ...input, messages: [...input.messages, { role: "user", content: "extra" }] }),
+  ).not.toBe(baseline);
+  const second = input.messages[1];
+  if (!second) throw new Error("Missing evidence.");
+  for (const change of [
+    { role: "system" as const },
+    { content: second.content.replace("source", "other") },
+  ]) {
+    expect(
+      normalize()({
+        ...input,
+        messages: [...input.messages.slice(0, 1), { ...second, ...change }],
+      }),
+    ).not.toBe(baseline);
+  }
+});
+
 // Reuse paid decisions only when the full prompt matches the new execution.
 // Principal and operation IDs are generated anew. Preserve identity across turns.
 function recordedModel(path: string) {
@@ -101,21 +163,6 @@ function recordedModel(path: string) {
     }
   })();
   expect(steps.length).toBeGreaterThan(1);
-  function normalize() {
-    const ids = new Map<string, number>();
-    return (request: LlmChatRequest) => {
-      const context = JSON.parse(request.messages[1]?.content ?? "{}");
-      return JSON.stringify(
-        [request.estimatedMaxCostUsd, request.messages[0], context],
-        (key, value) => {
-          if ((key !== "principal" && key !== "operationId") || typeof value !== "string")
-            return value;
-          if (!ids.has(value)) ids.set(value, ids.size);
-          return ids.get(value);
-        },
-      );
-    };
-  }
   const recorded = normalize();
   const replayed = normalize();
   let matched = 0;
@@ -288,6 +335,7 @@ it.skipIf(!directory)(
           seed,
           arm: runner,
           infer: arm === "reference" ? reference : tape?.infer,
+          model: tape ? () => goalModelSelection(DEFAULT_ORG_MODEL) : undefined,
           directory: folder,
           world,
           source: retentionSource,
@@ -413,8 +461,6 @@ it.skipIf(!directory)(
     if (panel !== "history") return;
     const version = process.env.HORIZON_REVIEW_HASH;
     if (!version || cases.length !== books.length * 2) throw new Error("Incomplete paired history");
-    const rate = (role: "guard" | "target", field: "runsPassed" | "controlRunsPassed") =>
-      cases.filter((c) => c.role === role).reduce((sum, c) => sum + c[field], 0) / books.length;
     const id = `procedure-${review}`;
     const decision = evaluatePromotionGate(
       {
@@ -429,15 +475,11 @@ it.skipIf(!directory)(
         configVersion: version,
         runsPerCase: 1,
         cases,
-        targetPassRate: rate("target", "runsPassed"),
-        guardPassRate: rate("guard", "runsPassed"),
-        controlGuardPassRate: rate("guard", "controlRunsPassed"),
+        ...summarizeReplayCases(cases),
         avgPrimaryScore: score.shared / cases.length,
         controlAvgPrimaryScore: score.fresh / cases.length,
         avgCostUsd: cost.shared / cases.length,
         controlAvgCostUsd: cost.fresh / cases.length,
-        maxCounterMetric: Math.max(...cases.map((c) => c.counterMetricMax)),
-        inferredFieldRatio: 0,
       },
       { maxAllowedCounterMetric: 0, maxInferredFieldRatio: 0 },
       Date.now(),

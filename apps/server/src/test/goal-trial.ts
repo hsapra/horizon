@@ -37,6 +37,7 @@ export async function runTrial<T>(
     specialists: readonly { objective: string }[];
     contract: Omit<GoalProposal, "rationale">;
     infer?: Options["infer"];
+    model?: Options["model"];
     budgetMicroUsd?: number;
     resume?: boolean;
   },
@@ -69,7 +70,9 @@ The lead decides after both findings arrive. Once actions close, report results 
     sources: () => [options.source],
     read: world.read,
     tools: () => world.tools,
-    model: () => (infer ? { model: "fixture" } : goalModelSelection(DEFAULT_ORG_MODEL)),
+    model:
+      options.model ??
+      (() => (infer ? { model: "fixture" } : goalModelSelection(DEFAULT_ORG_MODEL))),
     infer:
       infer ??
       (async (request) => {

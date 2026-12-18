@@ -1,9 +1,31 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { resolveCliExecutable } from "./doctor.js";
 import { DEFAULT_ORG_MODEL, LiveModelUnavailableError, invokeGoalModel } from "./llm-adapter.js";
+
+// Avoid selecting a developer's machine-wide Claude ahead of a PATH-only fixture.
+vi.mock("node:fs", async (load) => {
+  const fs = await load<typeof import("node:fs")>();
+  return {
+    ...fs,
+    accessSync(path: import("node:fs").PathLike, mode?: number) {
+      if (path === "/opt/homebrew/bin/claude" || path === "/usr/local/bin/claude")
+        throw new Error("Absent");
+      return fs.accessSync(path, mode);
+    },
+  };
+});
 
 const request = {
   model: "default",
@@ -98,6 +120,48 @@ it("isolates both subscription checks and the only inference, and keeps evidence
       expect(call.args[call.args.indexOf(flag) + 1]).toBe(value);
     }
   }
+});
+
+it.each([".nvm/versions/node/v22/bin", ".volta/bin", ".asdf/shims"])(
+  "uses the host Claude executable from %s without passing the host PATH to either child",
+  async (layout) => {
+    const dir = join(home, layout);
+    mkdirSync(dir, { recursive: true });
+    const cli = join(dir, "claude");
+    renameSync(join(home, ".local", "bin", "claude"), cli);
+    if (layout.startsWith(".nvm/")) {
+      const script = readFileSync(cli, "utf8").replace(
+        `#!${process.execPath}`,
+        "#!/usr/bin/env node",
+      );
+      writeFileSync(cli, script);
+    }
+    vi.stubEnv("PATH", dir);
+    expect(resolveCliExecutable("claude")).toBe(cli);
+    expect(await invokeGoalModel(DEFAULT_ORG_MODEL, request)).toMatchObject({ content: "finding" });
+    for (const name of ["auth", "receipt"]) {
+      const call = JSON.parse(readFileSync(join(home, `${name}-call`), "utf8"));
+      expect(call.env.PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin");
+      expect(call.env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(call.args).toContain("--restricted");
+    }
+  },
+);
+
+it("ignores relative, non-executable and directory entries during host lookup", () => {
+  const file = "horizon-test-lookup";
+  const bin = join(home, ".local", "bin");
+  writeFileSync(join(home, file), "", { mode: 0o700 });
+  writeFileSync(join(bin, file), "", { mode: 0o600 });
+  mkdirSync(join(home, "directory", file), { recursive: true });
+  const local = join(home, "node_modules", ".bin");
+  mkdirSync(local, { recursive: true });
+  writeFileSync(join(local, file), "", { mode: 0o700 });
+  vi.stubEnv(
+    "PATH",
+    ["", relative(process.cwd(), home), local, join(home, "directory")].join(delimiter),
+  );
+  expect(() => resolveCliExecutable(file)).toThrow("Cannot find an executable");
 });
 
 it("honors the selected effort and withholds even balanced JSON after an output limit", async () => {

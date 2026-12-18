@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import { isBuiltin } from "node:module";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { promisify } from "node:util";
 import { DEFAULT_CONNECTOR_REGISTRY, type OrgConnectorId } from "@horizon/proxy";
 import { detectLocalSandboxDriver } from "@horizon/sandbox";
+import { resolveCliExecutable } from "./cli-executable.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./llm-adapter.js";
+
+export { resolveCliExecutable };
 
 const execFileAsync = promisify(execFile);
 
@@ -196,22 +196,6 @@ const CLI_SPECS: readonly {
     loginCommand: "agy login",
   },
 ];
-
-export function resolveCliExecutable(binary: string): string {
-  const home = homedir();
-  for (const dir of [
-    join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    join(home, ".npm-global", "bin"),
-  ]) {
-    const candidate = join(dir, binary);
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return binary;
-}
 
 async function probeCommand(
   binary: string,

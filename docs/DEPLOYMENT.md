@@ -137,8 +137,15 @@ FROM operations o JOIN goals g ON g.id = o.goal
 WHERE o.status = 'unknown' AND o.capability = 'model.inference.v1';
 ```
 
-Independently match the original Claude CLI result, its usage and charge
-to that exact request. The command below is an operator attestation. A result
+Independently match the provider charge to that exact request. Use the
+original Claude CLI result if available. When the reply was lost, an
+operator may instead attest a verified usage record with only
+`actualCostUsd`, `inputTokens`, `outputTokens` and `evidenceRef`. The last field
+is `sha256:` followed by the lowercase SHA-256 digest of the unique provider
+charge identifier. Use the original result UUID when available so the same
+bill cannot settle a second reservation. Never estimate an unknown charge.
+Free scheduled measurements continue while paid work is blocked.
+The command below is an operator attestation. A result
 UUID deduplicates a bill but does not authenticate it. If attribution is
 uncertain, leave the reservation held. Use operator-owned regular files
 without group or public write access.

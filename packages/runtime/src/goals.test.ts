@@ -960,3 +960,51 @@ it.each([true, false])(
     }
   },
 );
+
+it.each(["timeout", "overrun"])(
+  "keeps free evidence current after a model %s, including a prior unscheduled goal",
+  async (reason) => {
+    const { open, clock, infer, path, read } = fixture();
+    let runtime = open();
+    const draft = await runtime.create("owner", "Reduce damage");
+    if (reason === "timeout") infer.mockRejectedValueOnce(new Error("lost"));
+    else infer.mockResolvedValueOnce(charge("{}", 9.99));
+    const blocked = await runtime.command("owner", draft.id, "approve", 1);
+    expect(blocked.blocker).toBeTruthy();
+    expect(blocked.nextCheckAt).toBe(2 * DAY);
+    await runtime.close();
+    const db = new DatabaseSync(path);
+    db.exec("UPDATE goals SET due=NULL");
+    db.close();
+    runtime = open();
+    await runtime.start();
+    clock.day++;
+    await runtime.runDue();
+    expect(runtime.list("owner")[0]).toMatchObject({
+      heldMicroUsd: blocked.heldMicroUsd,
+      spentMicroUsd: blocked.spentMicroUsd,
+      nextCheckAt: 3 * DAY,
+      health: "on_track",
+      readings: [{ value: 50 }, { value: 0 }],
+    });
+    expect(infer).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(3);
+  },
+);
+
+it("repeats only an interrupted free source read after restart", async () => {
+  const { open, path, read } = fixture();
+  let runtime = open();
+  const draft = await runtime.create("owner", "Reduce damage");
+  await runtime.close();
+  const db = new DatabaseSync(path);
+  db.exec(`DELETE FROM events WHERE seq > (SELECT seq FROM events WHERE kind='intent' ORDER BY seq LIMIT 1);
+  DELETE FROM operations WHERE capability='model.inference.v1';
+  UPDATE operations SET status='dispatching',cost=NULL,receipt=NULL,finished=NULL;
+  UPDATE goals SET pending='', checked=NULL`);
+  db.close();
+  runtime = open();
+  await runtime.start();
+  expect(runtime.list("owner")[0]).toMatchObject({ id: draft.id, proposal, heldMicroUsd: 0 });
+  expect(read).toHaveBeenCalledTimes(2);
+});

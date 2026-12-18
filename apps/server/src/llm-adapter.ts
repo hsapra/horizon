@@ -391,13 +391,34 @@ export function reconcileClaudeCharge(
   inputHash: string,
   attestedJson: string,
 ) {
-  let result: ClaudeCliJson;
+  let result:
+    | ClaudeCliJson
+    | Pick<
+        ReturnType<typeof goalTurnReceipt>,
+        "evidenceRef" | "actualCostUsd" | "inputTokens" | "outputTokens"
+      >;
   try {
     result = JSON.parse(attestedJson);
   } catch {
     throw new Error("Invalid Claude result JSON.");
   }
-  if (!result || result.type !== "result") throw new Error("Expected a Claude result envelope.");
+  // A provider usage export can survive a lost CLI reply. Accept only the
+  // normalized billing fields. The store validates amounts, binding and reuse.
+  if (result && typeof result === "object" && "evidenceRef" in result) {
+    const { actualCostUsd, inputTokens, outputTokens, evidenceRef, ...extra } = result;
+    if (!evidenceRef || Object.keys(extra).length) throw new Error("Expected usage fields only.");
+    return reconcileGoalCharge(
+      path,
+      owner,
+      id,
+      key,
+      { actualCostUsd, inputTokens, outputTokens, content: "" },
+      evidenceRef,
+      inputHash,
+    );
+  }
+  if (!result || typeof result !== "object" || !("type" in result) || result.type !== "result")
+    throw new Error("Expected a Claude result envelope.");
   const { actualCostUsd, inputTokens, outputTokens, evidenceRef } = goalTurnReceipt(result);
   if (!evidenceRef) throw new Error("Missing or invalid Claude result UUID.");
   return reconcileGoalCharge(

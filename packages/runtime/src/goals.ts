@@ -313,9 +313,9 @@ export function openGoalRuntime(options: Options) {
     if (store.current(task) && !(stopping && blocker))
       store.atomic(() => {
         if (blocker) store.record(task, "blocked", blocker);
-        const { pending, overrun } = store.balance(task.id);
+        const { effectPending } = store.balance(task.id);
         const due =
-          proposal && task.state === "active" && !pending && !overrun
+          proposal && task.state === "active" && !effectPending
             ? now() + proposal.intervalHours * 3_600_000
             : null;
         db.prepare("UPDATE goals SET pending=NULL, checked=?, due=?, blocker=? WHERE id=?").run(
@@ -482,6 +482,19 @@ export function openGoalRuntime(options: Options) {
       if (started || stopping) return;
       started = true;
       const recovery = [];
+      // Older versions cleared due on a lost model bill. Restore the approved
+      // cadence without re-enabling inference or touching paused goals.
+      for (const row of db
+        .prepare("SELECT * FROM goals WHERE state='active' AND pending IS NULL AND due IS NULL")
+        .all()) {
+        const task = row as Activation;
+        const view = store.view(task);
+        if (view.proposal && !store.balance(task.id).effectPending)
+          db.prepare("UPDATE goals SET due=? WHERE id=?").run(
+            (task.checked ?? now()) + view.proposal.intervalHours * 3_600_000,
+            task.id,
+          );
+      }
       for (const row of db
         .prepare("SELECT * FROM goals WHERE pending IS NOT NULL ORDER BY rowid")
         .all()) {

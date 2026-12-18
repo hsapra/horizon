@@ -1,17 +1,17 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 13 verified & checkpointed; advancing sequentially through Sessions 14–15.
+> **Status:** In progress — Session 14 verified & checkpointed; advancing into final Session 15 (second environment, full-system ablations & release verification).
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 13 — Replay-Gated Controlled Evolution (Sessions 1–11 & 13 fully complete; Session 12 partial due to fail-closed OS isolation blocker for untrusted code mode)
-- **Sessions In Progress / Pending:** Sessions 14–15 (next: Session 14 Bounded Recursive Improvement)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–13; `419` lines headroom)
-- **Last Verified Gate:** Biome 70 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Session 13 + storage tests 5/5 passed
+- **Highest Successfully Completed Session:** Session 14 — Bounded Recursive Meta-Optimizer (Sessions 1–11, 13–14 complete; Session 12 partial due to fail-closed OS isolation blocker for untrusted code mode)
+- **Sessions In Progress / Pending:** Session 15 (Generalization, Full-System Ablations & Release Verification)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–14; `419` lines headroom)
+- **Last Verified Gate:** Biome 72 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Session 14 + storage tests 5/5 passed
 - **Actual Blockers:**
   1. **Untrusted arbitrary code-mode isolation (Session 12):** On this macOS environment, `sandbox-exec` fails with `sandbox_apply: Operation not permitted` (exit 71), Docker daemon is unavailable (`exit 1`), and Node `vm` / `--experimental-permission` does not restrict network/resources. Per Charter §12, `executeUntrustedGeneratedCode` fails closed (`ISOLATION_UNAVAILABLE`) and untrusted code mode is **NOT** reported complete.
   2. **Live external LLM API evaluation:** External API budget is \$0; all benchmarks use deterministic scripted providers and real-model intelligence evaluation is explicitly pending.
@@ -218,6 +218,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 13 — Replay-Gated Controlled Evolution
+- **Checkpoint Commit:** `3a17a31`
 - **Hypothesis:** A replay-gated evolution loop over immutable versioned `organization_routing` policies — analyzing development traces separately from an independent held-out evaluator behind a protected promotion gate (`I14`) — cleanly qualifies beneficial revisions, rejects known-bad and LLM-simulation-only candidates, retains baseline on insufficient evidence (`inconclusive`), pins concurrent in-flight activation versions (`I10`), and rolls back atomically without erasing historical external effects.
 - **Files Added / Changed:**
   - Added: `src/runtime/evolution.ts`, `tests/controlled-evolution.test.ts`
@@ -232,6 +233,22 @@ Adapters & Independent Environments
   - Qualified candidate (`routing-1.1.0`) promoted mid-flight while an active `runBoundedActivation` remained pinned to `routing-1.0.0` (`I10`), and atomic rollback to `routing-1.0.0` preserved all historical external ledger effects, invocation traces, and experiment records.
 - **Known Limitations (Session 13):**
   - Automated promotion is strictly restricted to isolated benchmark routing configuration records; never modifies production code, kernel rules, or acceptance contracts.
+
+---
+
+### Session 14 — Bounded Recursive Improvement (`MAX_META_RECURSION_DEPTH = 1`)
+- **Hypothesis:** Treating the optimizer diagnosis/selection policy as an immutable, versioned, restricted configuration bounded to 1 additional meta-level and metered under a separate improvement budget — with hard non-modification guards blocking kernel/contract/grant/grader/holdout/gate/budget tampering — mechanically verifies accept, reject, inconclusive, and rollback transitions scored by net downstream benefit minus improvement spend.
+- **Files Added / Changed:**
+  - Added: `src/runtime/meta-optimizer.ts`, `tests/meta-optimizer.test.ts`
+  - Changed: `src/runtime/sqlite-migrations.ts` (Migration `008_meta_optimizer`)
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Verification Results (`tests/meta-optimizer.test.ts`, passed):**
+  - `metaDepth = 2` rejected (`RECURSION_DEPTH_EXCEEDED`); all 5 forbidden target mutations (`promotion_gate`, `kernel`, `improvement_budget`, `grader/holdout`, `authorization`) rejected (`PROTECTED_BOUNDARY_VIOLATION`); optimizer self-gating rejected (`UNAUTHORIZED_PRINCIPAL`).
+  - Noisy churn candidate (`opt-bad-churn`) -> `rejected` (wasted improvement budget, worse net benefit).
+  - Insufficient episodes (`1 < 3`) -> `inconclusive`, baseline retained.
+  - Budget-aware candidate (`opt-1.1.0`) -> `qualified` mechanically (improvement spend `20/80`, higher net benefit than noisy baseline), promoted atomically, and rolled back cleanly to `opt-1.0.0`.
+- **Known Limitations (Session 14):**
+  - **Honest distinction:** This demonstrates the functioning bounded meta-optimization mechanism and non-modification guards on seeded deterministic episodes — it is **NOT** a claim of genuine open-ended recursive LLM intelligence gains.
 
 ---
 

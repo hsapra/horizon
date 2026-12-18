@@ -456,6 +456,46 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
       );
     `,
   },
+  {
+    version: 8,
+    name: "008_meta_optimizer",
+    sql: `
+      CREATE TABLE IF NOT EXISTS optimizer_policies (
+        version TEXT PRIMARY KEY,
+        meta_depth INTEGER NOT NULL,
+        config_json TEXT NOT NULL,
+        parent_version TEXT,
+        proposed_by TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS optimizer_meta_experiments (
+        meta_experiment_id TEXT PRIMARY KEY,
+        baseline_optimizer_version TEXT NOT NULL,
+        candidate_optimizer_version TEXT NOT NULL,
+        evaluator_principal_id TEXT NOT NULL,
+        episodes_evaluated INTEGER NOT NULL,
+        baseline_net_benefit REAL NOT NULL,
+        candidate_net_benefit REAL NOT NULL,
+        improvement_budget_spent INTEGER NOT NULL,
+        improvement_budget_cap INTEGER NOT NULL,
+        verdict TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        evaluated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS optimizer_active_pointer (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        active_version TEXT NOT NULL,
+        previous_version TEXT,
+        meta_experiment_id TEXT,
+        switched_by TEXT NOT NULL,
+        switched_at TEXT NOT NULL,
+        reason TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {

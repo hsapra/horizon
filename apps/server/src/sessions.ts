@@ -5,15 +5,18 @@ import {
   type GoalAccessTarget,
   type HorizonWorkbenchState,
   type OrgMember,
+  type OrgRole,
   crewAccessLevel,
   memberTeams,
+  roleFromLabel,
   teamSlug,
 } from "@horizon/core";
 import type { EncryptedHostVault } from "./vault.js";
 
 const SESSIONS_VAULT_KEY = "control-plane:sessions";
 
-export type SessionRole = "admin" | "builder" | "member";
+export type SessionRole = OrgRole;
+export { roleFromLabel };
 
 export interface AuthenticatedSession {
   readonly userId: string;
@@ -30,17 +33,6 @@ export interface SessionStoreOptions {
   readonly getMember?: (userId: string) => OrgMember | undefined;
   readonly isOrgInitialized?: () => boolean;
   readonly nowMs?: () => number;
-}
-
-export function roleFromLabel(label: string): SessionRole {
-  const lower = label.trim().toLowerCase();
-  if (lower === "org admin" || lower === "admin") {
-    return "admin";
-  }
-  if (lower === "crew builder" || lower === "builder" || lower === "vp revops (builder)") {
-    return "builder";
-  }
-  return "member";
 }
 
 export interface SessionStore {

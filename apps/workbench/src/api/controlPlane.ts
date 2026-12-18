@@ -566,9 +566,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly teams: readonly string[];
         readonly slackTeams: readonly SlackManagedTeam[];
         readonly members: readonly OrgMember[];
-        readonly syncedGroups: readonly SlackManagedTeam[];
         readonly skippedGroups?: readonly { readonly id: string; readonly name: string }[];
-        readonly changedMemberIds: readonly string[];
       }>("/api/org/teams/import-slack", groupIds?.length ? { groupIds } : {}),
     addMember: (input: {
       readonly name: string;

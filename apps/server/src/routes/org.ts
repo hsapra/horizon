@@ -47,7 +47,11 @@ function ensureOrgTeams(ctx: RouteContext, incoming: readonly string[]): readonl
 function resolveWikiCaller(ctx: RouteContext, req: IncomingMessage): WikiCaller {
   const caller = ctx.resolveCaller(req);
   if (caller) {
-    return { userId: caller.userId, teamIds: [...caller.teams] };
+    return {
+      userId: caller.userId,
+      teamIds: [...caller.teams],
+      ...(caller.role === "admin" ? { isAdmin: true } : {}),
+    };
   }
   return { teamIds: [] };
 }

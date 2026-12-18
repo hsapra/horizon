@@ -1,4 +1,4 @@
-import { type OrgMember, memberTeams } from "@horizon/core";
+import { type OrgMember, memberTeams, roleFromLabel } from "@horizon/core";
 import { Users } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type {
@@ -15,16 +15,6 @@ import { ROLE_LABEL } from "../onboarding/setupFlow";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
 import { Band, ConfirmRemoveButton, Row, RowButton, SelectField } from "../shared/Rows";
-function memberRoleKey(roleLabel: string): InviteRole {
-  const lower = roleLabel.trim().toLowerCase();
-  if (lower.includes("admin") || lower.includes("owner")) {
-    return "admin";
-  }
-  if (lower.includes("builder")) {
-    return "builder";
-  }
-  return "member";
-}
 
 export function AccessPanel({
   members,
@@ -493,7 +483,7 @@ export function AccessPanel({
           {members.map((member) => {
             const isBusy = busyMemberId === member.id;
             const isSelf = member.id === activeUserId;
-            const roleKey = memberRoleKey(member.role);
+            const roleKey = roleFromLabel(member.role);
             const teamsForMember = memberTeams(member);
             return (
               <li
@@ -506,7 +496,8 @@ export function AccessPanel({
                     {!isAdmin ? (
                       <span className="text-[var(--muted)]">
                         {" "}
-                        · {member.role} · {teamsForMember.join(", ")}
+                        · {ROLE_LABEL[roleKey]}
+                        {teamsForMember.length > 0 ? ` · ${teamsForMember.join(", ")}` : ""}
                       </span>
                     ) : null}
                   </div>

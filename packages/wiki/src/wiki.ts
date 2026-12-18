@@ -14,6 +14,7 @@ export type WikiVisibility = "org-shared" | `team:${string}` | `personal:${strin
 export interface WikiCaller {
   readonly userId?: string;
   readonly teamIds: readonly string[];
+  readonly isAdmin?: boolean;
   readonly isDelegatedPeer?: boolean;
 }
 
@@ -82,6 +83,9 @@ export function canReadVisibility(visibility: WikiVisibility, caller: WikiCaller
     return caller.userId === visibility.slice("personal:".length);
   }
   if (visibility.startsWith("team:")) {
+    if (caller.isAdmin) {
+      return true;
+    }
     const teamId = visibility.slice("team:".length);
     return caller.teamIds.includes(teamId);
   }

@@ -1,5 +1,18 @@
 import type { CrewAudience, Goal } from "./goals.js";
 
+export type OrgRole = "admin" | "builder" | "member";
+
+export function roleFromLabel(label: string): OrgRole {
+  const lower = label.trim().toLowerCase();
+  if (lower === "org admin" || lower === "admin") {
+    return "admin";
+  }
+  if (lower === "crew builder" || lower === "builder" || lower === "vp revops (builder)") {
+    return "builder";
+  }
+  return "member";
+}
+
 export type CrewAccessLevel = "owner" | "steer" | "read" | "none";
 
 export interface CrewAccessPerson {

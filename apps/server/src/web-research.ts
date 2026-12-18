@@ -236,6 +236,7 @@ export async function runWebFetch(
   readonly content?: string;
   readonly truncated?: boolean;
   readonly error?: string;
+  readonly errorCode?: "policy_denied";
 }> {
   let parsed: URL;
   try {
@@ -244,10 +245,18 @@ export async function runWebFetch(
     return { url: rawUrl, error: "Invalid URL — must be an absolute http(s) URL" };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { url: rawUrl, error: "Only http and https URLs are permitted" };
+    return {
+      url: rawUrl,
+      error: "Only http and https URLs are permitted",
+      errorCode: "policy_denied",
+    };
   }
   if (isPrivateOrLocalHost(parsed.hostname)) {
-    return { url: rawUrl, error: "Blocked private or local host address" };
+    return {
+      url: rawUrl,
+      error: "Blocked private or local host address",
+      errorCode: "policy_denied",
+    };
   }
   const limit = Math.max(500, Math.min(12_000, Math.round(maxChars)));
   const controller = new AbortController();

@@ -7,6 +7,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
+import type { CrewRunStatus, ToolBlockerClaim } from "@horizon/core";
+import { parseToolBlockerClaims } from "./tool-receipts.js";
 
 export const DEFAULT_CHECKPOINT_STEPS = 15;
 const COMPACT_RECENT_MESSAGES = 14;
@@ -39,7 +41,7 @@ export type RunnerStep =
     }
   | {
       readonly type: "final";
-      readonly status: "progressed" | "needs_human_input" | "waiting" | "blocked";
+      readonly status: CrewRunStatus;
       readonly action: string;
       readonly summary: string;
       readonly overallProgress?: string;
@@ -49,6 +51,7 @@ export type RunnerStep =
       readonly nextCheckSeconds: number;
       readonly inboxQuestion?: string;
       readonly kpiReadings?: Readonly<Record<string, KpiReadingEntry>>;
+      readonly toolBlockers?: readonly ToolBlockerClaim[];
       readonly parseFailed?: boolean;
     };
 
@@ -517,22 +520,24 @@ export function parseRunnerStep(raw: string): RunnerStep {
           parseFailed: true,
         };
       }
-      const status =
+      const status: CrewRunStatus =
         parsed.status === "needs_human_input" ||
+        parsed.status === "waiting" ||
         parsed.status === "blocked" ||
-        parsed.status === "waiting"
+        parsed.status === "progressed"
           ? parsed.status
           : "progressed";
       const rawNext =
         typeof parsed.nextCheckSeconds === "number" && Number.isFinite(parsed.nextCheckSeconds)
           ? parsed.nextCheckSeconds
-          : status === "needs_human_input"
-            ? 300
-            : 90;
+          : status === "progressed"
+            ? 90
+            : 300;
       const inboxQuestion =
         typeof parsed.inboxQuestion === "string" && parsed.inboxQuestion.trim()
           ? parsed.inboxQuestion.trim()
           : undefined;
+      const toolBlockers = parseToolBlockerClaims(parsed.toolBlockers);
       const kpiReadings: Record<string, KpiReadingEntry> = {};
       if (Array.isArray(parsed.kpiReadings)) {
         for (const item of parsed.kpiReadings) {
@@ -589,6 +594,7 @@ export function parseRunnerStep(raw: string): RunnerStep {
         nextCheckSeconds: Math.max(5, Math.min(600, Math.round(rawNext))),
         ...(inboxQuestion ? { inboxQuestion } : {}),
         ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
+        ...(toolBlockers ? { toolBlockers } : {}),
       };
     } catch {
       // fall through

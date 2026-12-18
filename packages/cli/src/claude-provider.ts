@@ -13,11 +13,8 @@ interface ClaudeJsonOutput {
   };
 }
 
-/**
- * Isolated host-side adapter invoking the local authenticated `claude` CLI in pure
- * completion mode (`--tools ""` disables all host tools so execution stays inside Horizon's sandbox).
- */
-export async function callLocalClaudeCli(request: LlmChatRequest): Promise<LlmChatResponse> {
+// Claude CLI: `--tools ""` disables built-in tools; `--strict-mcp-config` without `--mcp-config` ignores all user/plugin MCP servers.
+export function buildLocalClaudeCliArgs(request: LlmChatRequest): string[] {
   const prompt = request.messages
     .map((m) => `[${m.role.toUpperCase()}]\n${m.content}`)
     .join("\n\n");
@@ -32,12 +29,18 @@ export async function callLocalClaudeCli(request: LlmChatRequest): Promise<LlmCh
     "",
     "--tools",
     "",
+    "--strict-mcp-config",
     "--system-prompt",
     "You are a concise, precise Horizon crew agent. Follow output format instructions strictly.",
   ];
   if (request.model && request.model !== "default") {
     args.push("--model", request.model);
   }
+  return args;
+}
+
+export async function callLocalClaudeCli(request: LlmChatRequest): Promise<LlmChatResponse> {
+  const args = buildLocalClaudeCliArgs(request);
 
   const { stdout } = await execFileAsync("claude", args, {
     timeout: 90_000,

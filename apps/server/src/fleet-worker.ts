@@ -1,6 +1,7 @@
 import {
   type AgentHarnessSpec,
   type PersistentAgentNode,
+  type TraceEvent,
   crewMode,
   evaluateVerificationFreshness,
 } from "@horizon/core";
@@ -39,6 +40,13 @@ import {
   hasToolRuntime,
   passesRosterAllowlist,
 } from "./tool-descriptions.js";
+import {
+  type ToolBlockerClaim,
+  type ToolBlockerValidationResult,
+  type ToolBlockerVerdict,
+  createToolBlockerGate,
+  parseToolBlockerClaims,
+} from "./tool-receipts.js";
 
 export type WorkerMode = "read_only" | "coder" | "verify" | "manager";
 export type WorkerCompletionStatus = "completed" | "malformed" | "exhausted" | "failed";
@@ -82,6 +90,9 @@ export interface DelegatedWorkerResult {
   readonly entityKey?: string;
   readonly verdict?: "pass" | "fail";
   readonly output: string;
+  readonly toolBlockers?: readonly ToolBlockerClaim[];
+  readonly toolBlockerVerdicts?: readonly ToolBlockerVerdict[];
+  readonly unsupportedToolBlockers?: boolean;
 }
 
 export interface BackgroundWorkerHandle {
@@ -194,6 +205,7 @@ type WorkerAction =
       readonly type: "final";
       readonly verdict?: "pass" | "fail";
       readonly output: string;
+      readonly toolBlockers?: readonly ToolBlockerClaim[];
       readonly parseFailed?: boolean;
     };
 
@@ -443,7 +455,7 @@ function workerToolCatalog(
   );
 }
 
-function parseWorkerAction(raw: string): WorkerAction {
+export function parseWorkerAction(raw: string): WorkerAction {
   const jsonText = extractFirstJsonObject(raw);
   if (!jsonText) {
     const looksLikeXmlTool = raw.includes("<invoke") || raw.includes("</invoke>");
@@ -480,11 +492,13 @@ function parseWorkerAction(raw: string): WorkerAction {
     const findings = Array.isArray(obj.findings)
       ? obj.findings.map((f) => (typeof f === "string" ? `- ${f}` : `- ${JSON.stringify(f)}`))
       : [];
+    const toolBlockers = parseToolBlockerClaims(obj.toolBlockers);
     const output = findings.length > 0 ? `${summary}\n${findings.join("\n")}` : summary;
     return {
       type: "final",
       ...(verdict ? { verdict } : {}),
       output,
+      ...(toolBlockers ? { toolBlockers } : {}),
     };
   } catch {
     return { type: "final", output: raw.trim(), parseFailed: true };
@@ -576,6 +590,7 @@ export async function runDelegatedWorker(
             ? '- Final verdict: {"type":"final","verdict":"pass"|"fail","summary":"concise evidence","findings":["exact file:line or test result"]}'
             : '- Final deliverable: {"type":"final","summary":"compressed high-signal deliverable","findings":["exact file:line, diff, or verified fact"]}',
         ]),
+    'If you believe a tool blocked you, list it in toolBlockers with its exact receiptSeq (e.g. [{"tool":"sandbox.exec","receiptSeq":7}]); the host verifies every toolBlockers claim against your recorded receipts.',
   ].join("\n");
 
   const entityHistory =
@@ -716,6 +731,16 @@ export async function runDelegatedWorker(
   let extensionsUsed = 0;
   let completedWithFinal = false;
   let exitedMalformed = false;
+  let workerBlockerValidation: ToolBlockerValidationResult | null = null;
+  let workerBlockerSummary: string | null = null;
+  let finalToolBlockers: readonly ToolBlockerClaim[] | undefined;
+  const workerEvents: TraceEvent[] = [];
+  const workerCatalog = new Set(catalog.map(({ name }) => name));
+  const blockerGate = createToolBlockerGate({
+    catalog: workerCatalog,
+    getEvents: () => workerEvents,
+    executionContext: { kind: "worker", workerId },
+  });
   const workerSeenNudges = new Set<string>(initialNudges);
   let lastWorkerDailyCap = ctx.getLiveBudgetStatus?.().dailyCapUsd;
 
@@ -818,6 +843,30 @@ export async function runDelegatedWorker(
         });
         continue;
       }
+      const decision = blockerGate.evaluateFinal({
+        claims: action.toolBlockers,
+        parseFailed: action.parseFailed,
+        canRetry:
+          stepIdx + 1 < currentMaxSteps &&
+          !ctx.isBudgetExhausted?.() &&
+          (ctx.isReplay || !ctx.isCrewPaused?.()),
+      });
+      if (decision.action === "correct") {
+        messages.push({ role: "assistant", content: res.content.slice(0, 600) });
+        messages.push({ role: "user", content: decision.prompt });
+        continue;
+      }
+      workerBlockerValidation = decision.validation;
+      if (decision.action === "reject") {
+        workerBlockerSummary = decision.summary;
+        finalToolBlockers = action.toolBlockers;
+        completedWithFinal = false;
+        finalVerdict = spec.mode === "verify" ? "fail" : action.verdict;
+        finalOutput = `${decision.summary}\n${action.output}`;
+        break;
+      }
+      workerBlockerSummary = null;
+      finalToolBlockers = decision.validation ? action.toolBlockers : undefined;
       completedWithFinal = !action.parseFailed;
       exitedMalformed = Boolean(action.parseFailed);
       finalVerdict = action.parseFailed && spec.mode === "verify" ? "fail" : action.verdict;
@@ -938,8 +987,9 @@ export async function runDelegatedWorker(
 
     toolCalls += 1;
     const toolEndMs = ctx.nowMs();
-    ctx.recordEvent({
-      seq: ctx.nextSeq(),
+    const receiptSeq = ctx.nextSeq();
+    const toolEvent: TraceEvent = {
+      seq: receiptSeq,
       atMs: toolStartMs,
       kind: "tool_call",
       tool: action.tool,
@@ -949,7 +999,9 @@ export async function runDelegatedWorker(
       result: boundJsonValue(observation, 40, 4_000),
       durationMs: Math.max(0, toolEndMs - toolStartMs),
       provenance: [{ path: "/", kind: "recorded" }],
-    });
+    };
+    workerEvents.push(toolEvent);
+    ctx.recordEvent(toolEvent);
 
     const remaining = currentMaxSteps - stepIdx - 1;
     const obsText = JSON.stringify(boundJsonValue(observation, 60, 10_000)).slice(0, 16_000);
@@ -981,8 +1033,8 @@ export async function runDelegatedWorker(
       role: "user",
       content:
         remaining <= 1
-          ? `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: ${finish} now with your compressed deliverable.${extendHint}`
-          : `Tool result for ${action.tool}:\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or ${finish}.`,
+          ? `Tool result for ${action.tool} (receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\nFinal turn${activeTag}: ${finish} now with your compressed deliverable.${extendHint}`
+          : `Tool result for ${action.tool} (receipt #${receiptSeq}):\n${obsText}${childNotice}${deliveryReminder}\n\n${remaining} step(s) left${activeTag}. Call the next tool or ${finish}.`,
     });
   }
 
@@ -990,7 +1042,24 @@ export async function runDelegatedWorker(
     await scopedPool.awaitWorkers({ mode: "all" });
   }
 
-  const hitStepLimit = !completedWithFinal && !exitedMalformed && stepsUsed >= currentMaxSteps;
+  const hasUnsupportedBlockers = Boolean(workerBlockerValidation?.unsupported);
+  if (hasUnsupportedBlockers && workerBlockerValidation) {
+    ctx.recordEvent({
+      seq: ctx.nextSeq(),
+      atMs: ctx.nowMs(),
+      kind: "decision",
+      plane: "agent",
+      summary: `Worker "${spec.role}" (${workerId}): ${workerBlockerSummary ?? ""}`,
+      outcome: "Rejected unsupported tool blocker claims",
+      toolBlockerVerdicts: workerBlockerValidation.verdicts,
+    });
+  }
+
+  const hitStepLimit =
+    !completedWithFinal &&
+    !exitedMalformed &&
+    !hasUnsupportedBlockers &&
+    stepsUsed >= currentMaxSteps;
   if (!finalOutput) {
     finalOutput = `Completed ${stepsUsed}/${currentMaxSteps} step(s) (${toolCalls} tool call(s)) for "${spec.role}".`;
   }
@@ -1001,13 +1070,13 @@ export async function runDelegatedWorker(
   }
   const completionStatus: WorkerCompletionStatus = exitedMalformed
     ? "malformed"
-    : finalVerdict === "fail"
+    : hasUnsupportedBlockers || finalVerdict === "fail"
       ? "failed"
       : hitStepLimit
         ? "exhausted"
         : "completed";
 
-  if (canUseWorkspaceDisk && spec.entityKey && !exitedMalformed) {
+  if (canUseWorkspaceDisk && spec.entityKey && !exitedMalformed && !hasUnsupportedBlockers) {
     const finishNow = ctx.nowMs();
     const stamp = new Date(finishNow).toISOString().slice(0, 19);
     const endRevisionFingerprint = computeWorkspaceFingerprint(ctx.crewDir);
@@ -1076,6 +1145,9 @@ export async function runDelegatedWorker(
     toolCalls,
     costUsd: Number(workerCostUsd.toFixed(4)),
     summary: finalOutput.slice(0, 2_400),
+    ...(workerBlockerValidation && workerBlockerValidation.verdicts.length > 0
+      ? { toolBlockerVerdicts: workerBlockerValidation.verdicts }
+      : {}),
   });
   ctx.onProgress?.(`Finished ${spec.role} (${spec.mode})`);
 
@@ -1106,6 +1178,11 @@ export async function runDelegatedWorker(
     costUsd: Number(workerCostUsd.toFixed(4)),
     ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
+    ...(finalToolBlockers ? { toolBlockers: finalToolBlockers } : {}),
+    ...(workerBlockerValidation && workerBlockerValidation.verdicts.length > 0
+      ? { toolBlockerVerdicts: workerBlockerValidation.verdicts }
+      : {}),
+    ...(hasUnsupportedBlockers ? { unsupportedToolBlockers: true } : {}),
     output: finalOutput.slice(0, 6_000),
   };
 }

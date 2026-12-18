@@ -39,6 +39,7 @@ import {
   runBoundedActivation,
 } from "./agent-runner.js";
 import type { HorizonRuntimeConfig } from "./config.js";
+import { type CrewCoordinator, createSqliteCrewCoordinator } from "./crew-coordinator.js";
 import { type TrustedDispatcher, createTrustedDispatcher } from "./dispatcher.js";
 import { type ControlledEvolutionEngine, createSqliteEvolutionEngine } from "./evolution.js";
 import { type CapabilityGateway, createCapabilityGateway } from "./gateway.js";
@@ -175,6 +176,7 @@ export type HorizonRuntimeService = {
     readonly activationStore: ActivationStore;
     readonly acceptanceStore: AcceptanceContractStore;
     readonly organization: OrganizationManager;
+    readonly crewCoordinator: CrewCoordinator;
     readonly knowledge: ScopedKnowledgeStore;
     readonly evolution: ControlledEvolutionEngine;
     readonly metaOptimizer: BoundedMetaOptimizerEngine;
@@ -225,6 +227,7 @@ export function createHorizonRuntimeService(
   let activationStore: ActivationStore | undefined;
   let acceptanceStore: AcceptanceContractStore | undefined;
   let organization: OrganizationManager | undefined;
+  let crewCoordinator: CrewCoordinator | undefined;
   let knowledge: ScopedKnowledgeStore | undefined;
   let evolution: ControlledEvolutionEngine | undefined;
   let metaOptimizer: BoundedMetaOptimizerEngine | undefined;
@@ -244,6 +247,7 @@ export function createHorizonRuntimeService(
       !activationStore ||
       !acceptanceStore ||
       !organization ||
+      !crewCoordinator ||
       !knowledge ||
       !evolution ||
       !metaOptimizer ||
@@ -259,6 +263,7 @@ export function createHorizonRuntimeService(
       activationStore,
       acceptanceStore,
       organization,
+      crewCoordinator,
       knowledge,
       evolution,
       metaOptimizer,
@@ -380,6 +385,13 @@ export function createHorizonRuntimeService(
       organization = createSqliteOrganizationManager({ store, db: store.db });
       knowledge = createSqliteKnowledgeStore({ store, db: store.db });
       evolution = createSqliteEvolutionEngine({ store, db: store.db });
+      crewCoordinator = createSqliteCrewCoordinator({
+        store,
+        db: store.db,
+        organization,
+        activationStore,
+        evolution,
+      });
       metaOptimizer = createSqliteMetaOptimizerEngine({ store, db: store.db });
 
       lastRecoveryReport = await recoverOutstandingWork({ store, executorCaller, clock });
@@ -429,6 +441,7 @@ export function createHorizonRuntimeService(
       activationStore = undefined;
       acceptanceStore = undefined;
       organization = undefined;
+      crewCoordinator = undefined;
       knowledge = undefined;
       evolution = undefined;
       metaOptimizer = undefined;

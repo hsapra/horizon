@@ -20,9 +20,16 @@ function runClaudeCli(
   args: readonly string[],
   stdinText: string,
   timeoutMs: number,
-  options: { turnEnv?: NodeJS.ProcessEnv; isolated?: { env: NodeJS.ProcessEnv; cwd: string } },
+  options: {
+    turnEnv?: NodeJS.ProcessEnv;
+    isolated?: { env: NodeJS.ProcessEnv; cwd: string };
+    signal?: AbortSignal;
+  },
 ): Promise<ClaudeCliJson> {
-  const { turnEnv, isolated } = options;
+  const { turnEnv, isolated, signal } = options;
+  if (signal?.aborted) {
+    return Promise.reject(new Error("CLI request aborted"));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       ...(turnEnv ? { env: { ...process.env, ...turnEnv } } : {}),
@@ -33,13 +40,19 @@ function runClaudeCli(
     const errChunks: Buffer[] = [];
     let totalOut = 0;
     let settled = false;
+    const onAbort = () => {
+      child.kill("SIGTERM");
+      done(() => reject(new Error("CLI request aborted")));
+    };
     const done = (fn: () => void) => {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         fn();
       }
     };
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
       done(() => reject(new Error(`CLI timed out after ${Math.round(timeoutMs / 1000)}s`)));
@@ -455,6 +468,7 @@ export async function invokeOrgModel(
     readonly expectJson?: boolean;
     readonly jsonSchema?: Readonly<Record<string, unknown>>;
     readonly nativeTools?: readonly NativeTool[];
+    readonly signal?: AbortSignal;
   },
 ): Promise<LlmChatResponse> {
   const fetchImpl = options?.fetchImpl ?? fetch;
@@ -662,6 +676,7 @@ export async function invokeOrgModel(
       const run = execFileAsync(resolveCliExecutable("codex"), args, {
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
       run.child.stdin?.end(prompt, "utf8");
       const { stdout } = await run;
@@ -728,6 +743,7 @@ export async function invokeOrgModel(
       const { stdout } = await execFileAsync(resolveCliExecutable("agy"), args, {
         timeout: 90_000,
         maxBuffer: 2 * 1024 * 1024,
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
       const jsonLine = stdout
         .trim()
@@ -779,6 +795,7 @@ export async function invokeOrgModel(
       if (bridge) args.push(...bridge.args);
       const parsed = await runClaudeCli(resolveCliExecutable("claude"), args, prompt, timeoutMs, {
         turnEnv: bridge?.env,
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
       const structured =
         parsed.structured_output && typeof parsed.structured_output === "object"

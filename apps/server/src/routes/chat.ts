@@ -13,6 +13,7 @@ import type { AuthenticatedSession } from "../sessions.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
 const MAX_MESSAGE_CHARS = 2_000;
+const MAX_REPLY_CHARS = 4_000;
 const MAX_HISTORY_ITEMS = 20;
 const MAX_PROMPT_CHARS = 24_000;
 const CHAT_TIMEOUT_MS = 45_000;
@@ -65,9 +66,8 @@ Allowed suggestions:
 interface ChatGoalsReader {
   list(actor: AuthenticatedSession): readonly Goal[];
   access(id: string): GoalAccessTarget | null;
+  committedSince(since: number): number;
 }
-
-class ChatTimeoutError extends Error {}
 
 function parseHistory(raw: unknown): readonly ChatMessage[] | null {
   if (raw === undefined) return [];
@@ -79,10 +79,16 @@ function parseHistory(raw: unknown): readonly ChatMessage[] | null {
     if ((rec.role !== "user" && rec.role !== "assistant") || typeof rec.text !== "string") {
       return null;
     }
-    if (rec.text.length > MAX_MESSAGE_CHARS) return null;
-    const text = rec.text.trim();
-    if (!text) continue;
-    out.push({ role: rec.role, text });
+    if (rec.role === "user" && rec.text.length > MAX_MESSAGE_CHARS) return null;
+    const trimmed = rec.text.trim();
+    if (!trimmed) continue;
+    out.push({
+      role: rec.role,
+      text:
+        rec.role === "assistant" && trimmed.length > MAX_MESSAGE_CHARS
+          ? trimmed.slice(0, MAX_MESSAGE_CHARS)
+          : trimmed,
+    });
   }
   return out.slice(-MAX_HISTORY_ITEMS);
 }
@@ -250,6 +256,17 @@ export function createChatRoutes(ctx: RouteContext, goals: ChatGoalsReader) {
         message: "Configure a model in Workspace settings to use Chat.",
       });
     }
+    const cap = config.monthlyCapUsd;
+    if (cap > 0) {
+      const nowDate = new Date(ctx.nowMs());
+      const monthStart = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
+      if (Math.round(cap * 1_000_000) - goals.committedSince(monthStart) <= 0) {
+        return sendJson(res, 409, {
+          error: "monthly_cap_reached",
+          message: "The workspace monthly model spend cap has been reached.",
+        });
+      }
+    }
 
     const readable = goals.list(caller);
     const promptGoals = goalId ? readable.filter((g) => g.id === goalId) : readable;
@@ -279,35 +296,26 @@ export function createChatRoutes(ctx: RouteContext, goals: ChatGoalsReader) {
       });
 
     inflightUsers.add(caller.userId);
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const response = await Promise.race([
-        invokeOrgModel(
-          config,
-          {
-            model: config.model || "default",
-            estimatedMaxCostUsd: 0,
-            messages: [
-              { role: "system", content: SYSTEM_PROMPT },
-              { role: "user", content },
-            ],
-          },
-          {
-            fetchImpl: timedFetch,
-            allowLiveCli: config.mode === "cli" ? ctx.allowLiveCli : true,
-            ...(apiKey ? { apiKey } : {}),
-            expectJson: true,
-            jsonSchema: CHAT_REPLY_SCHEMA,
-          },
-        ),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new ChatTimeoutError("Chat reply timed out.")),
-            CHAT_TIMEOUT_MS,
-          );
-          timer.unref();
-        }),
-      ]);
+      const response = await invokeOrgModel(
+        config,
+        {
+          model: config.model || "default",
+          estimatedMaxCostUsd: 0,
+          messages: [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content },
+          ],
+        },
+        {
+          fetchImpl: timedFetch,
+          allowLiveCli: config.mode === "cli" ? ctx.allowLiveCli : true,
+          ...(apiKey ? { apiKey } : {}),
+          expectJson: true,
+          jsonSchema: CHAT_REPLY_SCHEMA,
+          signal: deadline,
+        },
+      );
 
       const liveCaller = ctx.resolveCaller(req);
       if (!liveCaller) return sendJson(res, 401, { error: "unauthorized" });
@@ -332,13 +340,14 @@ export function createChatRoutes(ctx: RouteContext, goals: ChatGoalsReader) {
           parsed = null;
         }
       }
-      const text =
+      const rawReplyText =
         parsed &&
         typeof parsed === "object" &&
         !Array.isArray(parsed) &&
         typeof (parsed as Record<string, unknown>).text === "string"
           ? ((parsed as Record<string, unknown>).text as string).trim()
           : "";
+      const text = rawReplyText.slice(0, MAX_REPLY_CHARS);
       if (!text) {
         return sendJson(res, 502, {
           error: "invalid_model_reply",
@@ -357,7 +366,7 @@ export function createChatRoutes(ctx: RouteContext, goals: ChatGoalsReader) {
       const reply: ChatReply = suggestion ? { text, suggestion } : { text };
       return sendJson(res, 200, reply);
     } catch (error) {
-      if (error instanceof ChatTimeoutError) {
+      if (deadline.aborted) {
         return sendJson(res, 504, {
           error: "chat_timeout",
           message: "Chat reply timed out. Please try again.",
@@ -371,7 +380,6 @@ export function createChatRoutes(ctx: RouteContext, goals: ChatGoalsReader) {
       }
       throw error;
     } finally {
-      clearTimeout(timer);
       inflightUsers.delete(caller.userId);
     }
   }

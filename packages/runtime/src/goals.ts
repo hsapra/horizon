@@ -323,7 +323,23 @@ export function openGoalRuntime(options: Options) {
         );
       }
       const previous = before.readings.at(-1);
-      if (task.state === "active" && (changed || !previous?.finding)) {
+      const latestSteer = Number(
+        db
+          .prepare("SELECT MAX(seq) seq FROM events WHERE goal=? AND revision=? AND kind='steer'")
+          .get(task.id, task.revision)?.seq ?? 0,
+      );
+      const latestFinding = Number(
+        db
+          .prepare("SELECT MAX(seq) seq FROM events WHERE goal=? AND revision=? AND kind='finding'")
+          .get(task.id, task.revision)?.seq ?? 0,
+      );
+      const steerPending = latestSteer > latestFinding;
+      if (task.state === "active" && (changed || !previous?.finding || steerPending)) {
+        if (!changed && steerPending && previous?.finding) {
+          db.prepare(
+            "UPDATE tasks SET status='ready', result=NULL WHERE reading=? AND parent IS NULL AND status='done'",
+          ).run(readingId);
+        }
         // A free measurement can advance without creating work that cannot run.
         const { unresolved, overrun } = store.balance(task.id);
         if (unresolved || overrun)
@@ -364,7 +380,7 @@ export function openGoalRuntime(options: Options) {
           (id, system, assignment, stage) =>
             interpret(
               task,
-              `investigate:${readingId}:${id}:${stage}`,
+              `investigate:${readingId}:${id}:${stage}${steerPending ? `:steer:${latestSteer}` : ""}`,
               system,
               { ...input, ...assignment },
               id,

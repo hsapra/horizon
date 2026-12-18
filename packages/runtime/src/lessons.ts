@@ -6,7 +6,6 @@ import {
   goalHealth,
 } from "@horizon/core";
 import { type Activation, GoalConflict, type GoalStore, digest } from "./goal-store.js";
-import { decisionJson } from "./runner.js";
 
 export function parseLesson(
   input: unknown,
@@ -40,15 +39,7 @@ export function lessons(store: GoalStore, goal: Goal): GoalLesson[] {
   if (!proposal || !readings.length) return [];
   const rows = store.db
     .prepare(`
-    SELECT f.seq,f.at,json_extract(f.data,'$.reading') AS reading,s.data AS grantData,
-      o.receipt,json_extract(r.data,'$.receiptHash') AS hash FROM events f
-    JOIN events r ON r.seq=(
-      SELECT MAX(seq) FROM events WHERE goal=f.goal AND revision=f.revision AND kind='receipt'
-      AND seq BETWEEN json_extract(f.data,'$.reading') AND f.seq
-      AND json_extract(data,'$.key') GLOB 'investigate:'||json_extract(f.data,'$.reading')
-        ||':'||json_extract(f.data,'$.task')||':*')
-    JOIN operations o ON o.goal=f.goal AND o.revision=f.revision AND o.status='confirmed'
-      AND o.capability='model.inference.v1' AND o.key=json_extract(r.data,'$.key')
+    SELECT f.seq,f.at,json_extract(f.data,'$.reading') AS reading,s.data AS grantData FROM events f
     LEFT JOIN events s ON s.goal=f.goal AND s.revision=f.revision AND s.kind='share'
       AND json_extract(s.data,'$.lesson')=f.seq
     WHERE f.goal=? AND f.revision=? AND f.kind='finding' AND json_extract(f.data,'$.lesson') IS NOT NULL
@@ -64,9 +55,7 @@ export function lessons(store: GoalStore, goal: Goal): GoalLesson[] {
     // verification, source, or text for a different assignment.
     let claim: ReturnType<typeof parseLesson>;
     try {
-      const receipt = JSON.parse(String(row.receipt));
-      if (digest(receipt) !== row.hash) return [];
-      const decision = decisionJson(receipt.content);
+      const decision = store.decision(goal, Number(row.seq));
       if (!decision || typeof decision !== "object" || !("lesson" in decision)) return [];
       claim = parseLesson(decision.lesson, proposal);
     } catch {

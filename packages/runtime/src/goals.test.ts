@@ -1301,3 +1301,33 @@ it("does not let workers grant standing authority or the lead nominate foreign p
   expect(blocked.responsibilities).toEqual(goal.responsibilities);
   expect((await runtime.command("owner", id, "cancel", 1)).responsibilities).toBeUndefined();
 });
+
+it("restores a standing worker's last decision when a suspended lead moves its graph", async () => {
+  const { open, infer, clock } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Inspect shipments");
+  infer.mockResolvedValueOnce(
+    charge(
+      JSON.stringify({
+        finding: "Begin monitoring.",
+        responsibilities: [{ objective: "Inspect labels", when: "change" }],
+      }),
+    ),
+  );
+  const approved = await runtime.command("owner", id, "approve", 1);
+  const principal = approved.responsibilities?.[0]?.principal;
+  for (let day = 2; day <= 8; day++) {
+    await runtime.close();
+    clock.day = day;
+    runtime = open();
+    infer
+      .mockClear()
+      .mockResolvedValueOnce(finding(`Labels day ${day}`))
+      .mockResolvedValueOnce(charge('{"suspend":"Next window"}'));
+    await runtime.runDue();
+    const worker = JSON.parse(infer.mock.calls[0]?.[0].messages[1]?.content ?? "{}");
+    expect(worker.principal).toBe(principal);
+    if (day > 2) expect(worker.priorFinding.result).toBe(`Labels day ${day - 1}`);
+    expect(runtime.list("owner")[0]?.tasks).toHaveLength(2);
+  }
+});

@@ -241,14 +241,7 @@ export async function investigate(
     const context = {
       responsibilities: !parent && roles.length ? roles : undefined,
       responsibility: standing,
-      priorFinding: standing
-        ? db
-            .prepare(`
-        SELECT t.result, t.objective,t.reading FROM tasks t JOIN events e ON e.seq=t.reading
-        WHERE e.goal=? AND e.revision=? AND t.principal=? AND t.status='done' AND t.reading<?
-        ORDER BY t.reading DESC LIMIT 1`)
-            .get(activation.id, activation.revision, task.principal, reading)
-        : undefined,
+      priorFinding: standing ? store.priorFinding(activation, task.principal, reading) : undefined,
       reading,
       role: parent ? "worker" : "lead",
       assignment: task.objective,

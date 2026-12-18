@@ -15,6 +15,7 @@ import {
   isGoalBudget,
 } from "@horizon/core";
 import type { LlmChatResponse } from "@horizon/proxy";
+import { decisionJson } from "./runner.js";
 
 export type Activation = Pick<Goal, "id" | "objective" | "state" | "revision"> & {
   owner: string;
@@ -240,6 +241,50 @@ export class GoalStore {
       approval.baselineHash ===
         digest({ ...evaluateGoal(source, proposal, baseline.samples), seq: baseline.seq })
     );
+  }
+
+  // Task rows move on resume. The finding event always identifies the
+  // original reading, task and confirmed decision, even after reactivation.
+  decision(goal: Pick<Goal, "id" | "revision">, seq: number) {
+    const row = this.db
+      .prepare(`
+    SELECT o.receipt,json_extract(r.data,'$.receiptHash') AS hash FROM events f
+    JOIN events r ON r.seq=(
+      SELECT MAX(seq) FROM events WHERE goal=f.goal AND revision=f.revision AND kind='receipt'
+      AND seq BETWEEN json_extract(f.data,'$.reading') AND f.seq
+      AND json_extract(data,'$.key') GLOB 'investigate:'||json_extract(f.data,'$.reading')
+        ||':'||json_extract(f.data,'$.task')||':*')
+    JOIN operations o ON o.goal=f.goal AND o.revision=f.revision AND o.status='confirmed'
+      AND o.capability='model.inference.v1' AND o.key=json_extract(r.data,'$.key')
+    WHERE f.goal=? AND f.revision=? AND f.seq=? AND f.kind='finding'`)
+      .get(goal.id, goal.revision, seq);
+    if (!row) return;
+    const receipt = JSON.parse(String(row.receipt));
+    if (digest(receipt) !== row.hash) throw new GoalConflict("Finding receipt mismatch.");
+    return decisionJson(receipt.content);
+  }
+
+  priorFinding(task: Activation, principal: string, reading: number) {
+    const row = this.db
+      .prepare(`
+      SELECT f.seq,t.objective,json_extract(f.data,'$.reading') AS reading FROM events f
+      JOIN tasks t ON t.id=json_extract(f.data,'$.task') AND t.principal=?
+      WHERE f.goal=? AND f.revision=? AND f.kind='finding' AND f.seq<?
+      ORDER BY f.seq DESC LIMIT 1`)
+      .get(principal, task.id, task.revision, reading);
+    if (!row) return;
+    const answer = this.decision(task, Number(row.seq));
+    if (
+      answer &&
+      typeof answer === "object" &&
+      "finding" in answer &&
+      typeof answer.finding === "string"
+    )
+      return {
+        result: answer.finding.slice(0, 2000),
+        objective: row.objective,
+        reading: row.reading,
+      };
   }
 
   // Read the exact artifacts already delivered for this task, in dispatch order.

@@ -75,7 +75,7 @@ function fixture() {
     read,
     infer,
     sources: () => [source],
-    model: () => "fixture",
+    model: () => ({ model: "fixture" }),
     changed: vi.fn(),
     availableMicroUsd: () => 5e6,
   };
@@ -274,7 +274,7 @@ it("recovers a SIGKILL after model intent without repeating the accepted call", 
       `
     import { openGoalRuntime } from "@horizon/runtime";
     const runtime = openGoalRuntime({
-      path:process.argv[1],now:()=>${DAY},changed:()=>{},model:()=>"fixture",sources:()=>[${JSON.stringify(source)}],
+      path:process.argv[1],now:()=>${DAY},changed:()=>{},model:()=>({model:"fixture"}),sources:()=>[${JSON.stringify(source)}],
       read:async()=>${JSON.stringify(samples(1, "damaged"))},
       infer:async()=>process.kill(process.pid,"SIGKILL")
     });
@@ -355,7 +355,7 @@ it("uses the confirmed receipt when killed between model settlement and the prop
       return record.call(this, task, kind, data);
     };
     const runtime = openGoalRuntime({
-      path:process.argv[1],now:()=>${DAY},changed:()=>{},model:()=>"fixture",sources:()=>[${JSON.stringify(source)}],
+      path:process.argv[1],now:()=>${DAY},changed:()=>{},model:()=>({model:"fixture"}),sources:()=>[${JSON.stringify(source)}],
       read:async()=>${JSON.stringify(samples(1, "damaged"))},
       infer:async()=> (${JSON.stringify(charge(JSON.stringify(proposal)))})
     });
@@ -652,7 +652,7 @@ it("resumes committed child assignments after SIGKILL without repeating parent d
       return invoke.apply(this, args);
     };
     const runtime = openGoalRuntime({
-      path:process.argv[1],now:()=>${DAY},changed:()=>{},model:()=>"fixture",sources:()=>[${JSON.stringify(source)}],
+      path:process.argv[1],now:()=>${DAY},changed:()=>{},model:()=>({model:"fixture"}),sources:()=>[${JSON.stringify(source)}],
       read:async()=>${JSON.stringify(samples(1, "damaged"))},
       infer:async(req)=>JSON.parse(req.messages[1].content).assignment
         ? ${JSON.stringify(charge(JSON.stringify({ delegate: [{ objective: "Check box" }, { objective: "Check delay" }] })))}

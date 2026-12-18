@@ -98,6 +98,30 @@ it("isolates both subscription checks and the only inference, and keeps evidence
   }
 });
 
+it("honors the selected effort and withholds even balanced JSON after an output limit", async () => {
+  writeFileSync(
+    join(home, "receipt"),
+    JSON.stringify({
+      ...receipt,
+      result: '{"finding":"partial"}',
+      stop_reason: "max_tokens",
+    }),
+  );
+  for (const speedMode of ["fast", "standard"] as const) {
+    const response = await invokeGoalModel(
+      { ...DEFAULT_ORG_MODEL, speedMode, reasoningEffort: "high" },
+      request,
+    );
+    expect(response).toMatchObject({
+      content: "",
+      actualCostUsd: 0.12,
+      toolError: expect.any(String),
+    });
+    const { args } = JSON.parse(readFileSync(join(home, "receipt-call"), "utf8"));
+    expect(args[args.indexOf("--effort") + 1]).toBe(speedMode === "fast" ? "low" : "high");
+  }
+});
+
 it.each([
   { loggedIn: false },
   { authMethod: "apiKey" },

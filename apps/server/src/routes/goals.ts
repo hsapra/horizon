@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { goalActions } from "@horizon/core";
 import { GoalConflict, openGoalRuntime, utcMonthStartMs } from "@horizon/runtime";
 import { checkGoalSource, goalSources, readGoalEvidence } from "../goal-sources.js";
-import { LiveModelUnavailableError, invokeGoalModel } from "../llm-adapter.js";
+import { LiveModelUnavailableError, goalModelSelection, invokeGoalModel } from "../llm-adapter.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
 export function createGoalRoutes(ctx: RouteContext) {
@@ -22,7 +22,7 @@ export function createGoalRoutes(ctx: RouteContext) {
       checkGoalSource(ctx, owner, source);
       const config = ctx.getOrgModel();
       return ctx.allowLiveCli && config.provider === "anthropic" && config.mode === "cli"
-        ? config.model || "sonnet"
+        ? goalModelSelection(config)
         : undefined;
     },
     async infer(request) {

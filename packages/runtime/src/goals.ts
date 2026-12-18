@@ -29,7 +29,10 @@ interface Options {
   now: () => number;
   sources: (owner: string, context: string) => readonly GoalSource[];
   read: (owner: string, source: GoalSource) => Promise<readonly GoalSample[]>;
-  model: (owner: string, source: GoalSource | null) => string | undefined;
+  model: (
+    owner: string,
+    source: GoalSource | null,
+  ) => { model: string; reasoningEffort?: string } | undefined;
   infer: (request: LlmChatRequest) => Promise<LlmChatResponse>;
   changed: (owner: string) => void;
 }
@@ -96,11 +99,11 @@ export function openGoalRuntime(options: Options) {
     assignment?: number,
   ) {
     return limited(async () => {
-      const model = options.model(task.owner, store.source(task));
-      if (!model)
+      const selection = options.model(task.owner, store.source(task));
+      if (!selection)
         throw new GoalConflict("Configure a supported Claude CLI subscription for measured goals.");
       const request: LlmChatRequest = {
-        model,
+        ...selection,
         estimatedMaxCostUsd: TURN_BUDGET_MICRO_USD / 1_000_000,
         messages: [
           {

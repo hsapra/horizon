@@ -429,16 +429,23 @@ export function resolveWriterModel(config: OrgModelConfig): string | undefined {
   return config.model;
 }
 
+// Keep the exact selection in the operation hash as well as the CLI arguments.
+export function goalModelSelection(config: OrgModelConfig) {
+  const reasoningEffort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
+  return { model: config.model?.trim() || "sonnet", reasoningEffort };
+}
+
 /** A single subscription turn. LiveModelUnavailableError means no inference was dispatched. */
 export async function invokeGoalModel(
   config: OrgModelConfig,
   request: LlmChatRequest,
 ): Promise<LlmChatResponse> {
-  const model = config.model?.trim() || "sonnet";
+  const { model, reasoningEffort } = goalModelSelection(config);
   const cap = request.estimatedMaxCostUsd;
   if (
     config.provider !== "anthropic" ||
     config.mode !== "cli" ||
+    (reasoningEffort !== undefined && !REASONING_EFFORTS.includes(reasoningEffort)) ||
     !/^[a-z0-9][a-z0-9.-]*(?:\[1m\])?$/i.test(model)
   ) {
     throw new LiveModelUnavailableError("Measured goals require a Claude CLI subscription.");
@@ -527,6 +534,7 @@ export async function invokeGoalModel(
         String(cap),
         "--model",
         model,
+        ...(reasoningEffort ? ["--effort", reasoningEffort] : []),
         "--system-prompt",
         system,
       ],
@@ -560,7 +568,10 @@ function goalTurnReceipt(result: ClaudeCliJson): LlmChatResponse {
     throw new Error("Claude CLI returned incomplete usage.");
   }
   const content =
-    !result.is_error && result.subtype === "success" && typeof result.result === "string"
+    !result.is_error &&
+    result.subtype === "success" &&
+    result.stop_reason !== "max_tokens" &&
+    typeof result.result === "string"
       ? result.result.trim()
       : "";
   return {

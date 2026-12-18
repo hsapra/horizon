@@ -68,7 +68,7 @@ async function trial(arm: "hold" | "single" | "adaptive") {
     changed: () => {},
     sources: () => [source],
     read: async () => observe(week, staffA),
-    model: () => (useModel ? model : "fixture"),
+    model: () => ({ model: useModel ? model : "fixture" }),
     infer: async (request) => {
       if (useModel) {
         try {

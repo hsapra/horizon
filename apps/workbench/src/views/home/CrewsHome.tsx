@@ -1,13 +1,13 @@
-import type { Goal, OrgMember } from "@horizon/core";
+import { type Goal, type OrgMember, crewAccessLevel } from "@horizon/core";
 import { Plus, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { GoalCard, type GoalViewer } from "./GoalCard";
 
 interface CrewsHomeProps {
+  readonly goals: readonly Goal[] | null;
+  readonly failed: boolean;
   readonly api: ControlPlane;
-  readonly goalsRevision: number;
   readonly onRefreshGoals: () => void;
   readonly viewer: GoalViewer;
   readonly members: readonly OrgMember[];
@@ -16,8 +16,9 @@ interface CrewsHomeProps {
 }
 
 export function CrewsHome({
+  goals,
+  failed,
   api,
-  goalsRevision,
   onRefreshGoals,
   viewer,
   members,
@@ -25,21 +26,9 @@ export function CrewsHome({
   onNewCrew,
 }: CrewsHomeProps) {
   const canCreateCrew = viewer.role === "admin" || viewer.role === "builder";
-  const [goals, setGoals] = useState<readonly Goal[] | null>(null);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    void goalsRevision;
-    let cancelled = false;
-    void api.listGoals().then((result) => {
-      if (cancelled) return;
-      setFailed(!result.ok);
-      if (result.ok) setGoals(result.data);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, goalsRevision]);
+  const visibleGoals = goals
+    ? goals.filter((goal) => crewAccessLevel(goal, viewer) !== "none")
+    : null;
 
   return (
     <div className="mx-auto w-full max-w-[1120px] px-4 pt-6 pb-16 sm:px-8 sm:pt-8">
@@ -56,7 +45,7 @@ export function CrewsHome({
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
-          {canCreateCrew && goals?.length !== 0 ? (
+          {canCreateCrew && visibleGoals?.length !== 0 ? (
             <Button variant="primary" onClick={onNewCrew}>
               <Plus className="h-3.5 w-3.5" /> New crew
             </Button>
@@ -69,7 +58,7 @@ export function CrewsHome({
           Couldn’t refresh goals. Check your connection and retry.
         </p>
       )}
-      {!failed && goals?.length === 0 ? (
+      {!failed && visibleGoals?.length === 0 ? (
         <div className="glass-list mt-6 px-6 py-16 text-center">
           <h2 className="text-[16px] font-semibold text-[var(--ink)]">
             {canCreateCrew ? "No crews yet" : "No shared crews yet"}
@@ -88,7 +77,7 @@ export function CrewsHome({
       ) : null}
 
       <div className="mt-6 grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
-        {goals?.map((goal) => (
+        {visibleGoals?.map((goal) => (
           <GoalCard
             key={goal.id}
             goal={goal}

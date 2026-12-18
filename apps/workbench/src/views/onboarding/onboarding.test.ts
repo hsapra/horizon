@@ -181,10 +181,16 @@ describe("onboarding routes", () => {
     expect(hashForRoute({ kind: "home" })).toBe("");
   });
 
-  it("uses a single creation route and rejects retired execution routes", async () => {
-    const { routeFromHash } = await import("../../shell/route");
+  it("supports chat, inbox, crew and creation routes while rejecting retired execution routes", async () => {
+    const { hashForRoute, routeFromHash } = await import("../../shell/route");
     expect(routeFromHash("#new-crew")).toEqual({ kind: "new-crew" });
-    for (const hash of ["#crew/old/live", "#chat", "#inbox", "#thread/id"])
+    expect(routeFromHash("#chat")).toEqual({ kind: "chat" });
+    expect(routeFromHash("#inbox")).toEqual({ kind: "inbox" });
+    expect(routeFromHash("#crew/goal-1")).toEqual({ kind: "crew", goalId: "goal-1" });
+    expect(hashForRoute({ kind: "chat" })).toBe("#chat");
+    expect(hashForRoute({ kind: "inbox" })).toBe("#inbox");
+    expect(hashForRoute({ kind: "crew", goalId: "goal-1" })).toBe("#crew/goal-1");
+    for (const hash of ["#crew/old/live", "#crew/%", "#thread/id"])
       expect(routeFromHash(hash)).toBeNull();
   });
 });

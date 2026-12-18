@@ -1,6 +1,6 @@
-import type { HorizonWorkbenchState } from "@horizon/core";
+import { type Goal, type HorizonWorkbenchState, crewAccessLevel } from "@horizon/core";
 import { getDesktopBridge } from "@horizon/desktop";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   API_BASE,
   type AuthenticatedSession,
@@ -15,12 +15,17 @@ import {
 } from "./components/AmbientBackdrop";
 import { Button } from "./components/Button";
 import { Sidebar } from "./shell/Sidebar";
-import { TopBar } from "./shell/TopBar";
+import { type Crumb, TopBar } from "./shell/TopBar";
 import { type Route, hashForRoute, routeFromHash } from "./shell/route";
 import { KnowledgeView } from "./views/KnowledgeView";
 import { ActivityView } from "./views/activity/ActivityView";
+import { type ChatEntry, ChatView } from "./views/chat/ChatView";
+import { CrewPage } from "./views/home/CrewPage";
 import { CrewsHome } from "./views/home/CrewsHome";
+import type { GoalViewer } from "./views/home/GoalCard";
 import { NewGoal } from "./views/home/NewGoal";
+import { InboxView } from "./views/inbox/InboxView";
+import { inboxItems } from "./views/inbox/inboxItems";
 import { JoinView } from "./views/onboarding/JoinView";
 import { SetupWizard } from "./views/onboarding/SetupWizard";
 import { SignedOutView } from "./views/onboarding/SignedOutView";
@@ -71,11 +76,13 @@ function consumeSigninHash(): string | null {
 }
 
 const titles = {
+  chat: "Chat",
+  inbox: "Inbox",
   home: "Crews",
   "new-crew": "New crew",
-  settings: "Workspace settings",
-  activity: "Activity",
   knowledge: "Knowledge",
+  activity: "Activity",
+  settings: "Workspace settings",
 } as const;
 
 export function App() {
@@ -83,6 +90,9 @@ export function App() {
   const [session, setSession] = useState<AuthenticatedSession | null>(null);
   const [org, setOrg] = useState<Org | null>(null);
   const [events, setEvents] = useState<readonly WireBusEvent[]>([]);
+  const [goals, setGoals] = useState<readonly Goal[] | null>(null);
+  const [goalsFailed, setGoalsFailed] = useState(false);
+  const [chatMessages, setChatMessages] = useState<readonly ChatEntry[]>([]);
   const [route, setRoute] = useState<Route>(() => routeFromHash(location.hash) ?? { kind: "home" });
   const [sessionAttempt, setSessionAttempt] = useState(0);
   const [signedOut, setSignedOut] = useState(false);
@@ -107,6 +117,8 @@ export function App() {
   const [wikiRevision, setWikiRevision] = useState(0);
   const [goalsRevision, setGoalsRevision] = useState(0);
   const [backdrop, setBackdrop] = useBackdropPreference();
+  const goalsRequestId = useRef(0);
+  const lastUserId = useRef<string | null>(null);
   const api = useMemo(() => {
     const client = createControlPlane();
     client.setToken(consumeSigninHash() ?? readSession());
@@ -119,13 +131,45 @@ export function App() {
     !!session,
   );
 
+  const sessionUserId = session?.userId ?? null;
+
+  useEffect(() => {
+    if (lastUserId.current !== sessionUserId) {
+      lastUserId.current = sessionUserId;
+      goalsRequestId.current += 1;
+      setGoals(null);
+      setGoalsFailed(false);
+      setChatMessages([]);
+    }
+  }, [sessionUserId]);
+
+  useEffect(() => {
+    if (!sessionUserId || connection !== "live") return;
+    void goalsRevision;
+    const requestId = ++goalsRequestId.current;
+    const token = api.getToken();
+    let cancelled = false;
+    void api.listGoals().then((result) => {
+      if (cancelled || requestId !== goalsRequestId.current || token !== api.getToken()) return;
+      setGoalsFailed(!result.ok);
+      if (result.ok) setGoals(result.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, sessionUserId, connection, goalsRevision]);
+
   useEffect(() => {
     if (!session) return;
     api.setOnUnauthorized(() => {
+      goalsRequestId.current += 1;
       saveSession(null);
       setSession(null);
       setState(null);
       setEvents([]);
+      setGoals(null);
+      setGoalsFailed(false);
+      setChatMessages([]);
       setSignedOut(true);
     });
     const close = api.subscribe((event) => {
@@ -142,10 +186,14 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     if (sessionAttempt > 0) {
+      goalsRequestId.current += 1;
       setConnection("probing");
       setSession(null);
       setState(null);
       setEvents([]);
+      setGoals(null);
+      setGoalsFailed(false);
+      setChatMessages([]);
       setSignedOut(false);
     }
     void (async () => {
@@ -187,8 +235,12 @@ export function App() {
       }
       if (!result.ok) {
         if (result.error === "unauthorized") {
+          goalsRequestId.current += 1;
           api.setToken(null);
           saveSession(null);
+          setGoals(null);
+          setGoalsFailed(false);
+          setChatMessages([]);
           setSignedOut(true);
         } else setConnection("offline");
         return;
@@ -227,6 +279,47 @@ export function App() {
     }
   }, [route]);
 
+  useEffect(() => {
+    function handleKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "j") {
+        if (!session || signedOut || route.kind === "setup" || route.kind === "join") {
+          return;
+        }
+        event.preventDefault();
+        setRoute({ kind: "chat" });
+        window.scrollTo({ top: 0 });
+      }
+    }
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [route.kind, session, signedOut]);
+
+  const viewer = useMemo<GoalViewer | null>(
+    () =>
+      session
+        ? {
+            userId: session.userId,
+            name: session.name,
+            teams: session.teams,
+            role: session.role,
+          }
+        : null,
+    [session],
+  );
+
+  const readableGoals = useMemo<readonly Goal[] | null>(
+    () =>
+      goals && viewer ? goals.filter((goal) => crewAccessLevel(goal, viewer) !== "none") : goals,
+    [goals, viewer],
+  );
+
+  const inboxCount = useMemo(() => {
+    if (!readableGoals || !viewer) return 0;
+    return inboxItems(readableGoals, viewer).filter(
+      (item) => item.kind === "approval" || item.kind === "blocked",
+    ).length;
+  }, [readableGoals, viewer]);
+
   function notify(message: string) {
     setToast(message);
     window.setTimeout(() => setToast((current) => (current === message ? null : current)), 3200);
@@ -235,6 +328,14 @@ export function App() {
   function go(next: Route) {
     setRoute(next);
     window.scrollTo({ top: 0 });
+  }
+
+  function openCrew(goalId: string) {
+    go({ kind: "crew", goalId });
+  }
+
+  function refreshGoals() {
+    setGoalsRevision((n) => n + 1);
   }
 
   function cycleBackdrop() {
@@ -261,6 +362,7 @@ export function App() {
     if (server.ok && organization.ok) {
       setState(server.data);
       setOrg(organization.data);
+      setGoalsRevision((n) => n + 1);
     } else if (!state) setSessionAttempt((n) => n + 1);
     else notify("Couldn’t refresh workspace settings.");
   }
@@ -289,10 +391,14 @@ export function App() {
         orgName={org?.orgName ?? "Horizon"}
         api={api}
         onTokenReady={(token) => {
+          goalsRequestId.current += 1;
           saveSession(token);
           setSession(null);
           setState(null);
           setEvents([]);
+          setGoals(null);
+          setGoalsFailed(false);
+          setChatMessages([]);
         }}
         onJoined={() => {
           retry();
@@ -322,7 +428,7 @@ export function App() {
       />
     );
   }
-  if (!state || !session || connection !== "live") {
+  if (!state || !session || !viewer || connection !== "live") {
     return (
       <main className="mx-auto max-w-xl px-6 py-16 text-center">
         {connection === "offline" ? (
@@ -342,18 +448,38 @@ export function App() {
     route.kind === "setup" || (route.kind === "new-crew" && session.role === "member")
       ? ({ kind: "home" } as const)
       : route;
-  const searchIndex = Object.entries(titles)
-    .filter(([id]) => id !== "new-crew" || session.role !== "member")
-    .map(([id, label]) => ({
-      id,
-      group: "Workspace",
-      label,
-      onSelect: () => go({ kind: id as keyof typeof titles }),
-    }));
-  const crumbs = [
-    { label: org?.orgName || state.orgName, onClick: home },
-    { label: titles[page.kind] },
+  const activeCrew =
+    page.kind === "crew" ? (readableGoals?.find((goal) => goal.id === page.goalId) ?? null) : null;
+  const searchIndex = [
+    ...Object.entries(titles)
+      .filter(([id]) => id !== "new-crew" || session.role !== "member")
+      .map(([id, label]) => ({
+        id,
+        group: "Workspace",
+        label,
+        onSelect: () => go({ kind: id as keyof typeof titles }),
+      })),
+    ...(readableGoals ?? []).map((goal) => ({
+      id: `crew-${goal.id}`,
+      group: "Crew",
+      label: goal.objective,
+      onSelect: () => openCrew(goal.id),
+    })),
   ];
+  const crumbs: readonly Crumb[] =
+    page.kind === "crew"
+      ? [
+          { label: org?.orgName || state.orgName, onClick: home },
+          { label: "Crews", onClick: home },
+          {
+            label: activeCrew
+              ? activeCrew.objective
+              : readableGoals === null
+                ? "Crew"
+                : "Crew not found",
+          },
+        ]
+      : [{ label: org?.orgName || state.orgName, onClick: home }, { label: titles[page.kind] }];
   return (
     <div
       data-backdrop={backdrop}
@@ -363,10 +489,15 @@ export function App() {
       <Sidebar
         route={page}
         collapsed={collapsed}
+        goals={readableGoals ?? []}
+        viewer={viewer}
+        inboxCount={inboxCount}
+        activeCrewId={page.kind === "crew" ? page.goalId : null}
         activeUserRole={session.role}
         backdrop={backdrop}
         onCycleBackdrop={cycleBackdrop}
         onNavigate={go}
+        onOpenCrew={openCrew}
         onToggleCollapsed={() => setCollapsed((v) => !v)}
         host={new URL(API_BASE || location.origin, location.origin).host}
       />
@@ -375,18 +506,48 @@ export function App() {
         <main className="min-w-0 flex-1">
           {page.kind === "home" && (
             <CrewsHome
+              goals={readableGoals}
+              failed={goalsFailed}
               api={api}
-              goalsRevision={goalsRevision}
-              onRefreshGoals={() => setGoalsRevision((n) => n + 1)}
-              viewer={{
-                userId: session.userId,
-                name: session.name,
-                teams: session.teams,
-                role: session.role,
-              }}
+              onRefreshGoals={refreshGoals}
+              viewer={viewer}
               members={state.orgMembers}
               orgTeams={org?.teams ?? []}
               onNewCrew={() => go({ kind: "new-crew" })}
+            />
+          )}
+          {page.kind === "crew" && (
+            <CrewPage
+              goalId={page.goalId}
+              goals={readableGoals}
+              failed={goalsFailed}
+              api={api}
+              viewer={viewer}
+              members={state.orgMembers}
+              orgTeams={org?.teams ?? []}
+              onRefreshGoals={refreshGoals}
+              onBack={home}
+            />
+          )}
+          {page.kind === "chat" && (
+            <ChatView
+              goals={readableGoals ?? []}
+              api={api}
+              viewer={viewer}
+              messages={chatMessages}
+              onMessagesChange={setChatMessages}
+              onRefresh={refreshGoals}
+              onOpenCrew={openCrew}
+            />
+          )}
+          {page.kind === "inbox" && (
+            <InboxView
+              goals={readableGoals ?? []}
+              api={api}
+              viewer={viewer}
+              members={state.orgMembers}
+              onRefresh={refreshGoals}
+              onOpenCrew={openCrew}
             />
           )}
           {page.kind === "new-crew" && (
@@ -395,7 +556,10 @@ export function App() {
               ownerId={session.userId}
               members={state.orgMembers}
               orgTeams={org?.teams ?? []}
-              onCreated={home}
+              onCreated={() => {
+                refreshGoals();
+                home();
+              }}
               onCancel={home}
             />
           )}

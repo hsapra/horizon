@@ -26,10 +26,18 @@ export function TopBar(props: TopBarProps) {
       <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px]">
         {props.crumbs.map((crumb, i) => {
           const last = i === props.crumbs.length - 1;
+          const hideMobile = props.crumbs.length > 2 && i === 0;
+          const hideSepMobile = props.crumbs.length > 2 && i === 1;
           return (
-            <span key={`${crumb.label}-${i}`} className="flex min-w-0 items-center gap-1.5">
+            <span
+              key={`${crumb.label}-${i}`}
+              className={`${hideMobile ? "hidden sm:flex" : "flex"} ${last ? "min-w-0" : "shrink-0"} items-center gap-1.5`}
+            >
               {i > 0 ? (
-                <span aria-hidden="true" className="text-[var(--faint)]">
+                <span
+                  aria-hidden="true"
+                  className={`${hideSepMobile ? "hidden sm:inline" : ""} text-[var(--faint)]`}
+                >
                   /
                 </span>
               ) : null}
@@ -37,7 +45,7 @@ export function TopBar(props: TopBarProps) {
                 <button
                   type="button"
                   onClick={crumb.onClick}
-                  className="truncate text-[var(--muted)] transition-colors duration-150 hover:text-[var(--ink)]"
+                  className="max-w-[140px] truncate text-[var(--muted)] transition-colors duration-150 hover:text-[var(--ink)] sm:max-w-none"
                 >
                   {crumb.label}
                 </button>

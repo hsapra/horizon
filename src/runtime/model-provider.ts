@@ -8,6 +8,8 @@ import type {
   WorkAvailability,
 } from "../core/types.js";
 import { validateNoSpoofedAuthorityFields } from "../core/validators.js";
+import type { InferenceEndpointConfig } from "./config.js";
+import { type SecretProvider, redactSecrets } from "./secrets.js";
 import type { CapabilityMetadata, CapabilityRef } from "./types.js";
 
 export type ModelUsageRecord = {
@@ -326,4 +328,260 @@ export function createScriptedRuntimeModelProvider(
       };
     },
   };
+}
+
+/**
+ * Builds a clean provider-neutral system + user prompt pair from Horizon's operational
+ * activation context. Contains ZERO harness assumptions, ZERO filesystem paths outside
+ * capability metadata, and ZERO credentials.
+ */
+export function buildProviderNeutralPrompt(context: ModelPromptContext): {
+  readonly system: string;
+  readonly user: string;
+} {
+  const system = [
+    "You are an adaptive reasoning component inside Horizon V2, a general-purpose goal-native runtime.",
+    "Choose your next legal operation freely based on goal state, evidence, and available capabilities.",
+    "Respond ONLY with a single JSON object matching one of: invoke_capability, publish_deliverable, report_advisory, suspend, or stop.",
+    "Never include authority fields (caller, grantId, effectClass, resourceScope, verdict, closeGoal, credentials).",
+  ].join("\n");
+
+  const user = JSON.stringify({
+    goalId: context.goalId,
+    objective: context.objective,
+    lifecycleState: context.lifecycleState,
+    health: {
+      status: context.health.status,
+      source: context.health.source,
+      reason: context.health.reason,
+    },
+    workAvailability: context.workAvailability,
+    turn: context.turn,
+    maxTurns: context.maxTurns,
+    remainingBudgets: context.remainingBudgets,
+    availableCapabilities: context.availableCapabilities,
+    knownEvidenceIds: context.knownEvidenceIds,
+    knowledgeSnippets: context.knowledgeSnippets,
+    priorTurns: context.priorTurns,
+  });
+
+  return { system, user };
+}
+
+/**
+ * Provider-neutral OpenAI-compatible Chat Completions HTTP adapter
+ * (supports OpenAI, Azure OpenAI, vLLM, Ollama, LiteLLM, on-prem / BYOC gateways).
+ */
+export function createOpenAiCompatibleModelProvider(params: {
+  readonly model: string;
+  readonly endpointUrl: string;
+  readonly secretRef?: string;
+  readonly secretProvider: SecretProvider;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}): RuntimeModelProvider {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const timeoutMs = params.timeoutMs ?? 60_000;
+
+  return {
+    providerId: "openai_compatible",
+    model: params.model,
+    nextTurn: async (context) => {
+      const apiKey = params.secretRef
+        ? params.secretProvider.getScopedSecret("inference", params.secretRef)
+        : undefined;
+      if (params.secretRef && !apiKey) {
+        throw new Error(
+          `Missing scoped inference secret "${params.secretRef}" for openai_compatible endpoint.`,
+        );
+      }
+
+      const { system, user } = buildProviderNeutralPrompt(context);
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+      let resp: Response;
+      try {
+        resp = await fetchFn(params.endpointUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model: params.model,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: user },
+            ],
+            temperature: 0,
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err), [apiKey]);
+        throw new Error(`Inference endpoint request failed: ${msg}`);
+      }
+
+      if (!resp.ok) {
+        const body = redactSecrets((await resp.text().catch(() => "")).slice(0, 300), [apiKey]);
+        throw new Error(`Inference endpoint HTTP ${resp.status}: ${body || resp.statusText}`);
+      }
+
+      const data = (await resp.json()) as {
+        readonly choices?: readonly { readonly message?: { readonly content?: unknown } }[];
+        readonly usage?: { readonly prompt_tokens?: unknown; readonly completion_tokens?: unknown };
+      };
+      const rawText = data.choices?.[0]?.message?.content;
+      if (typeof rawText !== "string" || !rawText.trim()) {
+        throw new Error("Inference endpoint returned empty completion content.");
+      }
+
+      return {
+        rawText: rawText.trim(),
+        usage: {
+          inputTokens:
+            typeof data.usage?.prompt_tokens === "number" ? data.usage.prompt_tokens : "unknown",
+          outputTokens:
+            typeof data.usage?.completion_tokens === "number"
+              ? data.usage.completion_tokens
+              : "unknown",
+          costMicroUsd: "unknown",
+        },
+      };
+    },
+  };
+}
+
+/**
+ * Provider-neutral Anthropic Messages HTTP adapter (no Claude CLI harness dependency).
+ */
+export function createAnthropicMessagesModelProvider(params: {
+  readonly model: string;
+  readonly endpointUrl?: string;
+  readonly secretRef: string;
+  readonly secretProvider: SecretProvider;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}): RuntimeModelProvider {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const endpointUrl = params.endpointUrl ?? "https://api.anthropic.com/v1/messages";
+  const timeoutMs = params.timeoutMs ?? 60_000;
+
+  return {
+    providerId: "anthropic_messages",
+    model: params.model,
+    nextTurn: async (context) => {
+      const apiKey = params.secretProvider.getScopedSecret("inference", params.secretRef);
+      if (!apiKey) {
+        throw new Error(
+          `Missing scoped inference secret "${params.secretRef}" for anthropic_messages endpoint.`,
+        );
+      }
+      const { system, user } = buildProviderNeutralPrompt(context);
+
+      let resp: Response;
+      try {
+        resp = await fetchFn(endpointUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": apiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: params.model,
+            max_tokens: 2048,
+            system,
+            messages: [{ role: "user", content: user }],
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err), [apiKey]);
+        throw new Error(`Anthropic Messages request failed: ${msg}`);
+      }
+
+      if (!resp.ok) {
+        const body = redactSecrets((await resp.text().catch(() => "")).slice(0, 300), [apiKey]);
+        throw new Error(`Anthropic Messages HTTP ${resp.status}: ${body || resp.statusText}`);
+      }
+
+      const data = (await resp.json()) as {
+        readonly content?: readonly { readonly type?: unknown; readonly text?: unknown }[];
+        readonly usage?: { readonly input_tokens?: unknown; readonly output_tokens?: unknown };
+      };
+      const rawText = (data.content ?? [])
+        .filter((b) => b.type === "text" && typeof b.text === "string")
+        .map((b) => String(b.text))
+        .join("\n")
+        .trim();
+      if (!rawText) {
+        throw new Error("Anthropic Messages returned empty text content.");
+      }
+
+      return {
+        rawText,
+        usage: {
+          inputTokens:
+            typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : "unknown",
+          outputTokens:
+            typeof data.usage?.output_tokens === "number" ? data.usage.output_tokens : "unknown",
+          costMicroUsd: "unknown",
+        },
+      };
+    },
+  };
+}
+
+/**
+ * Resolves a replaceable RuntimeModelProvider from external InferenceEndpointConfig.
+ */
+export function createRuntimeModelProviderFromConfig(params: {
+  readonly config: InferenceEndpointConfig;
+  readonly secretProvider: SecretProvider;
+  readonly fetchImpl?: typeof fetch;
+  readonly scriptedDecide?: (context: ModelPromptContext) => ModelActionDecision | string;
+  readonly customProvider?: RuntimeModelProvider;
+}): RuntimeModelProvider {
+  const { config, secretProvider } = params;
+  if (config.providerKind === "scripted") {
+    if (!params.scriptedDecide) {
+      return createScriptedRuntimeModelProvider(
+        () => ({ kind: "stop", summary: "No scripted policy attached." }),
+        { providerId: "scripted", model: config.model },
+      );
+    }
+    return createScriptedRuntimeModelProvider(params.scriptedDecide, {
+      providerId: "scripted",
+      model: config.model,
+    });
+  }
+  if (config.providerKind === "openai_compatible") {
+    if (!config.endpointUrl) {
+      throw new Error("openai_compatible provider requires inference.endpointUrl.");
+    }
+    return createOpenAiCompatibleModelProvider({
+      model: config.model,
+      endpointUrl: config.endpointUrl,
+      ...(config.secretRef ? { secretRef: config.secretRef } : {}),
+      secretProvider,
+      ...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
+      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    });
+  }
+  if (config.providerKind === "anthropic_messages") {
+    if (!config.secretRef) {
+      throw new Error("anthropic_messages provider requires inference.secretRef.");
+    }
+    return createAnthropicMessagesModelProvider({
+      model: config.model,
+      ...(config.endpointUrl ? { endpointUrl: config.endpointUrl } : {}),
+      secretRef: config.secretRef,
+      secretProvider,
+      ...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
+      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    });
+  }
+  if (!params.customProvider) {
+    throw new Error('inference.providerKind "custom" requires a customProvider instance.');
+  }
+  return params.customProvider;
 }

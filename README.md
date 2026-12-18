@@ -69,7 +69,7 @@ horizon/
 │   ├── grader/                        # Protected hidden truth & independent RepoProbe grader
 │   ├── systems/                       # Baseline B0, gateway runner, persistent H1 runner & 7-system ablation harness
 │   └── results/                       # Sanitized baseline run manifests
-├── tests/                             # 26 test suites (84 tests) covering kernel invariants, fuzzer, SIGKILL crash recovery,
+├── tests/                             # 28 test suites (89 tests) covering kernel invariants, fuzzer, SIGKILL crash recovery,
 │                                      # failure atlas, adaptive org, knowledge, determinization, evolution, meta-optimizer & ablations
 ├── OVERNIGHT_REPORT.md                # Full Sessions 5–15 implementation report, measurements & maintainer review guide
 ├── AGENTS.md                          # V2 engineering constitution and protected-path rules
@@ -85,6 +85,7 @@ horizon/
 
 ## Key Documents
 
+- [docs/V1-REUSE-AND-DEPLOYMENT-READINESS.md](docs/V1-REUSE-AND-DEPLOYMENT-READINESS.md) — Single-tenant appliance portability contract, V1 (`0a8a82a`) reuse audit & Session 16 packaging checklist
 - [OVERNIGHT_REPORT.md](OVERNIGHT_REPORT.md) — Consolidated Sessions 5–15 report, experimental results & maintainer review guide
 - [specs/INVARIANTS.md](specs/INVARIANTS.md) — Live `I01`–`I15` invariant status matrix
 - [AGENTS.md](AGENTS.md) — Coding agent rules, protected paths, kernel budget, and porting policy

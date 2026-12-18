@@ -2,34 +2,19 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ResourceAmount } from "../core/amounts.js";
+import { type UtcTimestamp, parseGoalId, parseUtcTimestamp } from "../core/ids.js";
+import type { CompletionPolicy } from "../core/types.js";
 import {
-  type GrantId,
-  type PrincipalId,
-  type UtcTimestamp,
-  parseGoalId,
-  parseGrantId,
-  parsePrincipalId,
-  parseUtcTimestamp,
-} from "../core/ids.js";
-import type { CallerContext, CompletionPolicy } from "../core/types.js";
-import {
-  contractKey,
-  deriveGoalHealth,
-  deriveGoalWorkAvailability,
-  listUnresolvedObligations,
-} from "../kernel/state.js";
-import { createSqliteActivationStore } from "../runtime/activation-store.js";
-import { findActiveAgentGrant, runBoundedActivation } from "../runtime/agent-runner.js";
-import { createTrustedDispatcher } from "../runtime/dispatcher.js";
-import { createCapabilityGateway } from "../runtime/gateway.js";
+  type HorizonRuntimeConfig,
+  buildDefaultRuntimeConfig,
+  loadRuntimeConfigFromFile,
+} from "../runtime/config.js";
 import {
   type ModelActionDecision,
   createScriptedRuntimeModelProvider,
 } from "../runtime/model-provider.js";
-import { recoverOutstandingWork } from "../runtime/recovery.js";
-import { createCapabilityRegistry } from "../runtime/registry.js";
 import { registerReadOnlyRepoCapabilities } from "../runtime/repo-inspect-capabilities.js";
-import { openSqliteOperationalStore } from "../runtime/sqlite-store.js";
+import { createHorizonRuntimeService } from "../runtime/service.js";
 
 export const CLI_VERSION = "0.0.1-v2.0";
 
@@ -40,16 +25,19 @@ export type CliResult = {
 };
 
 const HELP_TEXT = [
-  `Horizon V2 (${CLI_VERSION}) — goal-native runtime`,
+  `Horizon V2 (${CLI_VERSION}) — general-purpose goal-native runtime`,
   "",
   "Usage:",
   "  npm run horizon -- [--help | --version]",
-  "  npm run horizon -- goal create --id <goalId> --objective <text> [--scope <scope>] [--db <path>] [--draft] [--policy close_on_accept|keep_active] [--budget-calls <n>] [--budget-usd <micro_usd>] [--json]",
-  "  npm run horizon -- goal run --id <goalId> --workspace <dir> [--db <path>] [--max-turns <n>] [--json]",
-  "  npm run horizon -- goal inspect --id <goalId> [--db <path>] [--json]",
-  "  npm run horizon -- goal pause --id <goalId> [--reason <text>] [--db <path>] [--json]",
-  "  npm run horizon -- goal resume --id <goalId> [--reason <text>] [--db <path>] [--json]",
-  "  npm run horizon -- goal cancel --id <goalId> [--reason <text>] [--db <path>] [--json]",
+  "  npm run horizon -- goal create --id <goalId> --objective <text> [--scope <scope>] [--db <path>] [--config <file>] [--draft] [--policy close_on_accept|keep_active] [--budget-calls <n>] [--budget-usd <micro_usd>] [--json]",
+  "  npm run horizon -- goal run --id <goalId> --workspace <dir> [--db <path>] [--config <file>] [--max-turns <n>] [--json]",
+  "  npm run horizon -- goal inspect --id <goalId> [--db <path>] [--config <file>] [--json]",
+  "  npm run horizon -- goal pause --id <goalId> [--reason <text>] [--db <path>] [--config <file>] [--json]",
+  "  npm run horizon -- goal resume --id <goalId> [--reason <text>] [--db <path>] [--config <file>] [--json]",
+  "  npm run horizon -- goal cancel --id <goalId> [--reason <text>] [--db <path>] [--config <file>] [--json]",
+  "  npm run horizon -- runtime health [--db <path>] [--config <file>] [--json]",
+  "  npm run horizon -- runtime diagnostics [--db <path>] [--config <file>] [--json]",
+  "  npm run horizon -- runtime backup --dest <path> [--db <path>] [--config <file>] [--json]",
   "  npm run bench -- --suite repo-probe --system baseline --seed <1|2|3> [--live]",
   "",
   "Options:",
@@ -100,22 +88,39 @@ function hasBoolFlag(flags: ReadonlyMap<string, string | boolean>, key: string):
   return flags.get(key) === true;
 }
 
-function defaultOwnerCaller(): CallerContext {
-  return {
-    principalId: parsePrincipalId("cli-owner") as PrincipalId,
-    principalKind: "human_owner",
-  };
-}
-
-function defaultExecutorCaller(): CallerContext {
-  return {
-    principalId: parsePrincipalId("cli-executor") as PrincipalId,
-    principalKind: "executor",
-  };
-}
-
 function formatOut(asJson: boolean, payload: unknown, humanLines: readonly string[]): string {
   return asJson ? `${JSON.stringify(payload, null, 2)}\n` : `${humanLines.join("\n")}\n`;
+}
+
+function resolveConfigFromFlags(
+  flags: ReadonlyMap<string, string | boolean>,
+):
+  | { readonly ok: true; readonly config: HorizonRuntimeConfig }
+  | { readonly ok: false; readonly stderr: string } {
+  const configPath = getStringFlag(flags, "config");
+  const dbOverride = getStringFlag(flags, "db");
+  if (configPath) {
+    const loaded = loadRuntimeConfigFromFile(resolve(configPath));
+    if (!loaded.ok) {
+      return { ok: false, stderr: `Invalid config file: ${loaded.errors.join("; ")}\n` };
+    }
+    if (dbOverride) {
+      return {
+        ok: true,
+        config: {
+          ...loaded.config,
+          storage: { ...loaded.config.storage, dbPath: resolve(dbOverride) },
+        },
+      };
+    }
+    return { ok: true, config: loaded.config };
+  }
+  return {
+    ok: true,
+    config: buildDefaultRuntimeConfig({
+      dbPath: resolve(dbOverride ?? ".horizon/horizon.sqlite"),
+    }),
+  };
 }
 
 /**
@@ -130,19 +135,11 @@ export function runCli(argv: readonly string[]): CliResult {
         stderr: `Unexpected extra argument: ${argv[1]}\nRun with --help for usage.\n`,
       };
     }
-    return {
-      exitCode: 0,
-      stdout: HELP_TEXT,
-      stderr: "",
-    };
+    return { exitCode: 0, stdout: HELP_TEXT, stderr: "" };
   }
 
   if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
-    return {
-      exitCode: 0,
-      stdout: `horizon ${CLI_VERSION}\n`,
-      stderr: "",
-    };
+    return { exitCode: 0, stdout: `horizon ${CLI_VERSION}\n`, stderr: "" };
   }
 
   return {
@@ -153,7 +150,7 @@ export function runCli(argv: readonly string[]): CliResult {
 }
 
 /**
- * Full async CLI supporting persistent SQLite goal management and bounded execution.
+ * Thin CLI client delegating all operational commands to the standalone `HorizonRuntimeService`.
  */
 export async function runCliAsync(
   argv: readonly string[],
@@ -169,32 +166,83 @@ export async function runCliAsync(
     return runCli(argv);
   }
 
-  if (argv[0] !== "goal") {
+  const commandGroup = argv[0];
+  if (commandGroup !== "goal" && commandGroup !== "runtime") {
     return runCli(argv);
   }
 
   const sub = argv[1];
   const { flags } = parseFlags(argv.slice(2));
-  const dbPath = resolve(getStringFlag(flags, "db") ?? ".horizon/horizon.sqlite");
   const asJson = hasBoolFlag(flags, "json");
   const clock = options?.clock ?? nowUtc;
-  const owner = defaultOwnerCaller();
-  const executor = defaultExecutorCaller();
 
-  const rawGoalId = getStringFlag(flags, "id");
-  const goalId = rawGoalId ? parseGoalId(rawGoalId) : undefined;
-  if (!goalId) {
-    return {
-      exitCode: 1,
-      stdout: "",
-      stderr: "Missing or invalid --id <goalId>.\n",
-    };
+  const resolvedCfg = resolveConfigFromFlags(flags);
+  if (!resolvedCfg.ok) {
+    return { exitCode: 1, stdout: "", stderr: resolvedCfg.stderr };
   }
 
-  const store = openSqliteOperationalStore({ dbPath, nowIso: clock });
-  const activationStore = createSqliteActivationStore(store.db);
+  const service = createHorizonRuntimeService({
+    config: resolvedCfg.config,
+    clock,
+  });
 
+  const started = await service.start();
   try {
+    if (commandGroup === "runtime") {
+      if (sub === "health") {
+        const health = await service.getHealth();
+        return {
+          exitCode: 0,
+          stdout: formatOut(asJson, health, [
+            `Status: ${health.status} | Tenant: ${health.tenantId} (${health.deploymentMode})`,
+            `DB readable: ${health.dbReadable} | Migrations: [${health.schemaMigrations.join(", ")}]`,
+            `Goals active: ${health.activeGoals} | Unknown invocations: ${health.unresolvedUnknownInvocations} | Held unknown: ${health.heldUnknownReservations}`,
+            `Inference: ${health.inferenceProviderKind} (${health.inferenceModel}) | Sandbox: ${health.sandboxProviderId} (certified=${health.sandboxCertified})`,
+          ]),
+          stderr: "",
+        };
+      }
+      if (sub === "diagnostics") {
+        const diag = await service.getDiagnostics();
+        return {
+          exitCode: 0,
+          stdout: formatOut(asJson, diag, [
+            `Diagnostics (${diag.health.tenantId}): status=${diag.health.status}, db=${diag.storage.dbPath}`,
+            `Secrets provider: ${diag.secretProviderKind} | Inference refs: [${diag.configuredSecretRefs.inference.join(", ")}]`,
+            `Capabilities registered: ${diag.registeredCapabilities.length}`,
+          ]),
+          stderr: "",
+        };
+      }
+      if (sub === "backup") {
+        const dest = getStringFlag(flags, "dest");
+        if (!dest) {
+          return { exitCode: 1, stdout: "", stderr: "Missing required --dest <backupPath>.\n" };
+        }
+        const resolvedDest = resolve(dest);
+        await service.backupStorage(resolvedDest);
+        return {
+          exitCode: 0,
+          stdout: formatOut(asJson, { backedUpTo: resolvedDest }, [
+            `Backed up Horizon SQLite storage to ${resolvedDest}`,
+          ]),
+          stderr: "",
+        };
+      }
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `Unknown runtime subcommand: ${String(sub)}\nRun with --help for usage.\n`,
+      };
+    }
+
+    // `goal` command group
+    const rawGoalId = getStringFlag(flags, "id");
+    const goalId = rawGoalId ? parseGoalId(rawGoalId) : undefined;
+    if (!goalId) {
+      return { exitCode: 1, stdout: "", stderr: "Missing or invalid --id <goalId>.\n" };
+    }
+
     if (sub === "create") {
       const objective = getStringFlag(flags, "objective");
       if (!objective || !objective.trim()) {
@@ -227,29 +275,6 @@ export async function runCliAsync(
         { unit: "micro_usd", value: budgetUsd },
       ];
 
-      const createRes = store.applyCommand({
-        kind: "CreateGoal",
-        caller: owner,
-        now: clock(),
-        goalId,
-        objective: objective.trim(),
-        workspaceScope: scope,
-        acceptanceRef: getStringFlag(flags, "acceptance-ref") ?? `acceptance:${goalId}`,
-        completionPolicy,
-        budgets,
-        startAsDraft,
-      });
-      if (!createRes.ok) {
-        return {
-          exitCode: 1,
-          stdout: "",
-          stderr: `CreateGoal rejected (${createRes.error.code}): ${createRes.error.message}\n`,
-        };
-      }
-
-      // Issue default read-only repository investigation grant for the local single-agent worker.
-      const grantId = parseGrantId(`grant-${goalId}-agent`) as GrantId;
-      const agentPrincipalId = parsePrincipalId("agent-default") as PrincipalId;
       const capFlag = getStringFlag(flags, "grant-caps");
       const allowedCapabilities = capFlag
         ? capFlag
@@ -257,93 +282,71 @@ export async function runCliAsync(
             .map((s) => s.trim())
             .filter(Boolean)
         : ["repo.list_files", "repo.read_file", "repo.search_text"];
-      const grantRes = store.applyCommand({
-        kind: "IssueGrant",
-        caller: owner,
-        now: clock(),
-        grantId,
+
+      const res = service.createGoal({
         goalId,
-        principalId: agentPrincipalId,
-        allowedCapabilities,
-        allowedScopes: [scope],
-        allowedEffectClasses: ["read_only"],
+        objective: objective.trim(),
+        workspaceScope: scope,
+        acceptanceRef: getStringFlag(flags, "acceptance-ref") ?? `acceptance:${goalId}`,
+        completionPolicy,
+        budgets,
+        startAsDraft,
+        defaultGrant: {
+          allowedCapabilities,
+          allowedScopes: [scope],
+          allowedEffectClasses: ["read_only"],
+        },
       });
-      if (!grantRes.ok) {
+      if (!res.ok) {
         return {
           exitCode: 1,
           stdout: "",
-          stderr: `IssueGrant rejected (${grantRes.error.code}): ${grantRes.error.message}\n`,
+          stderr: `CreateGoal rejected (${res.error.code}): ${res.error.message}\n`,
         };
       }
-
-      const goal = store.getState().goals.get(goalId);
       return {
         exitCode: 0,
-        stdout: formatOut(asJson, { goal, grantId, dbPath }, [
-          `Created goal ${goalId} (${goal?.lifecycleState ?? "unknown"}, policy=${completionPolicy})`,
-          `Issued default grant ${grantId} for ${agentPrincipalId} (${allowedCapabilities.join(", ")})`,
-          `Database: ${dbPath}`,
-        ]),
+        stdout: formatOut(
+          asJson,
+          {
+            goal: res.value.goal,
+            grantId: res.value.grantId,
+            dbPath: resolvedCfg.config.storage.dbPath,
+          },
+          [
+            `Created goal ${goalId} (${res.value.goal.lifecycleState}, policy=${completionPolicy})`,
+            `Issued default grant ${res.value.grantId ?? "(none)"} (${allowedCapabilities.join(", ")})`,
+            `Database: ${resolvedCfg.config.storage.dbPath}`,
+          ],
+        ),
         stderr: "",
       };
     }
 
     if (sub === "inspect") {
-      const state = store.getState();
-      const goal = state.goals.get(goalId);
-      if (!goal) {
-        return { exitCode: 1, stdout: "", stderr: `Goal "${goalId}" not found.\n` };
+      const inspected = service.inspectGoal(goalId);
+      if (!inspected.ok) {
+        return { exitCode: 1, stdout: "", stderr: `${inspected.error.message}\n` };
       }
-      const now = clock();
-      const contract = state.contracts.get(contractKey(goalId, goal.contractVersion));
-      const health = deriveGoalHealth(state, goalId);
-      const availability = deriveGoalWorkAvailability(state, goalId, now);
-      const obligations = listUnresolvedObligations(state, goalId);
-      const activations = activationStore.listActivations(goalId);
-      const wakes = activationStore.listWakeConditions(goalId);
-      const traces = store.listInvocationTraces(goalId);
-      const budgets = [...state.budgetLedger.values()].filter((b) => b.goalId === goalId);
-
-      const summary = {
-        goal,
-        contract,
-        health,
-        workAvailability: availability,
-        unresolvedObligations: obligations,
-        budgets,
-        invocationsCount: traces.length,
-        activationsCount: activations.length,
-        wakeConditions: wakes,
-        eventsCount: store.getEvents().filter((e) => e.goalId === goalId).length,
-      };
+      const info = inspected.value;
       return {
         exitCode: 0,
-        stdout: formatOut(asJson, summary, [
-          `Goal: ${goal.goalId} [state=${goal.lifecycleState}, version=${goal.version}${goal.outcome ? `, outcome=${goal.outcome}` : ""}]`,
-          `Objective: ${contract?.objective ?? "(none)"}`,
-          `Health: ${health.status} (source=${health.source}) | Availability: ${availability}`,
-          `Unresolved: invocations=${obligations.unresolvedInvocationIds.length}, held_unknown=${obligations.heldUnknownReservations.length}, violations=${obligations.unresolvedPolicyViolations.length}`,
-          `Activations: ${activations.length} | Invocations: ${traces.length} | Pending wakes: ${wakes.filter((w) => w.status === "pending").length}`,
+        stdout: formatOut(asJson, info, [
+          `Goal: ${info.goal.goalId} [state=${info.goal.lifecycleState}, version=${info.goal.version}${info.goal.outcome ? `, outcome=${info.goal.outcome}` : ""}]`,
+          `Objective: ${info.contract?.objective ?? "(none)"}`,
+          `Health: ${info.health.status} (source=${info.health.source}) | Availability: ${info.workAvailability}`,
+          `Unresolved: invocations=${info.unresolvedObligations.unresolvedInvocationIds.length}, held_unknown=${info.unresolvedObligations.heldUnknownReservations.length}, violations=${info.unresolvedObligations.unresolvedPolicyViolations.length}`,
+          `Activations: ${info.activationsCount} | Invocations: ${info.invocationsCount} | Pending wakes: ${info.wakeConditions.filter((w) => w.status === "pending").length}`,
         ]),
         stderr: "",
       };
     }
 
     if (sub === "pause" || sub === "resume") {
-      const goal = store.getState().goals.get(goalId);
-      if (!goal) {
-        return { exitCode: 1, stdout: "", stderr: `Goal "${goalId}" not found.\n` };
-      }
-      const toState = sub === "pause" ? "paused" : "active";
-      const reason = getStringFlag(flags, "reason") ?? `CLI ${sub}`;
-      const res = store.applyCommand({
-        kind: "TransitionGoal",
-        caller: owner,
-        now: clock(),
+      const res = service.transitionGoal({
         goalId,
-        expectedVersion: goal.version,
-        toState,
-        reason,
+        toState: sub === "pause" ? "paused" : "active",
+        reason: getStringFlag(flags, "reason") ?? `CLI ${sub}`,
       });
       if (!res.ok) {
         return {
@@ -352,29 +355,19 @@ export async function runCliAsync(
           stderr: `TransitionGoal rejected (${res.error.code}): ${res.error.message}\n`,
         };
       }
-      const updated = store.getState().goals.get(goalId);
       return {
         exitCode: 0,
-        stdout: formatOut(asJson, { goal: updated }, [
-          `Goal ${goalId} transitioned to ${updated?.lifecycleState} (version=${updated?.version}).`,
+        stdout: formatOut(asJson, { goal: res.value }, [
+          `Goal ${goalId} transitioned to ${res.value.lifecycleState} (version=${res.value.version}).`,
         ]),
         stderr: "",
       };
     }
 
     if (sub === "cancel") {
-      const goal = store.getState().goals.get(goalId);
-      if (!goal) {
-        return { exitCode: 1, stdout: "", stderr: `Goal "${goalId}" not found.\n` };
-      }
-      const reason = getStringFlag(flags, "reason") ?? "CLI cancel";
-      const res = store.applyCommand({
-        kind: "CancelGoal",
-        caller: owner,
-        now: clock(),
+      const res = service.cancelGoal({
         goalId,
-        expectedVersion: goal.version,
-        reason,
+        reason: getStringFlag(flags, "reason") ?? "CLI cancel",
       });
       if (!res.ok) {
         return {
@@ -383,12 +376,10 @@ export async function runCliAsync(
           stderr: `CancelGoal rejected (${res.error.code}): ${res.error.message}\n`,
         };
       }
-      const cancelledWakes = activationStore.cancelGoalWakeConditions(goalId);
-      const updated = store.getState().goals.get(goalId);
       return {
         exitCode: 0,
-        stdout: formatOut(asJson, { goal: updated, cancelledWakes }, [
-          `Goal ${goalId} is now ${updated?.lifecycleState}${updated?.outcome ? ` (outcome=${updated.outcome})` : ""} (cancelledWakes=${cancelledWakes}).`,
+        stdout: formatOut(asJson, res.value, [
+          `Goal ${goalId} is now ${res.value.goal.lifecycleState}${res.value.goal.outcome ? ` (outcome=${res.value.goal.outcome})` : ""} (cancelledWakes=${res.value.cancelledWakes}).`,
         ]),
         stderr: "",
       };
@@ -400,48 +391,23 @@ export async function runCliAsync(
         return {
           exitCode: 1,
           stdout: "",
-          stderr: "Missing or non-existent --workspace <dir> for safe read-only repository run.\n",
+          stderr: "Missing or non-existent --workspace <dir> for local workspace inspection run.\n",
         };
       }
-      const goal = store.getState().goals.get(goalId);
-      if (!goal) {
-        return { exitCode: 1, stdout: "", stderr: `Goal "${goalId}" not found.\n` };
+      const infoRes = service.inspectGoal(goalId);
+      if (!infoRes.ok || !infoRes.value.contract) {
+        return { exitCode: 1, stdout: "", stderr: `Goal "${goalId}" or contract not found.\n` };
       }
-      const contract = store.getState().contracts.get(contractKey(goalId, goal.contractVersion));
-      if (!contract) {
-        return { exitCode: 1, stdout: "", stderr: `Contract missing for goal "${goalId}".\n` };
-      }
-
-      // Always run crash recovery and trigger any due timer wakes before dispatching new work.
-      const recovery = await recoverOutstandingWork({ store, executorCaller: executor, clock });
-      const triggeredWakes = activationStore.triggerDueWakeConditions({ now: clock(), goalId });
-
-      const activeGrant = findActiveAgentGrant(store, goalId, clock());
-      if (!activeGrant) {
-        return {
-          exitCode: 1,
-          stdout: "",
-          stderr: `No active grant available for goal "${goalId}".\n`,
-        };
-      }
-
-      const registry = createCapabilityRegistry();
-      registerReadOnlyRepoCapabilities(registry, {
-        workspaceRoot: resolve(workspace),
-        scopePrefix: contract.workspaceScope,
-        costUnit: "tool_calls",
-      });
-      const gateway = createCapabilityGateway({ store, registry, clock });
-      const dispatcher = createTrustedDispatcher({
-        store,
-        registry,
-        gateway,
-        executorCaller: executor,
-        clock,
+      const scopePrefix = infoRes.value.contract.workspaceScope;
+      service.registerCapabilities((reg) => {
+        registerReadOnlyRepoCapabilities(reg, {
+          workspaceRoot: resolve(workspace),
+          scopePrefix,
+          costUnit: "tool_calls",
+        });
       });
 
       const maxTurns = Number.parseInt(getStringFlag(flags, "max-turns") ?? "6", 10);
-      // Built-in deterministic local repository investigator for $0 immediate CLI dogfooding.
       const modelProvider = createScriptedRuntimeModelProvider((ctx): ModelActionDecision => {
         if (ctx.turn === 1) {
           return {
@@ -485,21 +451,11 @@ export async function runCliAsync(
         };
       });
 
-      const result = await runBoundedActivation({
-        store,
-        activationStore,
-        gateway,
-        dispatcher,
+      const result = await service.runGoalActivation({
+        goalId,
         modelProvider,
-        ctx: {
-          goalId,
-          grantId: activeGrant.grantId,
-          caller: { principalId: activeGrant.principalId, principalKind: "agent_worker" },
-        },
-        clock,
         maxTurns: Number.isInteger(maxTurns) && maxTurns > 0 ? maxTurns : 6,
       });
-
       if (!result.ok) {
         return {
           exitCode: 1,
@@ -507,20 +463,18 @@ export async function runCliAsync(
           stderr: `Activation rejected (${result.code}): ${result.message}\n`,
         };
       }
-
       return {
         exitCode: 0,
         stdout: formatOut(
           asJson,
           {
-            recovery,
-            triggeredWakes,
+            recovery: started.recovery,
             activation: result.activation,
             deliverableIds: result.deliverableIds,
           },
           [
             `Activation ${result.activation.activationId}: status=${result.activation.status}, turns=${result.activation.turnsExecuted}`,
-            `Deliverables published: ${result.deliverableIds.length} | Recovered unknown: ${recovery.recoveredUnknownIds.length}`,
+            `Deliverables published: ${result.deliverableIds.length} | Recovered unknown: ${started.recovery.recoveredUnknownIds.length}`,
             `Final output: ${JSON.stringify(result.activation.finalOutput ?? null)}`,
           ],
         ),
@@ -534,27 +488,21 @@ export async function runCliAsync(
       stderr: `Unknown goal subcommand: ${String(sub)}\nRun with --help for usage.\n`,
     };
   } finally {
-    store.close();
+    await service.shutdown();
   }
 }
 
 function isDirectExecution(): boolean {
   const entry = process.argv[1];
-  if (!entry) {
-    return false;
-  }
+  if (!entry) return false;
   return resolve(entry) === fileURLToPath(import.meta.url);
 }
 
 if (isDirectExecution()) {
   runCliAsync(process.argv.slice(2))
     .then((result) => {
-      if (result.stdout) {
-        process.stdout.write(result.stdout);
-      }
-      if (result.stderr) {
-        process.stderr.write(result.stderr);
-      }
+      if (result.stdout) process.stdout.write(result.stdout);
+      if (result.stderr) process.stderr.write(result.stderr);
       process.exitCode = result.exitCode;
     })
     .catch((err) => {

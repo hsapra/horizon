@@ -39,6 +39,7 @@ import {
   createSessionStore,
   extractRequestToken,
   filterStateForCaller,
+  hydrateLiveSession,
   isBusEventVisibleToCaller,
 } from "./sessions.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
@@ -180,12 +181,15 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         userId: setupAdminId,
         name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
         role,
-        teams: adminMember && role !== "admin" ? memberTeams(adminMember) : orgMeta.teams,
+        teams: adminMember ? memberTeams(adminMember) : [],
         createdAtMs: 0,
       };
     },
   });
-  const resolveCaller = sessionStore.resolveRequest;
+  const resolveCaller: RouteContext["resolveCaller"] = (req, queryToken) => {
+    const raw = sessionStore.resolveRequest(req, queryToken);
+    return raw ? hydrateLiveSession(raw, state) : null;
+  };
   let server: Server | null = null;
   const DOCTOR_CACHE_TTL_MS = 60_000;
   let doctorCache: { readonly report: HostDoctorReport; readonly fetchedAtMs: number } | null =
@@ -240,8 +244,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      const liveSession = sessionStore.resolveToken(rawToken);
-      if (!liveSession) {
+      const rawSession = sessionStore.resolveToken(rawToken);
+      if (!rawSession) {
         // Session was revoked while SSE stream was open.
         try {
           res.end();
@@ -251,7 +255,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      if (!isBusEventVisibleToCaller(evt, liveSession)) {
+      const liveSession = hydrateLiveSession(rawSession, state);
+      if (!isBusEventVisibleToCaller(evt, liveSession, goals.access)) {
         continue;
       }
       try {

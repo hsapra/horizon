@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { type OrgMember, memberTeams } from "@horizon/core";
+import { type OrgMember, memberTeams, teamSlug } from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
-import { type SessionRole, teamSlug } from "../sessions.js";
+import { type SessionRole, roleFromLabel } from "../sessions.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
 import {
   type InvitePayload,
@@ -12,19 +12,10 @@ import {
   sendJson,
 } from "./context.js";
 
+export { roleFromLabel };
+
 function roleLabelFor(role: SessionRole): string {
   return role === "admin" ? "Org Admin" : role === "builder" ? "Crew Builder" : "Team Member";
-}
-
-export function roleFromLabel(label: string): SessionRole {
-  const lower = label.trim().toLowerCase();
-  if (lower.includes("admin") || lower.includes("owner")) {
-    return "admin";
-  }
-  if (lower.includes("builder")) {
-    return "builder";
-  }
-  return "member";
 }
 
 function parseSessionRole(raw: unknown): SessionRole | null {

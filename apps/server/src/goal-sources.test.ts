@@ -28,13 +28,18 @@ function fixture() {
   return { ctx, state, dataDir };
 }
 
-it("only offers explicit HTTPS repository links and rechecks membership and personal access", async () => {
+it("only offers explicit HTTPS repository links and rechecks membership and connection scope", async () => {
   const { ctx, state } = fixture();
-  ctx.secretVault.setNamed("github", "shared");
   ctx.secretVault.setNamed("personal:other:github", "other");
   expect(() => goalSources(ctx, owner, url)).toThrow("Connect");
   const slot = `personal:${owner}:github`;
   ctx.secretVault.setNamed(slot, "personal");
+  expect(() => goalSources(ctx, owner, url, false)).toThrow("company GitHub");
+  ctx.secretVault.setNamed("github", "shared");
+  expect(goalSources(ctx, owner, url, false).map((s) => s.id)).toEqual([
+    "github.actions.v2:acme/app",
+  ]);
+  ctx.secretVault.deleteNamed("github");
   expect(
     goalSources(
       ctx,

@@ -4,8 +4,15 @@ import {
   type GoalProposal,
   type GoalSource,
   goalHealth,
+  isPrivateCrew,
 } from "@horizon/core";
-import { type Activation, GoalConflict, type GoalStore, digest } from "./goal-store.js";
+import {
+  type Activation,
+  GoalConflict,
+  type GoalStore,
+  digest,
+  goalAccessOf,
+} from "./goal-store.js";
 
 export function parseLesson(
   input: unknown,
@@ -104,17 +111,20 @@ export function reviewLesson(
   task: Activation,
   seq: number,
   action: "share" | "withdraw",
+  actor?: string,
 ) {
   const goal = store.view(task);
   const item = lessons(store, goal).find((l) => l.seq === seq);
   if (!item || !goal.source || (action !== "share" && action !== "withdraw"))
     throw new GoalConflict("Unknown lesson.");
-  if (action === "withdraw") return store.record(task, action, { lesson: seq });
+  if (action === "withdraw")
+    return store.record(task, action, { lesson: seq, ...(actor ? { actor } : {}) });
   if (item.shared || contradicted(item) || !["active", "paused"].includes(task.state))
     throw new GoalConflict("This lesson cannot be shared.");
   const { kind, text, forecast, reading, learnedAt } = item;
   store.record(task, action, {
     lesson: seq,
+    ...(actor ? { actor } : {}),
     source: digest(goal.source),
     hash: digest([goal.source, reading, { kind, text, forecast }, learnedAt]),
   });
@@ -126,7 +136,7 @@ export function recall(
   key: string,
   source: GoalSource,
   reading: number,
-  authorized: (owner: string, source: GoalSource) => unknown,
+  authorized: (owner: string, source: GoalSource, isPrivate: boolean) => unknown,
 ) {
   // Recovery consumes the previously confirmed operation, even if a share
   // changed meanwhile. invoke still verifies the complete input hash. This
@@ -159,7 +169,7 @@ export function recall(
   const shared = records.flatMap((row) => {
     const peer = store.task(String(row.goal));
     try {
-      if (!authorized(peer.owner, source)) return [];
+      if (!authorized(peer.owner, source, isPrivateCrew(goalAccessOf(peer)))) return [];
     } catch (error) {
       if (error instanceof GoalConflict) return [];
       throw error;

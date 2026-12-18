@@ -186,7 +186,7 @@ export async function handlePublicSetupRoutes(
       userId: SETUP_ADMIN_ID,
       name: adminName,
       role: "admin",
-      teams,
+      teams: [teams[0] ?? "Engineering"],
     });
     await ctx.bus.publish({
       topic: "org.initialized",

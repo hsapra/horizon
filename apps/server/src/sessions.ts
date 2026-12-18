@@ -1,8 +1,16 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { BusEvent } from "@horizon/bus";
-import type { HorizonWorkbenchState } from "@horizon/core";
+import {
+  type GoalAccessTarget,
+  type HorizonWorkbenchState,
+  crewAccessLevel,
+  memberTeams,
+  teamSlug,
+} from "@horizon/core";
 import type { EncryptedHostVault } from "./vault.js";
+
+export { teamSlug };
 
 const SESSIONS_VAULT_KEY = "control-plane:sessions";
 
@@ -23,16 +31,34 @@ export interface SessionStoreOptions {
   readonly nowMs?: () => number;
 }
 
-export function normalizeTeam(team: string): string {
-  return team.trim().toLowerCase();
+export function roleFromLabel(label: string): SessionRole {
+  const lower = label.trim().toLowerCase();
+  if (lower.includes("admin") || lower.includes("owner")) {
+    return "admin";
+  }
+  if (lower.includes("builder")) {
+    return "builder";
+  }
+  return "member";
 }
 
-export function teamSlug(team: string): string {
-  return team
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+export function hydrateLiveSession(
+  session: AuthenticatedSession,
+  state: HorizonWorkbenchState,
+): AuthenticatedSession {
+  const member = state.orgMembers.find((m) => m.id === session.userId);
+  if (!member) {
+    return {
+      ...session,
+      teams: [],
+    };
+  }
+  return {
+    ...session,
+    name: member.name,
+    role: roleFromLabel(member.role),
+    teams: memberTeams(member),
+  };
 }
 
 export interface SessionStore {
@@ -228,18 +254,29 @@ export function filterStateForCaller(
 }
 
 /**
- * Enforces per-user and per-team isolation on live SSE Global Event Bus streams:
+ * Enforces per-user, per-team, and per-goal isolation on live SSE Global Event Bus streams:
  * - personal events (`targetScope: "personal/<userId>"` or `payload.scope === "personal"`)
  *   are delivered strictly to their owning user's SSE connections.
+ * - goal events (`targetScope: "goal/<goalId>"`)
+ *   are delivered strictly to callers who currently have read access to that goal.
  * - team events (`targetScope: "team/<teamSlug>"` or `payload.scope === "team"`)
  *   are delivered strictly to members of that team and org admins.
  */
 export function isBusEventVisibleToCaller(
   evt: BusEvent,
   caller: AuthenticatedSession | null,
+  goalAccess?: (goalId: string) => GoalAccessTarget | null,
 ): boolean {
   if (!caller) {
     return false;
+  }
+  if (evt.targetScope.startsWith("goal/")) {
+    const goalId = evt.targetScope.slice("goal/".length).trim();
+    const target = goalId ? goalAccess?.(goalId) : null;
+    if (!target) {
+      return false;
+    }
+    return crewAccessLevel(target, caller) !== "none";
   }
   const payload =
     evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)

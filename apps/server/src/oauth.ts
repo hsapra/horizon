@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { teamSlug } from "@horizon/core";
 import {
   type OAuthAccountEntry,
   type OAuthAccountPool,
@@ -7,7 +8,6 @@ import {
   parseOAuthAccountPool,
   resolveOAuthAccessToken,
 } from "@horizon/proxy";
-import { teamSlug } from "./sessions.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 const PENDING_STATE_TTL_MS = 10 * 60 * 1_000;

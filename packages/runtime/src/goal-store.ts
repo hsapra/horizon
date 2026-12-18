@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
+  type CrewAudience,
   GOAL_BUDGET_MICRO_USD,
   type Goal,
+  type GoalAccessTarget,
   type GoalAction,
   type GoalSample,
   type GoalSource,
@@ -13,6 +15,7 @@ import {
   evaluateGoal,
   goalHealth,
   isGoalBudget,
+  normalizeCrewAudience,
 } from "@horizon/core";
 import type { LlmChatResponse } from "@horizon/proxy";
 import { decisionJson } from "./runner.js";
@@ -24,9 +27,32 @@ export type Activation = Pick<Goal, "id" | "objective" | "state" | "revision"> &
   due: number | null;
   checked: number | null;
   blocker: string | null;
+  viewers: string | null;
+  editors: string | null;
 };
 
 export class GoalConflict extends Error {}
+export class GoalForbidden extends GoalConflict {}
+
+export function parseAudience(
+  raw: string | null | undefined,
+  owner: string,
+): CrewAudience | undefined {
+  if (!raw) return undefined;
+  return normalizeCrewAudience(JSON.parse(raw) as CrewAudience, owner);
+}
+
+export function goalAccessOf(
+  task: Pick<Activation, "owner" | "viewers" | "editors">,
+): GoalAccessTarget {
+  const viewers = parseAudience(task.viewers, task.owner);
+  const editors = parseAudience(task.editors, task.owner);
+  return {
+    owner: task.owner,
+    ...(viewers ? { viewers } : {}),
+    ...(editors ? { editors } : {}),
+  };
+}
 
 export function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -59,6 +85,7 @@ export function contractHash(
 
 type EventKind =
   | GoalAction
+  | "access"
   | "source"
   | "create"
   | "intent"
@@ -100,7 +127,8 @@ export class GoalStore {
           id TEXT PRIMARY KEY, owner TEXT NOT NULL, objective TEXT NOT NULL,
           state TEXT NOT NULL CHECK(state IN ('draft','active','paused','cancelling','closed')),
           revision INTEGER NOT NULL DEFAULT 1, generation INTEGER NOT NULL DEFAULT 1,
-          pending TEXT, due INTEGER, checked INTEGER, blocker TEXT
+          pending TEXT, due INTEGER, checked INTEGER, blocker TEXT,
+          viewers TEXT, editors TEXT
         ) STRICT;
         CREATE TABLE operations (
           goal TEXT NOT NULL REFERENCES goals(id), key TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -127,9 +155,15 @@ export class GoalStore {
         CREATE UNIQUE INDEX root ON tasks(reading) WHERE parent IS NULL;
         CREATE UNIQUE INDEX contract ON events(goal,revision,kind) WHERE kind IN ('source','proposal','approve');
         CREATE INDEX due_goals ON goals(due) WHERE due IS NOT NULL;
-        PRAGMA user_version=1;
+        PRAGMA user_version=2;
       `);
-      else if (version !== 1) throw new Error("Unsupported measured goal database version");
+      else if (version === 1)
+        db.exec(`
+        ALTER TABLE goals ADD COLUMN viewers TEXT;
+        ALTER TABLE goals ADD COLUMN editors TEXT;
+        PRAGMA user_version=2;
+      `);
+      else if (version !== 2) throw new Error("Unsupported measured goal database version");
       if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Invalid goal references");
       this.epoch = Number(
         db.prepare("UPDATE runtime SET epoch=epoch+1 RETURNING epoch").get()?.epoch,
@@ -392,9 +426,13 @@ export class GoalStore {
     const invalid = proposal && !valid;
     const { spentMicroUsd, heldMicroUsd } = this.balance(id);
     const roles = this.responsibilities(task);
+    const access = goalAccessOf(task);
     return {
       ...(valid && roles.length ? { responsibilities: roles } : {}),
       id,
+      owner: task.owner,
+      ...(access.viewers ? { viewers: access.viewers } : {}),
+      ...(access.editors ? { editors: access.editors } : {}),
       revision,
       state,
       source,

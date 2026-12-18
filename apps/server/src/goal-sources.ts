@@ -36,7 +36,20 @@ function checkOwner(ctx: SourceContext, owner: string) {
     throw new GoalConflict("Goal owner no longer has access.");
 }
 
-export function goalSources(ctx: SourceContext, owner: string, context: string): GoalSource[] {
+function missingGitHubError(isPrivate: boolean): GoalConflict {
+  return new GoalConflict(
+    isPrivate
+      ? "Connect your GitHub account in Settings and retry."
+      : "Connect the company GitHub account in Settings and retry.",
+  );
+}
+
+export function goalSources(
+  ctx: SourceContext,
+  owner: string,
+  context: string,
+  isPrivate = true,
+): GoalSource[] {
   checkOwner(ctx, owner);
   const choices: GoalSource[] = [];
   const repos = new Set<string>();
@@ -49,8 +62,8 @@ export function goalSources(ctx: SourceContext, owner: string, context: string):
       ?.toLowerCase();
     if (repo && isRepo(repo)) repos.add(repo);
   }
-  if (repos.size && !resolveScopedConnectorSecret(ctx.secretVault, "github", owner)) {
-    throw new GoalConflict("Connect your GitHub account in Settings and retry.");
+  if (repos.size && !resolveScopedConnectorSecret(ctx.secretVault, "github", owner, isPrivate)) {
+    throw missingGitHubError(isPrivate);
   }
   for (const repo of repos) {
     choices.push({
@@ -62,13 +75,13 @@ export function goalSources(ctx: SourceContext, owner: string, context: string):
   return choices;
 }
 
-function authorize(ctx: SourceContext, owner: string, source: GoalSource) {
+function authorize(ctx: SourceContext, owner: string, source: GoalSource, isPrivate = true) {
   checkOwner(ctx, owner);
   const prefix = [github, githubV1].find((id) => source.id.startsWith(id));
   const repo = prefix && source.id.slice(prefix.length);
   if (!repo || !isRepo(repo)) throw new GoalConflict("Unknown measurement source.");
-  const token = resolveScopedConnectorSecret(ctx.secretVault, "github", owner);
-  if (!token) throw new GoalConflict("Connect your GitHub account in Settings and retry.");
+  const token = resolveScopedConnectorSecret(ctx.secretVault, "github", owner, isPrivate);
+  if (!token) throw missingGitHubError(isPrivate);
   return { repo, token, legacy: prefix === githubV1 };
 }
 
@@ -76,8 +89,9 @@ export function checkGoalSource(
   ctx: SourceContext,
   owner: string,
   source: GoalSource | null,
+  isPrivate = true,
 ): void {
-  if (source) authorize(ctx, owner, source);
+  if (source) authorize(ctx, owner, source, isPrivate);
   else checkOwner(ctx, owner);
 }
 
@@ -85,8 +99,9 @@ export async function readGoalEvidence(
   ctx: SourceContext,
   owner: string,
   source: GoalSource,
+  isPrivate = true,
 ): Promise<readonly GoalSample[]> {
-  const { repo, token, legacy } = authorize(ctx, owner, source);
+  const { repo, token, legacy } = authorize(ctx, owner, source, isPrivate);
   const samples: GoalSample[] = [];
   const runs = await readWorkflowRuns(repo, token, ctx.fetchImpl).catch(() => {
     throw new GoalConflict(
@@ -114,8 +129,13 @@ export async function readGoalEvidence(
 
 // Only the selected source's read surface is eligible for approval. Never pass
 // a model-supplied repository, user or connector token to a handler.
-export function goalTools(ctx: SourceContext, owner: string, source: GoalSource): GoalTool[] {
-  const access = authorize(ctx, owner, source);
+export function goalTools(
+  ctx: SourceContext,
+  owner: string,
+  source: GoalSource,
+  isPrivate = true,
+): GoalTool[] {
+  const access = authorize(ctx, owner, source, isPrivate);
   const tools: GoalTool[] = createGitHubConnectorTools({
     fetchImpl: (url, init) =>
       ctx.fetchImpl(url, { ...init, redirect: "error", signal: AbortSignal.timeout(15000) }),
@@ -125,30 +145,35 @@ export function goalTools(ctx: SourceContext, owner: string, source: GoalSource)
         def.effect === "read" &&
         ["github.listIssues", "github.listPullRequests"].includes(def.name),
     )
-    .map((def) => ({
-      name: def.name,
-      effect: def.effect,
-      scope: "personal",
-      description: `${def.description} · ${access.repo}`,
-      inputSchema: '{state: "open" | "closed" | "all"}',
-      validate: (args) =>
-        Object.keys(args).length === 1 &&
-        ["open", "closed", "all"].some((state) => args.state === state),
-      async execute({ state }, operationId) {
-        const { repo } = authorize(ctx, owner, source);
-        const response = await invokeLiveTool({
-          def,
-          crewId: source.id,
-          runId: operationId,
-          userId: owner,
-          secretVault: ctx.secretVault,
-          nowSec: Math.floor(Date.now() / 1000),
-          args: { repo, state, limit: 10 },
-        });
-        if (!response.ok) throw new Error("Connector unavailable.");
-        return response.result;
-      },
-    }));
+    .map((def) => {
+      // Preserve an approved service tool grant when a shared goal becomes private in place.
+      const pinnedScope = source.tools?.find((t) => t.tool === def.name)?.scope;
+      return {
+        name: def.name,
+        effect: def.effect,
+        scope: isPrivate ? (pinnedScope ?? "personal") : "service",
+        description: `${def.description} · ${access.repo}`,
+        inputSchema: '{state: "open" | "closed" | "all"}',
+        validate: (args) =>
+          Object.keys(args).length === 1 &&
+          ["open", "closed", "all"].some((state) => args.state === state),
+        async execute({ state }, operationId) {
+          const { repo } = authorize(ctx, owner, source, isPrivate);
+          const response = await invokeLiveTool({
+            def,
+            crewId: source.id,
+            runId: operationId,
+            userId: owner,
+            isPrivate,
+            secretVault: ctx.secretVault,
+            nowSec: Math.floor(Date.now() / 1000),
+            args: { repo, state, limit: 10 },
+          });
+          if (!response.ok) throw new Error("Connector unavailable.");
+          return response.result;
+        },
+      };
+    });
   const image = process.env.HORIZON_REPORT_IMAGE;
   if (image && /^sha256:[a-f0-9]{64}$/.test(image)) tools.push(evidenceReport(source, image));
   return tools;

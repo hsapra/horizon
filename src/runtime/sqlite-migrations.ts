@@ -265,6 +265,21 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
       CREATE INDEX IF NOT EXISTS idx_wake_conditions_status ON wake_conditions(status);
     `,
   },
+  {
+    version: 3,
+    name: "003_acceptance_contracts",
+    sql: `
+      CREATE TABLE IF NOT EXISTS acceptance_contracts (
+        acceptance_ref TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        contract_version INTEGER NOT NULL,
+        spec_json TEXT NOT NULL,
+        approved_by TEXT NOT NULL,
+        approved_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_acceptance_contracts_goal ON acceptance_contracts(goal_id);
+    `,
+  },
 ];
 
 export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {

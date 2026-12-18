@@ -1,17 +1,17 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 7 verified & checkpointed; advancing sequentially through Sessions 8–15.
+> **Status:** In progress — Session 8 verified & checkpointed; advancing sequentially through Sessions 9–15.
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 7 — Model-Driven Bounded Execution, Persistent Wake Conditions & Usable Goal CLI
-- **Sessions In Progress / Pending:** Sessions 8–15 (next: Session 8 Independent Measurement & Goal Reconciliation)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–7; `419` lines headroom)
-- **Last Verified Gate:** Biome 56 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **18/18 files, 69/69 tests passed**
+- **Highest Successfully Completed Session:** Session 8 — Independent Measurement Contracts, Anti-Gaming & Goal Reconciliation
+- **Sessions In Progress / Pending:** Sessions 9–15 (next: Session 9 Failure Atlas & Single-Agent Benchmark Comparison)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–8; `419` lines headroom)
+- **Last Verified Gate:** Biome 59 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **19/19 files, 72/72 tests passed**
 - **Actual Blockers:** None currently. Live LLM model evaluation remains explicitly pending (\$0 external API budget).
 
 ---
@@ -106,6 +106,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 7 — Model-Driven Execution & Usable Goal CLI
+- **Checkpoint Commit:** `582981d`
 - **Hypothesis:** A single-agent bounded activation loop backed by a minimal model-provider contract, strict output validation, grant-filtered capability discovery, version-pinned activations (`I10`), persistent SQLite wake conditions, and a real persistent goal CLI (`create`, `run`, `inspect`, `pause`, `resume`, `cancel`) enables free-form adaptive execution over RepoProbe and read-only local repositories with zero hardcoded research/plan/execute workflow states in the kernel.
 - **Files Added / Changed:**
   - Added: `src/runtime/model-provider.ts`, `src/runtime/activation-store.ts`, `src/runtime/agent-runner.ts`, `src/runtime/repo-inspect-capabilities.ts`, `tests/agent-runner.test.ts`, `tests/cli-goals.test.ts`
@@ -117,6 +118,20 @@ Adapters & Independent Environments
   - Full CLI lifecycle (`goal create`, `goal run`, `goal inspect`, `goal pause`, blocked run while paused, `goal resume`, `goal cancel`) verified against persistent SQLite.
 - **Known Limitations (Session 7):**
   - Default CLI `goal run` executes a deterministic local repository inspector (`$0` cost); live external LLM provider evaluation remains explicitly labeled **pending** until an explicit API budget is authorized.
+
+---
+
+### Session 8 — Independent Measurement & Goal Reconciliation
+- **Hypothesis:** An immutable SQLite acceptance-contract evaluator and domain-agnostic observation/timer reconciler sitting cleanly above the pure kernel enforces higher-is-better and lower-is-better criteria, freshness windows, contradiction detection, anti-gaming companion guardrails, draft read-only clarification, maintenance-vs-finite closure, and bounded stopping conditions without embedding domain strategy in the reconciler or kernel.
+- **Files Added / Changed:**
+  - Added: `src/runtime/acceptance.ts`, `src/runtime/reconciler.ts`, `tests/measurement-reconciler.test.ts`
+  - Changed: `src/runtime/sqlite-migrations.ts` (Migration `003_acceptance_contracts`), `specs/INVARIANTS.md`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Verification Results:**
+  - `tests/measurement-reconciler.test.ts` (3/3 tests): verified `lower_is_better` + `higher_is_better` + qualitative criteria, `unmeasured`, `stale` (> `maxAgeSeconds`), contradictory multi-source observations (`inconclusive`), metric gaming via companion `error_rate` guardrail breach (`guard_breached`), targeted post-breach remediation closing finite goal, maintenance (`keep_active`) goal remaining active across pass/degrade fluctuations while waking observation-suspended work, bounded stopping (`maxConsecutiveRejections`) on infeasible objective, timer reconciliation tick, and strictly read-only `draft` clarification (`DRAFT_MUTATION_DENIED` on writes).
+  - Full verification suite: Biome 59 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **19/19 files, 72/72 tests passed**.
+- **Known Limitations (Session 8):**
+  - Observation ingestion currently relies on explicit trusted evaluator calls (`recordMeasurementAndReconcile`); external telemetry webhooks/pollers remain deferred.
 
 ---
 

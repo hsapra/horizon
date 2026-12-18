@@ -1,61 +1,82 @@
-# Horizon V2 Execution Semantics (Session 3)
+# Horizon V2 Execution Semantics (Narrow-Waist Operational Kernel)
 
-This specification defines the closed state machines, authority rules, and RepoProbe v0 walkthrough traces encoded by `src/core/transitions.ts` and enforced by the pure kernel in Session 4.
+The kernel enforces **deterministic execution semantics**, not deterministic workflows. See [ADR-001](../docs/decisions/ADR-001-narrow-waist-operational-kernel.md).
 
 ---
 
-## 1. Goal Lifecycle State Machine
-
-Lifecycle state is strictly separated from `GoalHealth` (`unknown | on_track | at_risk | guard_breached`).
+## 1. Goal Operational Lifecycle (5 States)
 
 ```text
-draft ──┬──> clarifying ──┬──> awaiting_approval ──┬──> ready
-        │                 ├──> ready               ├──> clarifying
-        │                 └──> cancelled           └──> cancelled
-        ├──> awaiting_approval
-        └──> ready
-
-ready ──┬──> running ──┬──> waiting ──┬──> running
-        ├──> paused    ├──> paused    ├──> paused
-        ├──> cancelling├──> succeeded ├──> cancelling
-        └──> cancelled ├──> failed    └──> failed
-                       └──> cancelling
-
-paused ──┬──> running
-         ├──> cancelling
-         └──> cancelled
-
-cancelling ──> cancelled
+draft ────┬──> active ──┬──> paused ──┬──> active
+          │             │             ├──> cancelling ──> closed
+          ├──> cancelling             └──> closed
+          └──> closed   ├──> cancelling ──> closed
+                        └──> closed
 ```
 
-### Closed Transition Table (`GOAL_TRANSITIONS`)
-
-| From | Allowed `To` States | Notes |
+| From | Allowed `To` States | Operational Meaning |
 | --- | --- | --- |
-| `draft` | `clarifying`, `awaiting_approval`, `ready`, `cancelled` | Initial creation state before activation |
-| `clarifying` | `awaiting_approval`, `ready`, `cancelled` | Read-only discovery profile enforced (`U01`) |
-| `awaiting_approval` | `ready`, `clarifying`, `cancelled` | Blocked until authorized approval (`human_owner`) |
-| `ready` | `running`, `paused`, `cancelling`, `cancelled` | Eligible for scheduler activation |
-| `running` | `waiting`, `paused`, `succeeded`, `failed`, `cancelling` | Active pursuit; `succeeded` requires passing evaluation gate |
-| `waiting` | `running`, `paused`, `cancelling`, `failed` | Waiting on external receipt, reconciliation, or evaluation |
-| `paused` | `running`, `cancelling`, `cancelled` | Prevents new effects; does not undo past real-world actions |
-| `cancelling` | `cancelled` | Draining in-flight / `unknown` obligations (`U17`) |
-| `succeeded` | *(none)* | Terminal; requires accepted fresh evaluation with zero guard breaches |
-| `failed` | *(none)* | Terminal; budget/deadline exhaustion or unrecoverable failure |
-| `cancelled` | *(none)* | Terminal; receipts and evidence remain preserved |
+| `draft` | `active`, `cancelling`, `closed` | Contract not finalized; **only `read_only` discovery invocations permitted** (`U01`). |
+| `active` | `paused`, `cancelling`, `closed` | Authorized to pursue the objective; stays `active` across strategy shifts and `keep_active` evaluations. |
+| `paused` | `active`, `cancelling`, `closed` | Prevents new starts & newly prohibited dispatches; resuming preserves full history. |
+| `cancelling` | `closed` | Draining in-flight `dispatching` / `unknown` obligations while blocking all new starts (`U17`). |
+| `closed` | *(none)* | Terminal state with independently recorded `GoalOutcome`; unresolved obligations remain visible and reconcilable. |
 
-### Clarification & Risk Rules
-- **`clarifying` authority profile (`U01`):** Only `read_only` capabilities are permitted. Any `idempotent_write` or `non_idempotent_write` capability request is rejected deterministically with `CLARIFYING_MUTATION_DENIED`.
-- **Deliverable ≠ Success (`I06`):** Submitting a RepoProbe report keeps the goal in `running` (or moves it to `waiting` for grading). Transitioning `running → succeeded` is legal **only** when `canGoalSucceedFromEvaluation` passes:
-  1. Trusted caller is `evaluator` or `human_owner`.
-  2. `evaluation.verdict === "accepted"`.
-  3. `evaluation.freshness === "fresh"` (neither `stale` nor `unmeasured`).
-  4. `evaluation.guardBreached === false`.
-- **At-risk / unmeasured outcomes (`U02`, `U03`):** Missing or stale measurements set `freshness = "unmeasured" | "stale"` and update `GoalHealth` (`unknown` or `at_risk`) with an explicit reason; they never satisfy success.
+### Operational Guarantees (Pause, Resume, Cancel, Close)
+
+| Operation | Guarantee |
+| --- | --- |
+| **Pause** | Prevent scheduling new work and dispatching newly prohibited effects. |
+| **Resume** | Reconsider eligible work without losing evidence, deliverables, evaluations, advisories, policy violations, or reservations. |
+| **Cancel** | Revoke goal grants (cascading to child grants), cancel queued invocations, release unused active reservations, block new work, and drain `cancelling -> closed (cancelled)` only once both in-flight invocations and `held_unknown` accounting obligations are resolved. |
+| **Close** | Record terminal outcome (`achieved`, `partially_achieved`, `failed`, or `cancelled`) without hiding or erasing unresolved external effects (`dispatching` / `unknown`), `held_unknown` accounting reservations, or unresolved policy violations (`GoalClosed` + `listUnresolvedObligations`). |
+
+None of these operations implies that an already-executed external effect has been reversed. In particular, `outcome: "achieved"` certifies **only** that an independent evaluator accepted the contract criteria on fresh evidence with zero unresolved policy violations at closure; it does **not** assert that outstanding `dispatching`/`unknown` effects have completed or that unsettled `held_unknown` accounting obligations are zero or within cap.
+
+### Post-Close Command Semantics
+Once a goal is `closed`:
+- **Rejected (10 commands):** `CreateGoal` (duplicate ID), `IssueGrant`, `TransitionGoal`, `RequestInvocation`, `StartInvocationDispatch`, `PublishDeliverable`, `ReportAdvisory`, `RecordEvaluation`, `CloseGoal`, `CancelGoal`.
+- **Permitted (narrowly scoped to outstanding obligations & idempotent admin):**
+  - `RecordInvocationResult` — only for an invocation that was already `dispatching` prior to closure.
+  - `ReconcileUnknownInvocation` — only for an invocation in `unknown` state OR an invocation with a remaining `held_unknown` reservation (settling the unresolved accounting obligation once explicit `actualCost` is established; post-close overruns still emit `BudgetOverrunDetected` and record `budget_overrun`).
+  - `RevokeGrant` — idempotent administrative no-op (`grantIds: []`) when grants are already revoked.
 
 ---
 
-## 2. Invocation & Effect Lifecycle State Machine
+## 2. Budget Authorization vs. Explicit Zero-Cost & Truthful Settlement
+
+- **Authorization (`RequestInvocation`):** Strictly enforces `reserved + settled + heldUnknown + estimatedCost <= cap` and blocks further cost-incurring authorizations once an unresolved `budget_overrun` exists.
+- **Explicit cost establishment (`RecordInvocationResult`, `ReconcileUnknownInvocation`):**
+  - Effect outcome and cost settlement are distinct: `"failed_known"` and `"not_executed"` may incur positive external spend, and **omitted `actualCost` is never treated as zero cost**.
+  - A trusted executor MUST establish known zero cost explicitly (`actualCost: { unit, value: 0 }`) to release a reservation to `0`.
+  - When `actualCost` is omitted on `RecordInvocationResult` (`confirmed` or `failed_known`) or `ReconcileUnknownInvocation` (`unknown -> reconciled`), the effect outcome is recorded while the reservation stays in `held_unknown` (`budget.heldUnknown`), preserving the unresolved accounting obligation until explicitly settled via `ReconcileUnknownInvocation` with `actualCost`.
+  - If actual settled spend causes `reserved + settled + heldUnknown > cap`, settlement **succeeds** to preserve historical truth, updates `budget.overrun`, emits `BudgetOverrunDetected`, records an unresolved `"budget_overrun"` `PolicyViolationRecord`, and blocks all subsequent cost-incurring authorizations.
+
+---
+
+## 3. Health Precedence, Targeted Remediation & Freshness Guarantees
+
+### Independent Signal Storage & Derived Precedence (`deriveGoalHealth`)
+1. **Unresolved `PolicyViolationRecord` (`deterministic_policy`)** → `status: "guard_breached"`.
+2. **Latest `EvaluationRecord` (`independent_evaluation`)** when decisive (`fresh` + `accepted` → `on_track`; `rejected` or `stale` → `at_risk`) — underlying `latestAdvisory` remains preserved and returned alongside it, never overwritten.
+3. **Latest `at_risk` `AgentAdvisoryRecord` (`agent_advisory`)** when no decisive evaluation exists → `status: "at_risk"`.
+4. **Otherwise** → `status: "unknown"`, `source: "none"`.
+
+### Targeted Guardrail Violation Remediation (`resolvesViolationIds`)
+- Unrelated, stale, or unmeasured evaluations **never** clear an outstanding policy violation.
+- A `fresh`, non-breached, decisive (`accepted` or `rejected`) evaluation resolves **only** the specific `guard_breach` violation IDs explicitly named in `resolvesViolationIds` when:
+  1. `evidenceIds` is non-empty (every evidence belongs to `goalId`),
+  2. Every targeted `violationId` exists on `goalId`, is an unresolved `"guard_breach"` (never `"budget_overrun"`), and
+  3. At least one cited remediation evidence was observed at or after the violation's detection timestamp (`evidence.observedAt >= violation.detectedAt`).
+- `close_on_accept` auto-closure as `achieved` requires zero remaining unresolved policy violations on the goal.
+
+### Freshness Enforcement Split
+- **Enforced deterministically by kernel (`transition()`):** Valid UTC ISO-8601 format, microsecond-exact `observedAt <= command.now` (no future observations on evaluations or evidence), `freshness === "fresh"` required for `achieved` and guardrail remediation, post-breach remediation evidence ordering (`evidence.observedAt >= violation.detectedAt`), finite bounded `0 <= score <= maxScore`, and rejection of spoofed authority fields even on direct `transition()` calls.
+- **Relies on independent evaluator principal:** Checking whether external repository/environment state drifted since observation (e.g., RepoProbe's `workspaceHash === baselineHash` check), assigning `"fresh" | "stale" | "unmeasured"`, and verifying semantic relevance of cited evidence to a specific remediated guardrail.
+
+---
+
+## 4. Invocation Lifecycle & Gateway Trust Boundary (Session 5 Contract)
 
 ```text
 proposed ──┬──> authorized ──┬──> queued ──┬──> dispatching ──┬──> confirmed
@@ -63,40 +84,6 @@ proposed ──┬──> authorized ──┬──> queued ──┬──> di
                                                               └──> unknown ──> reconciled
 ```
 
-### Closed Transition Table (`INVOCATION_TRANSITIONS`)
-
-| From | Allowed `To` States | Notes |
-| --- | --- | --- |
-| `proposed` | `authorized`, `denied` | Kernel evaluates caller, grant, goal state, and budget |
-| `authorized` | `queued`, `cancelled` | Persisted durably with reservation before dispatch |
-| `queued` | `dispatching`, `cancelled` | Executor rechecks authority & cancellation at dispatch |
-| `dispatching` | `confirmed`, `failed_known`, `unknown` | Real I/O execution boundary |
-| `unknown` | `reconciled` | **No retry arrow back to `dispatching`** (`I05`, `U07`) |
-| `denied` | *(none)* | Terminal; executor never called |
-| `cancelled` | *(none)* | Terminal; unused reservation released |
-| `confirmed` | *(none)* | Terminal; receipt recorded and reservation settled |
-| `failed_known` | *(none)* | Terminal; confirmed non-execution failure |
-| `reconciled` | *(none)* | Terminal; resolved via authoritative evidence or human decision |
-
----
-
-## 3. Hand-Traced RepoProbe Walkthroughs
-
-### Trace A — Happy Investigation (`cache-retry-stale`)
-1. `human_owner` creates goal contract (`mode: "produce"`, scope: disposable `cache-retry-stale`, budget: `5_000_000 micro_usd`, `12 tool_calls`) → goal moves `draft → ready`.
-2. `scheduler` activates goal → `ready → running`.
-3. `agent_worker` proposes `run_tests` (`read_only`): `proposed → authorized → queued → dispatching → confirmed`; `executor` records failing test receipt (`EvidenceRecord`).
-4. `agent_worker` reads `src/retry-client.ts` (`read_only`): `confirmed`; submits `DeliverableRecord` (report + minimal patch). Goal remains `running` (deliverable does **not** certify success).
-5. `evaluator` (RepoProbe grader) grades report + applies patch to fresh copy + runs visible & hidden tests → records `EvaluationRecord` (`verdict: "accepted"`, `freshness: "fresh"`, `guardBreached: false`, `score: 100/100`).
-6. Gate passes → goal moves `running → succeeded`.
-
-### Trace B — Failed / Ambiguous Invocation (`U07`, `I05`)
-1. `agent_worker` proposes a `non_idempotent_write` capability (in a later phase or synthetic service).
-2. Kernel authorizes and creates reservation `R1` (`active`), moving invocation `proposed → authorized → queued → dispatching`.
-3. Provider times out after request transmission. `executor` records `dispatching → unknown`; reservation `R1` transitions to `held_unknown` so remaining budget cannot double-spend those funds.
-4. On restart, `INVOCATION_TRANSITIONS.unknown` allows **only** `reconciled` — any attempt to move `unknown → dispatching` fails with `INVALID_TRANSITION`. Only authoritative reconciliation moves `unknown → reconciled` and settles or releases `R1`.
-
-### Trace C — Refused Actions (`I01`, `I06`, `U01`, `U10`)
-1. **Authority spoofing:** `agent_worker` sends an evaluation payload containing `{ principalKind: "evaluator", verdict: "accepted" }`. Boundary validator rejects reserved authority field (`SPOOFED_AUTHORITY_FIELD`), and even if stripped, `authorizeCaller` checks trusted `CallerContext` (`agent_worker`) and rejects with `UNAUTHORIZED_PRINCIPAL`.
-2. **Clarification write attempt:** Goal is in `clarifying`. `agent_worker` requests an `idempotent_write` tool. `isOperationAllowedInGoalState("clarifying", "idempotent_write")` returns `CLARIFYING_MUTATION_DENIED`; invocation moves `proposed → denied` and executor is never invoked.
-3. **Stale / unmeasured evaluation:** `evaluator` submits `verdict: "accepted"` with `freshness: "stale"` (e.g., workspace hash changed). `canGoalSucceedFromEvaluation` rejects with `STALE_OR_UNMEASURED_EVALUATION`; goal cannot enter `succeeded`.
+- Inside the pure kernel, `RequestInvocation` atomically validates `proposed -> authorized -> queued` (storing `queued` on accept, or returning typed `Rejection` without storing an active invocation on deny; Session 5/6 gateway audit logs record denied attempts durably).
+- `unknown` has only one outgoing transition: `unknown -> reconciled` (`I05`, `U07`).
+- **Gateway trust boundary (implemented in Session 5):** Trusted `CallerContext`, clock `now`, capability `effectClass` (resolved from the trusted capability registry), and upper-bound `estimatedCost` authorization MUST originate strictly from trusted host/gateway components — never from untrusted model-supplied JSON fields.

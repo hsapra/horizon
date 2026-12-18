@@ -33,33 +33,40 @@ npm run horizon -- --help
 - `npm run lint:fix` — Auto-fix safe Biome issues
 - `npm run typecheck` — Strict TypeScript check (`tsc --noEmit`)
 - `npm run test` — Vitest unit test suite
-- `npm run check` — Full local gate (`lint` + `typecheck` + `test`)
+- `npm run test:invariants` — Run core transition, validation, kernel, and seeded invariant fuzz suites
+- `npm run check:kernel` — Verify ≤ 2,600-line AST kernel enforcement budget (ADR-002) and pure-dependency boundaries
+- `npm run check` — Full local gate (`lint` + `typecheck` + `check:kernel` + `test`)
 - `npm run horizon -- [args]` — Run the Horizon V2 CLI
 - `npm run bench -- --suite repo-probe --system baseline --seed <1|2|3> [--live]` — Run RepoProbe v0 benchmark (`scripted` by default; `--live` uses `ANTHROPIC_API_KEY` if set or local `claude` CLI)
 
-## Current Layout (Session 3)
+## Current Layout (Session 4)
 
 ```text
 horizon/
+├── docs/decisions/
+│   ├── ADR-001-narrow-waist-operational-kernel.md # Narrow-waist operational kernel decision & review rule
+│   └── ADR-002-ast-kernel-enforcement-budget.md   # Honest AST-counted 2,600-line kernel budget decision
 ├── specs/
 │   ├── VISION.md                      # Mission, first wedge, and core distinctions
 │   ├── ONTOLOGY.md                    # Phase 1 runtime vocabulary and deferred scope
-│   ├── EXECUTION.md                   # Goal & invocation state machines and traces
+│   ├── EXECUTION.md                   # Goal & invocation state machines and trust boundary
 │   └── INVARIANTS.md                  # Live I01-I15 contract mapped to U01-U20
 ├── src/
 │   ├── core/                          # Pure IDs, safe integer amounts, types, transitions, validators
+│   ├── kernel/                        # Pure deterministic transition(state, command) kernel & projections
 │   └── cli/                           # Minimal CLI and benchmark runner entry points
+├── scripts/check-kernel.ts            # TypeScript AST kernel size ceiling & purity boundary gate
 ├── bench/
 │   ├── environments/repo-probe/       # Disposable RepoProbe v0 seeds and allowlisted tools
 │   ├── grader/                        # Protected hidden truth and independent grader
 │   ├── systems/                       # Kernel-independent B0 baseline and model clients
 │   └── results/                       # Sanitized baseline run manifests
-├── tests/                             # Unit, core matrix, boundary, grader, and baseline tests
+├── tests/                             # Unit, kernel, flexibility, state-aware fuzz, grader, and baseline tests
 ├── AGENTS.md                          # V2 engineering constitution and protected-path rules
 └── LICENSE                            # Apache 2.0
 ```
 
-Additional directories (`src/core/`, `src/kernel/`, `src/runtime/`, `bench/`, `docs/decisions/`) are introduced only in the sessions that add working code for them.
+Additional directories (such as `src/runtime/`) are introduced only in the sessions that add working code for them.
 
 ## Key Documents
 

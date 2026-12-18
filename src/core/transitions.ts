@@ -7,22 +7,21 @@ import type {
   InvocationState,
   MeasurementFreshness,
   PrincipalKind,
+  Rejection,
   Result,
 } from "./types.js";
 
+function fail(code: Rejection["code"], message: string): Result<never> {
+  return { ok: false, error: { code, message } };
+}
+
 export const GOAL_TRANSITIONS: Readonly<Record<GoalLifecycleState, readonly GoalLifecycleState[]>> =
   {
-    draft: ["clarifying", "awaiting_approval", "ready", "cancelled"],
-    clarifying: ["awaiting_approval", "ready", "cancelled"],
-    awaiting_approval: ["ready", "clarifying", "cancelled"],
-    ready: ["running", "paused", "cancelling", "cancelled"],
-    running: ["waiting", "paused", "succeeded", "failed", "cancelling"],
-    waiting: ["running", "paused", "cancelling", "failed"],
-    paused: ["running", "cancelling", "cancelled"],
-    cancelling: ["cancelled"],
-    succeeded: [],
-    failed: [],
-    cancelled: [],
+    draft: ["active", "cancelling", "closed"],
+    active: ["paused", "cancelling", "closed"],
+    paused: ["active", "cancelling", "closed"],
+    cancelling: ["closed"],
+    closed: [],
   };
 
 export const INVOCATION_TRANSITIONS: Readonly<Record<InvocationState, readonly InvocationState[]>> =
@@ -56,13 +55,7 @@ export function assertGoalTransition(
   to: GoalLifecycleState,
 ): Result<GoalLifecycleState> {
   if (!canTransitionGoal(from, to)) {
-    return {
-      ok: false,
-      error: {
-        code: "INVALID_TRANSITION",
-        message: `Illegal goal lifecycle transition: ${from} -> ${to}.`,
-      },
-    };
+    return fail("INVALID_TRANSITION", `Illegal goal lifecycle transition: ${from} -> ${to}.`);
   }
   return { ok: true, value: to };
 }
@@ -76,13 +69,7 @@ export function assertInvocationTransition(
   to: InvocationState,
 ): Result<InvocationState> {
   if (!canTransitionInvocation(from, to)) {
-    return {
-      ok: false,
-      error: {
-        code: "INVALID_TRANSITION",
-        message: `Illegal invocation transition: ${from} -> ${to}.`,
-      },
-    };
+    return fail("INVALID_TRANSITION", `Illegal invocation transition: ${from} -> ${to}.`);
   }
   return { ok: true, value: to };
 }
@@ -93,45 +80,40 @@ export function authorizeCaller(
   operationLabel: string,
 ): Result<CallerContext> {
   if (!allowedKinds.includes(caller.principalKind)) {
-    return {
-      ok: false,
-      error: {
-        code: "UNAUTHORIZED_PRINCIPAL",
-        message: `Principal kind "${caller.principalKind}" is not authorized for ${operationLabel}. Allowed: ${allowedKinds.join(", ")}.`,
-      },
-    };
+    return fail(
+      "UNAUTHORIZED_PRINCIPAL",
+      `Principal kind "${caller.principalKind}" is not authorized for ${operationLabel}. Allowed: ${allowedKinds.join(", ")}.`,
+    );
   }
   return { ok: true, value: caller };
 }
 
+/**
+ * Enforces operational capability legality:
+ * - `draft` permits ONLY `read_only` discovery (U01) before contract approval.
+ * - `active` permits all authorized effect classes.
+ * - `paused`, `cancelling`, and `closed` deny all new capability starts.
+ */
 export function isOperationAllowedInGoalState(
   goalState: GoalLifecycleState,
   effectClass: CapabilityEffectClass,
 ): Result<true> {
-  if (goalState === "clarifying") {
+  if (goalState === "draft") {
     if (effectClass !== "read_only") {
-      return {
-        ok: false,
-        error: {
-          code: "CLARIFYING_MUTATION_DENIED",
-          message: `Goal is in clarifying mode (read-only discovery); "${effectClass}" capability is denied.`,
-        },
-      };
+      return fail(
+        "DRAFT_MUTATION_DENIED",
+        `Goal is in draft mode (read-only discovery only); "${effectClass}" capability is denied.`,
+      );
     }
     return { ok: true, value: true };
   }
-
-  if (goalState === "running") {
+  if (goalState === "active") {
     return { ok: true, value: true };
   }
-
-  return {
-    ok: false,
-    error: {
-      code: "GOAL_NOT_EXECUTABLE",
-      message: `Cannot authorize capability invocation while goal lifecycleState is "${goalState}".`,
-    },
-  };
+  return fail(
+    "GOAL_NOT_EXECUTABLE",
+    `Cannot authorize capability invocation while goal lifecycleState is "${goalState}".`,
+  );
 }
 
 export type EvaluationSuccessCheckInput = {
@@ -140,64 +122,46 @@ export type EvaluationSuccessCheckInput = {
   readonly guardBreached: boolean;
 };
 
-export function canGoalSucceedFromEvaluation(
+export function canGoalAchieveFromEvaluation(
   caller: CallerContext,
   evaluation: EvaluationSuccessCheckInput,
 ): Result<true> {
-  const auth = authorizeCaller(caller, ["evaluator", "human_owner"], "goal success certification");
-  if (!auth.ok) {
-    return auth;
-  }
-
+  const auth = authorizeCaller(
+    caller,
+    ["evaluator", "human_owner"],
+    "goal achievement certification",
+  );
+  if (!auth.ok) return auth;
   if (evaluation.guardBreached) {
-    return {
-      ok: false,
-      error: {
-        code: "GUARD_BREACHED",
-        message: "Cannot mark goal succeeded when an independent guard constraint was breached.",
-      },
-    };
+    return fail(
+      "GUARD_BREACHED",
+      "Cannot close goal as achieved when an independent guard constraint was breached.",
+    );
   }
-
   if (evaluation.freshness !== "fresh") {
-    return {
-      ok: false,
-      error: {
-        code: "STALE_OR_UNMEASURED_EVALUATION",
-        message: `Cannot mark goal succeeded with measurement freshness "${evaluation.freshness}".`,
-      },
-    };
+    return fail(
+      "STALE_OR_UNMEASURED_EVALUATION",
+      `Cannot close goal as achieved with measurement freshness "${evaluation.freshness}".`,
+    );
   }
-
   if (evaluation.verdict !== "accepted") {
-    return {
-      ok: false,
-      error: {
-        code: "EVALUATION_NOT_ACCEPTED",
-        message: `Cannot mark goal succeeded with evaluation verdict "${evaluation.verdict}".`,
-      },
-    };
+    return fail(
+      "EVALUATION_NOT_ACCEPTED",
+      `Cannot close goal as achieved with evaluation verdict "${evaluation.verdict}".`,
+    );
   }
-
   return { ok: true, value: true };
 }
 
 /**
  * Maps an independent evaluation outcome onto a GoalHealth diagnosis without
- * conflating health with lifecycle state.
+ * conflating health with operational lifecycle state.
  */
 export function deriveHealthFromEvaluation(evaluation: EvaluationSuccessCheckInput): GoalHealth {
-  if (evaluation.guardBreached) {
-    return "guard_breached";
-  }
-  if (evaluation.freshness === "unmeasured" || evaluation.verdict === "unmeasured") {
+  if (evaluation.guardBreached) return "guard_breached";
+  if (evaluation.freshness === "unmeasured" || evaluation.verdict === "unmeasured")
     return "unknown";
-  }
-  if (evaluation.freshness === "stale" || evaluation.verdict === "rejected") {
-    return "at_risk";
-  }
-  if (evaluation.verdict === "accepted") {
-    return "on_track";
-  }
+  if (evaluation.freshness === "stale" || evaluation.verdict === "rejected") return "at_risk";
+  if (evaluation.verdict === "accepted") return "on_track";
   return "unknown";
 }

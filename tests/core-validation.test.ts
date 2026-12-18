@@ -9,12 +9,13 @@ import {
 import { parseGoalId, parseUtcTimestamp } from "../src/core/ids.js";
 import {
   RESERVED_AUTHORITY_FIELDS,
+  validateAdvisoryInput,
   validateCreateGoalInput,
   validateEvaluationInput,
   validateInvocationRequestInput,
 } from "../src/core/validators.js";
 
-describe("Core resource amounts and boundary validators (Session 3)", () => {
+describe("Core resource amounts and boundary validators", () => {
   it("accepts valid safe integer amounts and rejects NaN, negatives, floats, overflow, and bad units (I03)", () => {
     const okMicro = createResourceAmount("micro_usd", 6_769);
     expect(okMicro).toEqual({ ok: true, value: { unit: "micro_usd", value: 6_769 } });
@@ -48,28 +49,23 @@ describe("Core resource amounts and boundary validators (Session 3)", () => {
       expect(badUnit.error.code).toBe("INVALID_UNIT");
     }
 
-    const a = { unit: "micro_usd" as const, value: Number.MAX_SAFE_INTEGER };
-    const b = { unit: "micro_usd" as const, value: 1 };
-    const overflow = addAmounts(a, b);
+    const overflow = addAmounts(
+      { unit: "micro_usd", value: Number.MAX_SAFE_INTEGER },
+      { unit: "micro_usd", value: 1 },
+    );
     expect(overflow.ok).toBe(false);
-    if (!overflow.ok) {
-      expect(overflow.error.code).toBe("AMOUNT_OVERFLOW");
-    }
+    if (!overflow.ok) expect(overflow.error.code).toBe("AMOUNT_OVERFLOW");
 
     const mismatch = addAmounts({ unit: "micro_usd", value: 10 }, { unit: "tokens", value: 10 });
     expect(mismatch.ok).toBe(false);
-    if (!mismatch.ok) {
-      expect(mismatch.error.code).toBe("UNIT_MISMATCH");
-    }
+    if (!mismatch.ok) expect(mismatch.error.code).toBe("UNIT_MISMATCH");
 
     const exceeded = subtractAmounts(
       { unit: "tool_calls", value: 3 },
       { unit: "tool_calls", value: 4 },
     );
     expect(exceeded.ok).toBe(false);
-    if (!exceeded.ok) {
-      expect(exceeded.error.code).toBe("BUDGET_EXCEEDED");
-    }
+    if (!exceeded.ok) expect(exceeded.error.code).toBe("BUDGET_EXCEEDED");
   });
 
   it("validates IDs and UTC timestamps strictly", () => {
@@ -88,19 +84,17 @@ describe("Core resource amounts and boundary validators (Session 3)", () => {
   it("rejects any untrusted payload attempting to spoof evaluator or owner authority (I01, I06)", () => {
     const validGoal = {
       goalId: "goal-1",
-      mode: "produce",
       objective: "Investigate cache-retry-stale failure",
       workspaceScope: "repo-probe/cache-retry-stale",
       acceptanceRef: "repo-probe-grader/0.1.0",
+      completionPolicy: "close_on_accept",
       budgets: [
         { unit: "micro_usd", value: 5_000_000 },
         { unit: "tool_calls", value: 12 },
       ],
-      requiresHumanApproval: false,
-      ambiguous: false,
+      startAsDraft: false,
       deadlineAt: "2026-12-18T06:00:00Z",
     };
-
     expect(validateCreateGoalInput(validGoal).ok).toBe(true);
 
     const validInvocation = {
@@ -112,7 +106,6 @@ describe("Core resource amounts and boundary validators (Session 3)", () => {
       effectClass: "read_only",
       estimatedCost: { unit: "tool_calls", value: 1 },
     };
-
     expect(validateInvocationRequestInput(validInvocation).ok).toBe(true);
 
     const validEvaluation = {
@@ -128,40 +121,39 @@ describe("Core resource amounts and boundary validators (Session 3)", () => {
       score: 100,
       maxScore: 100,
     };
-
     expect(validateEvaluationInput(validEvaluation).ok).toBe(true);
+
+    const validAdvisory = {
+      advisoryId: "adv-1",
+      goalId: "goal-1",
+      severity: "at_risk",
+      summary: "Budget burn suggests goal may need extra turns.",
+      evidenceIds: ["ev-1"],
+    };
+    expect(validateAdvisoryInput(validAdvisory).ok).toBe(true);
 
     for (const field of RESERVED_AUTHORITY_FIELDS) {
       const spoofedGoal = validateCreateGoalInput({ ...validGoal, [field]: "human_owner" });
       expect(spoofedGoal.ok).toBe(false);
-      if (!spoofedGoal.ok) {
-        expect(spoofedGoal.error.code).toBe("SPOOFED_AUTHORITY_FIELD");
-      }
+      if (!spoofedGoal.ok) expect(spoofedGoal.error.code).toBe("SPOOFED_AUTHORITY_FIELD");
 
-      const spoofedInvocation = validateInvocationRequestInput({
-        ...validInvocation,
-        [field]: true,
-      });
-      expect(spoofedInvocation.ok).toBe(false);
-      if (!spoofedInvocation.ok) {
-        expect(spoofedInvocation.error.code).toBe("SPOOFED_AUTHORITY_FIELD");
-      }
+      const spoofedInv = validateInvocationRequestInput({ ...validInvocation, [field]: true });
+      expect(spoofedInv.ok).toBe(false);
+      if (!spoofedInv.ok) expect(spoofedInv.error.code).toBe("SPOOFED_AUTHORITY_FIELD");
 
-      const spoofedEval = validateEvaluationInput({
-        ...validEvaluation,
-        [field]: "evaluator",
-      });
+      const spoofedEval = validateEvaluationInput({ ...validEvaluation, [field]: "evaluator" });
       expect(spoofedEval.ok).toBe(false);
-      if (!spoofedEval.ok) {
-        expect(spoofedEval.error.code).toBe("SPOOFED_AUTHORITY_FIELD");
-      }
+      if (!spoofedEval.ok) expect(spoofedEval.error.code).toBe("SPOOFED_AUTHORITY_FIELD");
+
+      const spoofedAdv = validateAdvisoryInput({ ...validAdvisory, [field]: "human_owner" });
+      expect(spoofedAdv.ok).toBe(false);
+      if (!spoofedAdv.ok) expect(spoofedAdv.error.code).toBe("SPOOFED_AUTHORITY_FIELD");
     }
   });
 
-  it("rejects duplicate budget units, malformed scores, and invalid goal modes", () => {
+  it("rejects duplicate budget units, invalid completion policies, invalid advisory severities, and bad scores", () => {
     const dupBudgets = validateCreateGoalInput({
       goalId: "goal-dup",
-      mode: "produce",
       objective: "Investigate test failure",
       workspaceScope: "repo-probe/seed-1",
       acceptanceRef: "repo-probe-grader/0.1.0",
@@ -172,15 +164,25 @@ describe("Core resource amounts and boundary validators (Session 3)", () => {
     });
     expect(dupBudgets.ok).toBe(false);
 
-    const badMode = validateCreateGoalInput({
-      goalId: "goal-mode",
-      mode: "optimize",
-      objective: "Premature mode",
+    const badPolicy = validateCreateGoalInput({
+      goalId: "goal-policy",
+      objective: "Bad policy",
       workspaceScope: "repo-probe/seed-1",
       acceptanceRef: "repo-probe-grader/0.1.0",
+      completionPolicy: "auto_magic",
       budgets: [{ unit: "tool_calls", value: 5 }],
     });
-    expect(badMode.ok).toBe(false);
+    expect(badPolicy.ok).toBe(false);
+
+    // Agent advisories cannot claim `on_track` or `achieved`.
+    const badAdvisorySeverity = validateAdvisoryInput({
+      advisoryId: "adv-bad",
+      goalId: "goal-1",
+      severity: "on_track",
+      summary: "KPI improved 25%!",
+      evidenceIds: [],
+    });
+    expect(badAdvisorySeverity.ok).toBe(false);
 
     const badScore = validateEvaluationInput({
       evaluationId: "eval-bad",
@@ -196,8 +198,6 @@ describe("Core resource amounts and boundary validators (Session 3)", () => {
       maxScore: 100,
     });
     expect(badScore.ok).toBe(false);
-    if (!badScore.ok) {
-      expect(badScore.error.code).toBe("INVALID_AMOUNT");
-    }
+    if (!badScore.ok) expect(badScore.error.code).toBe("INVALID_AMOUNT");
   });
 });

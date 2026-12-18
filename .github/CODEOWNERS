@@ -10,6 +10,7 @@
 /bench/grader/ @hsapra
 /docs/decisions/ @hsapra
 /.github/ @hsapra
+/scripts/ @hsapra
 /package.json @hsapra
 /package-lock.json @hsapra
 /tsconfig.json @hsapra

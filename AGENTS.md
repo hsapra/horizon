@@ -8,7 +8,7 @@ This repository branch (`v2`) is a clean-slate rebuild of **Horizon** as a goal-
 
 Horizon V2 runs as a single-package TypeScript modular monolith backed by SQLite, separating four responsibilities cleanly:
 
-1. **Control and truth (protected kernel):** Goal contracts, caller identity, scoped grants, deterministic state transitions, resource reservations, and independently accepted evidence. Zero model calls, network I/O, or database I/O inside pure transition logic.
+1. **Control and truth (protected kernel):** Goal contracts, caller identity, scoped grants, deterministic state transitions, resource reservations, and independently accepted evidence. Zero model calls, network I/O, or database I/O inside pure transition logic. **Kernel review rule (ADR-001):** The kernel represents authority, obligations, resources, evidence, and operational reality — never the cognitive process (`researching`, `planning`, `learning`, `optimizing`, `reorganizing`) through which intelligence discovers how to achieve a goal.
 2. **Execution:** Event-driven scheduler, bounded resumable activations, unified capability gateway, durable intents/receipts (`UNKNOWN` preserved until reconciled), and fail-closed OS isolation.
 3. **Working intelligence:** Revisable strategy, small dynamic organization (single-agent default), scoped freshness-aware knowledge, and progressive determinization under one capability contract.
 4. **Evolution:** Trace-driven immutable candidates, independent held-out experiments, protected promotion gate, and atomic version-pointer rollback.
@@ -57,11 +57,11 @@ Path matching is a conservative proxy: architectural changes outside these paths
 
 ## 4. Hard Kernel Size Budget
 
-The protected kernel has a hard ceiling of **2,000 nonblank production TypeScript lines**, covering authority checks, transition/invariant rules, mutation entry points, and any enforcement logic wherever located (do not move enforcement logic out of `src/kernel/` to evade the ceiling).
+The protected kernel has a hard ceiling of **2,600 nonblank production TypeScript lines** (updated from `2,000` via maintainer-approved [ADR-002](docs/decisions/ADR-002-ast-kernel-enforcement-budget.md) to reflect strict, zero-exclusion TypeScript AST counting across all runtime files in `src/core/**` and `src/kernel/**`), covering authority checks, transition/invariant rules, mutation entry points, and any enforcement logic wherever located (do not move enforcement logic out of `src/kernel/` to evade the ceiling).
 
-- Excluded: tests, generated schema types, and adapters containing no enforcement decisions. Pure domain types with no enforcement belong outside the kernel.
+- Excluded: tests, generated schema types, adapters containing no enforcement decisions, and AST-verified zero-runtime type-only files (`src/core/types.ts`, `src/kernel/types.ts`).
 - Changing the ceiling requires an explicit maintainer-approved ADR in `docs/decisions/`.
-- Treat the ceiling as a design forcing function, never an excuse to compress or obscure code.
+- Treat the ceiling as a design forcing function, never an optimization objective or an excuse to compress, obscure, or relocate code for accounting convenience.
 
 ---
 

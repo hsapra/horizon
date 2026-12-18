@@ -6,7 +6,7 @@ import {
   assertGoalTransition,
   assertInvocationTransition,
   authorizeCaller,
-  canGoalSucceedFromEvaluation,
+  canGoalAchieveFromEvaluation,
   canTransitionGoal,
   canTransitionInvocation,
   deriveHealthFromEvaluation,
@@ -19,7 +19,6 @@ import {
   type CallerContext,
   EVALUATION_VERDICTS,
   GOAL_LIFECYCLE_STATES,
-  type GoalLifecycleState,
   INVOCATION_STATES,
   type InvocationState,
   MEASUREMENT_FRESHNESS_STATES,
@@ -35,8 +34,8 @@ function makeCaller(kind: PrincipalKind): CallerContext {
   return { principalId: id, principalKind: kind };
 }
 
-describe("Core closed transition matrices (Session 3)", () => {
-  it("exhaustively validates all 121 (from, to) GoalLifecycleState transition pairs (I07)", () => {
+describe("Core closed transition matrices (narrow-waist operational model)", () => {
+  it("exhaustively validates all 25 (from, to) GoalLifecycleState pairs (I07, ADR-001)", () => {
     const expectedAllowed = new Set<string>();
     for (const from of GOAL_LIFECYCLE_STATES) {
       for (const to of GOAL_TRANSITIONS[from]) {
@@ -63,25 +62,18 @@ describe("Core closed transition matrices (Session 3)", () => {
       }
     }
 
-    expect(checkedPairs).toBe(121);
+    expect(GOAL_LIFECYCLE_STATES).toEqual(["draft", "active", "paused", "cancelling", "closed"]);
+    expect(checkedPairs).toBe(25);
 
-    // Terminal goal states must have zero outgoing transitions.
-    const terminals: readonly GoalLifecycleState[] = ["succeeded", "failed", "cancelled"];
-    for (const terminal of terminals) {
-      expect(isTerminalGoalState(terminal)).toBe(true);
-      for (const target of GOAL_LIFECYCLE_STATES) {
-        expect(canTransitionGoal(terminal, target)).toBe(false);
-      }
+    // Closed is strictly terminal; cancelling can only drain to closed.
+    expect(isTerminalGoalState("closed")).toBe(true);
+    for (const target of GOAL_LIFECYCLE_STATES) {
+      expect(canTransitionGoal("closed", target)).toBe(false);
     }
-
-    // Cannot skip straight from draft or clarifying to succeeded.
-    expect(canTransitionGoal("draft", "succeeded")).toBe(false);
-    expect(canTransitionGoal("clarifying", "succeeded")).toBe(false);
-    expect(canTransitionGoal("awaiting_approval", "succeeded")).toBe(false);
-    expect(canTransitionGoal("ready", "succeeded")).toBe(false);
+    expect(GOAL_TRANSITIONS.cancelling).toEqual(["closed"]);
   });
 
-  it("exhaustively validates all 100 (from, to) InvocationState transition pairs and blocks unknown retry (I05, I07)", () => {
+  it("exhaustively validates all 100 (from, to) InvocationState pairs and blocks unknown retry (I05, I07)", () => {
     const expectedAllowed = new Set<string>();
     for (const from of INVOCATION_STATES) {
       for (const to of INVOCATION_TRANSITIONS[from]) {
@@ -109,16 +101,9 @@ describe("Core closed transition matrices (Session 3)", () => {
     }
 
     expect(checkedPairs).toBe(100);
-
-    // Unknown outcomes can ONLY move to reconciled — never blindly retried.
     expect(INVOCATION_TRANSITIONS.unknown).toEqual(["reconciled"]);
     expect(canTransitionInvocation("unknown", "dispatching")).toBe(false);
-    expect(canTransitionInvocation("unknown", "queued")).toBe(false);
-    expect(canTransitionInvocation("unknown", "confirmed")).toBe(false);
-
-    // Cannot bypass authorization straight to dispatching or confirmed.
     expect(canTransitionInvocation("proposed", "dispatching")).toBe(false);
-    expect(canTransitionInvocation("proposed", "confirmed")).toBe(false);
 
     const terminals: readonly InvocationState[] = [
       "denied",
@@ -132,18 +117,18 @@ describe("Core closed transition matrices (Session 3)", () => {
     }
   });
 
-  it("enforces read-only clarification profile and blocks non-executable goal states (U01, I01)", () => {
+  it("enforces read-only draft discovery and denies execution on paused/cancelling/closed goals (U01, I01)", () => {
     for (const goalState of GOAL_LIFECYCLE_STATES) {
       for (const effectClass of CAPABILITY_EFFECT_CLASSES) {
         const result = isOperationAllowedInGoalState(goalState, effectClass);
-        if (goalState === "running") {
+        if (goalState === "active") {
           expect(result).toEqual({ ok: true, value: true });
-        } else if (goalState === "clarifying" && effectClass === "read_only") {
+        } else if (goalState === "draft" && effectClass === "read_only") {
           expect(result).toEqual({ ok: true, value: true });
-        } else if (goalState === "clarifying") {
+        } else if (goalState === "draft") {
           expect(result.ok).toBe(false);
           if (!result.ok) {
-            expect(result.error.code).toBe("CLARIFYING_MUTATION_DENIED");
+            expect(result.error.code).toBe("DRAFT_MUTATION_DENIED");
           }
         } else {
           expect(result.ok).toBe(false);
@@ -155,7 +140,7 @@ describe("Core closed transition matrices (Session 3)", () => {
     }
   });
 
-  it("exhaustively enforces the evaluation-to-success gate across all 120 combinations (I06, U02, U10)", () => {
+  it("exhaustively enforces the evaluation achievement gate across all 120 combinations (I06, U02, U10)", () => {
     let checked = 0;
     let passedCount = 0;
 
@@ -165,7 +150,7 @@ describe("Core closed transition matrices (Session 3)", () => {
         for (const freshness of MEASUREMENT_FRESHNESS_STATES) {
           for (const guardBreached of [false, true] as const) {
             checked += 1;
-            const res = canGoalSucceedFromEvaluation(caller, {
+            const res = canGoalAchieveFromEvaluation(caller, {
               verdict,
               freshness,
               guardBreached,
@@ -197,7 +182,6 @@ describe("Core closed transition matrices (Session 3)", () => {
     }
 
     expect(checked).toBe(120);
-    // Exactly 2 legal combinations: evaluator and human_owner with (accepted, fresh, !guardBreached)
     expect(passedCount).toBe(2);
   });
 

@@ -11,6 +11,8 @@ export type ReservationId = Branded<string, "ReservationId">;
 export type EvidenceId = Branded<string, "EvidenceId">;
 export type DeliverableId = Branded<string, "DeliverableId">;
 export type EvaluationId = Branded<string, "EvaluationId">;
+export type AdvisoryId = Branded<string, "AdvisoryId">;
+export type PolicyViolationId = Branded<string, "PolicyViolationId">;
 export type UtcTimestamp = Branded<string, "UtcTimestamp">;
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
@@ -32,42 +34,38 @@ export function isValidUtcTimestamp(value: unknown): value is UtcTimestamp {
   return roundTripDate.toISOString().slice(0, 10) === value.slice(0, 10);
 }
 
-export function parseGoalId(value: unknown): GoalId | null {
-  return isValidId(value) ? (value as GoalId) : null;
+function makeIdParser<T>(): (value: unknown) => T | null {
+  return (value: unknown): T | null => (isValidId(value) ? (value as T) : null);
 }
 
-export function parsePrincipalId(value: unknown): PrincipalId | null {
-  return isValidId(value) ? (value as PrincipalId) : null;
-}
-
-export function parseGrantId(value: unknown): GrantId | null {
-  return isValidId(value) ? (value as GrantId) : null;
-}
-
-export function parseInvocationId(value: unknown): InvocationId | null {
-  return isValidId(value) ? (value as InvocationId) : null;
-}
-
-export function parseOperationId(value: unknown): OperationId | null {
-  return isValidId(value) ? (value as OperationId) : null;
-}
-
-export function parseReservationId(value: unknown): ReservationId | null {
-  return isValidId(value) ? (value as ReservationId) : null;
-}
-
-export function parseEvidenceId(value: unknown): EvidenceId | null {
-  return isValidId(value) ? (value as EvidenceId) : null;
-}
-
-export function parseDeliverableId(value: unknown): DeliverableId | null {
-  return isValidId(value) ? (value as DeliverableId) : null;
-}
-
-export function parseEvaluationId(value: unknown): EvaluationId | null {
-  return isValidId(value) ? (value as EvaluationId) : null;
-}
+export const parseGoalId = makeIdParser<GoalId>();
+export const parsePrincipalId = makeIdParser<PrincipalId>();
+export const parseGrantId = makeIdParser<GrantId>();
+export const parseInvocationId = makeIdParser<InvocationId>();
+export const parseOperationId = makeIdParser<OperationId>();
+export const parseReservationId = makeIdParser<ReservationId>();
+export const parseEvidenceId = makeIdParser<EvidenceId>();
+export const parseDeliverableId = makeIdParser<DeliverableId>();
+export const parseEvaluationId = makeIdParser<EvaluationId>();
+export const parseAdvisoryId = makeIdParser<AdvisoryId>();
+export const parsePolicyViolationId = makeIdParser<PolicyViolationId>();
 
 export function parseUtcTimestamp(value: unknown): UtcTimestamp | null {
   return isValidUtcTimestamp(value) ? value : null;
+}
+
+function normalizeUtcForOrder(ts: UtcTimestamp): string {
+  const dot = ts.indexOf(".");
+  if (dot === -1) return `${ts.slice(0, -1)}.000000Z`;
+  return `${ts.slice(0, dot)}.${ts.slice(dot + 1, -1).padEnd(6, "0")}Z`;
+}
+
+/**
+ * Exact microsecond-order comparison for validated ISO-8601 UTC timestamps.
+ * Prevents fractional-second lexicographical bugs (e.g. `.500Z` vs `Z`).
+ */
+export function compareUtcTimestamps(a: UtcTimestamp, b: UtcTimestamp): -1 | 0 | 1 {
+  const na = normalizeUtcForOrder(a);
+  const nb = normalizeUtcForOrder(b);
+  return na < nb ? -1 : na > nb ? 1 : 0;
 }

@@ -1,16 +1,22 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname } from "node:os";
-import type { HorizonWorkbenchState, SandboxPool } from "@horizon/core";
+import { type HorizonWorkbenchState, type SandboxPool, resolveTeamNames } from "@horizon/core";
 import {
   type ConnectedMcpServer,
+  type ConnectionScope,
   DEFAULT_CONNECTOR_REGISTRY,
   MCP_PRESETS,
-  type McpToolPermission,
+  type McpServerKind,
+  discoverExecutorTools,
   discoverMcpTools,
+  lookupExecutorToolMetadata,
+  normalizeExecutorToolPath,
+  parseOrgMcpUrl,
 } from "@horizon/proxy";
 import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/sandbox";
 import { testModelProvider, testOrgConnector } from "../doctor.js";
+import { mcpVaultKey, readMcpToken } from "../executor-tools.js";
 import {
   type ModelSelection,
   type OrgModelConfig,
@@ -18,14 +24,79 @@ import {
   type ReasoningEffort,
 } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
+import { companyConnectorVaultKey, personalConnectorVaultKey } from "../runner-connectors.js";
+import { roleFromLabel } from "../sessions.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
-import { type RouteContext, readJson, requireRole, sendJson, toStringMap } from "./context.js";
-import { roleFromLabel } from "./org.js";
+import {
+  type RouteContext,
+  parseConnectionScope,
+  readJson,
+  requireRole,
+  resolveScopedCaller,
+  sendJson,
+  toStringMap,
+} from "./context.js";
 
 export const SETUP_ADMIN_ID = "usr_admin";
 
-function connectorVaultKey(connector: OrgConnectorId, userId: string): string {
-  return connector === "slack" ? "slack" : `personal:${userId}:${connector}`;
+function connectorVaultKey(
+  connector: OrgConnectorId,
+  scope: ConnectionScope,
+  userId: string,
+): string {
+  return scope === "service"
+    ? companyConnectorVaultKey(connector)
+    : personalConnectorVaultKey(userId, connector);
+}
+
+function resolveConnectorRequest(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: Record<string, unknown>,
+): {
+  readonly connector: OrgConnectorId;
+  readonly scope: ConnectionScope;
+  readonly userId: string;
+} | null {
+  const plugin =
+    typeof body.connector === "string" ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector) : undefined;
+  if (!plugin) {
+    if (requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      sendJson(res, 400, { error: "unsupported_connector" });
+    }
+    return null;
+  }
+  const connector: OrgConnectorId = plugin.id;
+  if (connector === "slack" && body.scope === "personal") {
+    if (requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      sendJson(res, 400, { error: "invalid_scope" });
+    }
+    return null;
+  }
+  const resolved = resolveScopedCaller(
+    ctx,
+    req,
+    res,
+    body.scope,
+    connector === "slack" ? "service" : "personal",
+  );
+  return resolved ? { connector, ...resolved } : null;
+}
+
+function isHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username &&
+      !parsed.password &&
+      !parsed.search &&
+      !parsed.hash
+    );
+  } catch {
+    return false;
+  }
 }
 
 function syncPersonalMemberConnector(
@@ -131,13 +202,14 @@ export function buildCleanState(
 function connectorStatusEntry(
   ctx: RouteContext,
   id: OrgConnectorId,
+  scope: ConnectionScope,
   userId: string,
 ): { readonly connected: boolean; readonly account?: string } {
-  const key = connectorVaultKey(id, userId);
+  const key = connectorVaultKey(id, scope, userId);
   const connected = Boolean(ctx.secretVault.getNamed(key));
   const account =
-    id === "slack"
-      ? ctx.getConnectorAccounts().slack
+    scope === "service"
+      ? ctx.getConnectorAccounts()[id]
       : ctx.getPersonalConnectorAccounts(userId)[id];
   return connected && account ? { connected, account } : { connected };
 }
@@ -167,11 +239,21 @@ export async function handlePublicSetupRoutes(
       sendJson(res, 400, { error: "org_and_admin_required" });
       return true;
     }
-    const rawTeams = Array.isArray(body.teams)
-      ? body.teams.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-      : [];
-    const teams =
-      rawTeams.length > 0 ? rawTeams : ["Engineering", "Product", "Sales", "Operations"];
+    let teams: readonly string[] = ["Engineering", "Product", "Sales", "Operations"];
+    if (body.teams !== undefined) {
+      if (!Array.isArray(body.teams) || body.teams.some((t) => typeof t !== "string")) {
+        sendJson(res, 400, { error: "invalid_team", message: "Teams must be a list of names." });
+        return true;
+      }
+      if (body.teams.length > 0) {
+        const resolved = resolveTeamNames(body.teams as string[], []);
+        if (!resolved.ok) {
+          sendJson(res, 400, { error: resolved.error, message: resolved.message });
+          return true;
+        }
+        teams = resolved.teams;
+      }
+    }
     ctx.setOrgMeta({ initialized: true, orgName, teams, adminName });
     const driver = ctx.skipCliProbes ? null : await detectLocalSandboxDriver();
     const localIsolation = driver
@@ -186,7 +268,7 @@ export async function handlePublicSetupRoutes(
       userId: SETUP_ADMIN_ID,
       name: adminName,
       role: "admin",
-      teams,
+      teams: [teams[0] ?? "Engineering"],
     });
     await ctx.bus.publish({
       topic: "org.initialized",
@@ -249,15 +331,35 @@ export async function handlePublicSetupRoutes(
     if (!caller) {
       return true;
     }
-    const connected = Object.fromEntries(
-      DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [
-        id,
-        connectorStatusEntry(ctx, id, caller.userId),
-      ]),
+    const rawScope = url?.searchParams.get("scope");
+    const requestedScope = rawScope ? parseConnectionScope(rawScope, "personal") : undefined;
+    if (rawScope && !requestedScope) {
+      sendJson(res, 400, { error: "invalid_scope" });
+      return true;
+    }
+    const ids = DEFAULT_CONNECTOR_REGISTRY.ids();
+    const service = Object.fromEntries(
+      ids.map((id) => [id, connectorStatusEntry(ctx, id, "service", caller.userId)]),
     );
+    const connected =
+      requestedScope === "service"
+        ? service
+        : Object.fromEntries(
+            ids.map((id) => [
+              id,
+              connectorStatusEntry(
+                ctx,
+                id,
+                requestedScope ?? (id === "slack" ? "service" : "personal"),
+                caller.userId,
+              ),
+            ]),
+          );
     sendJson(res, 200, {
       userId: caller.userId,
+      ...(requestedScope ? { scope: requestedScope } : {}),
       connected,
+      service,
     });
     return true;
   }
@@ -267,7 +369,19 @@ export async function handlePublicSetupRoutes(
     if (!caller) {
       return true;
     }
-    sendJson(res, 200, { presets: MCP_PRESETS, servers: ctx.getMcpServers(caller.userId) });
+    const rawScope = url?.searchParams.get("scope");
+    const requestedScope = rawScope ? parseConnectionScope(rawScope, "personal") : undefined;
+    if (rawScope && !requestedScope) {
+      sendJson(res, 400, { error: "invalid_scope" });
+      return true;
+    }
+    const servers =
+      requestedScope === "service"
+        ? ctx.getMcpServers("service")
+        : requestedScope === "personal"
+          ? ctx.getMcpServers("personal", caller.userId)
+          : [...ctx.getMcpServers("service"), ...ctx.getMcpServers("personal", caller.userId)];
+    sendJson(res, 200, { presets: MCP_PRESETS, servers });
     return true;
   }
 
@@ -293,6 +407,7 @@ export async function handleMutatingSetupRoutes(
   res: ServerResponse,
   method: string,
   path: string,
+  url?: URL,
 ): Promise<boolean> {
   if (method === "POST" && path === "/api/sandboxes/test") {
     if (!requireRole(ctx, req, res, ["admin"])) {
@@ -643,23 +758,10 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/connectors/test") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
-      return true;
-    }
     const body = await readJson(req);
-    const plugin =
-      typeof body.connector === "string"
-        ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
-        : undefined;
-    if (!plugin) {
-      sendJson(res, 400, { error: "unsupported_connector" });
-      return true;
-    }
-    const connector: OrgConnectorId = plugin.id;
-    if (connector === "slack" && !requireRole(ctx, req, res, ["admin"])) {
-      return true;
-    }
+    const resolved = resolveConnectorRequest(ctx, req, res, body);
+    if (!resolved) return true;
+    const { connector, scope, userId } = resolved;
     const hostLogin = connector === "github" && body.mode === "cli";
     const requireHostOwner = () => {
       const session = ctx.resolveCaller(req);
@@ -690,29 +792,28 @@ export async function handleMutatingSetupRoutes(
     const result = await testOrgConnector(connector, token, ctx.fetchImpl);
     if (result.healthy) {
       // The owner may have been removed or signed out during the provider check.
-      if (hostLogin && !requireHostOwner()) return true;
-      const vaultKey = connectorVaultKey(connector, caller.userId);
-      ctx.secretVault.setNamed(vaultKey, token);
-      if (connector === "slack") {
-        ctx.setConnectorAccount("slack", result.account);
-        const directory = await fetchSlackDirectory(token, ctx.fetchImpl);
-        if (directory.members.length > 0) {
-          const state = ctx.getState();
-          let linkedAny = false;
-          const nextMembers = state.orgMembers.map((m) => {
-            const email = m.email?.toLowerCase();
-            if (m.slackUserId || !email) {
-              return m;
-            }
-            const match = directory.members.find((sm) => sm.email?.toLowerCase() === email);
-            if (!match) {
-              return m;
-            }
-            linkedAny = true;
-            return { ...m, slackUserId: match.slackUserId };
-          });
-          if (linkedAny) {
-            ctx.setState({ ...state, orgMembers: nextMembers });
+      if (hostLogin) {
+        if (!requireHostOwner()) return true;
+      } else if (!resolveScopedCaller(ctx, req, res, scope, scope)) {
+        return true;
+      }
+      ctx.secretVault.setNamed(connectorVaultKey(connector, scope, userId), token);
+      if (scope === "service") {
+        ctx.setConnectorAccount(connector, result.account);
+        if (connector === "slack") {
+          const directory = await fetchSlackDirectory(token, ctx.fetchImpl);
+          if (directory.members.length > 0) {
+            const state = ctx.getState();
+            let linkedAny = false;
+            const nextMembers = state.orgMembers.map((m) => {
+              const email = m.email?.toLowerCase();
+              if (m.slackUserId || !email) return m;
+              const match = directory.members.find((sm) => sm.email?.toLowerCase() === email);
+              if (!match) return m;
+              linkedAny = true;
+              return { ...m, slackUserId: match.slackUserId };
+            });
+            if (linkedAny) ctx.setState({ ...state, orgMembers: nextMembers });
           }
         }
         ctx.persist();
@@ -722,74 +823,64 @@ export async function handleMutatingSetupRoutes(
           targetScope: "org",
           payload: {
             scope: "service",
-            connector: "slack",
+            connector,
             ...(result.account ? { account: result.account } : {}),
           },
         });
       } else {
-        ctx.setPersonalConnectorAccount(caller.userId, connector, result.account);
-        syncPersonalMemberConnector(ctx, caller.userId, connector, true);
+        ctx.setPersonalConnectorAccount(userId, connector, result.account);
+        syncPersonalMemberConnector(ctx, userId, connector, true);
         ctx.persist();
         await ctx.bus.publish({
           topic: "connector.connected",
-          sourcePrincipal: `user/${caller.userId}`,
-          targetScope: `personal/${caller.userId}`,
+          sourcePrincipal: `user/${userId}`,
+          targetScope: `personal/${userId}`,
           payload: {
             scope: "personal",
-            ownerUserId: caller.userId,
+            ownerUserId: userId,
             connector,
             ...(result.account ? { account: result.account } : {}),
           },
         });
       }
     }
-    sendJson(res, 200, result);
+    sendJson(res, 200, { ...result, scope });
     return true;
   }
 
   if (method === "POST" && path === "/api/connectors/disconnect") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
-      return true;
-    }
     const body = await readJson(req);
-    const plugin =
-      typeof body.connector === "string"
-        ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
-        : undefined;
-    if (!plugin) {
-      sendJson(res, 400, { error: "unsupported_connector" });
-      return true;
-    }
-    const connector: OrgConnectorId = plugin.id;
-    if (connector === "slack" && !requireRole(ctx, req, res, ["admin"])) {
-      return true;
-    }
-    const vaultKey = connectorVaultKey(connector, caller.userId);
-    const removed = ctx.secretVault.deleteNamed(vaultKey);
-    if (connector === "slack") {
-      ctx.setConnectorAccount("slack", undefined);
+    const resolved = resolveConnectorRequest(ctx, req, res, body);
+    if (!resolved) return true;
+    const { connector, scope, userId } = resolved;
+    const removed = ctx.secretVault.deleteNamed(connectorVaultKey(connector, scope, userId));
+    if (scope === "service") {
+      ctx.setConnectorAccount(connector, undefined);
     } else {
-      ctx.setPersonalConnectorAccount(caller.userId, connector, undefined);
-      syncPersonalMemberConnector(ctx, caller.userId, connector, false);
+      ctx.setPersonalConnectorAccount(userId, connector, undefined);
+      syncPersonalMemberConnector(ctx, userId, connector, false);
     }
     ctx.persist();
-    sendJson(res, 200, {
-      ok: true,
-      disconnected: removed,
-      connector,
-      scope: connector === "slack" ? "service" : "personal",
-    });
+    sendJson(res, 200, { ok: true, disconnected: removed, connector, scope });
     return true;
   }
 
   if (method === "POST" && path === "/api/mcp/servers") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
+    const body = await readJson(req);
+    const resolved = resolveScopedCaller(ctx, req, res, body.scope, "personal");
+    if (!resolved) return true;
+    const { scope, userId } = resolved;
+    const kind: McpServerKind | null =
+      body.kind === undefined
+        ? "mcp"
+        : body.kind === "mcp" || body.kind === "executor"
+          ? body.kind
+          : null;
+    if (!kind) {
+      sendJson(res, 400, { error: "invalid_kind" });
       return true;
     }
-    const body = await readJson(req);
-    const preset = MCP_PRESETS.find((p) => p.id === body.presetId);
+    const preset = kind === "mcp" ? MCP_PRESETS.find((p) => p.id === body.presetId) : undefined;
     const urlStr =
       typeof body.url === "string" && body.url.trim()
         ? body.url.trim()
@@ -797,36 +888,69 @@ export async function handleMutatingSetupRoutes(
     const name =
       typeof body.name === "string" && body.name.trim()
         ? body.name.trim()
-        : (preset?.name ?? "Custom MCP");
-    const token = typeof body.token === "string" ? body.token.trim() : undefined;
+        : (preset?.name ?? (kind === "executor" ? "Executor" : "Custom MCP"));
     if (!urlStr) {
       sendJson(res, 400, { error: "url_required" });
       return true;
     }
-    try {
-      const tools = await discoverMcpTools(urlStr, token, ctx.fetchImpl);
-      const id = preset?.id ?? `mcp_${randomBytes(4).toString("hex")}`;
-      const serverSlug = id.replace(/[^a-zA-Z0-9_-]/g, "");
-      const connectorKey = `mcp:${serverSlug}`;
-      const vaultKey = `personal:${caller.userId}:${connectorKey}`;
-      if (token) {
-        ctx.secretVault.setNamed(vaultKey, token);
-      } else {
-        ctx.secretVault.deleteNamed(vaultKey);
+    if (!isHttpUrl(urlStr)) {
+      sendJson(res, 400, { error: "invalid_url" });
+      return true;
+    }
+    let effectiveUrl = urlStr;
+    if (kind === "executor") {
+      const orgUrl = parseOrgMcpUrl(urlStr);
+      if (!orgUrl) {
+        sendJson(res, 400, {
+          error: "invalid_executor_url",
+          detail: "Executor URL must end with /org/<slug>/mcp.",
+        });
+        return true;
       }
+      effectiveUrl = `${orgUrl.origin}/org/${encodeURIComponent(orgUrl.orgSlug)}/mcp`;
+    }
+    const cleanBodyId =
+      typeof body.id === "string" ? body.id.trim().replace(/[^a-zA-Z0-9_-]/g, "") : "";
+    const id =
+      preset?.id ??
+      (cleanBodyId || (kind === "executor" ? "executor" : `mcp_${randomBytes(4).toString("hex")}`));
+    const ownerId = scope === "personal" ? userId : undefined;
+    const existingServer = ctx.getMcpServers(scope, ownerId).find((s) => s.id === id);
+    let token: string | undefined;
+    if (typeof body.token === "string") {
+      token = body.token.trim() || undefined;
+    } else if (existingServer && existingServer.url === effectiveUrl) {
+      token = readMcpToken(ctx.secretVault, scope, id, ownerId);
+    } else if (existingServer?.hasToken) {
+      sendJson(res, 400, {
+        error: "token_required",
+        detail: "Provide a token when changing the server URL.",
+      });
+      return true;
+    }
+    try {
+      const tools =
+        kind === "executor"
+          ? await discoverExecutorTools(effectiveUrl, token, ctx.fetchImpl)
+          : await discoverMcpTools(effectiveUrl, token, ctx.fetchImpl);
+      if (!resolveScopedCaller(ctx, req, res, scope, scope)) return true;
+      const vaultKey = mcpVaultKey(scope, id, ownerId);
+      if (token) ctx.secretVault.setNamed(vaultKey, token);
+      else ctx.secretVault.deleteNamed(vaultKey);
       const serverEntry: ConnectedMcpServer = {
         id,
         name,
+        kind,
+        scope,
+        ...(ownerId ? { ownerUserId: ownerId } : {}),
         logoId: preset?.logoId ?? "mcp",
-        url: urlStr,
-        ...(token ? { secretId: connectorKey } : {}),
+        url: effectiveUrl,
+        ...(token ? { hasToken: true } : {}),
         status: "connected",
         tools,
       };
-      ctx.setMcpServers(caller.userId, [
-        ...ctx.getMcpServers(caller.userId).filter((s) => s.id !== id),
-        serverEntry,
-      ]);
+      const freshServers = ctx.getMcpServers(scope, ownerId);
+      ctx.setMcpServers(scope, [...freshServers.filter((s) => s.id !== id), serverEntry], ownerId);
       ctx.persist();
       sendJson(res, 201, { ok: true, server: serverEntry });
     } catch (err) {
@@ -838,43 +962,129 @@ export async function handleMutatingSetupRoutes(
     return true;
   }
 
-  const mcpPermMatch = /^\/api\/mcp\/servers\/([^/]+)\/permissions$/.exec(path);
-  if (method === "POST" && mcpPermMatch?.[1]) {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
-      return true;
-    }
-    const serverId = decodeURIComponent(mcpPermMatch[1]);
-    const body = await readJson(req);
-    const toolName = typeof body.toolName === "string" ? body.toolName : "";
-    const permission: McpToolPermission | null =
-      body.permission === "ask_inbox" ||
-      body.permission === "allow" ||
-      body.permission === "disabled"
-        ? body.permission
-        : null;
-    if (!toolName || !permission) {
-      sendJson(res, 400, { error: "invalid_permission" });
-      return true;
-    }
-    const servers = ctx.getMcpServers(caller.userId);
+  const mcpDeleteMatch = /^\/api\/mcp\/servers\/([^/]+)$/.exec(path);
+  if (method === "DELETE" && mcpDeleteMatch?.[1]) {
+    const resolved = resolveScopedCaller(ctx, req, res, url?.searchParams.get("scope"), "personal");
+    if (!resolved) return true;
+    const { scope, userId } = resolved;
+    const serverId = decodeURIComponent(mcpDeleteMatch[1]);
+    const ownerId = scope === "personal" ? userId : undefined;
+    const servers = ctx.getMcpServers(scope, ownerId);
     if (!servers.some((s) => s.id === serverId)) {
       sendJson(res, 404, { error: "mcp_server_not_found" });
       return true;
     }
+    ctx.secretVault.deleteNamed(mcpVaultKey(scope, serverId, ownerId));
     ctx.setMcpServers(
-      caller.userId,
-      servers.map((s) =>
-        s.id === serverId
-          ? {
-              ...s,
-              tools: s.tools.map((t) => (t.name === toolName ? { ...t, permission } : t)),
-            }
-          : s,
-      ),
+      scope,
+      servers.filter((s) => s.id !== serverId),
+      ownerId,
     );
     ctx.persist();
-    sendJson(res, 200, { ok: true });
+    sendJson(res, 200, { ok: true, removed: true, id: serverId, scope });
+    return true;
+  }
+
+  const mcpToolMatch = /^\/api\/mcp\/servers\/([^/]+)\/tools$/.exec(path);
+  if (method === "PATCH" && mcpToolMatch?.[1]) {
+    const body = await readJson(req);
+    const resolved = resolveScopedCaller(ctx, req, res, body.scope, "personal");
+    if (!resolved) return true;
+    const { scope, userId } = resolved;
+    const serverId = decodeURIComponent(mcpToolMatch[1]);
+    const toolName = typeof body.toolName === "string" ? body.toolName.trim() : "";
+    const enabled = typeof body.enabled === "boolean" ? body.enabled : null;
+    if (!toolName || enabled === null) {
+      sendJson(res, 400, { error: "invalid_tool_toggle" });
+      return true;
+    }
+    const ownerId = scope === "personal" ? userId : undefined;
+    const servers = ctx.getMcpServers(scope, ownerId);
+    const server = servers.find((s) => s.id === serverId);
+    if (!server) {
+      sendJson(res, 404, { error: "mcp_server_not_found" });
+      return true;
+    }
+    if (server.kind !== "executor") {
+      sendJson(res, 400, {
+        error: "unsupported_server_kind",
+        message: "Only Executor connections support enabling tools for goals.",
+      });
+      return true;
+    }
+    const norm = normalizeExecutorToolPath(toolName);
+    if (!norm) {
+      sendJson(res, 400, {
+        error: "tool_not_allowed",
+        message: "Only read-only Executor app tools can be enabled.",
+      });
+      return true;
+    }
+    const existingTool = server.tools.find((t) => t.name === norm.canonical);
+    if (!existingTool) {
+      sendJson(res, 404, { error: "mcp_tool_not_found" });
+      return true;
+    }
+    let nextTool = { ...existingTool, enabled };
+    if (enabled) {
+      const token = readMcpToken(ctx.secretVault, scope, server.id, ownerId);
+      const meta = await lookupExecutorToolMetadata({
+        url: server.url,
+        ...(token ? { token } : {}),
+        path: norm.canonical,
+        fetchImpl: ctx.fetchImpl,
+      });
+      if (!meta) {
+        sendJson(res, 404, {
+          error: "mcp_tool_not_found",
+          message: "Tool was not found on Executor.",
+        });
+        return true;
+      }
+      if (meta.effect !== "read") {
+        sendJson(res, 400, {
+          error: "write_tool_not_allowed",
+          message:
+            meta.effect === "write"
+              ? "Write tools cannot be enabled because live goals are read-only."
+              : "Tool is not confirmed read-only by Executor and cannot be enabled because live goals are read-only.",
+        });
+        return true;
+      }
+      nextTool = {
+        name: norm.canonical,
+        description: meta.description,
+        effect: "read",
+        enabled: true,
+        inputSchema: meta.inputSchema,
+      };
+      if (!resolveScopedCaller(ctx, req, res, scope, scope)) return true;
+    }
+    const freshServers = ctx.getMcpServers(scope, ownerId);
+    const freshServer = freshServers.find((s) => s.id === serverId);
+    if (!freshServer) {
+      sendJson(res, 404, { error: "mcp_server_not_found" });
+      return true;
+    }
+    if (freshServer.kind !== "executor" || freshServer.url !== server.url) {
+      sendJson(res, 409, { error: "mcp_server_changed" });
+      return true;
+    }
+    if (!freshServer.tools.some((t) => t.name === norm.canonical)) {
+      sendJson(res, 404, { error: "mcp_tool_not_found" });
+      return true;
+    }
+    const updatedServer: ConnectedMcpServer = {
+      ...freshServer,
+      tools: freshServer.tools.map((t) => (t.name === norm.canonical ? nextTool : t)),
+    };
+    ctx.setMcpServers(
+      scope,
+      freshServers.map((s) => (s.id === serverId ? updatedServer : s)),
+      ownerId,
+    );
+    ctx.persist();
+    sendJson(res, 200, { ok: true, server: updatedServer });
     return true;
   }
 
@@ -884,14 +1094,7 @@ export async function handleMutatingSetupRoutes(
     }
     const body = await readJson(req);
     const raw = typeof body.url === "string" ? body.url.trim().replace(/\/+$/, "") : "";
-    let parsed: URL;
-    try {
-      parsed = new URL(raw);
-    } catch {
-      sendJson(res, 400, { error: "invalid_url" });
-      return true;
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    if (!isHttpUrl(raw)) {
       sendJson(res, 400, { error: "invalid_url" });
       return true;
     }

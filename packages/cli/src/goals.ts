@@ -81,7 +81,8 @@ export async function runGoalCommand(
       !goalActions.some((name) => name === action) ||
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
-      (values.feedback !== undefined && action !== "revise") ||
+      (action === "steer" && (!values.feedback?.trim() || values.feedback.length > 2000)) ||
+      (action !== "steer" && values.feedback !== undefined && action !== "revise") ||
       (budget !== undefined && (action !== "approve" || budgetMicroUsd === undefined))
     )
       throw new Error(goalUsage);

@@ -234,7 +234,16 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(demoted.status).toBe(200);
     expect((await connectHost(cp.adminToken)).status).toBe(403);
     expect(readGitHubCliToken).toHaveBeenCalledTimes(1);
-    expect((await list(baseUrl, cp.adminToken)).status).toBe(403);
+    expect((await list(baseUrl, cp.adminToken)).status).toBe(200);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/goals`, {
+          method: "POST",
+          headers: authHeaders(cp.adminToken),
+          body: JSON.stringify({ objective: "Blocked after demotion" }),
+        })
+      ).status,
+    ).toBe(403);
     const removed = await fetch(`${baseUrl}/api/org/members/usr_admin`, {
       method: "DELETE",
       headers: authHeaders(second.token),
@@ -1261,7 +1270,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(sBob).not.toContain("sales-only-evt-777");
   });
 
-  it("uses only the owner's personal credentials for goal tools and rejects writes", async () => {
+  it("resolves scoped credentials for private and shared goal tools and rejects writes", async () => {
     const { cp } = await bootAuthServer();
     const vault = cp.secretVault;
     vault.setNamed("personal:alice:github", "alice-only");
@@ -1270,13 +1279,19 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     vault.setNamed("team:operations:github", "team");
     vault.setNamed("slack", "org-bot");
     vault.setNamed("personal:alice:slack", "personal");
-    expect(resolveScopedConnectorSecret(vault, "github", "alice")).toBe("alice-only");
-    expect(resolveScopedConnectorSecret(vault, "github", "bob")).toBe("bob-only");
-    for (const user of ["", "  ", "charlie"]) {
-      expect(resolveScopedConnectorSecret(vault, "github", user)).toBeUndefined();
+    expect(resolveScopedConnectorSecret(vault, "github", "alice", true)).toBe("alice-only");
+    expect(resolveScopedConnectorSecret(vault, "github", "bob", true)).toBe("bob-only");
+    expect(resolveScopedConnectorSecret(vault, "github", "charlie", true)).toBe("org");
+    expect(resolveScopedConnectorSecret(vault, "github", "alice", false)).toBe("org");
+    for (const user of ["", "  "]) {
+      expect(resolveScopedConnectorSecret(vault, "github", user, true)).toBeUndefined();
     }
-    expect(resolveScopedConnectorSecret(vault, "slack", "alice")).toBe("personal");
-    expect(resolveScopedConnectorSecret(vault, "slack", "bob")).toBeUndefined();
+    expect(resolveScopedConnectorSecret(vault, "slack", "alice", true)).toBe("personal");
+    expect(resolveScopedConnectorSecret(vault, "slack", "bob", true)).toBe("org-bot");
+    expect(resolveScopedConnectorSecret(vault, "slack", "alice", false)).toBe("org-bot");
+    vault.deleteNamed("github");
+    expect(resolveScopedConnectorSecret(vault, "github", "alice", false)).toBeUndefined();
+    expect(resolveScopedConnectorSecret(vault, "github", "charlie", true)).toBeUndefined();
     const handler = vi.fn(async () => ({ ok: true }));
     const def = {
       name: "github.issues",
@@ -1293,8 +1308,10 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       secretVault: vault,
       nowSec: 1,
       userId: "alice",
+      isPrivate: true,
     };
     expect(await invokeLiveTool({ ...params, userId: "charlie" })).toEqual({ ok: false });
+    expect(await invokeLiveTool({ ...params, isPrivate: false })).toEqual({ ok: false });
     expect(await invokeLiveTool({ ...params, def: { ...def, effect: "write" } })).toEqual({
       ok: false,
     });

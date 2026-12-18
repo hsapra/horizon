@@ -82,7 +82,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(join1.status).toBe(200);
     const joined = (await join1.json()) as { session: { role: string; team: string } };
     expect(joined.session.role).toBe("builder");
-    expect(joined.session.team).toBe("sales");
+    expect(joined.session.team).toBe("Sales");
 
     // Replaying the same invite token fails with 410 invite_used
     const join2 = await fetch(`${baseUrl}/api/auth/join`, {
@@ -110,14 +110,29 @@ describe("@horizon/server live control plane integration", () => {
       body: "Target gross margin floor is 78%.",
     });
 
+    const salesCreated = (await (
+      await fetch(`${baseUrl}/api/org/members`, {
+        method: "POST",
+        headers: authHeaders(cp.adminToken),
+        body: JSON.stringify({ name: "Sales Member", team: "sales", role: "member" }),
+      })
+    ).json()) as { member: { id: string } };
+    const financeCreated = (await (
+      await fetch(`${baseUrl}/api/org/members`, {
+        method: "POST",
+        headers: authHeaders(cp.adminToken),
+        body: JSON.stringify({ name: "Finance Member", team: "finance", role: "member" }),
+      })
+    ).json()) as { member: { id: string } };
+
     const salesToken = cp.sessionStore.issue({
-      userId: "usr_sales",
+      userId: salesCreated.member.id,
       name: "Sales Member",
       role: "member",
       teams: ["sales"],
     });
     const financeToken = cp.sessionStore.issue({
-      userId: "usr_finance",
+      userId: financeCreated.member.id,
       name: "Finance Member",
       role: "member",
       teams: ["finance"],
@@ -387,7 +402,6 @@ describe("@horizon/server live control plane integration", () => {
     expect(defRes.status).toBe(200);
     expect(cp.getState().defaultSandboxPoolId).toBe(pool.id);
 
-    // Connect Linear MCP preset -> discover tools -> toggle write permission
     const mcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
       method: "POST",
       headers: authHeaders(cp.adminToken),
@@ -395,27 +409,26 @@ describe("@horizon/server live control plane integration", () => {
     });
     expect(mcpRes.status).toBe(201);
     const { server: linear } = (await mcpRes.json()) as {
-      server: { id: string; tools: { name: string; permission: string }[] };
+      server: { id: string; tools: { name: string; effect: string; enabled: boolean }[] };
     };
-    expect(linear.tools.find((t) => t.name === "update_issue")?.permission).toBe("ask_inbox");
+    expect(linear.tools.every((t) => t.enabled === false)).toBe(true);
 
-    const permRes = await fetch(`${baseUrl}/api/mcp/servers/linear/permissions`, {
-      method: "POST",
+    const toggleRes = await fetch(`${baseUrl}/api/mcp/servers/linear/tools`, {
+      method: "PATCH",
       headers: authHeaders(cp.adminToken),
-      body: JSON.stringify({ toolName: "update_issue", permission: "allow" }),
+      body: JSON.stringify({ toolName: "list_issues", enabled: true }),
     });
-    expect(permRes.status).toBe(200);
+    expect(toggleRes.status).toBe(400);
+    expect(await toggleRes.json()).toMatchObject({ error: "unsupported_server_kind" });
 
     const listMcp = (await (
       await fetch(`${baseUrl}/api/mcp/servers`, { headers: authHeaders(cp.adminToken) })
     ).json()) as {
       presets: unknown[];
-      servers: { id: string; tools: { name: string; permission: string }[] }[];
+      servers: { id: string; tools: { name: string; enabled: boolean }[] }[];
     };
     expect(listMcp.presets).toHaveLength(5);
-    expect(listMcp.servers[0]?.tools.find((t) => t.name === "update_issue")?.permission).toBe(
-      "allow",
-    );
+    expect(listMcp.servers[0]?.tools.every((t) => t.enabled === false)).toBe(true);
 
     // Microsoft Teams webhook check succeeds
     const teamsRes = await fetch(`${baseUrl}/api/connectors/test`, {
@@ -460,7 +473,6 @@ describe("@horizon/server live control plane integration", () => {
       "/api/crews/plan",
       `/api/crews/${encodeURIComponent(crew.id)}/tick`,
       `/api/crews/${encodeURIComponent(crew.id)}/meta-loop`,
-      "/api/chat",
       "/api/inbox/a/resolve",
       "/api/oauth/gmail/poll",
       "/api/wiki/bootstrap",

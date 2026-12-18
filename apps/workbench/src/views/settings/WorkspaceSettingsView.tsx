@@ -1,7 +1,7 @@
 import type { OrgMember, SandboxPool } from "@horizon/core";
 import { Check } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { ControlPlane, InviteRole } from "../../api/controlPlane";
+import type { ControlPlane, InviteRole, SlackManagedTeam } from "../../api/controlPlane";
 import {
   BACKDROP_OPTIONS,
   type BackdropPreset,
@@ -23,6 +23,7 @@ interface WorkspaceSettingsViewProps {
   readonly defaultPoolId: string;
   readonly members: readonly OrgMember[];
   readonly orgTeams: readonly string[];
+  readonly slackTeams?: readonly SlackManagedTeam[];
   readonly activeUserId?: string;
   readonly activeUserRole?: InviteRole;
   readonly controlPlaneUrl: string;
@@ -57,7 +58,7 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
     <div className="mx-auto w-full max-w-[1080px] px-3 pt-6 pb-16 sm:px-8 sm:pt-8">
       <PageHeader
         title="Workspace settings"
-        description="Sandboxes and models are shared across the org. Crews you own act as your connected accounts."
+        description="Sandboxes and models are shared. Shared crews use company connections."
       />
       <div className="glass-sheet mt-5">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-[var(--border)] py-2.5 text-[13px]">
@@ -146,6 +147,7 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
             <AccessPanel
               members={props.members}
               orgTeams={props.orgTeams}
+              slackTeams={props.slackTeams ?? []}
               activeUserId={props.activeUserId}
               activeUserRole={props.activeUserRole}
               api={props.api}

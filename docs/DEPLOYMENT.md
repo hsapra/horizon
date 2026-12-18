@@ -57,6 +57,29 @@ Inspect the local Docker engine for leftover `horizon-program-` containers.
 To disable the tool, unset `HORIZON_REPORT_IMAGE` and restart. Changing the image
 requires new approval. Do not mount a Docker socket in the stock Compose service.
 
+## Running Executor next to Horizon
+
+Horizon can connect to a self-hosted [Executor](https://github.com/UsefulSoftwareCo/executor)
+server as a company (`scope: "service"`) or personal (`scope: "personal"`) MCP
+connection with `kind: "executor"` and an org MCP URL ending in `/org/<slug>/mcp`.
+Run Executor on its own loopback or private port with its own data directory, and
+keep its URL private to the Horizon host.
+
+All discovered Executor tools start disabled. The person who connected a personal
+Executor (or an org admin for the company Executor) explicitly enables individual
+tools that Executor reports as read-only via `/api/organizations/:org/apps/:app/tools/:tool`.
+Write tools cannot be enabled because live goals are read-only, and Horizon never
+exposes Executor's `execute`, `resume`, or raw `call` tools. Enabled tools join a
+goal's catalog at approval time (company only for shared goals; personal then
+company for private goals) and are re-verified for scope, enabled state, and
+read-only status before every call.
+
+> **Warning on company tokens:** Create the company Executor token (and any company
+> connector token) from a dedicated service or bot account with only the access
+> shared goals should have. If an admin creates a company token from their own
+> personal Executor account, every shared goal in the organization inherits that
+> person's apps and permissions.
+
 ## Docker Compose
 
 Use a current Docker Engine with Compose. Supply a durable, randomly generated

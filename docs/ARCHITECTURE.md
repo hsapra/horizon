@@ -20,22 +20,28 @@ flowchart TD
   I -->|scoped read| GH[GitHub Actions]
   I -->|bounded subscription call| C[Claude CLI]
   S -->|due time and unfinished work| G
-  G -->|private update| UI
+  G -->|audience update| UI
 ```
 
 ## Trace one investigation
 
 1. [The route](../apps/server/src/routes/goals.ts) takes the principal from the
-   session. A builder or admin supplies an objective. No caller
-   controls the owner, readings, status or operation key.
+   live hydrated session. A builder or admin creates a goal with an objective
+   and optional reader/steerer audiences (private by default). Members granted
+   read or steer access on a goal can inspect or steer it (active and paused
+   goals accept `steer` feedback that feeds later decisions without changing
+   approved targets, budget, tools, access or approval); the owner alone
+   changes access, cancels, shares a copy, or shares/withdraws lessons. No
+   caller controls the owner, readings, status or operation key.
 2. [The scheduler](../packages/runtime/src/goals.ts) creates a draft with a
    pending discovery. A single host owns scheduling. The same FIFO with three
    slots handles owner commands, due checks and interrupted work.
 3. [The store](../packages/runtime/src/goal-store.ts) checks the pending
    generation and allowance and commits the operation before calling an adapter.
    The [source adapter](../apps/server/src/goal-sources.ts) checks access on
-   each read, including current role, repository and run identity through the
-   personal connector. The
+   each read, including current owner role, repository and run identity through
+   company credentials only for shared goals, or personal then company
+   credentials for private goals. The
    [model adapter](../apps/server/src/llm-adapter.ts) checks subscription login,
    disables ambient tools and returns a single metered decision. The host
    [matches tool calls](../packages/runtime/src/goal-tools.ts) to the approved
@@ -50,7 +56,7 @@ flowchart TD
    evidence incrementally or suspend. Children can only read. A finished child
    wakes dependents. The lead may act through an approved write capability.
    Only a subsequent independent measurement can establish the outcome. A failed explanation cannot erase a measured guard breach.
-   Workbench receives a private invalidation and fetches the owner's view.
+   Workbench receives a goal-scoped invalidation for current readers and fetches their view.
 6. Restart takes an exclusive SQLite lock, advances the owner epoch and fences
    abandoned dispatches. A confirmed receipt can satisfy the same intent. A
    missing cost holds the reservation. A pause or cancellation invalidates the
@@ -82,15 +88,15 @@ running goals, grant access or share advice.
 | --- | --- |
 | Workspace, roles and provider selection | Server in `workbench-state.json` |
 | Accounts, session credentials and vault key | Host vault in `vault.enc` and `vault.key` |
-| Goal, owner, current revision, work generation and wake | Goal commands in SQLite `goals` |
+| Goal, owner, audiences, current revision, work generation and wake | Goal commands in SQLite `goals` |
 | Owner epoch | Exclusive writer in `runtime` |
 | Accepted inputs, usage, uncertainty and source receipts | Gateway in `operations`, keyed by goal and logical operation |
 | Proposals, approval hashes, observations and transitions | Append-only `events`, linked by goal, revision and generation |
 | Task identity, parent, prerequisite, progress and result | Scheduler in `tasks`, with suspended graphs resumed on changed evidence |
-| Health, history and spend shown to the owner | Derived at query time, baseline plus up to 27 recent points |
+| Health, history and spend shown to current readers | Derived at query time, baseline plus up to 27 recent points |
 
 The [mailbox](../packages/runtime/src/mailbox.ts) serializes each goal and
-drains accepted work on shutdown. The event bus delivers private invalidations.
+drains accepted work on shutdown. The event bus delivers goal-scoped invalidations to current readers only.
 Recovery depends only on persisted authority, the journal and current access.
 The fleet daemon, its second ledger, file checkpoints, activation routes and
 background model calls have been removed. Sandbox providers, connector and

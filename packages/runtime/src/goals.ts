@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
+  type CrewAccessPerson,
+  type CrewAudience,
   type Goal,
+  type GoalAccessTarget,
   type GoalAction,
   type GoalReading,
   type GoalSample,
@@ -8,16 +11,27 @@ import {
   type GoalState,
   TURN_BUDGET_MICRO_USD,
   canTransitionGoal,
+  crewAccessLevel,
   evaluateGoal,
   extractFirstJsonObject,
   goalActions,
   goalHealth,
   isGoalBudget,
+  isPrivateCrew,
   measure,
+  normalizeCrewAudience,
   parseGoalProposal,
 } from "@horizon/core";
 import type { LlmChatRequest, LlmChatResponse } from "@horizon/proxy";
-import { type Activation, GoalConflict, GoalStore, contractHash, digest } from "./goal-store.js";
+import {
+  type Activation,
+  GoalConflict,
+  GoalForbidden,
+  GoalStore,
+  contractHash,
+  digest,
+  goalAccessOf,
+} from "./goal-store.js";
 
 export type { GoalTool } from "./goal-tools.js";
 import { RuntimeStopping, investigate } from "./crew.js";
@@ -25,22 +39,34 @@ import { type GoalTool, describe, invokeTool, reportInterrupted } from "./goal-t
 import { lessons, recall, reviewLesson } from "./lessons.js";
 import { EntityMailbox } from "./mailbox.js";
 
-export { GoalConflict };
+export { GoalConflict, GoalForbidden };
+
+export type GoalActor = string | CrewAccessPerson;
+
+export interface GoalAccessPatch {
+  readonly viewers?: CrewAudience | null;
+  readonly editors?: CrewAudience | null;
+}
+
+function asPerson(actor: GoalActor): CrewAccessPerson {
+  return typeof actor === "string" ? { userId: actor, teams: [] } : actor;
+}
 
 interface Options {
   path: string;
   maxTasks?: number;
-  tools?: (owner: string, source: GoalSource) => readonly GoalTool[];
+  tools?: (owner: string, source: GoalSource, isPrivate: boolean) => readonly GoalTool[];
   availableMicroUsd?: () => number;
   now: () => number;
-  sources: (owner: string, context: string) => readonly GoalSource[];
-  read: (owner: string, source: GoalSource) => Promise<readonly GoalSample[]>;
+  sources: (owner: string, context: string, isPrivate: boolean) => readonly GoalSource[];
+  read: (owner: string, source: GoalSource, isPrivate: boolean) => Promise<readonly GoalSample[]>;
   model: (
     owner: string,
     source: GoalSource | null,
+    isPrivate: boolean,
   ) => { model: string; reasoningEffort?: string } | undefined;
   infer: (request: LlmChatRequest) => Promise<LlmChatResponse>;
-  changed: (owner: string) => void;
+  changed: (goalId: string) => void;
 }
 
 const chooseSource = `Which available source can independently measure the requested outcome?
@@ -110,6 +136,22 @@ export function openGoalRuntime(options: Options) {
     timer.unref();
   }
 
+  function isPrivate(task: Pick<Activation, "id">): boolean {
+    return isPrivateCrew(goalAccessOf(store.task(task.id)));
+  }
+
+  function loadGoal(actor: GoalActor, id: string, required: "steer" | "owner"): Activation {
+    const row = db.prepare("SELECT * FROM goals WHERE id=?").get(id) as Activation | undefined;
+    if (!row) throw new GoalConflict("Goal not found");
+    const level = crewAccessLevel(goalAccessOf(row), asPerson(actor));
+    if (level === "none") throw new GoalConflict("Goal not found");
+    if (required === "owner" && level !== "owner")
+      throw new GoalForbidden("Only the goal owner can perform this action.");
+    if (required === "steer" && level === "read")
+      throw new GoalForbidden("Steer access is required.");
+    return row;
+  }
+
   async function interpret(
     task: Activation,
     key: string,
@@ -126,7 +168,7 @@ export function openGoalRuntime(options: Options) {
     }
     return limited(async () => {
       const source = store.source(task);
-      const selection = options.model(task.owner, source);
+      const selection = options.model(task.owner, source, isPrivate(task));
       if (!selection)
         throw new GoalConflict("Configure a supported Claude CLI subscription for measured goals.");
       if (assignment && source) {
@@ -160,14 +202,15 @@ export function openGoalRuntime(options: Options) {
   function corrections(task: Activation) {
     return db
       .prepare(`SELECT json_extract(data,'$.feedback') AS text FROM events
-      WHERE goal=? AND kind='revise' AND json_extract(data,'$.feedback')<>'' ORDER BY seq DESC LIMIT 4`)
+      WHERE goal=? AND kind IN ('revise','steer') AND json_extract(data,'$.feedback')<>'' ORDER BY seq DESC LIMIT 4`)
       .all(task.id)
       .reverse()
       .map((row) => String(row.text));
   }
 
   async function selectSource(task: Activation, feedback: string[]) {
-    const sources = options.sources(task.owner, [task.objective, ...feedback].join("\n"));
+    const priv = isPrivate(task);
+    const sources = options.sources(task.owner, [task.objective, ...feedback].join("\n"), priv);
     let source = sources[0];
     if (sources.length > 1) {
       const choice = decision(
@@ -181,7 +224,7 @@ export function openGoalRuntime(options: Options) {
     }
     if (!source) throw new GoalConflict("No authorized source can verify this objective yet.");
     if (!store.current(task)) throw new GoalConflict("Goal work was superseded");
-    const tools = options.tools?.(task.owner, source).map(describe);
+    const tools = options.tools?.(task.owner, source, isPrivate(task)).map(describe);
     if (tools?.length) source = { ...source, tools };
     store.record(task, "source", source);
     return source;
@@ -210,7 +253,10 @@ export function openGoalRuntime(options: Options) {
           `read:${task.generation}`,
           "evidence.read.v1",
           { source, owner: task.owner },
-          async () => ({ samples: await options.read(task.owner, source), at: now() }),
+          async () => ({
+            samples: await options.read(task.owner, source, isPrivate(task)),
+            at: now(),
+          }),
         ),
       );
       if (samples.length < 2)
@@ -277,7 +323,23 @@ export function openGoalRuntime(options: Options) {
         );
       }
       const previous = before.readings.at(-1);
-      if (task.state === "active" && (changed || !previous?.finding)) {
+      const latestSteer = Number(
+        db
+          .prepare("SELECT MAX(seq) seq FROM events WHERE goal=? AND revision=? AND kind='steer'")
+          .get(task.id, task.revision)?.seq ?? 0,
+      );
+      const latestFinding = Number(
+        db
+          .prepare("SELECT MAX(seq) seq FROM events WHERE goal=? AND revision=? AND kind='finding'")
+          .get(task.id, task.revision)?.seq ?? 0,
+      );
+      const steerPending = latestSteer > latestFinding;
+      if (task.state === "active" && (changed || !previous?.finding || steerPending)) {
+        if (!changed && steerPending && previous?.finding) {
+          db.prepare(
+            "UPDATE tasks SET status='ready', result=NULL WHERE reading=? AND parent IS NULL AND status='done'",
+          ).run(readingId);
+        }
         // A free measurement can advance without creating work that cannot run.
         const { unresolved, overrun } = store.balance(task.id);
         if (unresolved || overrun)
@@ -300,7 +362,7 @@ export function openGoalRuntime(options: Options) {
           previousAction: prior && store.observations(task, prior.seq)[0],
           current: summary(reading),
         };
-        const catalog = options.tools?.(task.owner, source) ?? [];
+        const catalog = options.tools?.(task.owner, source, isPrivate(task)) ?? [];
         const available = tools?.filter(
           (grant) =>
             (!grant.reportVersion ||
@@ -318,7 +380,7 @@ export function openGoalRuntime(options: Options) {
           (id, system, assignment, stage) =>
             interpret(
               task,
-              `investigate:${readingId}:${id}:${stage}`,
+              `investigate:${readingId}:${id}:${stage}${steerPending ? `:steer:${latestSteer}` : ""}`,
               system,
               { ...input, ...assignment },
               id,
@@ -333,10 +395,10 @@ export function openGoalRuntime(options: Options) {
                 id,
                 index,
                 call,
-                options.tools?.(task.owner, source) ?? [],
+                options.tools?.(task.owner, source, isPrivate(task)) ?? [],
               ),
             ),
-          () => options.changed(task.owner),
+          () => options.changed(task.id),
         );
       }
     } catch (error) {
@@ -352,9 +414,18 @@ export function openGoalRuntime(options: Options) {
       store.atomic(() => {
         if (blocker) store.record(task, "blocked", blocker);
         const { effectPending } = store.balance(task.id);
+        const steered = Boolean(
+          db
+            .prepare(
+              "SELECT 1 FROM events WHERE goal=? AND revision=? AND kind='steer' AND generation=? LIMIT 1",
+            )
+            .get(task.id, task.revision, task.generation),
+        );
         const due =
           proposal && task.state === "active" && !effectPending
-            ? now() + proposal.intervalHours * 3_600_000
+            ? steered
+              ? now()
+              : now() + proposal.intervalHours * 3_600_000
             : null;
         db.prepare("UPDATE goals SET pending=NULL, checked=?, due=?, blocker=? WHERE id=?").run(
           checked,
@@ -386,37 +457,73 @@ export function openGoalRuntime(options: Options) {
     return mailbox
       .enqueue(task.id, () => work(task))
       .finally(() => {
-        options.changed(task.owner);
+        options.changed(task.id);
         schedule();
       });
   }
 
-  function create(owner: string, objective: string) {
+  function create(owner: string, objective: string, access?: GoalAccessPatch) {
     if (stopping) throw new RuntimeStopping("Runtime is shutting down");
     const id = randomUUID();
+    const viewers = normalizeCrewAudience(access?.viewers, owner);
+    const editors = normalizeCrewAudience(access?.editors, owner);
     const task = store.atomic(() => {
       db.prepare(
-        "INSERT INTO goals(id,owner,objective,state,pending) VALUES(?,?,?,'draft','')",
-      ).run(id, owner, objective);
+        "INSERT INTO goals(id,owner,objective,state,pending,viewers,editors) VALUES(?,?,?,'draft','',?,?)",
+      ).run(
+        id,
+        owner,
+        objective,
+        viewers ? JSON.stringify(viewers) : null,
+        editors ? JSON.stringify(editors) : null,
+      );
       const task = store.task(id);
-      store.record(task, "create", { owner, objective });
+      store.record(task, "create", {
+        owner,
+        actor: owner,
+        objective,
+        ...(viewers ? { viewers } : {}),
+        ...(editors ? { editors } : {}),
+      });
       return task;
     });
     return run(task);
   }
 
   async function command(
-    owner: string,
+    actor: GoalActor,
     id: string,
     action: GoalAction,
     expectedRevision: number,
     feedback = "",
     budgetMicroUsd?: number,
   ): Promise<Goal> {
-    const task = store.task(id);
+    if (!goalActions.includes(action)) throw new GoalConflict("Unknown goal or stale revision");
+    const task = loadGoal(actor, id, action === "cancel" ? "owner" : "steer");
+    const owner = task.owner;
+    const actorId = asPerson(actor).userId;
     let revision = task.revision;
-    if (!goalActions.includes(action) || task.owner !== owner || revision !== expectedRevision)
-      throw new GoalConflict("Unknown goal or stale revision");
+    if (revision !== expectedRevision) throw new GoalConflict("Unknown goal or stale revision");
+    if (action === "steer") {
+      if (stopping) throw new GoalConflict("Goal is busy");
+      if (task.state !== "active" && task.state !== "paused")
+        throw new GoalConflict("Only active or paused goals can be steered");
+      const note = feedback.trim();
+      if (!note || feedback.length > 2000) throw new GoalConflict("Steering feedback is required.");
+      const next = store.atomic(() => {
+        if (task.state === "active" && !mailbox.has(id) && task.pending === null) {
+          db.prepare(
+            "UPDATE goals SET due=CASE WHEN due IS NULL OR due>? THEN ? ELSE due END WHERE id=?",
+          ).run(now(), now(), id);
+        }
+        const current = store.task(id);
+        store.record(current, "steer", { owner, actor: actorId, feedback: note });
+        return current;
+      });
+      options.changed(next.id);
+      schedule();
+      return inspect(next);
+    }
     const stop = action === "pause" || action === "cancel";
     if (stopping || (!stop && (mailbox.has(id) || task.pending !== null)))
       throw new GoalConflict("Goal is busy");
@@ -447,7 +554,10 @@ export function openGoalRuntime(options: Options) {
           throw new GoalConflict("A complete, fresh baseline is required. Retry discovery.");
       }
       if (action === "resume" && state !== "paused") throw new GoalConflict("Goal is not paused");
-      if ((action === "approve" || action === "resume") && !options.model(owner, view.source))
+      if (
+        (action === "approve" || action === "resume") &&
+        !options.model(owner, view.source, isPrivate(task))
+      )
         throw new GoalConflict("Configure a supported Claude CLI subscription for measured goals.");
       if (action === "cancel") {
         state = store.balance(id).pending ? "cancelling" : "closed";
@@ -475,6 +585,7 @@ export function openGoalRuntime(options: Options) {
       const next = store.task(id);
       store.record(next, action, {
         owner,
+        actor: actorId,
         feedback,
         ...(action === "approve" && view.source
           ? {
@@ -487,7 +598,7 @@ export function openGoalRuntime(options: Options) {
       return next;
     });
     if (!stop) return run(next);
-    options.changed(owner);
+    options.changed(next.id);
     schedule();
     return inspect(next);
   }
@@ -510,20 +621,94 @@ export function openGoalRuntime(options: Options) {
     create,
     command,
     runDue,
-    review(owner: string, id: string, revision: number, seq: number, action: "share" | "withdraw") {
-      const task = store.task(id);
-      if (stopping || owner !== task.owner || task.revision !== revision)
+    review(
+      actor: GoalActor,
+      id: string,
+      revision: number,
+      seq: number,
+      action: "share" | "withdraw",
+    ) {
+      const task = loadGoal(actor, id, "owner");
+      const actorId = asPerson(actor).userId;
+      if (stopping || task.revision !== revision)
         throw new GoalConflict("Unknown goal or stale revision");
-      if (action === "share" && !options.model(owner, store.source(task)))
+      if (action === "share" && !options.model(task.owner, store.source(task), isPrivate(task)))
         throw new GoalConflict("Source access is required.");
-      store.atomic(() => reviewLesson(store, task, seq, action));
-      options.changed(owner);
+      store.atomic(() => reviewLesson(store, task, seq, action, actorId));
+      options.changed(task.id);
       return inspect(task);
     },
-    list(owner: string) {
+    updateAccess(actor: GoalActor, id: string, patch: GoalAccessPatch): Goal {
+      const task = loadGoal(actor, id, "owner");
+      if (stopping) throw new GoalConflict("Goal is busy");
+      const current = goalAccessOf(task);
+      const viewers =
+        patch.viewers === undefined
+          ? current.viewers
+          : normalizeCrewAudience(patch.viewers, task.owner);
+      const editors =
+        patch.editors === undefined
+          ? current.editors
+          : normalizeCrewAudience(patch.editors, task.owner);
+      const wasPrivate = isPrivateCrew(current);
+      const willBePrivate = isPrivateCrew({ owner: task.owner, viewers, editors });
+      if (wasPrivate && !willBePrivate)
+        throw new GoalConflict("Private goals cannot be shared in place. Use share a copy.");
+      const privacyChanged = wasPrivate !== willBePrivate;
+      const next = store.atomic(() => {
+        if (privacyChanged) {
+          db.prepare(
+            "UPDATE goals SET viewers=?, editors=?, generation=generation+1, pending=NULL WHERE id=?",
+          ).run(
+            viewers ? JSON.stringify(viewers) : null,
+            editors ? JSON.stringify(editors) : null,
+            id,
+          );
+          db.prepare(
+            "UPDATE tasks SET status='ready' WHERE status='running' AND reading IN (SELECT seq FROM events WHERE goal=? AND kind='reading')",
+          ).run(id);
+        } else {
+          db.prepare("UPDATE goals SET viewers=?, editors=? WHERE id=?").run(
+            viewers ? JSON.stringify(viewers) : null,
+            editors ? JSON.stringify(editors) : null,
+            id,
+          );
+        }
+        const updated = store.task(id);
+        store.record(updated, "access", {
+          owner: task.owner,
+          actor: asPerson(actor).userId,
+          viewers: viewers ?? null,
+          editors: editors ?? null,
+        });
+        return updated;
+      });
+      options.changed(task.id);
+      return inspect(next);
+    },
+    shareCopy(actor: GoalActor, id: string, access: GoalAccessPatch): Promise<Goal> {
+      const source = loadGoal(actor, id, "owner");
+      const viewers = normalizeCrewAudience(access.viewers, source.owner);
+      const editors = normalizeCrewAudience(access.editors, source.owner);
+      if (isPrivateCrew({ owner: source.owner, viewers, editors }))
+        throw new GoalConflict("Choose at least one reader or steerer to share a copy.");
+      return create(source.owner, source.objective, {
+        viewers: viewers ?? null,
+        editors: editors ?? null,
+      });
+    },
+    access(id: string): GoalAccessTarget | null {
+      const row = db.prepare("SELECT owner,viewers,editors FROM goals WHERE id=?").get(id) as
+        | Pick<Activation, "owner" | "viewers" | "editors">
+        | undefined;
+      return row ? goalAccessOf(row) : null;
+    },
+    list(actor: GoalActor) {
+      const person = asPerson(actor);
       return db
-        .prepare("SELECT * FROM goals WHERE owner=? ORDER BY rowid DESC")
-        .all(owner)
+        .prepare("SELECT * FROM goals ORDER BY rowid DESC")
+        .all()
+        .filter((row) => crewAccessLevel(goalAccessOf(row as Activation), person) !== "none")
         .map((row) => inspect(row as Activation));
     },
     async start() {

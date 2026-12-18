@@ -11,8 +11,11 @@ values. Its complete runtime is not safe to import.
 For a measured goal the crew starts with one objective. Discovery can read
 only a host-authorized source. The host supplies the available measurements,
 their direction and aggregation. The model proposes a target, guard, sample
-size and interval from the evidence. Only the owner can approve that revision
-and its baseline. The interval also bounds the age of the newest observation.
+size and interval from the evidence. Only the owner or an authorized steerer can
+approve that revision and its baseline; changing access, cancelling, sharing a
+copy, and sharing or withdrawing lessons remain owner-only. Private goals cannot
+be shared in place and default to personal-then-company connections; shared goals
+use company connections only. The interval also bounds the age of the newest observation.
 Meeting a target keeps the monitor active. A finding cannot supply a reading,
 change the contract, authorize a write or declare success.
 

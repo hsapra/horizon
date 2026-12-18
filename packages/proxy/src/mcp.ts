@@ -1,8 +1,7 @@
-import { randomBytes } from "node:crypto";
 import type { ToolEffect } from "@horizon/core";
-import type { RpcToolDefinition } from "./types.js";
 
-export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
+export type ConnectionScope = "service" | "personal";
+export type McpServerKind = "mcp" | "executor";
 
 export interface McpPreset {
   readonly id: string;
@@ -17,20 +16,34 @@ export interface DiscoveredMcpTool {
   readonly name: string;
   readonly description: string;
   readonly effect: ToolEffect;
-  readonly permission: McpToolPermission;
+  readonly enabled: boolean;
+  readonly inputSchema?: string;
 }
 
 export interface ConnectedMcpServer {
   readonly id: string;
   readonly name: string;
+  readonly kind: McpServerKind;
+  readonly scope: ConnectionScope;
+  readonly ownerUserId?: string;
   readonly logoId: McpPreset["logoId"];
   readonly url: string;
-  readonly secretId?: string;
+  readonly hasToken?: boolean;
   readonly status: "connected" | "error";
   readonly tools: readonly DiscoveredMcpTool[];
 }
 
-/** 1-click official MCP presets (zero per-vendor REST glue — all speak Streamable HTTP MCP). */
+export interface ExecutorToolMetadata {
+  readonly canonical: string;
+  readonly effect: "read" | "write" | "unknown";
+  readonly description: string;
+  readonly inputSchema: string;
+}
+
+const EXECUTOR_META_TOOLS = new Set(["execute", "resume", "call", "skills", "search", "describe"]);
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_TOOL_RE = /^[a-zA-Z0-9_.-]{1,128}$/;
+
 export const MCP_PRESETS: readonly McpPreset[] = [
   {
     id: "linear",
@@ -74,37 +87,90 @@ export const MCP_PRESETS: readonly McpPreset[] = [
   },
 ];
 
-/**
- * First-class host Secret Vault (`sec_...` references) so pool and MCP configs
- * never store raw credentials in workspace files, replay traces, or sandboxes.
- */
-export interface HostSecretVault {
-  put(label: string, value: string): string;
-  get(secretId: string): string | undefined;
-  listIds(): readonly string[];
-}
-
-export function createHostSecretVault(): HostSecretVault {
-  const secrets = new Map<string, string>();
-  return {
-    put(label, value) {
-      const slug =
-        label
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "_")
-          .slice(0, 16) || "key";
-      const id = `sec_${slug}_${randomBytes(6).toString("hex")}`;
-      secrets.set(id, value);
-      return id;
-    },
-    get: (id) => secrets.get(id),
-    listIds: () => [...secrets.keys()],
-  };
-}
-
 interface JsonRpcResponse {
-  readonly result?: Record<string, unknown>;
+  readonly result?: unknown;
   readonly error?: { readonly code?: number; readonly message?: string };
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+const authHeader = (token: string | undefined): Record<string, string> =>
+  token?.trim() ? { authorization: `Bearer ${token.trim()}` } : {};
+
+function isSafeToolName(name: string): boolean {
+  return (
+    SAFE_TOOL_RE.test(name) &&
+    !name.split(".").some((seg) => seg === "" || seg === "." || seg === "..")
+  );
+}
+
+function parseMcpBody(rawText: string, contentType: string): JsonRpcResponse | null {
+  if (!rawText.trim()) return null;
+  if (!contentType.includes("text/event-stream")) {
+    const parsed: unknown = JSON.parse(rawText);
+    return isRecord(parsed) ? (parsed as JsonRpcResponse) : null;
+  }
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const data = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : "";
+    if (!data || data === "[DONE]") continue;
+    try {
+      const parsed: unknown = JSON.parse(data);
+      if (isRecord(parsed) && (parsed.result !== undefined || parsed.error !== undefined)) {
+        return parsed as JsonRpcResponse;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+async function sendMcpJsonRpc(
+  url: string,
+  payload: Record<string, unknown>,
+  token: string | undefined,
+  fetchImpl: typeof fetch,
+  sessionId?: string,
+  expectBody = true,
+) {
+  const res = await fetchImpl(url, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...authHeader(token),
+      ...(sessionId ? { "mcp-session-id": sessionId, "mcp-protocol-version": "2025-06-18" } : {}),
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8_000),
+  });
+  const rawText = await res.text();
+  const contentType = res.headers.get("content-type") ?? "";
+  let body: JsonRpcResponse | null = null;
+  if (expectBody && res.ok) {
+    if (res.status === 202 || res.status === 204) {
+      throw new Error("MCP server returned an empty response.");
+    }
+    try {
+      body = parseMcpBody(rawText, contentType);
+    } catch {
+      throw new Error("MCP server returned invalid JSON.");
+    }
+    if (!body) {
+      throw new Error("MCP server returned an invalid response.");
+    }
+  } else {
+    try {
+      body = parseMcpBody(rawText, contentType);
+    } catch {}
+  }
+  return {
+    ok: res.ok,
+    status: res.status,
+    sessionId: res.headers.get("mcp-session-id") ?? undefined,
+    body: body ?? {},
+  };
 }
 
 async function mcpRpcCall(
@@ -114,106 +180,289 @@ async function mcpRpcCall(
   token: string | undefined,
   fetchImpl: typeof fetch,
 ): Promise<Record<string, unknown>> {
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
+  const initRes = await sendMcpJsonRpc(
+    url,
+    {
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "horizon", version: "1.0.0" },
+      },
+    },
+    token,
+    fetchImpl,
+    undefined,
+    false,
+  );
+  const sessionId = initRes.ok ? initRes.sessionId : undefined;
+  if (sessionId) {
+    await sendMcpJsonRpc(
+      url,
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      token,
+      fetchImpl,
+      sessionId,
+      false,
+    );
+  }
+  const res = await sendMcpJsonRpc(
+    url,
+    { jsonrpc: "2.0", id: 1, method, params },
+    token,
+    fetchImpl,
+    sessionId,
+    true,
+  );
+  if (!res.ok) throw new Error(`MCP server returned HTTP ${res.status}`);
+  if (res.body.error) throw new Error(`MCP error: ${res.body.error.message ?? "unknown"}`);
+  if (!isRecord(res.body.result)) throw new Error("MCP server returned an invalid result.");
+  return res.body.result;
+}
+
+function formatInputSchema(raw: unknown): string {
+  if (!isRecord(raw)) return "{}";
+  const serialized = JSON.stringify(raw);
+  return serialized.length <= 2000 ? serialized : "{}";
+}
+
+function readEffectFromMetadataRecord(rec: Record<string, unknown>): "read" | "write" | "unknown" {
+  const ann = isRecord(rec.annotations) ? rec.annotations : undefined;
+  if (rec.readOnly === false || ann?.readOnlyHint === false || ann?.destructiveHint === true) {
+    return "write";
+  }
+  return rec.readOnly === true ? "read" : "unknown";
+}
+
+export function parseOrgMcpUrl(
+  urlStr: string,
+): { readonly origin: string; readonly orgSlug: string } | null {
+  try {
+    const parsed = new URL(urlStr);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    const match = /^\/org\/([^/]+)\/mcp\/?$/.exec(parsed.pathname);
+    if (!match?.[1]) return null;
+    const orgSlug = decodeURIComponent(match[1]);
+    return SAFE_ID_RE.test(orgSlug) ? { origin: parsed.origin, orgSlug } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeExecutorToolPath(
+  rawPath: string,
+): { readonly appSlug: string; readonly toolName: string; readonly canonical: string } | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || EXECUTOR_META_TOOLS.has(trimmed)) return null;
+  const body = trimmed.startsWith("tools.") ? trimmed.slice(6) : trimmed;
+  const dot = body.indexOf(".");
+  if (dot <= 0 || dot >= body.length - 1) return null;
+  const appSlug = body.slice(0, dot).trim();
+  const toolName = body.slice(dot + 1).trim();
+  if (!SAFE_ID_RE.test(appSlug) || !isSafeToolName(toolName) || EXECUTOR_META_TOOLS.has(appSlug)) {
+    return null;
+  }
+  return { appSlug, toolName, canonical: `tools.${appSlug}.${toolName}` };
+}
+
+function parseExecutorToolRecord(appSlug: string, raw: unknown): ExecutorToolMetadata | null {
+  if (!isRecord(raw) || typeof raw.name !== "string" || !raw.name.trim()) return null;
+  const norm = normalizeExecutorToolPath(`tools.${appSlug}.${raw.name.trim()}`);
+  if (!norm) return null;
+  return {
+    canonical: norm.canonical,
+    effect: readEffectFromMetadataRecord(raw),
+    description: typeof raw.description === "string" ? raw.description : "",
+    inputSchema: formatInputSchema(raw.inputSchema),
   };
-  if (token?.trim()) {
-    headers.authorization = `Bearer ${token.trim()}`;
-  }
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(8_000),
-  });
-  if (!res.ok) {
-    throw new Error(`MCP server returned HTTP ${res.status}`);
-  }
-  const body = (await res.json()) as JsonRpcResponse;
-  if (body.error) {
-    throw new Error(`MCP error: ${body.error.message ?? "unknown"}`);
-  }
-  return body.result ?? {};
 }
 
-const READ_PREFIX = /^(get|list|search|find|read|fetch|query|describe|lookup|show|check)[_-]?/i;
-
-function inferToolEffect(name: string, readOnlyHint?: boolean): ToolEffect {
-  if (typeof readOnlyHint === "boolean") {
-    return readOnlyHint ? "read" : "write";
+async function fetchExecutorApps(
+  orgUrl: { readonly origin: string; readonly orgSlug: string },
+  token: string | undefined,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<readonly { readonly id: string; readonly slug: string }[]> {
+  const res = await fetchImpl(
+    `${orgUrl.origin}/api/organizations/${encodeURIComponent(orgUrl.orgSlug)}/apps`,
+    { headers: authHeader(token), redirect: "error", signal: AbortSignal.timeout(timeoutMs) },
+  );
+  if (!res.ok) throw new Error(`Executor apps endpoint returned HTTP ${res.status}`);
+  const json: unknown = await res.json();
+  if (!Array.isArray(json))
+    throw new Error("Executor apps endpoint returned an unexpected payload");
+  const apps: { id: string; slug: string }[] = [];
+  for (const item of json) {
+    if (!isRecord(item) || typeof item.id !== "string" || typeof item.slug !== "string") continue;
+    const id = item.id.trim();
+    const slug = item.slug.trim();
+    if (SAFE_ID_RE.test(id) && SAFE_ID_RE.test(slug)) apps.push({ id, slug });
   }
-  return READ_PREFIX.test(name) ? "read" : "write";
+  return apps;
 }
 
-/**
- * Discovers tools from any Streamable HTTP MCP server via `tools/list`.
- * Security default: every write tool starts as `ask_inbox` (`always_ask`) until
- * an Org Admin explicitly promotes it to `allow` or disables it.
- */
 export async function discoverMcpTools(
   url: string,
   token: string | undefined,
   fetchImpl: typeof fetch = fetch,
 ): Promise<readonly DiscoveredMcpTool[]> {
   const result = await mcpRpcCall(url, "tools/list", {}, token, fetchImpl);
-  const rawTools = Array.isArray(result.tools) ? result.tools : [];
   const discovered: DiscoveredMcpTool[] = [];
-  for (const item of rawTools) {
-    if (!item || typeof item !== "object") {
-      continue;
-    }
-    const rec = item as {
-      name?: unknown;
-      description?: unknown;
-      annotations?: { readOnlyHint?: boolean };
-    };
-    if (typeof rec.name !== "string" || !rec.name.trim()) {
-      continue;
-    }
-    const effect = inferToolEffect(rec.name, rec.annotations?.readOnlyHint);
+  for (const item of Array.isArray(result.tools) ? result.tools : []) {
+    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+    const ann = isRecord(item.annotations) ? item.annotations : undefined;
     discovered.push({
-      name: rec.name.trim(),
-      description: typeof rec.description === "string" ? rec.description : "",
-      effect,
-      permission: effect === "write" ? "ask_inbox" : "allow",
+      name: item.name.trim(),
+      description: typeof item.description === "string" ? item.description : "",
+      effect: ann?.readOnlyHint === true && ann?.destructiveHint !== true ? "read" : "write",
+      enabled: false,
+      ...(item.inputSchema ? { inputSchema: formatInputSchema(item.inputSchema) } : {}),
     });
   }
   return discovered;
 }
 
-/**
- * Bridges discovered MCP server tools directly into `@horizon/proxy` so every
- * MCP call inherits capability JWTs, host-vault auth, `TraceEvent` recording,
- * permission gating, and ADR 0004 counterfactual replay automatically.
- */
-export function createMcpProxyTools(
-  server: ConnectedMcpServer,
+export async function discoverExecutorTools(
+  url: string,
+  token: string | undefined,
   fetchImpl: typeof fetch = fetch,
-): readonly RpcToolDefinition[] {
-  const serverSlug = server.id.replace(/[^a-zA-Z0-9_-]/g, "");
-  return server.tools
-    .filter((t) => t.permission !== "disabled")
-    .map((tool) => ({
-      name: `mcp.${serverSlug}.${tool.name}`,
-      connector: server.secretId ?? `mcp:${serverSlug}`,
-      scope: "service",
-      effect: tool.effect,
-      ...(tool.description ? { description: tool.description } : {}),
-      async handler({ injectedSecret, args }) {
-        if (tool.permission === "ask_inbox") {
-          return {
-            status: "paused_for_inbox",
-            reason: `MCP tool "${tool.name}" requires human Inbox approval before executing.`,
-          };
-        }
-        return mcpRpcCall(
-          server.url,
-          "tools/call",
-          { name: tool.name, arguments: args },
-          injectedSecret === "mcp_public" ? undefined : injectedSecret,
-          fetchImpl,
-        );
-      },
-    }));
+): Promise<readonly DiscoveredMcpTool[]> {
+  const orgUrl = parseOrgMcpUrl(url);
+  if (!orgUrl) throw new Error("Executor URL must end with /org/<slug>/mcp.");
+  await mcpRpcCall(url, "tools/list", {}, token, fetchImpl);
+  const apps = await fetchExecutorApps(orgUrl, token, fetchImpl, 8_000);
+  const headers = authHeader(token);
+  const discovered: DiscoveredMcpTool[] = [];
+  const seen = new Set<string>();
+  const base = `${orgUrl.origin}/api/organizations/${encodeURIComponent(orgUrl.orgSlug)}/apps`;
+  for (const app of apps) {
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
+    for (let page = 0; page < 20; page += 1) {
+      const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      const res = await fetchImpl(`${base}/${encodeURIComponent(app.id)}/tools${qs}`, {
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.status === 404 || res.status === 409) break;
+      if (!res.ok) throw new Error(`Executor tools endpoint returned HTTP ${res.status}`);
+      const pageJson: unknown = await res.json();
+      if (!isRecord(pageJson)) break;
+      for (const raw of Array.isArray(pageJson.items) ? pageJson.items : []) {
+        const parsed = parseExecutorToolRecord(app.slug, raw);
+        if (!parsed || seen.has(parsed.canonical)) continue;
+        seen.add(parsed.canonical);
+        discovered.push({
+          name: parsed.canonical,
+          description: parsed.description,
+          effect: parsed.effect === "read" ? "read" : "write",
+          enabled: false,
+          inputSchema: parsed.inputSchema,
+        });
+      }
+      cursor = typeof pageJson.next === "string" && pageJson.next ? pageJson.next : undefined;
+      if (!cursor || seenCursors.has(cursor)) break;
+      seenCursors.add(cursor);
+    }
+  }
+  return discovered;
+}
+
+export async function lookupExecutorToolMetadata(params: {
+  readonly url: string;
+  readonly token?: string;
+  readonly path: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<ExecutorToolMetadata | null> {
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const norm = normalizeExecutorToolPath(params.path);
+  const orgUrl = parseOrgMcpUrl(params.url);
+  if (!orgUrl || !norm) return null;
+  try {
+    const app = (await fetchExecutorApps(orgUrl, params.token, fetchImpl, 5_000)).find(
+      (a) => a.slug === norm.appSlug,
+    );
+    if (!app) return null;
+    const res = await fetchImpl(
+      `${orgUrl.origin}/api/organizations/${encodeURIComponent(orgUrl.orgSlug)}/apps/${encodeURIComponent(app.id)}/tools/${encodeURIComponent(norm.toolName)}`,
+      { headers: authHeader(params.token), redirect: "error", signal: AbortSignal.timeout(5_000) },
+    );
+    if (!res.ok) return null;
+    const parsed = parseExecutorToolRecord(app.slug, await res.json());
+    return parsed && parsed.canonical === norm.canonical ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function unwrapExecutorCallResult(result: Record<string, unknown>): unknown {
+  if (result.isError === true) throw new Error("Executor MCP tool returned an error.");
+  let payload = isRecord(result.structuredContent) ? result.structuredContent : undefined;
+  if (!payload && Array.isArray(result.content) && isRecord(result.content[0])) {
+    const text = result.content[0].text;
+    if (typeof text === "string" && text.trim().startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (isRecord(parsed)) payload = parsed;
+      } catch {}
+    }
+  }
+  if (!payload || !isRecord(payload.execution)) {
+    throw new Error("Executor returned an unexpected tool response.");
+  }
+  if (typeof payload.status === "string" && payload.status !== "completed") {
+    throw new Error(`Executor call did not complete (${payload.status}).`);
+  }
+  const exec = payload.execution;
+  if (exec.ok !== true) throw new Error("Executor execution failed.");
+  if (
+    Array.isArray(exec.toolCalls) &&
+    exec.toolCalls.some((c) => isRecord(c) && c.outcome !== "success")
+  ) {
+    throw new Error("Executor tool call reported failure.");
+  }
+  const val = exec.value;
+  if (Array.isArray(val)) {
+    if (val.some((item) => !isRecord(item) || item.ok !== true || item.error !== undefined)) {
+      throw new Error("Executor tool call returned an error.");
+    }
+    return val.map((item) => (isRecord(item) ? item.value : item));
+  }
+  if (isRecord(val)) {
+    if (val.ok !== true || val.error !== undefined) {
+      throw new Error("Executor tool call returned an error.");
+    }
+    return val.value ?? {};
+  }
+  throw new Error("Executor returned an unexpected tool value.");
+}
+
+export async function invokeExecutorReadTool(params: {
+  readonly url: string;
+  readonly token?: string;
+  readonly path: string;
+  readonly input: Record<string, unknown>;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<unknown> {
+  const norm = normalizeExecutorToolPath(params.path);
+  if (!norm) throw new Error("Invalid Executor tool path.");
+  const result = await mcpRpcCall(
+    params.url,
+    "tools/call",
+    { name: "call", arguments: { calls: { path: norm.canonical, input: params.input } } },
+    params.token,
+    params.fetchImpl ?? fetch,
+  );
+  return unwrapExecutorCallResult(result);
 }

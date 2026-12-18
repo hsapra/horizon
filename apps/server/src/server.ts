@@ -4,10 +4,11 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { type GlobalEventBus, createGlobalEventBus } from "@horizon/bus";
 import { type HorizonWorkbenchState, memberTeams } from "@horizon/core";
-import type { ConnectedMcpServer } from "@horizon/proxy";
+import type { ConnectedMcpServer, ConnectionScope } from "@horizon/proxy";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
 import { type HostDoctorReport, readGitHubCliToken, runHostDoctor } from "./doctor.js";
+import { readMcpToken } from "./executor-tools.js";
 import { DEFAULT_ORG_MODEL, type OrgModelConfig } from "./llm-adapter.js";
 import { type OAuthManager, createOAuthManager } from "./oauth.js";
 import {
@@ -17,6 +18,7 @@ import {
   savePersistedData,
   serveStaticAsset,
 } from "./persistence.js";
+import { createChatRoutes } from "./routes/chat.js";
 import {
   InvalidJsonError,
   PayloadTooLargeError,
@@ -27,7 +29,7 @@ import {
 } from "./routes/context.js";
 import { createGoalRoutes } from "./routes/goals.js";
 import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oauth.js";
-import { handleMutatingOrgRoutes, handlePublicOrgRoutes, roleFromLabel } from "./routes/org.js";
+import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import {
   SETUP_ADMIN_ID,
   buildCleanState,
@@ -40,6 +42,7 @@ import {
   extractRequestToken,
   filterStateForCaller,
   isBusEventVisibleToCaller,
+  roleFromLabel,
 } from "./sessions.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
 
@@ -97,13 +100,76 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     };
   }
   const getSetupAdmin = () => state.orgMembers.find((m) => m.id === setupAdminId);
+  const normalizeMcpServer = (
+    server: ConnectedMcpServer,
+    scope: ConnectionScope,
+    ownerUserId?: string,
+  ): ConnectedMcpServer => ({
+    id: server.id,
+    name: server.name,
+    kind: server.kind === "executor" ? "executor" : "mcp",
+    scope,
+    ...(scope === "personal" && ownerUserId ? { ownerUserId } : {}),
+    logoId: server.logoId,
+    url: server.url,
+    ...(server.hasToken ? { hasToken: true } : {}),
+    status: server.status,
+    tools: (server.tools ?? []).map((t) => ({
+      name: t.name,
+      description: t.description,
+      effect: t.effect === "read" ? "read" : "write",
+      enabled: typeof t.enabled === "boolean" ? t.enabled : false,
+      ...(t.inputSchema ? { inputSchema: t.inputSchema } : {}),
+    })),
+  });
+  let serviceMcpServers: readonly ConnectedMcpServer[] = Array.isArray(persisted?.serviceMcpServers)
+    ? persisted.serviceMcpServers.map((s) => normalizeMcpServer(s, "service"))
+    : [];
   let mcpServersByUser: Record<string, readonly ConnectedMcpServer[]> =
     persisted?.mcpServers && !Array.isArray(persisted.mcpServers)
-      ? { ...persisted.mcpServers }
+      ? Object.fromEntries(
+          Object.entries(persisted.mcpServers).map(([uid, list]) => [
+            uid,
+            Array.isArray(list) ? list.map((s) => normalizeMcpServer(s, "personal", uid)) : [],
+          ]),
+        )
       : {};
-  const getMcpServersForUser = (userId?: string): readonly ConnectedMcpServer[] => {
+  const withLiveHasToken = (
+    servers: readonly ConnectedMcpServer[],
+    scope: ConnectionScope,
+    userId?: string,
+  ): readonly ConnectedMcpServer[] =>
+    servers.map((s) => {
+      const has = Boolean(readMcpToken(secretVault, scope, s.id, userId));
+      if (has === Boolean(s.hasToken)) return s;
+      const { hasToken: _dropped, ...rest } = s;
+      return has ? { ...rest, hasToken: true } : rest;
+    });
+  const getMcpServers = (
+    scope: ConnectionScope,
+    userId?: string,
+  ): readonly ConnectedMcpServer[] => {
+    if (scope === "service") {
+      return withLiveHasToken(serviceMcpServers, "service");
+    }
     const clean = userId?.trim();
-    return clean ? (mcpServersByUser[clean] ?? []) : [];
+    return clean ? withLiveHasToken(mcpServersByUser[clean] ?? [], "personal", clean) : [];
+  };
+  const setMcpServers = (
+    scope: ConnectionScope,
+    next: readonly ConnectedMcpServer[],
+    userId?: string,
+  ): void => {
+    if (scope === "service") {
+      serviceMcpServers = next.map((s) => normalizeMcpServer(s, "service"));
+      return;
+    }
+    const clean = userId?.trim();
+    if (!clean) return;
+    mcpServersByUser = {
+      ...mcpServersByUser,
+      [clean]: next.map((s) => normalizeMcpServer(s, "personal", clean)),
+    };
   };
   let orgModel: OrgModelConfig = persisted?.orgModel ?? DEFAULT_ORG_MODEL;
   let connectorAccounts: Partial<Record<OrgConnectorId, string>> = {
@@ -127,6 +193,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         org: orgMeta,
         state,
         mcpServers: mcpServersByUser,
+        serviceMcpServers,
         orgModel,
         connectorAccounts,
         personalConnectorAccounts,
@@ -172,6 +239,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     secretVault,
     adminToken,
     nowMs,
+    getMember: (userId) => state.orgMembers.find((m) => m.id === userId),
+    isOrgInitialized: () => orgMeta.initialized,
     getAdminSession: () => {
       const adminMember = getSetupAdmin();
       if (!adminMember && orgMeta.initialized) return null;
@@ -180,7 +249,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         userId: setupAdminId,
         name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
         role,
-        teams: adminMember && role !== "admin" ? memberTeams(adminMember) : orgMeta.teams,
+        teams: adminMember ? memberTeams(adminMember) : [],
         createdAtMs: 0,
       };
     },
@@ -251,7 +320,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      if (!isBusEventVisibleToCaller(evt, liveSession)) {
+      if (!isBusEventVisibleToCaller(evt, liveSession, goals.access)) {
         continue;
       }
       try {
@@ -288,14 +357,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     setOrgMeta: (next) => {
       orgMeta = next;
     },
-    getMcpServers: getMcpServersForUser,
-    setMcpServers: (userId, next) => {
-      const clean = userId.trim();
-      if (!clean) {
-        return;
-      }
-      mcpServersByUser = { ...mcpServersByUser, [clean]: [...next] };
-    },
+    getMcpServers,
+    setMcpServers,
     getOrgModel: () => orgModel,
     setOrgModel: (next) => {
       orgModel = next;
@@ -350,6 +413,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   };
 
   const goals = createGoalRoutes(ctx);
+  const chat = createChatRoutes(ctx, goals);
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
@@ -419,6 +483,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         await goals.handle(req, res, method, path);
         return;
       }
+      if (path === "/api/chat") {
+        await chat.handle(req, res, method);
+        return;
+      }
       if (method === "GET" && path === "/api/state") {
         sendJson(res, 200, filterStateForCaller(state, caller));
         return;
@@ -453,7 +521,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       if (
         (await handleMutatingOAuthRoutes(ctx, req, res, method, path)) ||
-        (await handleMutatingSetupRoutes(ctx, req, res, method, path)) ||
+        (await handleMutatingSetupRoutes(ctx, req, res, method, path, url)) ||
         (await handleMutatingOrgRoutes(ctx, req, res, method, path))
       ) {
         return;

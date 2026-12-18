@@ -4,7 +4,7 @@ import { useEffect, useReducer, useState } from "react";
 import type { ControlPlane, InviteRole } from "../../api/controlPlane";
 import { CopyField } from "../../components/CopyField";
 import { ROLE_LABEL, inviteReducer, joinErrorCopy } from "../onboarding/setupFlow";
-import { INPUT, Panel, Ready, Row, RowButton } from "./Rows";
+import { INPUT, Panel, Ready, Row, RowButton, SelectField } from "./Rows";
 
 function isLocalOnlyUrl(url: string): boolean {
   return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(url.trim());
@@ -128,39 +128,37 @@ export function InviteRow({
               setMemberName(e.target.value);
               dispatch({ type: "reset" });
             }}
-            placeholder="Name (optional — adds teammate right away)"
+            placeholder="Name (optional, adds teammate right away)"
             className={`${INPUT} min-w-[220px] flex-1`}
           />
-          <select
+          <SelectField
             aria-label="Team"
             value={selectedTeam}
             onChange={(e) => {
               setSelectedTeam(e.target.value);
               dispatch({ type: "reset" });
             }}
-            className={`${INPUT} pr-1`}
           >
             {teamOptions.map((t) => (
               <option key={t} value={t}>
                 {t}
               </option>
             ))}
-          </select>
-          <select
+          </SelectField>
+          <SelectField
             aria-label="Role"
             value={role}
             onChange={(e) => {
               setRole(e.target.value as InviteRole);
               dispatch({ type: "reset" });
             }}
-            className={`${INPUT} pr-1`}
           >
             {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
               <option key={r} value={r}>
                 {ROLE_LABEL[r]}
               </option>
             ))}
-          </select>
+          </SelectField>
           <RowButton type="submit" disabled={offline || invite.kind === "creating"}>
             {memberName.trim() ? "Add & create link" : "Generate invite link"}
           </RowButton>
@@ -349,7 +347,7 @@ export function OrgAccessRows({
           name="Org URL"
           detail={
             localOnly
-              ? "Local only — paste a Tailscale or Cloudflare HTTPS URL to share with teammates"
+              ? "Local only. Paste a Tailscale or Cloudflare HTTPS URL to share with teammates"
               : "Shared HTTPS URL used for teammate invites"
           }
           trailing={!localOnly ? <Ready /> : undefined}

@@ -37,18 +37,24 @@ npm run horizon -- --help
 - `npm run horizon -- [args]` — Run the Horizon V2 CLI
 - `npm run bench -- --suite repo-probe --system baseline --seed <1|2|3> [--live]` — Run RepoProbe v0 benchmark (`scripted` by default; `--live` uses `ANTHROPIC_API_KEY` if set or local `claude` CLI)
 
-## Current Layout (Session 2)
+## Current Layout (Session 3)
 
 ```text
 horizon/
-├── specs/VISION.md                    # Mission, first wedge, and core distinctions
+├── specs/
+│   ├── VISION.md                      # Mission, first wedge, and core distinctions
+│   ├── ONTOLOGY.md                    # Phase 1 runtime vocabulary and deferred scope
+│   ├── EXECUTION.md                   # Goal & invocation state machines and traces
+│   └── INVARIANTS.md                  # Live I01-I15 contract mapped to U01-U20
+├── src/
+│   ├── core/                          # Pure IDs, safe integer amounts, types, transitions, validators
+│   └── cli/                           # Minimal CLI and benchmark runner entry points
 ├── bench/
 │   ├── environments/repo-probe/       # Disposable RepoProbe v0 seeds and allowlisted tools
 │   ├── grader/                        # Protected hidden truth and independent grader
 │   ├── systems/                       # Kernel-independent B0 baseline and model clients
 │   └── results/                       # Sanitized baseline run manifests
-├── src/cli/                           # Minimal CLI and benchmark runner entry points
-├── tests/                             # Unit, boundary, grader, and baseline tests
+├── tests/                             # Unit, core matrix, boundary, grader, and baseline tests
 ├── AGENTS.md                          # V2 engineering constitution and protected-path rules
 └── LICENSE                            # Apache 2.0
 ```

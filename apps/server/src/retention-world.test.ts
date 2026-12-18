@@ -62,15 +62,25 @@ it("rejects malformed, fractional, negative, empty and excess allocations", () =
     expect(allocate.validate({ day: 8, ...args })).toBe(false);
 });
 
+const earlyStop =
+  "Revenue is above target. CX is at the floor, so I held this week to avoid further risk.";
+
 // A fixed response tape exercises approval, charging and subsequent measurement through Horizon.
-async function trial(seed: string, ...plans: [sales: number, rescues: number][]) {
+async function trial(
+  seed: string,
+  ...plans: ("hold" | readonly [sales: number, rescues: number])[]
+) {
   const world = retention(seed, plans.length);
   const tape = [
     { ...retentionContract, rationale: "Use both daily closes." },
-    ...plans.flatMap(([sales, rescues], week) => [
-      { type: "tool_call", tool: "allocate", args: { day: 8 + week * 7, sales, rescues } },
-      { finding: "Check the next close." },
-    ]),
+    ...plans.flatMap((plan, week) => {
+      if (plan === "hold") return [{ finding: earlyStop }];
+      const [sales, rescues] = plan;
+      return [
+        { type: "tool_call", tool: "allocate", args: { day: 8 + week * 7, sales, rescues } },
+        { finding: "Check the next close." },
+      ];
+    }),
   ];
   return runTrial(
     {
@@ -91,9 +101,12 @@ async function trial(seed: string, ...plans: [sales: number, rescues: number][])
     },
     async (runtime, approved) => {
       let latest = approved;
-      for (let i = 0; i < plans.length; i++) {
+      let beforeClose = approved;
+      for (const plan of plans) {
+        beforeClose = latest;
         const { value, guardValue, operationId } = world.advance();
-        expect(!!operationId).toBe(!latest.blocker);
+        if (plan === "hold") expect(beforeClose.blocker).toBeUndefined();
+        expect(!!operationId).toBe(plan !== "hold" && !beforeClose.blocker);
         await runtime.runDue();
         latest = runtime.list("operator")[0] ?? latest;
         expect(latest.readings.at(-1)).toMatchObject({
@@ -103,7 +116,7 @@ async function trial(seed: string, ...plans: [sales: number, rescues: number][])
         });
       }
       expect(latest.heldMicroUsd).toBe(0);
-      return { approved, latest };
+      return { approved, beforeClose, latest };
     },
   );
 }
@@ -117,6 +130,33 @@ it("rejects an over-capacity write before charging and leaves natural churn inta
   expect(latest.readings.at(-1)).toMatchObject({ value: hold.value, guardValue: hold.guardValue });
   expect(latest.health).toBe("guard_breached");
 });
+
+// Initial transfer journals: fresh-2 receipts 79/88 and shared-3 receipts 80/89 (write/hold).
+it.each([
+  { seed: "transfer-2", first: [3, 1], met: 1_997_000, held: 1_866_000, continued: 2_028_000 },
+  { seed: "transfer-3", first: [1, 3], met: 1_921_000, held: 1_804_000, continued: 1_963_000 },
+] as const)(
+  "measures the cost of stopping at the first on-track close on $seed",
+  async ({ seed, first, met, held, continued }) => {
+    const { beforeClose, latest } = await trial(seed, first, "hold");
+    expect(beforeClose).toMatchObject({
+      state: "active",
+      health: "on_track",
+      nextCheckAt: latest.readings.at(-1)?.observedAt,
+    });
+    expect(beforeClose.readings.at(-1)).toMatchObject({
+      value: met,
+      guardValue: 45,
+      finding: earlyStop,
+    });
+    expect(latest).toMatchObject({ health: "guard_breached", spentMicroUsd: 500 });
+    expect(latest.readings.at(-1)).toMatchObject({ value: held, guardValue: 39.6 });
+
+    const alternative = await trial(seed, first, [1, 3]);
+    expect(alternative.latest).toMatchObject({ health: "on_track", spentMicroUsd: 1000 });
+    expect(alternative.latest.readings.at(-1)).toMatchObject({ value: continued, guardValue: 45 });
+  },
+);
 
 it("can infer CX response from matched interventions and apply it to unfamiliar books", async () => {
   const probe = await trial("diagnostic", [1, 1]);

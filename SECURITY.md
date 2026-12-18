@@ -8,7 +8,7 @@ Horizon is designed around a strict separation between the **Host Control Plane*
 - **Zero Direct Internet in Local Sandboxes:** Local Apple Container / OCI sandboxes run with `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges` and communicate solely through the host-mounted Unix domain socket proxy using short-lived (15-minute) Ed25519 capability JWTs.
 - **Personal vs. Service Isolation:** Background crews run in `service-only` mode and cannot access personal user connectors. Background replay & Meta-Loops exclude `scope: "personal"` recordings by default (see [ADR 0004](./docs/adr/0004-meta-loops-bandit-and-canary-rollback.md)).
 - **Hard-Policy Safety Floor:** Automated Meta-Agents may never auto-promote edits to hard firewall policies, spend caps, or connector scopes — those always route to human Inbox approval.
-- **Exposing Horizon Beyond Localhost:** Always pass `--require-auth` and configure `allowedOrigins` when exposing `horizon start` over a Tailscale Serve or Cloudflare Tunnel endpoint.
+- **Exposing Horizon Beyond Localhost:** Always pass `--require-auth` when exposing `horizon start` over a Tailscale Serve or Cloudflare Tunnel endpoint. The CLI does not expose `allowedOrigins`; it is a programmatic `@horizon/server` option. Without it, the server only sends `access-control-allow-origin` for `localhost` and `127.0.0.1` browser origins (and `*` for requests with no `Origin` header). To allow other browser origins, embed `@horizon/server` and set `allowedOrigins`.
 
 ## Reporting a Vulnerability
 

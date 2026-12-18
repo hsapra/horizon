@@ -183,6 +183,8 @@ describe("measured goals", () => {
     expect(html).toContain("Baseline 0.00455%");
     expect(html).toContain('aria-valuemax="0.00455"');
     expect(html).toContain("0.0022%");
+    expect(html).not.toContain("<polyline");
+    expect(html.match(/<circle[^>]+r="3"/g)).toHaveLength(2);
   });
 
   it("shows delegated questions and results without repeating the main finding", () => {

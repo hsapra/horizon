@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useId, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 export interface LinePoint {
   readonly label: string;
@@ -19,24 +19,9 @@ interface LineChartProps {
   readonly onSelectIndex?: (index: number) => void;
 }
 
-const W = 600;
 const PAD_RIGHT = 8;
 const PAD_TOP = 10;
 const PAD_BOTTOM = 22;
-
-function smoothPath(xy: readonly (readonly [number, number])[]): string {
-  if (xy.length === 0) {
-    return "";
-  }
-  let d = `M${xy[0]?.[0]} ${xy[0]?.[1]}`;
-  for (let i = 1; i < xy.length; i++) {
-    const [x0, y0] = xy[i - 1] ?? [0, 0];
-    const [x1, y1] = xy[i] ?? [0, 0];
-    const mx = (x0 + x1) / 2;
-    d += ` C${mx} ${y0}, ${mx} ${y1}, ${x1} ${y1}`;
-  }
-  return d;
-}
 
 export function LineChart({
   points,
@@ -50,7 +35,18 @@ export function LineChart({
   selectedIndex,
   onSelectIndex,
 }: LineChartProps) {
-  const gradientId = useId();
+  // Match the SVG coordinate system to CSS pixels so axes stay readable
+  // when the card changes columns or the sidebar collapses.
+  const container = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(480);
+  useEffect(() => {
+    if (!container.current) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry?.contentRect.width) setWidth(Math.round(entry.contentRect.width));
+    });
+    observer.observe(container.current);
+    return () => observer.disconnect();
+  }, []);
   const [hovered, setHovered] = useState<number | null>(null);
   if (points.length < 2) {
     return null;
@@ -77,23 +73,23 @@ export function LineChart({
   });
   // Leave room for units and sub-cent readings in the axis labels.
   const plotLeft = Math.max(44, ...ticks.map((t) => 8 + format(t).length * 7));
-  const x = (i: number) => plotLeft + (i / (points.length - 1)) * (W - plotLeft - PAD_RIGHT);
+  const x = (i: number) => plotLeft + (i / (points.length - 1)) * (width - plotLeft - PAD_RIGHT);
   const y = (v: number) => PAD_TOP + (1 - (v - min) / (max - min)) * plotH;
   const xy = points.map((p, i) => [x(i), y(p.value)] as const);
-  const line = smoothPath(xy);
+  const line = xy.map(([left, top]) => `${left},${top}`).join(" ");
   const color = "var(--accent)";
   const pinned =
     selectedIndex !== undefined
       ? Math.min(points.length - 1, Math.max(0, selectedIndex))
       : points.length - 1;
-  const shown = hovered ?? pinned;
+  const shown = Math.min(hovered ?? pinned, points.length - 1);
   const point = points[shown];
   const prev = points[shown - 1];
   const change = point && prev ? point.value - prev.value : 0;
 
   function indexFromClientX(clientX: number, rect: DOMRect): number {
-    const ratio = ((clientX - rect.left) / rect.width) * W;
-    const t = (ratio - plotLeft) / (W - plotLeft - PAD_RIGHT);
+    const ratio = ((clientX - rect.left) / rect.width) * width;
+    const t = (ratio - plotLeft) / (width - plotLeft - PAD_RIGHT);
     return Math.round(Math.min(1, Math.max(0, t)) * (points.length - 1));
   }
 
@@ -107,10 +103,11 @@ export function LineChart({
     }
   }
 
-  const tooltipLeftPct = Math.min(82, Math.max(18, (x(shown) / W) * 100));
+  const tooltipLeftPct = Math.min(82, Math.max(18, (x(shown) / width) * 100));
 
   return (
     <div
+      ref={container}
       role="slider"
       tabIndex={0}
       aria-label={label}
@@ -132,22 +129,16 @@ export function LineChart({
       className={`relative rounded-[8px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] ${onSelectIndex ? "cursor-pointer" : ""}`}
     >
       <svg
-        viewBox={`0 0 ${W} ${height}`}
+        viewBox={`0 0 ${width} ${height}`}
         className="block w-full"
         style={{ height }}
         aria-hidden="true"
       >
-        <defs>
-          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.14" />
-            <stop offset="100%" stopColor={color} stopOpacity="0" />
-          </linearGradient>
-        </defs>
         {ticks.map((t) => (
           <g key={t}>
             <line
               x1={plotLeft}
-              x2={W - PAD_RIGHT}
+              x2={width - PAD_RIGHT}
               y1={y(t)}
               y2={y(t)}
               stroke="var(--border)"
@@ -157,22 +148,24 @@ export function LineChart({
               x={plotLeft - 8}
               y={y(t) + 3.5}
               textAnchor="end"
-              className="tabular-nums fill-[var(--muted)] text-[10.5px]"
+              className="tabular-nums fill-[var(--muted)] text-[11px]"
             >
               {format(t)}
             </text>
           </g>
         ))}
-        {(points.length === 2
-          ? [0, 1]
-          : [0, Math.floor((points.length - 1) / 2), points.length - 1]
+        {(width - plotLeft < 260
+          ? [points.length - 1]
+          : points.length === 2 || width - plotLeft < 430
+            ? [0, points.length - 1]
+            : [0, Math.floor((points.length - 1) / 2), points.length - 1]
         ).map((i) => (
           <text
             key={i}
             x={x(i)}
             y={height - 6}
             textAnchor={i === 0 ? "start" : i === points.length - 1 ? "end" : "middle"}
-            className="fill-[var(--muted)] text-[10.5px]"
+            className="fill-[var(--muted)] text-[11px]"
           >
             {points[i]?.label}
           </text>
@@ -181,7 +174,7 @@ export function LineChart({
           <g>
             <line
               x1={plotLeft}
-              x2={W - PAD_RIGHT}
+              x2={width - PAD_RIGHT}
               y1={y(target)}
               y2={y(target)}
               stroke="var(--ink-secondary)"
@@ -192,17 +185,24 @@ export function LineChart({
               x={plotLeft + 4}
               y={y(target) - 5}
               textAnchor="start"
-              className="fill-[var(--ink-secondary)] text-[10.5px]"
+              className="fill-[var(--ink-secondary)] text-[11px]"
             >
               Target {targetLabel ?? format(target)}
             </text>
           </g>
         ) : null}
-        <path
-          d={`${line} L${x(points.length - 1)} ${PAD_TOP + plotH} L${plotLeft} ${PAD_TOP + plotH} Z`}
-          fill={`url(#${gradientId})`}
-        />
-        <path d={line} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" />
+        {points.length > 2 && (
+          <polyline
+            points={line}
+            fill="none"
+            stroke={color}
+            strokeWidth="2"
+            strokeLinejoin="round"
+          />
+        )}
+        {xy.map(([cx, cy]) => (
+          <circle key={cx} cx={cx} cy={cy} r="3" fill={color} />
+        ))}
         {point ? (
           <g>
             {hovered !== null || selectedIndex !== undefined ? (

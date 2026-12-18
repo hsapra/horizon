@@ -1246,6 +1246,17 @@ export async function runHorizonInfraInvestigation(params: {
           ? "failed_max_turns"
           : "failed_error";
 
+    if (!failureReason && finalStatus !== "completed") {
+      if (!actRes.ok) {
+        failureReason = `${actRes.code}: ${actRes.message}`;
+      } else {
+        const lastTurn = actRes.activation.turns[actRes.activation.turns.length - 1];
+        if (lastTurn?.summary) {
+          failureReason = `${actRes.activation.status} (${lastTurn.outcome}): ${lastTurn.summary}`;
+        }
+      }
+    }
+
     return {
       system: params.system,
       seedId: params.seedId,

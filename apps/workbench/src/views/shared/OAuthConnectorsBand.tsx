@@ -1,6 +1,11 @@
 import { ExternalLink } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import type { ConnectorId, ControlPlane, OAuthProviderStatus } from "../../api/controlPlane";
+import type {
+  ConnectorId,
+  ConnectorScope,
+  ControlPlane,
+  OAuthProviderStatus,
+} from "../../api/controlPlane";
 import { CopyField } from "../../components/CopyField";
 import { ProviderLogo } from "../../components/ProviderLogo";
 import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
@@ -8,6 +13,8 @@ import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
 interface OAuthConnectorsBandProps {
   readonly api: ControlPlane;
   readonly offline: boolean;
+  readonly scope?: ConnectorScope;
+  readonly readOnly?: boolean;
   readonly activeUserId?: string;
   readonly canManageOrgConfig?: boolean;
   readonly defaultOpen?: boolean;
@@ -15,11 +22,14 @@ interface OAuthConnectorsBandProps {
 }
 
 /**
- * Personal OAuth connectors band for Google Workspace accounts (Gmail, Calendar, Drive).
+ * OAuth connectors band for Google Workspace accounts (Gmail, Calendar, Drive)
+ * in either company or personal scope.
  */
 export function OAuthConnectorsBand({
   api,
   offline,
+  scope = "personal",
+  readOnly = false,
   activeUserId,
   canManageOrgConfig = true,
   defaultOpen = false,
@@ -32,15 +42,26 @@ export function OAuthConnectorsBand({
     if (offline) {
       return;
     }
-    const personalRes = await api.listOAuthProviders(resolvedUserId);
-    if (personalRes.ok) {
-      setProviders(personalRes.data.providers);
+    const res = await api.listOAuthProviders(scope);
+    if (res.ok) {
+      setProviders(res.data.providers);
     }
-  }, [api, offline, resolvedUserId]);
+  }, [api, offline, scope]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (offline) {
+      return;
+    }
+    let cancelled = false;
+    void api.listOAuthProviders(scope).then((res) => {
+      if (!cancelled && res.ok) {
+        setProviders(res.data.providers);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, offline, scope]);
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
@@ -62,12 +83,13 @@ export function OAuthConnectorsBand({
   return (
     <Band title="Google">
       {providers.map((provider) => (
-        <PersonalOAuthProviderRow
-          key={`${resolvedUserId}:${provider.id}`}
+        <OAuthProviderRow
+          key={`${scope}:${resolvedUserId}:${provider.id}`}
           provider={provider}
           api={api}
           offline={offline}
-          activeUserId={resolvedUserId}
+          scope={scope}
+          readOnly={readOnly}
           canManageOrgConfig={canManageOrgConfig}
           defaultOpen={defaultOpen}
           onRefresh={refresh}
@@ -78,11 +100,12 @@ export function OAuthConnectorsBand({
   );
 }
 
-function PersonalOAuthProviderRow({
+function OAuthProviderRow({
   provider,
   api,
   offline,
-  activeUserId,
+  scope,
+  readOnly,
   canManageOrgConfig,
   defaultOpen,
   onRefresh,
@@ -91,7 +114,8 @@ function PersonalOAuthProviderRow({
   readonly provider: OAuthProviderStatus;
   readonly api: ControlPlane;
   readonly offline: boolean;
-  readonly activeUserId: string;
+  readonly scope: ConnectorScope;
+  readonly readOnly: boolean;
   readonly canManageOrgConfig: boolean;
   readonly defaultOpen: boolean;
   readonly onRefresh: () => Promise<void>;
@@ -121,8 +145,6 @@ function PersonalOAuthProviderRow({
     accounts.length > 0
       ? `${accounts.length} connected`
       : "Gmail, Google Calendar, and Google Drive";
-
-  const userParams = () => ({ userId: activeUserId });
 
   function toggleService(id: ConnectorId) {
     setSelectedServices((prev) => {
@@ -180,8 +202,8 @@ function PersonalOAuthProviderRow({
     }
     setBusy(true);
     const res = await api.startOAuth(provider.id, {
+      scope,
       services: selectedServices,
-      ...userParams(),
       ...(accountLabel.trim() ? { label: accountLabel.trim() } : {}),
     });
     setBusy(false);
@@ -208,7 +230,7 @@ function PersonalOAuthProviderRow({
     setError(null);
     const res = await api.setDefaultOAuthAccount(provider.id, {
       accountId,
-      ...userParams(),
+      scope,
     });
     setBusy(false);
     if (res.ok) {
@@ -223,7 +245,7 @@ function PersonalOAuthProviderRow({
     setError(null);
     setNote(null);
     const res = await api.disconnectOAuth(provider.id, {
-      ...userParams(),
+      scope,
       accountId,
     });
     setBusy(false);
@@ -248,18 +270,35 @@ function PersonalOAuthProviderRow({
         name={provider.displayName}
         detail={detailText}
         trailing={
-          <div className="flex items-center gap-2">
-            {accounts.length > 0 ? <Ready /> : null}
-            <RowButton aria-expanded={open} disabled={offline} onClick={() => setOpen((v) => !v)}>
-              {open ? "Close" : accounts.length > 0 ? "Manage accounts" : "Set up"}
-            </RowButton>
-          </div>
+          readOnly ? (
+            accounts.length > 0 ? (
+              <div className="flex shrink-0 items-center gap-2">
+                <Ready />
+                <RowButton
+                  aria-expanded={open}
+                  disabled={offline}
+                  onClick={() => setOpen((v) => !v)}
+                >
+                  {open ? "Close" : "View"}
+                </RowButton>
+              </div>
+            ) : (
+              <span className="shrink-0 text-[12.5px] text-[var(--muted)]">Not connected</span>
+            )
+          ) : (
+            <div className="flex shrink-0 items-center gap-2">
+              {accounts.length > 0 ? <Ready /> : null}
+              <RowButton aria-expanded={open} disabled={offline} onClick={() => setOpen((v) => !v)}>
+                {open ? "Close" : accounts.length > 0 ? "Manage accounts" : "Set up"}
+              </RowButton>
+            </div>
+          )
         }
       />
       {open ? (
         <Panel>
           <div className="space-y-4">
-            {provider.clientConfigured && canManageOrgConfig ? (
+            {!readOnly && provider.clientConfigured && canManageOrgConfig ? (
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -296,32 +335,34 @@ function PersonalOAuthProviderRow({
                           .join(", ")}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      {!acct.isDefault ? (
+                    {!readOnly ? (
+                      <div className="flex items-center gap-2">
+                        {!acct.isDefault ? (
+                          <button
+                            type="button"
+                            disabled={offline || busy}
+                            onClick={() => void makeDefault(acct.id)}
+                            className="text-[12px] text-[var(--ink)] hover:underline disabled:text-[var(--muted)]"
+                          >
+                            Set default
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           disabled={offline || busy}
-                          onClick={() => void makeDefault(acct.id)}
-                          className="text-[12px] text-[var(--ink)] hover:underline disabled:text-[var(--muted)]"
+                          onClick={() => void removeAccount(acct.id)}
+                          className="text-[12px] text-[var(--muted)] hover:text-[var(--danger)] hover:underline disabled:opacity-50"
                         >
-                          Set default
+                          Remove
                         </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        disabled={offline || busy}
-                        onClick={() => void removeAccount(acct.id)}
-                        className="text-[12px] text-[var(--muted)] hover:text-[var(--danger)] hover:underline disabled:opacity-50"
-                      >
-                        Remove
-                      </button>
-                    </div>
+                      </div>
+                    ) : null}
                   </li>
                 ))}
               </ul>
             ) : null}
 
-            {showAppSetup && canManageOrgConfig ? (
+            {!readOnly && showAppSetup && canManageOrgConfig ? (
               <div className="space-y-4 border-b border-[var(--border)] pb-4">
                 <div className="space-y-2">
                   <div className="text-[12.5px] font-medium text-[var(--ink)]">
@@ -396,13 +437,13 @@ function PersonalOAuthProviderRow({
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div>
                       <label
-                        htmlFor={`oauth-cid-${provider.id}`}
+                        htmlFor={`oauth-cid-${provider.id}-${scope}`}
                         className="block text-[12px] text-[var(--muted)]"
                       >
                         OAuth Client ID
                       </label>
                       <input
-                        id={`oauth-cid-${provider.id}`}
+                        id={`oauth-cid-${provider.id}-${scope}`}
                         type="text"
                         value={clientId}
                         onChange={(e) => setClientId(e.target.value)}
@@ -416,13 +457,13 @@ function PersonalOAuthProviderRow({
                     </div>
                     <div>
                       <label
-                        htmlFor={`oauth-csec-${provider.id}`}
+                        htmlFor={`oauth-csec-${provider.id}-${scope}`}
                         className="block text-[12px] text-[var(--muted)]"
                       >
                         OAuth Client Secret
                       </label>
                       <input
-                        id={`oauth-csec-${provider.id}`}
+                        id={`oauth-csec-${provider.id}-${scope}`}
                         type="password"
                         value={clientSecret}
                         onChange={(e) => setClientSecret(e.target.value)}
@@ -442,57 +483,64 @@ function PersonalOAuthProviderRow({
                   ) : null}
                 </div>
               </div>
-            ) : !provider.clientConfigured ? (
+            ) : !readOnly && !provider.clientConfigured ? (
               <p className="border-b border-[var(--border)] pb-3 text-[12px] text-[var(--muted)]">
-                Google Workspace OAuth has not been configured by an org admin yet. Ask an admin to
-                add the org Google OAuth client in Workspace settings.
+                Ask an admin to configure the Google OAuth app first.
               </p>
             ) : null}
 
-            <div className="space-y-2.5">
-              <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                {accounts.length > 0 ? "Add another Google account" : "Connect a Google account"}
-              </div>
-              <div className="flex flex-wrap items-center gap-4">
-                {provider.services.map((svc) => (
-                  <label
-                    key={svc.connectorId}
-                    htmlFor={`oauth-svc-${svc.connectorId}-personal`}
-                    className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--ink)]"
+            {!readOnly ? (
+              <div className="space-y-2.5">
+                <div className="text-[12.5px] font-medium text-[var(--ink)]">
+                  {accounts.length > 0 ? "Add another Google account" : "Connect a Google account"}
+                </div>
+                <div className="flex flex-wrap items-center gap-4">
+                  {provider.services.map((svc) => (
+                    <label
+                      key={svc.connectorId}
+                      htmlFor={`oauth-svc-${svc.connectorId}-${scope}`}
+                      className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--ink)]"
+                    >
+                      <input
+                        id={`oauth-svc-${svc.connectorId}-${scope}`}
+                        type="checkbox"
+                        checked={selectedServices.includes(svc.connectorId)}
+                        onChange={() => toggleService(svc.connectorId)}
+                        className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      />
+                      <ProviderLogo id={svc.connectorId} />
+                      <span>{svc.label}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={accountLabel}
+                    onChange={(e) => setAccountLabel(e.target.value)}
+                    aria-label="Account label"
+                    placeholder={
+                      scope === "service"
+                        ? "Label (optional)"
+                        : "Label (optional, e.g. work, personal)"
+                    }
+                    className={`${INPUT} w-full sm:w-64`}
+                  />
+                  <RowButton
+                    disabled={
+                      offline || busy || (!provider.clientConfigured && !canManageOrgConfig)
+                    }
+                    onClick={() => void addAccount()}
                   >
-                    <input
-                      id={`oauth-svc-${svc.connectorId}-personal`}
-                      type="checkbox"
-                      checked={selectedServices.includes(svc.connectorId)}
-                      onChange={() => toggleService(svc.connectorId)}
-                      className="h-3.5 w-3.5 accent-[var(--accent)]"
-                    />
-                    <ProviderLogo id={svc.connectorId} />
-                    <span>{svc.label}</span>
-                  </label>
-                ))}
+                    {busy
+                      ? "Opening…"
+                      : accounts.length > 0
+                        ? "+ Add Google account"
+                        : "Sign in with Google"}
+                  </RowButton>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={accountLabel}
-                  onChange={(e) => setAccountLabel(e.target.value)}
-                  aria-label="Account label"
-                  placeholder="Label (optional, e.g. work, personal)"
-                  className={`${INPUT} w-full sm:w-64`}
-                />
-                <RowButton
-                  disabled={offline || busy || (!provider.clientConfigured && !canManageOrgConfig)}
-                  onClick={() => void addAccount()}
-                >
-                  {busy
-                    ? "Opening…"
-                    : accounts.length > 0
-                      ? "+ Add Google account"
-                      : "Sign in with Google"}
-                </RowButton>
-              </div>
-            </div>
+            ) : null}
 
             {manualAuthUrl ? (
               <p className="text-[12.5px]">

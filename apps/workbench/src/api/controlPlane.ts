@@ -260,7 +260,7 @@ export interface OAuthProviderStatus {
   readonly hasRefreshToken: boolean;
 }
 
-export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
+export type McpServerKind = "mcp" | "executor";
 
 export interface ConnectorStatusEntry {
   readonly connected: boolean;
@@ -308,14 +308,19 @@ export interface McpTool {
   readonly name: string;
   readonly description: string;
   readonly effect: "read" | "write";
-  readonly permission: McpToolPermission;
+  readonly enabled: boolean;
+  readonly inputSchema?: string;
 }
 
 export interface ConnectedMcpServer {
   readonly id: string;
   readonly name: string;
+  readonly kind: McpServerKind;
+  readonly scope: ConnectorScope;
+  readonly ownerUserId?: string;
   readonly logoId: ProviderLogoId;
   readonly url: string;
+  readonly hasToken?: boolean;
   readonly status: "connected" | "error";
   readonly tools: readonly McpTool[];
 }
@@ -492,22 +497,45 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         `/api/sandboxes/pools/${encodeURIComponent(poolId)}`,
         input,
       ),
-    listMcpServers: () =>
-      call<{
+    listMcpServers: (scope?: ConnectorScope) => {
+      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
+      return call<{
         presets: readonly McpPreset[];
         servers: readonly ConnectedMcpServer[];
-      }>("/api/mcp/servers"),
+      }>(`/api/mcp/servers${qs}`);
+    },
     connectMcpServer: (input: {
       readonly presetId?: string;
+      readonly id?: string;
       readonly name?: string;
       readonly url?: string;
       readonly token?: string;
+      readonly scope?: ConnectorScope;
+      readonly kind?: McpServerKind;
     }) => post<{ ok: true; server: ConnectedMcpServer }>("/api/mcp/servers", input),
-    setMcpToolPermission: (serverId: string, toolName: string, permission: McpToolPermission) =>
-      post<{ ok: true }>(`/api/mcp/servers/${encodeURIComponent(serverId)}/permissions`, {
-        toolName,
-        permission,
-      }),
+    setMcpToolEnabled: (
+      serverId: string,
+      toolName: string,
+      enabled: boolean,
+      scope?: ConnectorScope,
+    ) =>
+      patch<{ ok: true; server: ConnectedMcpServer }>(
+        `/api/mcp/servers/${encodeURIComponent(serverId)}/tools`,
+        {
+          toolName,
+          enabled,
+          ...(scope ? { scope } : {}),
+        },
+      ),
+    removeMcpServer: (serverId: string, scope?: ConnectorScope) => {
+      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
+      return call<{
+        readonly ok: true;
+        readonly removed: true;
+        readonly id: string;
+        readonly scope: ConnectorScope;
+      }>(`/api/mcp/servers/${encodeURIComponent(serverId)}${qs}`, { method: "DELETE" });
+    },
     getSlackDirectory: () => call<SlackDirectoryResponse>("/api/connectors/slack/directory"),
     importSlackMembers: (
       members: readonly {
@@ -632,22 +660,28 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       readonly speedMode?: SpeedMode;
       readonly monthlyCapUsd?: number;
     }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
-    getConnectorStatus: () =>
-      call<{
+    getConnectorStatus: (scope?: ConnectorScope) => {
+      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
+      return call<{
         readonly userId?: string;
+        readonly scope?: ConnectorScope;
         readonly connected: Record<ConnectorId, ConnectorStatusEntry>;
-      }>("/api/connectors/status"),
-    connectGitHubCli: () =>
-      post<CheckResult>("/api/connectors/test", {
+        readonly service?: Record<ConnectorId, ConnectorStatusEntry>;
+      }>(`/api/connectors/status${qs}`);
+    },
+    connectGitHubCli: (scope?: ConnectorScope) =>
+      post<CheckResult & { readonly scope?: ConnectorScope }>("/api/connectors/test", {
         connector: "github",
         mode: "cli",
+        ...(scope ? { scope } : {}),
       }),
-    testConnector: (connector: ConnectorId, secret: string) =>
-      post<CheckResult>("/api/connectors/test", {
+    testConnector: (connector: ConnectorId, secret: string, scope?: ConnectorScope) =>
+      post<CheckResult & { readonly scope?: ConnectorScope }>("/api/connectors/test", {
         connector,
         token: secret,
+        ...(scope ? { scope } : {}),
       }),
-    disconnectConnector: (connector: ConnectorId) =>
+    disconnectConnector: (connector: ConnectorId, scope?: ConnectorScope) =>
       post<{
         readonly ok: true;
         readonly disconnected: boolean;
@@ -655,10 +689,12 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly scope: ConnectorScope;
       }>("/api/connectors/disconnect", {
         connector,
+        ...(scope ? { scope } : {}),
       }),
-    listOAuthProviders: (userId?: string) => {
-      const qs = userId ? `?${new URLSearchParams({ userId }).toString()}` : "";
+    listOAuthProviders: (scope?: ConnectorScope) => {
+      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
       return call<{
+        readonly scope?: ConnectorScope;
         readonly providers: readonly OAuthProviderStatus[];
       }>(`/api/oauth/providers${qs}`);
     },
@@ -671,6 +707,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     startOAuth: (
       providerId: string,
       opts?: {
+        readonly scope?: ConnectorScope;
         readonly services?: readonly ConnectorId[];
         readonly userId?: string;
         readonly label?: string;
@@ -678,6 +715,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     ) =>
       post<{
         readonly ok: true;
+        readonly scope?: ConnectorScope;
         readonly authorizeUrl: string;
         readonly redirectUri: string;
         readonly state: string;
@@ -687,6 +725,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       providerId: string,
       input: {
         readonly accountId: string;
+        readonly scope?: ConnectorScope;
         readonly userId?: string;
       },
     ) =>
@@ -699,6 +738,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       input: {
         readonly accountId: string;
         readonly label: string;
+        readonly scope?: ConnectorScope;
         readonly userId?: string;
       },
     ) =>
@@ -709,6 +749,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     disconnectOAuth: (
       providerId: string,
       opts?: {
+        readonly scope?: ConnectorScope;
         readonly userId?: string;
         readonly accountId?: string;
       },

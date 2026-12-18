@@ -254,18 +254,21 @@ describe("control plane client", () => {
   it("adds sandbox pools and manages MCP servers with typed bodies", async () => {
     const pool = createInitialWorkbenchState().sandboxPools[0];
     const server = {
-      id: "linear",
-      name: "Linear",
-      logoId: "linear",
-      url: "https://mcp.linear.app/mcp",
+      id: "executor",
+      name: "Executor",
+      kind: "executor",
+      scope: "personal",
+      logoId: "mcp",
+      url: "http://127.0.0.1:4488/org/acme/mcp",
       status: "connected",
-      tools: [{ name: "create_issue", description: "", effect: "write", permission: "ask_inbox" }],
+      tools: [{ name: "tools.tickets.list", description: "", effect: "read", enabled: false }],
     };
     const replies = [
       json(201, { ok: true, pool }),
       json(200, { presets: [], servers: [server] }),
       json(201, { ok: true, server }),
-      json(200, { ok: true }),
+      json(200, { ok: true, server }),
+      json(200, { ok: true, removed: true, id: "executor", scope: "personal" }),
     ];
     const { calls, fetchImpl } = fakeFetch(() => replies.shift() ?? json(500, {}));
     const api = createControlPlane("", fetchImpl);
@@ -280,17 +283,38 @@ describe("control plane client", () => {
     expect(calls[0]?.url).toBe("/api/sandboxes/pools");
     expect(body(0)).toEqual({ providerId: "e2b", name: "E2B", config: { apiKey: "k" } });
 
-    const listed = await api.listMcpServers();
+    const listed = await api.listMcpServers("personal");
     expect(listed.ok && listed.data.servers[0]?.tools.length).toBe(1);
-    expect(calls[1]?.url).toBe("/api/mcp/servers");
+    expect(calls[1]?.url).toBe("/api/mcp/servers?scope=personal");
 
-    const connected = await api.connectMcpServer({ presetId: "linear", token: "lin_api_x" });
-    expect(connected.ok && connected.data.server.name).toBe("Linear");
-    expect(body(2)).toEqual({ presetId: "linear", token: "lin_api_x" });
+    const connected = await api.connectMcpServer({
+      kind: "executor",
+      scope: "personal",
+      url: "http://127.0.0.1:4488/org/acme/mcp",
+      token: "pat_x",
+    });
+    expect(connected.ok && connected.data.server.name).toBe("Executor");
+    expect(body(2)).toEqual({
+      kind: "executor",
+      scope: "personal",
+      url: "http://127.0.0.1:4488/org/acme/mcp",
+      token: "pat_x",
+    });
 
-    expect((await api.setMcpToolPermission("linear", "create_issue", "allow")).ok).toBe(true);
-    expect(calls[3]?.url).toBe("/api/mcp/servers/linear/permissions");
-    expect(body(3)).toEqual({ toolName: "create_issue", permission: "allow" });
+    expect(
+      (await api.setMcpToolEnabled("executor", "tools.tickets.list", true, "personal")).ok,
+    ).toBe(true);
+    expect(calls[3]?.url).toBe("/api/mcp/servers/executor/tools");
+    expect(calls[3]?.init?.method).toBe("PATCH");
+    expect(body(3)).toEqual({
+      toolName: "tools.tickets.list",
+      enabled: true,
+      scope: "personal",
+    });
+
+    expect((await api.removeMcpServer("executor", "personal")).ok).toBe(true);
+    expect(calls[4]?.url).toBe("/api/mcp/servers/executor?scope=personal");
+    expect(calls[4]?.init?.method).toBe("DELETE");
   });
 
   it("tests Teams connectors and OpenRouter keys", async () => {

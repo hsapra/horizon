@@ -2,6 +2,7 @@ import { Check, Copy, ExternalLink } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
   ConnectorId,
+  ConnectorScope,
   ConnectorStatusEntry,
   ControlPlane,
   Doctor,
@@ -27,7 +28,7 @@ const SLACK_SURFACE: SurfaceItem = {
   placeholder: "xoxb-…",
 };
 
-const PERSONAL_SURFACES: readonly SurfaceItem[] = [
+const COMMON_SURFACES: readonly SurfaceItem[] = [
   { id: "github", name: "GitHub", detail: "Repos and pull requests", placeholder: "ghp_…" },
   {
     id: "teams",
@@ -200,8 +201,8 @@ function slackCreateAppUrl(manifestYaml: string): string {
 }
 
 /**
- * Renders the signed-in user's own account connectors and MCP tools (crews you own act as you),
- * plus the workspace-level Slack bot when not hidden.
+ * Renders personal and company connectors, Google OAuth, and MCP/Executor tools.
+ * When `hideWorkspace` is set (invite onboarding), only personal connections are shown.
  */
 export function ConnectorsAndMcpPanel({
   api,
@@ -221,7 +222,13 @@ export function ConnectorsAndMcpPanel({
   readonly onConnectorChanged?: (id: ConnectorId, connected: boolean) => void;
 }) {
   const isAdmin = activeUserRole === "admin";
-  const [status, setStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>({});
+  const [scope, setScope] = useState<ConnectorScope>("personal");
+  const [personalStatus, setPersonalStatus] = useState<
+    Partial<Record<ConnectorId, ConnectorStatusEntry>>
+  >({});
+  const [companyStatus, setCompanyStatus] = useState<
+    Partial<Record<ConnectorId, ConnectorStatusEntry>>
+  >({});
   const [statusError, setStatusError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -235,9 +242,11 @@ export function ConnectorsAndMcpPanel({
         return;
       }
       if (result.ok) {
-        setStatus(result.data.connected);
+        setPersonalStatus(result.data.connected);
+        setCompanyStatus(result.data.service ?? {});
       } else {
-        setStatus({});
+        setPersonalStatus({});
+        setCompanyStatus({});
         setStatusError(result.message ?? null);
       }
     });
@@ -246,139 +255,170 @@ export function ConnectorsAndMcpPanel({
     };
   }, [api, offline]);
 
-  async function handleDisconnect(id: ConnectorId) {
-    const res = await api.disconnectConnector(id);
+  const activeScope: ConnectorScope = hideWorkspace ? "personal" : scope;
+  const readOnly = activeScope === "service" && !isAdmin;
+  const activeStatus = activeScope === "service" ? companyStatus : personalStatus;
+  const surfaces =
+    activeScope === "service" ? [SLACK_SURFACE, ...COMMON_SURFACES] : COMMON_SURFACES;
+  const canUseGhCli =
+    !readOnly &&
+    isAdmin &&
+    (activeUserId === "usr_admin" || activeUserId === "usr-1") &&
+    Boolean(doctor?.githubCli?.authenticated);
+
+  async function handleDisconnect(id: ConnectorId, targetScope: ConnectorScope) {
+    setStatusError(null);
+    const res = await api.disconnectConnector(id, targetScope);
     if (res.ok) {
-      setStatus((prev) => ({ ...prev, [id]: { connected: false } }));
+      const setter = targetScope === "service" ? setCompanyStatus : setPersonalStatus;
+      setter((prev) => ({ ...prev, [id]: { connected: false } }));
       onConnectorChanged?.(id, false);
+    } else {
+      setStatusError(res.message ?? "Could not disconnect.");
     }
   }
 
-  function handleConnected(id: ConnectorId, account?: string) {
-    setStatus((prev) => ({
+  function handleConnected(id: ConnectorId, targetScope: ConnectorScope, account?: string) {
+    const setter = targetScope === "service" ? setCompanyStatus : setPersonalStatus;
+    setter((prev) => ({
       ...prev,
       [id]: account ? { connected: true, account } : { connected: true },
     }));
     onConnectorChanged?.(id, true);
   }
 
-  const workspaceOffline = offline || !isAdmin;
-
   return (
-    <div className="space-y-8">
-      <section aria-labelledby={hideWorkspace ? undefined : "your-accounts-heading"}>
-        {!hideWorkspace ? (
-          <div className="border-b border-[var(--border)] pb-3">
-            <h2
-              id="your-accounts-heading"
-              className="text-[14.5px] font-semibold text-[var(--ink)]"
-            >
-              Your accounts
-            </h2>
-            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">Crews you own act as you.</p>
-          </div>
-        ) : null}
-
-        {statusError ? (
-          <p
-            role="alert"
-            className="border-b border-[var(--border)] py-2.5 text-[12.5px] text-[var(--danger)]"
-          >
-            {statusError}
-          </p>
-        ) : null}
-
-        <Band title="Surfaces">
-          {PERSONAL_SURFACES.map((s) => (
-            <SurfaceRow
-              key={s.id}
-              surface={s}
-              ghCli={
-                s.id === "github" &&
-                isAdmin &&
-                (activeUserId === "usr_admin" || activeUserId === "usr-1") &&
-                doctor?.githubCli?.authenticated
-                  ? doctor.githubCli
-                  : undefined
-              }
-              api={api}
-              offline={offline}
-              entry={status[s.id]}
-              onDisconnect={() => void handleDisconnect(s.id)}
-              onConnected={(account) => handleConnected(s.id, account)}
-            />
-          ))}
-        </Band>
-
-        <OAuthConnectorsBand
-          api={api}
-          offline={offline}
-          activeUserId={activeUserId}
-          canManageOrgConfig={isAdmin}
-        />
-
-        <Band title="Observability">
-          {OBSERVABILITY.map((s) => (
-            <SurfaceRow
-              key={s.id}
-              surface={s}
-              api={api}
-              offline={offline}
-              entry={status[s.id]}
-              onDisconnect={() => void handleDisconnect(s.id)}
-              onConnected={(account) => handleConnected(s.id, account)}
-            />
-          ))}
-        </Band>
-
-        <Band title="Business">
-          {BUSINESS.map((s) => (
-            <SurfaceRow
-              key={s.id}
-              surface={s}
-              api={api}
-              offline={offline}
-              entry={status[s.id]}
-              onDisconnect={() => void handleDisconnect(s.id)}
-              onConnected={(account) => handleConnected(s.id, account)}
-            />
-          ))}
-        </Band>
-
-        <McpPanel key={activeUserId ?? "anon"} api={api} offline={offline} />
-      </section>
-
+    <section aria-labelledby={hideWorkspace ? undefined : "connections-heading"}>
       {!hideWorkspace ? (
-        <section aria-labelledby="workspace-connectors-heading">
-          <div className="border-b border-[var(--border)] pb-3">
-            <h2
-              id="workspace-connectors-heading"
-              className="text-[14.5px] font-semibold text-[var(--ink)]"
-            >
-              Workspace
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
+          <div>
+            <h2 id="connections-heading" className="text-[14.5px] font-semibold text-[var(--ink)]">
+              {activeScope === "service" ? "Company" : "Personal"}
             </h2>
             <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-              {isAdmin ? "Shared Slack bot." : "Managed by workspace admins."}
+              {activeScope === "service"
+                ? isAdmin
+                  ? "Used by shared crews."
+                  : "Used by shared crews. Only admins can edit."
+                : "Used by your private crews."}
             </p>
           </div>
-          <Band title="Slack">
-            <SurfaceRow
-              surface={SLACK_SURFACE}
-              api={api}
-              offline={workspaceOffline}
-              entry={status.slack}
-              onDisconnect={() => void handleDisconnect("slack")}
-              onConnected={(account) => handleConnected("slack", account)}
-            />
-          </Band>
-        </section>
+          <div
+            role="tablist"
+            aria-label="Connection scope"
+            className="inline-flex shrink-0 rounded-[7px] border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[12.5px]"
+          >
+            {(
+              [
+                ["personal", "Personal"],
+                ["service", "Company"],
+              ] as const
+            ).map(([id, label]) => {
+              const selected = activeScope === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setScope(id)}
+                  className={`pressable rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
+                    selected
+                      ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                      : "text-[var(--muted)] hover:text-[var(--ink)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
       ) : null}
-    </div>
+
+      {statusError ? (
+        <p
+          role="alert"
+          className="border-b border-[var(--border)] py-2.5 text-[12.5px] text-[var(--danger)]"
+        >
+          {statusError}
+        </p>
+      ) : null}
+
+      <Band title="Surfaces">
+        {surfaces.map((s) => (
+          <SurfaceRow
+            key={`${activeScope}:${s.id}`}
+            surface={s}
+            scope={activeScope}
+            readOnly={readOnly}
+            ghCli={s.id === "github" && canUseGhCli ? doctor?.githubCli : undefined}
+            api={api}
+            offline={offline}
+            entry={activeStatus[s.id]}
+            onDisconnect={() => void handleDisconnect(s.id, activeScope)}
+            onConnected={(account) => handleConnected(s.id, activeScope, account)}
+          />
+        ))}
+      </Band>
+
+      <OAuthConnectorsBand
+        key={`oauth:${activeUserId ?? "anon"}:${activeScope}`}
+        api={api}
+        offline={offline}
+        scope={activeScope}
+        readOnly={readOnly}
+        activeUserId={activeUserId}
+        canManageOrgConfig={isAdmin}
+      />
+
+      <Band title="Observability">
+        {OBSERVABILITY.map((s) => (
+          <SurfaceRow
+            key={`${activeScope}:${s.id}`}
+            surface={s}
+            scope={activeScope}
+            readOnly={readOnly}
+            api={api}
+            offline={offline}
+            entry={activeStatus[s.id]}
+            onDisconnect={() => void handleDisconnect(s.id, activeScope)}
+            onConnected={(account) => handleConnected(s.id, activeScope, account)}
+          />
+        ))}
+      </Band>
+
+      <Band title="Business">
+        {BUSINESS.map((s) => (
+          <SurfaceRow
+            key={`${activeScope}:${s.id}`}
+            surface={s}
+            scope={activeScope}
+            readOnly={readOnly}
+            api={api}
+            offline={offline}
+            entry={activeStatus[s.id]}
+            onDisconnect={() => void handleDisconnect(s.id, activeScope)}
+            onConnected={(account) => handleConnected(s.id, activeScope, account)}
+          />
+        ))}
+      </Band>
+
+      <McpPanel
+        key={`mcp:${activeUserId ?? "anon"}:${activeScope}`}
+        api={api}
+        offline={offline}
+        scope={activeScope}
+        readOnly={readOnly}
+      />
+    </section>
   );
 }
 
 function SurfaceRow({
   surface,
+  scope,
+  readOnly,
   api,
   offline,
   ghCli,
@@ -387,6 +427,8 @@ function SurfaceRow({
   onDisconnect,
 }: {
   readonly surface: SurfaceItem;
+  readonly scope: ConnectorScope;
+  readonly readOnly: boolean;
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly ghCli?: Doctor["githubCli"];
@@ -414,7 +456,7 @@ function SurfaceRow({
             <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-2 text-[12.5px] text-[var(--ink-secondary)]">
               {account ? <span>{account}</span> : null}
               <Ready />
-              {!offline ? (
+              {!offline && !readOnly ? (
                 <button
                   type="button"
                   onClick={onDisconnect}
@@ -424,6 +466,8 @@ function SurfaceRow({
                 </button>
               ) : null}
             </span>
+          ) : readOnly ? (
+            <span className="shrink-0 text-[12.5px] text-[var(--muted)]">Not connected</span>
           ) : (
             <div className="flex shrink-0 flex-col items-end gap-1.5 sm:flex-row sm:items-center">
               {ghCli ? (
@@ -431,7 +475,7 @@ function SurfaceRow({
                   disabled={offline || check.kind === "running"}
                   onClick={() =>
                     runCheck(async () => {
-                      const result = await api.connectGitHubCli();
+                      const result = await api.connectGitHubCli(scope);
                       if (result.ok && result.data.healthy) {
                         onConnected(result.data.account ?? ghLogin);
                       }
@@ -449,7 +493,7 @@ function SurfaceRow({
           )
         }
       />
-      {!connected && (open || check.kind !== "idle") ? (
+      {!readOnly && !connected && (open || check.kind !== "idle") ? (
         <Panel>
           {open ? (
             <form
@@ -457,7 +501,7 @@ function SurfaceRow({
               onSubmit={(e) => {
                 e.preventDefault();
                 runCheck(async () => {
-                  const result = await api.testConnector(surface.id, secret);
+                  const result = await api.testConnector(surface.id, secret, scope);
                   if (result.ok && result.data.healthy) {
                     setSecret("");
                     setOpen(false);

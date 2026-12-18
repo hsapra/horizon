@@ -346,6 +346,43 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
       CREATE INDEX IF NOT EXISTS idx_findings_goal ON findings(goal_id);
     `,
   },
+  {
+    version: 5,
+    name: "005_scoped_knowledge",
+    sql: `
+      CREATE TABLE IF NOT EXISTS knowledge_claims (
+        claim_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL DEFAULT 1,
+        statement TEXT NOT NULL,
+        keywords_json TEXT NOT NULL,
+        source_ref TEXT NOT NULL,
+        evidence_id TEXT,
+        goal_id TEXT NOT NULL,
+        author_principal_id TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        learned_at TEXT NOT NULL,
+        max_age_seconds INTEGER NOT NULL,
+        applicability_json TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        visibility TEXT NOT NULL,
+        allowed_principals_json TEXT NOT NULL,
+        verification_status TEXT NOT NULL,
+        invalidated_reason TEXT,
+        superseded_by_claim_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_knowledge_scope ON knowledge_claims(scope);
+      CREATE INDEX IF NOT EXISTS idx_knowledge_status ON knowledge_claims(verification_status);
+
+      CREATE TABLE IF NOT EXISTS knowledge_contradictions (
+        contradiction_id TEXT PRIMARY KEY,
+        claim_a_id TEXT NOT NULL,
+        claim_b_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        detected_at TEXT NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0
+      );
+    `,
+  },
 ];
 
 export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {

@@ -1,17 +1,17 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 10 verified & checkpointed; advancing sequentially through Sessions 11–15.
+> **Status:** In progress — Session 11 verified & checkpointed; advancing sequentially through Sessions 12–15.
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 10 — Adaptive Organization (Single-Agent vs Director-Bounded-Workers, Exclusive Fenced Leases & Strategy Revision)
-- **Sessions In Progress / Pending:** Sessions 11–15 (next: Session 11 Compounding Scoped Knowledge)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–10; `419` lines headroom)
-- **Last Verified Gate:** Biome 63 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest Session 10 + storage tests 6/6 passed
+- **Highest Successfully Completed Session:** Session 11 — Compounding Scoped Institutional Knowledge
+- **Sessions In Progress / Pending:** Sessions 12–15 (next: Session 12 Code Mode & Progressive Determinization)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–11; `419` lines headroom)
+- **Last Verified Gate:** Biome 65 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Session 11 + storage tests 6/6 passed
 - **Actual Blockers:** None currently. Live LLM intelligence evaluation remains explicitly pending (\$0 external API budget).
 
 ---
@@ -163,6 +163,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 10 — Adaptive Organization (Single-Agent vs Director + Bounded Workers)
+- **Checkpoint Commit:** `4e2a103`
 - **Hypothesis:** Separating reusable versioned `OrganizationPolicy` (`single_agent` default vs `director_bounded_workers`) from durable SQLite strategies, hypotheses, tasks, exclusive fenced leases (`I04`), and verified findings (`I13`) — with kernel-enforced attenuated delegation (`I02`) and waiting-parent slot release — enables mid-flight strategy pivots without adding any cognitive states to the 5-state kernel.
 - **Files Added / Changed:**
   - Added: `src/runtime/organization.ts`, `tests/adaptive-organization.test.ts`
@@ -176,6 +177,21 @@ Adapters & Independent Environments
     - *Invalidated strategy pivot:* director revises strategy mid-flight (2 strategy versions), cancels redundant child tasks early (lower settled probe spend than exhaustive 4-step single-agent run), preserving prior verified findings while goal stays `active`.
 - **Known Limitations (Session 10):**
   - Critical-path timing comparison models uniform per-probe latency deterministically; live multi-agent LLM coordination overhead awaits funded real-model evaluation.
+
+---
+
+### Session 11 — Compounding Scoped Institutional Knowledge
+- **Hypothesis:** Separating institutional knowledge (`knowledge_claims` + `knowledge_contradictions`) from operational state with evidence provenance, freshness (`observed_at` vs `max_age_seconds`), applicability predicates, scope/visibility authorization (`I11`), contradiction flagging, and invalidation reduces redundant capability invocations across related episodes while avoiding stale-note regressions under distribution shift.
+- **Files Added / Changed:**
+  - Added: `src/runtime/knowledge.ts`, `tests/knowledge-reuse.test.ts`
+  - Changed: `src/runtime/sqlite-migrations.ts` (Migration `005_scoped_knowledge`), `specs/INVARIANTS.md`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Verification & Multi-Episode Benchmark Results (`tests/knowledge-reuse.test.ts`, 2/2 passed):**
+  - Enforced evidence provenance (rejects verified claims without authoritative `evidenceId`), zero leakage across `goal_only`, `restricted_principals`, and out-of-scope claims (`unauthorized=3`), contradiction flagging (`disputed=2` withheld), staleness & invalidation filtering, applicability filtering, and activation provenance (`knowledgeVersions: [{ claimId, version }]` persisted in SQLite).
+  - *Episode 2 (related incident, same `schema: v2`):* Cold-start solved in `4` tool calls; flat notes in `1` call; Horizon scoped knowledge in `1` call (`75%` reduction in capability calls with identical accuracy).
+  - *Episode 3 (distribution shift to `schema: v3`):* Flat single-agent notes **FAILED** (misled by stale note); Horizon scoped knowledge automatically excluded inapplicable `v2` claim (`knowledgeUsed=0`) and solved accurately!
+- **Known Limitations (Session 11):**
+  - Retrieval uses simple relational/keyword matching by design (no vector embeddings or graph DB); multi-episode gains are demonstrated on deterministic scripted workloads.
 
 ---
 

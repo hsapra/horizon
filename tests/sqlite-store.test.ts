@@ -18,6 +18,7 @@ import { createTrustedDispatcher } from "../src/runtime/dispatcher.js";
 import { createCapabilityGateway } from "../src/runtime/gateway.js";
 import { recoverOutstandingWork } from "../src/runtime/recovery.js";
 import { createCapabilityRegistry } from "../src/runtime/registry.js";
+import { SQLITE_MIGRATIONS } from "../src/runtime/sqlite-migrations.js";
 import { openSqliteOperationalStore } from "../src/runtime/sqlite-store.js";
 import {
   createSyntheticExternalEnvironment,
@@ -88,7 +89,7 @@ describe("Session 6: SQLite operational store conformance, migrations, rollback 
 
     // Process 1: initialize goal, grant, submit + dispatch an idempotent write and a timeout-after-effect write.
     const store1 = openSqliteOperationalStore({ dbPath, nowIso: clock });
-    expect(store1.getAppliedMigrations()).toEqual([1]);
+    expect(store1.getAppliedMigrations()).toEqual(SQLITE_MIGRATIONS.map((m) => m.version));
 
     const env1 = createSyntheticExternalEnvironment({ ledgerFilePath: ledgerPath });
     const reg1 = createCapabilityRegistry();
@@ -175,7 +176,7 @@ describe("Session 6: SQLite operational store conformance, migrations, rollback 
 
     // Process 2: reopen SQLite store; migrations are idempotent, all records reload faithfully.
     const store2 = openSqliteOperationalStore({ dbPath, nowIso: clock });
-    expect(store2.getAppliedMigrations()).toEqual([1]);
+    expect(store2.getAppliedMigrations()).toEqual(SQLITE_MIGRATIONS.map((m) => m.version));
     expect(store2.getEvents().length).toBe(eventCountBeforeClose);
     expect(store2.getState().goals.get(goalId)?.lifecycleState).toBe("active");
     expect(store2.listDeniedRequests(goalId).length).toBe(1);
@@ -376,7 +377,7 @@ describe("Session 6: SQLite operational store conformance, migrations, rollback 
 
     // Restore from backup and verify complete fidelity.
     const restored = openSqliteOperationalStore({ dbPath: backupPath, nowIso: clock });
-    expect(restored.getAppliedMigrations()).toEqual([1]);
+    expect(restored.getAppliedMigrations()).toEqual(SQLITE_MIGRATIONS.map((m) => m.version));
     expect(restored.getEvents()).toEqual(expectedEvents);
     expect(deriveGoalHealth(restored.getState(), goalId).status).toBe("guard_breached");
     expect(restored.getInvocationTrace(sub.value.invocationId)?.effectObservation?.kind).toBe(

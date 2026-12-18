@@ -1,18 +1,18 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 6 verified & checkpointed; advancing sequentially through Sessions 7–15.
+> **Status:** In progress — Session 7 verified & checkpointed; advancing sequentially through Sessions 8–15.
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 6 — Durable SQLite Operational Store & Real `SIGKILL` Crash Recovery
-- **Sessions In Progress / Pending:** Sessions 7–15 (next: Session 7 Model-Driven Execution & Usable CLI)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–6; `419` lines headroom)
-- **Last Verified Gate:** Biome 50 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **16/16 files, 65/65 tests passed**
-- **Actual Blockers:** None currently. (Note: Node `22.12.0` exposes built-in `node:sqlite` behind `--experimental-sqlite`, wired in `vitest.config.ts` and `package.json` `horizon`/`bench` scripts with zero external npm dependencies.)
+- **Highest Successfully Completed Session:** Session 7 — Model-Driven Bounded Execution, Persistent Wake Conditions & Usable Goal CLI
+- **Sessions In Progress / Pending:** Sessions 8–15 (next: Session 8 Independent Measurement & Goal Reconciliation)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–7; `419` lines headroom)
+- **Last Verified Gate:** Biome 56 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **18/18 files, 69/69 tests passed**
+- **Actual Blockers:** None currently. Live LLM model evaluation remains explicitly pending (\$0 external API budget).
 
 ---
 
@@ -81,6 +81,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 6 — Durable SQLite Runtime & Real `SIGKILL` Crash Recovery
+- **Checkpoint Commit:** `e2f7586`
 - **Hypothesis:** Replacing the in-memory store boundary with a zero-dependency `node:sqlite` WAL operational store (authoritative relational tables + append-only `events` journal + `BEGIN IMMEDIATE` atomic transactions) preserves identical Session 5 gateway/dispatcher semantics while preventing duplicate consequential external effects and preserving `held_unknown` accounting obligations across real `SIGKILL` crashes at every operational boundary.
 - **Files Added / Changed:**
   - Added: `src/runtime/sqlite-migrations.ts`, `src/runtime/sqlite-store.ts`, `src/runtime/recovery.ts`, `tests/sqlite-store.test.ts`, `tests/sqlite-crash-recovery.test.ts`, `tests/helpers/crash-worker.ts`
@@ -101,6 +102,21 @@ Adapters & Independent Environments
 - **Known Limitations (Session 6):**
   - Crash recovery is verified for single-node local SQLite WAL + independent disk ledger; multi-host distributed workers and non-SQLite network filesystems are out of scope.
   - Real hardware power-loss / fsync corruption tests are not simulated beyond OS `SIGKILL` + `PRAGMA synchronous = FULL`.
+
+---
+
+### Session 7 — Model-Driven Execution & Usable Goal CLI
+- **Hypothesis:** A single-agent bounded activation loop backed by a minimal model-provider contract, strict output validation, grant-filtered capability discovery, version-pinned activations (`I10`), persistent SQLite wake conditions, and a real persistent goal CLI (`create`, `run`, `inspect`, `pause`, `resume`, `cancel`) enables free-form adaptive execution over RepoProbe and read-only local repositories with zero hardcoded research/plan/execute workflow states in the kernel.
+- **Files Added / Changed:**
+  - Added: `src/runtime/model-provider.ts`, `src/runtime/activation-store.ts`, `src/runtime/agent-runner.ts`, `src/runtime/repo-inspect-capabilities.ts`, `tests/agent-runner.test.ts`, `tests/cli-goals.test.ts`
+  - Changed: `src/runtime/sqlite-migrations.ts` (Migration `002_activations_and_wake_conditions`), `src/cli/index.ts` (`runCliAsync` supporting persistent `goal create|run|inspect|pause|resume|cancel` while preserving Session 1 sync `runCli`), `bench/systems/gateway-runner.ts` (fixed subtle 1ms `now`/`observedAt` timestamp skew bug exposed under parallel test load), `tests/sqlite-store.test.ts` (migration assertion tracks `SQLITE_MIGRATIONS`), `specs/INVARIANTS.md`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Verification Results:**
+  - Biome 56 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **18/18 files, 69/69 tests passed** in 9.63s.
+  - RepoProbe seed-1 (`cache-retry-stale`) executed end-to-end through `runBoundedActivation` + SQLite + `registerRepoProbeCapabilities`, graded independently by unmodified `gradeRepoProbeSubmission` at **`100/100` (`accepted: true`)**, and closed via `RecordEvaluation` (agent cannot self-certify!).
+  - Full CLI lifecycle (`goal create`, `goal run`, `goal inspect`, `goal pause`, blocked run while paused, `goal resume`, `goal cancel`) verified against persistent SQLite.
+- **Known Limitations (Session 7):**
+  - Default CLI `goal run` executes a deterministic local repository inspector (`$0` cost); live external LLM provider evaluation remains explicitly labeled **pending** until an explicit API budget is authorized.
 
 ---
 

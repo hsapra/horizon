@@ -228,6 +228,43 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: "002_activations_and_wake_conditions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS activations (
+        activation_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        policy_version TEXT NOT NULL,
+        capability_versions_json TEXT NOT NULL,
+        knowledge_versions_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        turns_executed INTEGER NOT NULL,
+        max_turns INTEGER NOT NULL,
+        trace_json TEXT NOT NULL,
+        final_output_json TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_activations_goal ON activations(goal_id);
+
+      CREATE TABLE IF NOT EXISTS wake_conditions (
+        wake_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        activation_id TEXT,
+        kind TEXT NOT NULL,
+        wake_at TEXT,
+        event_topic TEXT,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        triggered_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_wake_conditions_goal ON wake_conditions(goal_id);
+      CREATE INDEX IF NOT EXISTS idx_wake_conditions_status ON wake_conditions(status);
+    `,
+  },
 ];
 
 export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {

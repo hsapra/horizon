@@ -316,10 +316,11 @@ export async function runGatewayRepoProbe(
       ...(options.tsxBinPath ? { tsxBinPath: options.tsxBinPath } : {}),
     });
 
+    const evalNow = utcNow();
     store.applyCommand({
       kind: "RecordEvaluation",
       caller: evaluator,
-      now: utcNow(),
+      now: evalNow,
       evaluationId: must(parseEvaluationId(`eval-rp-${options.seedId}`), "evalId"),
       goalId,
       contractVersion: 1,
@@ -330,7 +331,7 @@ export async function runGatewayRepoProbe(
       score: grade.totalScore,
       maxScore: grade.maxScore,
       summary: `RepoProbe independent grade: ${grade.totalScore}/${grade.maxScore}`,
-      observedAt: utcNow(),
+      observedAt: evalNow,
     });
   }
 

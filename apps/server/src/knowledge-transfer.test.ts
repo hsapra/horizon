@@ -3,6 +3,7 @@ import { constants, copyFileSync, existsSync, mkdirSync, readFileSync } from "no
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Goal, GoalLesson, GoalSample } from "@horizon/core";
+import type { LlmChatRequest } from "@horizon/proxy";
 import { type GoalTool, openGoalRuntime } from "@horizon/runtime";
 import { expect, it } from "vitest";
 import { runTrial } from "./test/goal-trial.js";
@@ -11,18 +12,18 @@ import { retention, retentionBrief, retentionContract, retentionSource } from ".
 const directory = process.env.HORIZON_RETENTION_DIR;
 const review = Number(process.env.HORIZON_LESSON_SEQ);
 const panel = process.env.HORIZON_RETENTION_PANEL ?? "initial";
-const history = panel === "history";
+const extended = panel === "extended";
+const history = panel === "history" || extended;
 const archive = process.env.HORIZON_RETENTION_HISTORY;
 const training = history ? "review" : "diagnostic";
-const followup = panel === "paired" || history;
+const followup = panel === "paired" || panel === "history";
 const response = panel === "response";
-const books = history
-  ? ["m9-retain-a", "m9-retain-b", "m9-retain-c"]
-  : response
-    ? ["transfer-9", "transfer-10", "transfer-12"]
-    : followup
-      ? ["transfer-4", "transfer-5", "transfer-8"]
-      : ["transfer-1", "transfer-2", "transfer-3"];
+const books = {
+  extended: ["m10-retain-98"],
+  history: ["m9-retain-a", "m9-retain-b", "m9-retain-c"],
+  response: ["transfer-9", "transfer-10", "transfer-12"],
+  paired: ["transfer-4", "transfer-5", "transfer-8"],
+}[panel] ?? ["transfer-1", "transfer-2", "transfer-3"];
 const learn =
   "Learn from your interventions. Vary your approach when appropriate. At the final close include a reusable quantitative lesson supported by the measured changes. Report uncertainty.";
 const control =
@@ -132,31 +133,53 @@ it.skipIf(!archive)("isolates the historical review from the next book", async (
   expect(recipient.tools.map((t) => t.name)).toEqual(["list_opportunities", "allocate"]);
 });
 
+// Informed feasibility reference, never supplied to a model. Knows the
+// pressure rises in week two. One sale in week one, otherwise all rescues.
+async function reference({ messages }: LlmChatRequest) {
+  const { assignment, tools, observations } = JSON.parse(messages.at(-1)?.content ?? "{}");
+  const day = observations?.[0]?.result.day;
+  const sales = day === 8 ? 1 : 0;
+  const decision = !assignment
+    ? { ...retentionContract, rationale: "Use both closes." }
+    : !tools.some((t: { tool: string }) => t.tool === "allocate")
+      ? { finding: "Await the next close." }
+      : day === undefined
+        ? { type: "tool_call", tool: "list_opportunities", args: {} }
+        : { type: "tool_call", tool: "allocate", args: { day, sales, rescues: 4 - sales } };
+  return { content: JSON.stringify(decision), actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
+}
+
 // First run without a lesson number. Inspect the original journal before
 // authorizing one exact discovery in isolated copies of that training run.
 // For HORIZON_RETENTION_PANEL=history set HORIZON_RETENTION_HISTORY to the M6
 // shared-3 file for review. Set HORIZON_LESSON_SEQ and HORIZON_REVIEW_HASH from
 // that review to run the matched panel in the same HORIZON_RETENTION_DIR.
+// For panel=extended use the same review number and hash with a copy of
+// train/review-single.sqlite in a fresh directory. Never reopen the archive.
 it.skipIf(!directory)(
   "measures a frozen discovery on fresh books",
   async () => {
     if (!directory) return;
+    if (extended && (archive || review !== 18 || !process.env.HORIZON_REVIEW_HASH))
+      throw new Error("The 98-day panel requires frozen procedure 18 and no history feed.");
     if (archive && !history) throw new Error("Set HORIZON_RETENTION_PANEL=history.");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     async function trial(
       seed: string,
-      arm: "train" | "fresh" | "shared" | "developer",
+      arm: "train" | "fresh" | "shared" | "developer" | "single" | "adaptive" | "reference",
       shifted = false,
     ) {
       if (!directory) throw new Error("A private trial directory is required.");
       const train = arm === "train";
-      const rounds = train || response ? 3 : 2;
+      const runner =
+        arm === "reference" ? "reference" : extended && arm !== "single" ? "adaptive" : "single";
+      const rounds = extended ? 14 : train || response ? 3 : 2;
       const book = retention(seed, rounds, train ? 0 : history ? 56 : 28, shifted);
       const failed = history && train ? failedBook() : undefined;
       const world = history ? scopedBook(book, failed) : book;
       const folder = join(directory, response ? "response" : shifted ? "pressure" : "", arm);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const path = join(folder, `${seed}-single.sqlite`);
+      const path = join(folder, `${seed}-${runner}.sqlite`);
       if (existsSync(path)) throw new Error("Use an empty trial directory.");
       let frozen: Pick<GoalLesson, "seq" | "kind" | "text" | "learnedAt"> | undefined;
       if (!train) {
@@ -195,7 +218,8 @@ it.skipIf(!directory)(
       const result = await runTrial(
         {
           seed,
-          arm: "single",
+          arm: runner,
+          infer: arm === "reference" ? reference : undefined,
           directory: folder,
           world,
           source: retentionSource,
@@ -255,11 +279,13 @@ it.skipIf(!directory)(
     }
     if (!process.env.HORIZON_LESSON_SEQ) return void (await trial(training, "train"));
     if (!Number.isSafeInteger(review) || review <= 0) throw new Error("Review a lesson first.");
-    const arms = history
-      ? (["fresh", "shared"] as const)
-      : (["fresh", "shared", "developer"] as const);
+    const arms = extended
+      ? (["single", "adaptive", "shared", "reference"] as const)
+      : history
+        ? (["fresh", "shared"] as const)
+        : (["fresh", "shared", "developer"] as const);
     const failures: unknown[] = [];
-    for (const shifted of followup ? [false, true] : [response]) {
+    for (const shifted of followup ? [false, true] : [response || extended]) {
       for (const seed of books) {
         const outcomes = await Promise.allSettled(arms.map((arm) => trial(seed, arm, shifted)));
         for (const result of outcomes)

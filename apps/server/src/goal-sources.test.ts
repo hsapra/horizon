@@ -220,8 +220,18 @@ it("runs horizon create through approval and resumes overdue work after a restar
     });
     return JSON.parse(stdout) as T;
   }
+  const otherCreated = (await (
+    await fetch(`${base}/api/org/members`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      },
+      body: JSON.stringify({ name: "Other builder", role: "builder", teams: [] }),
+    })
+  ).json()) as { member: { id: string } };
   const other = cp.sessionStore.issue({
-    userId: "usr-2",
+    userId: otherCreated.member.id,
     role: "builder",
     name: "Other builder",
     teams: [],

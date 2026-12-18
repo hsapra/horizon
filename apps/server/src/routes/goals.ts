@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import {
+  type Goal,
+  crewAccessLevel,
   goalActions,
   isGoalBudget,
   memberTeams,
@@ -57,17 +59,21 @@ function parseAccessInput(
     ) {
       return { ok: false, error: { error: "invalid_audience", field } };
     }
-    const memberIds = (rec.memberIds ?? []).map((id) => id.trim()).filter(Boolean);
-    const badMember = memberIds.find((id) => !knownMembers.has(id));
-    if (badMember)
-      return { ok: false, error: { error: "unknown_member", field, memberId: badMember } };
+    const memberIds: string[] = [];
+    for (const rawId of rec.memberIds ?? []) {
+      const id = rawId.trim();
+      if (!id) return { ok: false, error: { error: "invalid_audience", field } };
+      if (!knownMembers.has(id))
+        return { ok: false, error: { error: "unknown_member", field, memberId: id } };
+      memberIds.push(id);
+    }
     const teams: string[] = [];
     for (const rawTeam of rec.teams ?? []) {
-      const slug = teamSlug(rawTeam);
-      if (!slug) continue;
+      const clean = rawTeam.trim();
+      const slug = teamSlug(clean);
+      if (!clean || !slug) return { ok: false, error: { error: "invalid_audience", field } };
       const canonical = canonicalTeams.get(slug);
-      if (!canonical)
-        return { ok: false, error: { error: "unknown_team", field, team: rawTeam.trim() } };
+      if (!canonical) return { ok: false, error: { error: "unknown_team", field, team: clean } };
       teams.push(canonical);
     }
     access[field] =
@@ -118,15 +124,34 @@ export function createGoalRoutes(ctx: RouteContext) {
     },
   });
 
+  function sendGoalIfVisible(
+    req: IncomingMessage,
+    res: ServerResponse,
+    status: number,
+    goal: Goal,
+  ) {
+    const live = ctx.resolveCaller(req);
+    if (!live) return sendJson(res, 401, { error: "unauthorized" });
+    const access = runtime.access(goal.id);
+    if (!access || crewAccessLevel(access, live) === "none")
+      return sendJson(res, 409, { error: "conflict", message: "Goal not found" });
+    return sendJson(res, status, goal);
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse, method: string, path: string) {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) return;
-    if (path === "/api/goals" && method === "GET") return sendJson(res, 200, runtime.list(caller));
+    if (!ctx.resolveCaller(req)) return sendJson(res, 401, { error: "unauthorized" });
+    if (path === "/api/goals" && method === "GET") {
+      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+      if (!caller) return;
+      return sendJson(res, 200, runtime.list(caller));
+    }
 
     const accessMatch = /^\/api\/goals\/([0-9a-f-]+)\/access$/.exec(path);
     const isPatchAccess = Boolean(accessMatch?.[1] && method === "PATCH");
     if (!isPatchAccess && method !== "POST") return sendJson(res, 405, { error: "invalid_method" });
     const body = await readJson(req);
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) return;
     try {
       if (isPatchAccess && accessMatch?.[1]) {
         const keys = Object.keys(body);
@@ -149,7 +174,8 @@ export function createGoalRoutes(ctx: RouteContext) {
           });
         const parsed = parseAccessInput(body, ctx, caller.userId);
         if (!parsed.ok) return sendJson(res, 400, parsed.error);
-        return sendJson(res, 201, await runtime.create(caller.userId, objective, parsed.access));
+        const created = await runtime.create(caller.userId, objective, parsed.access);
+        return sendGoalIfVisible(req, res, 201, created);
       }
       const shareCopyMatch = /^\/api\/goals\/([0-9a-f-]+)\/share-copy$/.exec(path);
       if (shareCopyMatch?.[1]) {
@@ -159,11 +185,8 @@ export function createGoalRoutes(ctx: RouteContext) {
           return sendJson(res, 400, { error: "invalid_command" });
         const parsed = parseAccessInput(body, ctx, caller.userId);
         if (!parsed.ok) return sendJson(res, 400, parsed.error);
-        return sendJson(
-          res,
-          201,
-          await runtime.shareCopy(caller, shareCopyMatch[1], parsed.access),
-        );
+        const copied = await runtime.shareCopy(caller, shareCopyMatch[1], parsed.access);
+        return sendGoalIfVisible(req, res, 201, copied);
       }
       const match = /^\/api\/goals\/([0-9a-f-]+)\/([a-z]+)$/.exec(path);
       const review = match?.[2];
@@ -193,11 +216,15 @@ export function createGoalRoutes(ctx: RouteContext) {
           (action !== "revise" || typeof feedback !== "string" || feedback.length > 2000))
       )
         return sendJson(res, 400, { error: "invalid_command" });
-      return sendJson(
-        res,
-        200,
-        await runtime.command(caller, match[1], action, revision, feedback, budgetMicroUsd),
+      const updated = await runtime.command(
+        caller,
+        match[1],
+        action,
+        revision,
+        feedback,
+        budgetMicroUsd,
       );
+      return sendGoalIfVisible(req, res, 200, updated);
     } catch (error) {
       if (error instanceof GoalForbidden)
         return sendJson(res, 403, { error: "forbidden", message: error.message });

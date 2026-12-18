@@ -227,6 +227,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     adminToken,
     nowMs,
     getMember: (userId) => state.orgMembers.find((m) => m.id === userId),
+    isOrgInitialized: () => orgMeta.initialized,
     getAdminSession: () => {
       const adminMember = getSetupAdmin();
       if (!adminMember && orgMeta.initialized) return null;

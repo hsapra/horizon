@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname } from "node:os";
-import type { HorizonWorkbenchState, SandboxPool } from "@horizon/core";
+import { type HorizonWorkbenchState, type SandboxPool, resolveTeamNames } from "@horizon/core";
 import {
   type ConnectedMcpServer,
   type ConnectionScope,
@@ -247,11 +247,21 @@ export async function handlePublicSetupRoutes(
       sendJson(res, 400, { error: "org_and_admin_required" });
       return true;
     }
-    const rawTeams = Array.isArray(body.teams)
-      ? body.teams.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-      : [];
-    const teams =
-      rawTeams.length > 0 ? rawTeams : ["Engineering", "Product", "Sales", "Operations"];
+    let teams: readonly string[] = ["Engineering", "Product", "Sales", "Operations"];
+    if (body.teams !== undefined) {
+      if (!Array.isArray(body.teams) || body.teams.some((t) => typeof t !== "string")) {
+        sendJson(res, 400, { error: "invalid_team", message: "Teams must be a list of names." });
+        return true;
+      }
+      if (body.teams.length > 0) {
+        const resolved = resolveTeamNames(body.teams as string[], []);
+        if (!resolved.ok) {
+          sendJson(res, 400, { error: resolved.error, message: resolved.message });
+          return true;
+        }
+        teams = resolved.teams;
+      }
+    }
     ctx.setOrgMeta({ initialized: true, orgName, teams, adminName });
     const driver = ctx.skipCliProbes ? null : await detectLocalSandboxDriver();
     const localIsolation = driver

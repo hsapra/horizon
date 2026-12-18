@@ -82,7 +82,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(join1.status).toBe(200);
     const joined = (await join1.json()) as { session: { role: string; team: string } };
     expect(joined.session.role).toBe("builder");
-    expect(joined.session.team).toBe("sales");
+    expect(joined.session.team).toBe("Sales");
 
     // Replaying the same invite token fails with 410 invite_used
     const join2 = await fetch(`${baseUrl}/api/auth/join`, {

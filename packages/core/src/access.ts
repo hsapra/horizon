@@ -11,10 +11,71 @@ export type GoalAccessTarget = Pick<Goal, "owner" | "viewers" | "editors">;
 
 export function teamSlug(team: string): string {
   return team
+    .normalize("NFKC")
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+function canonicalTeamText(team: string): string {
+  return team.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export type TeamNameResolution =
+  | { readonly ok: true; readonly teams: readonly string[]; readonly orgTeams: readonly string[] }
+  | {
+      readonly ok: false;
+      readonly error: "invalid_team" | "team_collision";
+      readonly message: string;
+    };
+
+export function resolveTeamNames(
+  incoming: readonly string[],
+  existing: readonly string[],
+): TeamNameResolution {
+  const bySlug = new Map<string, string>();
+  const orgTeams: string[] = [];
+  for (const raw of existing) {
+    const clean = raw.normalize("NFKC").trim().replace(/\s+/g, " ");
+    const slug = teamSlug(clean);
+    if (!clean || !slug || bySlug.has(slug)) continue;
+    bySlug.set(slug, clean);
+    orgTeams.push(clean);
+  }
+  const seen = new Set<string>();
+  const teams: string[] = [];
+  for (const raw of incoming) {
+    const clean = raw.normalize("NFKC").trim().replace(/\s+/g, " ");
+    const slug = teamSlug(clean);
+    if (!clean || !slug) {
+      return {
+        ok: false,
+        error: "invalid_team",
+        message: "Team name must include at least one letter or number.",
+      };
+    }
+    const prev = bySlug.get(slug);
+    if (prev) {
+      if (canonicalTeamText(prev) !== canonicalTeamText(clean)) {
+        return {
+          ok: false,
+          error: "team_collision",
+          message: `Team name "${clean}" conflicts with existing team "${prev}".`,
+        };
+      }
+      if (!seen.has(slug)) {
+        seen.add(slug);
+        teams.push(prev);
+      }
+      continue;
+    }
+    bySlug.set(slug, clean);
+    orgTeams.push(clean);
+    seen.add(slug);
+    teams.push(clean);
+  }
+  return { ok: true, teams, orgTeams };
 }
 
 export function normalizeCrewAudience(

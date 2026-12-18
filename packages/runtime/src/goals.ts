@@ -605,14 +605,30 @@ export function openGoalRuntime(options: Options) {
         patch.editors === undefined
           ? current.editors
           : normalizeCrewAudience(patch.editors, task.owner);
-      if (isPrivateCrew(current) && !isPrivateCrew({ owner: task.owner, viewers, editors }))
+      const wasPrivate = isPrivateCrew(current);
+      const willBePrivate = isPrivateCrew({ owner: task.owner, viewers, editors });
+      if (wasPrivate && !willBePrivate)
         throw new GoalConflict("Private goals cannot be shared in place. Use share a copy.");
+      const privacyChanged = wasPrivate !== willBePrivate;
       const next = store.atomic(() => {
-        db.prepare("UPDATE goals SET viewers=?, editors=? WHERE id=?").run(
-          viewers ? JSON.stringify(viewers) : null,
-          editors ? JSON.stringify(editors) : null,
-          id,
-        );
+        if (privacyChanged) {
+          db.prepare(
+            "UPDATE goals SET viewers=?, editors=?, generation=generation+1, pending=NULL WHERE id=?",
+          ).run(
+            viewers ? JSON.stringify(viewers) : null,
+            editors ? JSON.stringify(editors) : null,
+            id,
+          );
+          db.prepare(
+            "UPDATE tasks SET status='ready' WHERE status='running' AND reading IN (SELECT seq FROM events WHERE goal=? AND kind='reading')",
+          ).run(id);
+        } else {
+          db.prepare("UPDATE goals SET viewers=?, editors=? WHERE id=?").run(
+            viewers ? JSON.stringify(viewers) : null,
+            editors ? JSON.stringify(editors) : null,
+            id,
+          );
+        }
         const updated = store.task(id);
         store.record(updated, "access", {
           owner: task.owner,

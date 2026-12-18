@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { type OrgMember, memberTeams, teamSlug } from "@horizon/core";
+import { type OrgMember, memberTeams, resolveTeamNames, teamSlug } from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
 import { type SessionRole, roleFromLabel } from "../sessions.js";
 import {
@@ -27,28 +27,21 @@ function parseSessionRole(raw: unknown): SessionRole | null {
   return null;
 }
 
-function deduplicateTeams(rawTeams: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const t of rawTeams) {
-    const clean = t.trim();
-    const slug = teamSlug(clean);
-    if (!clean || !slug || seen.has(slug)) {
-      continue;
-    }
-    seen.add(slug);
-    out.push(clean);
+function existingOrgTeams(ctx: RouteContext): readonly string[] {
+  return [...ctx.getOrgMeta().teams, ...ctx.getState().orgMembers.flatMap(memberTeams)];
+}
+
+function commitOrgTeams(ctx: RouteContext, nextTeams: readonly string[]): readonly string[] {
+  const meta = ctx.getOrgMeta();
+  if (nextTeams.length !== meta.teams.length || nextTeams.some((t, i) => t !== meta.teams[i])) {
+    ctx.setOrgMeta({ ...meta, teams: [...nextTeams] });
   }
-  return out;
+  return nextTeams;
 }
 
 function ensureOrgTeams(ctx: RouteContext, incoming: readonly string[]): readonly string[] {
-  const meta = ctx.getOrgMeta();
-  const merged = deduplicateTeams([...meta.teams, ...incoming]);
-  if (merged.length !== meta.teams.length) {
-    ctx.setOrgMeta({ ...meta, teams: merged });
-  }
-  return merged;
+  const resolved = resolveTeamNames(incoming, existingOrgTeams(ctx));
+  return resolved.ok ? commitOrgTeams(ctx, resolved.orgTeams) : ctx.getOrgMeta().teams;
 }
 
 function resolveWikiCaller(ctx: RouteContext, req: IncomingMessage): WikiCaller {
@@ -327,16 +320,20 @@ export async function handleMutatingOrgRoutes(
     }
     const body = await readJson(req);
     const rawName =
-      typeof body.name === "string"
-        ? body.name.trim()
-        : typeof body.team === "string"
-          ? body.team.trim()
-          : "";
-    if (!rawName || !teamSlug(rawName)) {
-      sendJson(res, 400, { error: "team_name_required" });
+      typeof body.name === "string" ? body.name : typeof body.team === "string" ? body.team : "";
+    if (!rawName.trim()) {
+      sendJson(res, 400, {
+        error: "team_name_required",
+        message: "Enter a team name.",
+      });
       return true;
     }
-    const teams = ensureOrgTeams(ctx, [rawName]);
+    const resolved = resolveTeamNames([rawName], existingOrgTeams(ctx));
+    if (!resolved.ok) {
+      sendJson(res, 400, { error: resolved.error, message: resolved.message });
+      return true;
+    }
+    const teams = commitOrgTeams(ctx, resolved.orgTeams);
     ctx.persist();
     sendJson(res, 201, { ok: true, teams });
     return true;
@@ -400,7 +397,7 @@ export async function handleMutatingOrgRoutes(
 
     const state = ctx.getState();
     const nextMembers = [...state.orgMembers];
-    const incomingTeams: string[] = [];
+    let knownTeams: readonly string[] = existingOrgTeams(ctx);
     const imported: OrgMember[] = [];
 
     for (const raw of rawMembers) {
@@ -416,10 +413,6 @@ export async function handleMutatingOrgRoutes(
       const email =
         typeof rec.email === "string" && rec.email.trim() ? rec.email.trim() : undefined;
       const role = parseSessionRole(rec.role) ?? "member";
-      const rawTeam =
-        typeof rec.team === "string" && rec.team.trim()
-          ? rec.team.trim()
-          : (ctx.getOrgMeta().teams[0] ?? "general");
       const matchIdx = nextMembers.findIndex((m) =>
         m.slackUserId
           ? m.slackUserId === slackUserId
@@ -432,13 +425,28 @@ export async function handleMutatingOrgRoutes(
         nextMembers[matchIdx] = updated;
         imported.push(updated);
       } else {
-        incomingTeams.push(rawTeam);
+        if (rec.team !== undefined && typeof rec.team !== "string") {
+          sendJson(res, 400, {
+            error: "invalid_team",
+            message: "Team name must be a string.",
+          });
+          return true;
+        }
+        const rawTeam =
+          rec.team === undefined ? (ctx.getOrgMeta().teams[0] ?? "general") : rec.team;
+        const resolved = resolveTeamNames([rawTeam], knownTeams);
+        if (!resolved.ok) {
+          sendJson(res, 400, { error: resolved.error, message: resolved.message });
+          return true;
+        }
+        const canonicalTeam = resolved.teams[0] ?? "";
+        knownTeams = resolved.orgTeams;
         const created: OrgMember = {
           id: `usr_${randomBytes(6).toString("hex")}`,
           name,
           role: roleLabelFor(role),
-          team: rawTeam,
-          teams: [rawTeam],
+          team: canonicalTeam,
+          teams: canonicalTeam ? [canonicalTeam] : [],
           slackUserId,
           ...(email ? { email } : {}),
           personalConnectors: [],
@@ -449,7 +457,7 @@ export async function handleMutatingOrgRoutes(
       }
     }
 
-    const orgTeams = ensureOrgTeams(ctx, incomingTeams);
+    const orgTeams = commitOrgTeams(ctx, knownTeams);
     ctx.setState({ ...state, orgMembers: nextMembers });
     ctx.persist();
     sendJson(res, 200, {
@@ -472,16 +480,36 @@ export async function handleMutatingOrgRoutes(
       return true;
     }
     const role = parseSessionRole(body.role) ?? "member";
-    const rawPrimary =
-      typeof body.team === "string" && body.team.trim()
-        ? body.team.trim()
-        : (ctx.getOrgMeta().teams[0] ?? "general");
-    const extraTeams = Array.isArray(body.teams)
-      ? body.teams.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-      : [];
-    const allTeams = deduplicateTeams([rawPrimary, ...extraTeams]);
-    const primaryTeam = allTeams[0] ?? "general";
-    const orgTeams = ensureOrgTeams(ctx, allTeams);
+    if (body.team !== undefined && typeof body.team !== "string") {
+      sendJson(res, 400, { error: "invalid_team", message: "Team name must be a string." });
+      return true;
+    }
+    if (
+      body.teams !== undefined &&
+      (!Array.isArray(body.teams) || body.teams.some((t) => typeof t !== "string"))
+    ) {
+      sendJson(res, 400, { error: "invalid_team", message: "Teams must be a list of names." });
+      return true;
+    }
+    let rawTeams: string[];
+    if (body.team === undefined && body.teams === undefined) {
+      rawTeams = [ctx.getOrgMeta().teams[0] ?? "general"];
+    } else {
+      const explicitTeams = Array.isArray(body.teams) ? (body.teams as string[]) : [];
+      const primary =
+        typeof body.team === "string" && !(body.team === "" && explicitTeams.length === 0)
+          ? [body.team]
+          : [];
+      rawTeams = [...primary, ...explicitTeams];
+    }
+    const resolved = resolveTeamNames(rawTeams, existingOrgTeams(ctx));
+    if (!resolved.ok) {
+      sendJson(res, 400, { error: resolved.error, message: resolved.message });
+      return true;
+    }
+    const allTeams = [...resolved.teams];
+    const primaryTeam = allTeams[0] ?? "";
+    const orgTeams = commitOrgTeams(ctx, resolved.orgTeams);
 
     const memberId = `usr_${randomBytes(6).toString("hex")}`;
     const member: OrgMember = {
@@ -546,29 +574,53 @@ export async function handleMutatingOrgRoutes(
       }
     }
 
+    if (body.team !== undefined && typeof body.team !== "string") {
+      sendJson(res, 400, { error: "invalid_team", message: "Team name must be a string." });
+      return true;
+    }
+    if (
+      body.teams !== undefined &&
+      (!Array.isArray(body.teams) || body.teams.some((t) => typeof t !== "string"))
+    ) {
+      sendJson(res, 400, { error: "invalid_team", message: "Teams must be a list of names." });
+      return true;
+    }
+
     const existingTeams = memberTeams(existing);
     let nextTeams: string[];
+    let orgTeams: readonly string[] = ctx.getOrgMeta().teams;
     if (Array.isArray(body.teams)) {
-      const fromArray = body.teams.filter(
-        (t): t is string => typeof t === "string" && t.trim().length > 0,
+      const explicitPrimary = typeof body.team === "string" && body.team !== "" ? [body.team] : [];
+      const resolved = resolveTeamNames(
+        [...explicitPrimary, ...(body.teams as string[])],
+        existingOrgTeams(ctx),
       );
-      const explicitPrimary =
-        typeof body.team === "string" && body.team.trim() ? [body.team.trim()] : [];
-      nextTeams = deduplicateTeams([...explicitPrimary, ...fromArray]);
-    } else if (typeof body.team === "string" && body.team.trim()) {
-      const newPrimary = body.team.trim();
-      const rest = existingTeams.filter(
-        (t) => teamSlug(t) !== teamSlug(existing.team) && teamSlug(t) !== teamSlug(newPrimary),
-      );
-      nextTeams = deduplicateTeams([newPrimary, ...rest]);
+      if (!resolved.ok) {
+        sendJson(res, 400, { error: resolved.error, message: resolved.message });
+        return true;
+      }
+      nextTeams = [...resolved.teams];
+      orgTeams = commitOrgTeams(ctx, resolved.orgTeams);
+    } else if (typeof body.team === "string") {
+      if (body.team === "") {
+        nextTeams = existingTeams.filter((t) => teamSlug(t) !== teamSlug(existing.team));
+      } else {
+        const resolved = resolveTeamNames([body.team], existingOrgTeams(ctx));
+        if (!resolved.ok) {
+          sendJson(res, 400, { error: resolved.error, message: resolved.message });
+          return true;
+        }
+        const newPrimary = resolved.teams[0] ?? "";
+        const rest = existingTeams.filter(
+          (t) => teamSlug(t) !== teamSlug(existing.team) && teamSlug(t) !== teamSlug(newPrimary),
+        );
+        nextTeams = newPrimary ? [newPrimary, ...rest] : rest;
+        orgTeams = commitOrgTeams(ctx, resolved.orgTeams);
+      }
     } else {
       nextTeams = [...existingTeams];
     }
-    if (nextTeams.length === 0) {
-      nextTeams = [ctx.getOrgMeta().teams[0] ?? "general"];
-    }
-    const primaryTeam = nextTeams[0] ?? existing.team;
-    const orgTeams = ensureOrgTeams(ctx, nextTeams);
+    const primaryTeam = nextTeams[0] ?? "";
     const nextName =
       typeof body.name === "string" && body.name.trim() ? body.name.trim() : existing.name;
 
@@ -635,8 +687,18 @@ export async function handleMutatingOrgRoutes(
     }
     const body = await readJson(req);
     const role = parseSessionRole(body.role) ?? "member";
-    const team = typeof body.team === "string" && body.team.trim() ? body.team.trim() : "general";
-    ensureOrgTeams(ctx, [team]);
+    if (body.team !== undefined && typeof body.team !== "string") {
+      sendJson(res, 400, { error: "invalid_team", message: "Team name must be a string." });
+      return true;
+    }
+    const rawTeam = body.team === undefined ? (ctx.getOrgMeta().teams[0] ?? "general") : body.team;
+    const resolved = resolveTeamNames([rawTeam], existingOrgTeams(ctx));
+    if (!resolved.ok) {
+      sendJson(res, 400, { error: resolved.error, message: resolved.message });
+      return true;
+    }
+    const team = resolved.teams[0] ?? "general";
+    commitOrgTeams(ctx, resolved.orgTeams);
     const ttlMs = typeof body.ttlMs === "number" && body.ttlMs > 0 ? body.ttlMs : 86_400_000;
     const payload: InvitePayload = {
       id: `inv_${randomBytes(8).toString("hex")}`,

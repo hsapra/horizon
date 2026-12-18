@@ -28,6 +28,7 @@ export interface SessionStoreOptions {
   readonly adminToken: string;
   readonly getAdminSession: () => AuthenticatedSession | null;
   readonly getMember?: (userId: string) => OrgMember | undefined;
+  readonly isOrgInitialized?: () => boolean;
   readonly nowMs?: () => number;
 }
 
@@ -146,6 +147,9 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         }
         const member = options.getMember(sess.userId);
         if (!member) {
+          if (options.isOrgInitialized?.()) {
+            return null;
+          }
           return { ...sess, teams: [] };
         }
         return {

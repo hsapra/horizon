@@ -16,8 +16,8 @@
     "test:invariants": "vitest run tests/core-transitions.test.ts tests/core-validation.test.ts tests/kernel.test.ts tests/kernel-flexibility.test.ts tests/kernel-invariants.test.ts",
     "check:kernel": "tsx scripts/check-kernel.ts",
     "check": "npm run lint && npm run typecheck && npm run check:kernel && npm run test",
-    "horizon": "tsx src/cli/index.ts",
-    "bench": "tsx src/cli/bench.ts"
+    "horizon": "NODE_OPTIONS='--experimental-sqlite --no-warnings=ExperimentalWarning' tsx src/cli/index.ts",
+    "bench": "NODE_OPTIONS='--experimental-sqlite --no-warnings=ExperimentalWarning' tsx src/cli/bench.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "1.9.4",

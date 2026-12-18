@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { UtcTimestamp } from "../core/ids.js";
 import type { CapabilityRegistry } from "./registry.js";
 import type {
@@ -73,7 +75,27 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironment {
+export type CreateSyntheticEnvOptions = {
+  /**
+   * Optional JSON file path storing the independent external ledger on disk.
+   * Survives real SIGKILL termination of Horizon processes so crash-recovery tests
+   * can independently verify actual external mutations and reconcile against them.
+   */
+  readonly ledgerFilePath?: string;
+};
+
+type PersistedLedgerFile = {
+  readonly ledger: SyntheticLedgerEntry[];
+  readonly mutationCalls: number;
+  readonly readCalls: number;
+  readonly reconcileProbes: number;
+  readonly providerDeduplicatedCalls: number;
+};
+
+export function createSyntheticExternalEnvironment(
+  options?: CreateSyntheticEnvOptions,
+): SyntheticExternalEnvironment {
+  const ledgerFilePath = options?.ledgerFilePath;
   const ledger: SyntheticLedgerEntry[] = [];
   const ledgerByKey = new Map<string, number>();
   const execFaults = new Map<string, SyntheticExecutionFault>();
@@ -83,6 +105,40 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
   let readCalls = 0;
   let reconcileProbes = 0;
   let providerDeduplicatedCalls = 0;
+
+  function syncFromDisk(): void {
+    if (!ledgerFilePath || !existsSync(ledgerFilePath)) return;
+    const parsed = JSON.parse(readFileSync(ledgerFilePath, "utf8")) as PersistedLedgerFile;
+    ledger.length = 0;
+    ledgerByKey.clear();
+    for (const entry of parsed.ledger) {
+      ledger.push(entry);
+      if (!ledgerByKey.has(entry.idempotencyKey)) {
+        ledgerByKey.set(entry.idempotencyKey, ledger.length - 1);
+      }
+    }
+    mutationCalls = parsed.mutationCalls;
+    readCalls = parsed.readCalls;
+    reconcileProbes = parsed.reconcileProbes;
+    providerDeduplicatedCalls = parsed.providerDeduplicatedCalls;
+  }
+
+  function flushToDisk(): void {
+    if (!ledgerFilePath) return;
+    mkdirSync(dirname(ledgerFilePath), { recursive: true });
+    const tmpPath = `${ledgerFilePath}.tmp.${process.pid}`;
+    const payload: PersistedLedgerFile = {
+      ledger: [...ledger],
+      mutationCalls,
+      readCalls,
+      reconcileProbes,
+      providerDeduplicatedCalls,
+    };
+    writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+    renameSync(tmpPath, ledgerFilePath);
+  }
+
+  syncFromDisk();
 
   function setExecutionFault(operationId: string, fault: SyntheticExecutionFault): void {
     execFaults.set(operationId, fault);
@@ -103,6 +159,7 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
     readonly now: UtcTimestamp;
     readonly deduplicateByKey: boolean;
   }): SyntheticLedgerEntry {
+    syncFromDisk();
     if (params.deduplicateByKey) {
       const existingIdx = ledgerByKey.get(params.idempotencyKey);
       if (existingIdx !== undefined) {
@@ -114,6 +171,7 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
             deduplicatedHits: existing.deduplicatedHits + 1,
           };
           ledger[existingIdx] = updated;
+          flushToDisk();
           return updated;
         }
       }
@@ -135,6 +193,7 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
     if (!ledgerByKey.has(params.idempotencyKey)) {
       ledgerByKey.set(params.idempotencyKey, ledger.length - 1);
     }
+    flushToDisk();
     return entry;
   }
 
@@ -148,10 +207,12 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
     readonly defaultCostMicroUsd: number;
     readonly now: UtcTimestamp;
   }): EffectObservation {
+    syncFromDisk();
     mutationCalls += 1;
     const fault = execFaults.get(params.operationId) ?? { kind: "success" };
 
     if (fault.kind === "known_pre_effect_failure") {
+      flushToDisk();
       return {
         kind: "failed_known",
         errorCode: "PRECONDITION_REJECTED",
@@ -161,6 +222,7 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
     }
 
     if (fault.kind === "known_failure_with_cost") {
+      flushToDisk();
       return {
         kind: "failed_known",
         errorCode: "PROVIDER_EXECUTION_ABORTED",
@@ -261,7 +323,9 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
   }
 
   function readAccountStatus(account: string, now: UtcTimestamp): EffectObservation {
+    syncFromDisk();
     readCalls += 1;
+    flushToDisk();
     const entries = ledger.filter((e) => e.account === account);
     const totalAmount = entries.reduce((sum, e) => sum + e.amount, 0);
     const payload = { account, entryCount: entries.length, totalAmount };
@@ -283,7 +347,9 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
     readonly idempotencyKey: string;
     readonly now: UtcTimestamp;
   }): ReconciliationObservation {
+    syncFromDisk();
     reconcileProbes += 1;
+    flushToDisk();
     const queue = reconcileFaultQueues.get(params.operationId);
     const fault: SyntheticReconcileFault = queue?.shift() ?? { kind: "normal" };
 
@@ -340,13 +406,19 @@ export function createSyntheticExternalEnvironment(): SyntheticExternalEnvironme
   return {
     setExecutionFault,
     queueReconcileFault,
-    getLedger: () => [...ledger],
-    getStats: () => ({
-      mutationCalls,
-      readCalls,
-      reconcileProbes,
-      providerDeduplicatedCalls,
-    }),
+    getLedger: () => {
+      syncFromDisk();
+      return [...ledger];
+    },
+    getStats: () => {
+      syncFromDisk();
+      return {
+        mutationCalls,
+        readCalls,
+        reconcileProbes,
+        providerDeduplicatedCalls,
+      };
+    },
     applyIdempotentWrite,
     applyNonIdempotentCharge,
     readAccountStatus,

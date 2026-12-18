@@ -1,0 +1,125 @@
+# Horizon V2 — Overnight Implementation Report & Progress Log
+
+> **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
+> **Status:** In progress — Session 6 verified & checkpointed; advancing sequentially through Sessions 7–15.
+> **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
+
+---
+
+## 1. Executive Summary
+
+- **Highest Successfully Completed Session:** Session 6 — Durable SQLite Operational Store & Real `SIGKILL` Crash Recovery
+- **Sessions In Progress / Pending:** Sessions 7–15 (next: Session 7 Model-Driven Execution & Usable CLI)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–6; `419` lines headroom)
+- **Last Verified Gate:** Biome 50 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **16/16 files, 65/65 tests passed**
+- **Actual Blockers:** None currently. (Note: Node `22.12.0` exposes built-in `node:sqlite` behind `--experimental-sqlite`, wired in `vitest.config.ts` and `package.json` `horizon`/`bench` scripts with zero external npm dependencies.)
+
+---
+
+## 2. Current Architecture
+
+```text
+Untrusted caller / agent / CLI
+  │  UntrustedInvocationRequest { capability, input, operationId }
+  ▼
+CapabilityRegistry (src/runtime/registry.ts)
+  │  Immutable id@version definitions; hides adapters; derives resources & upper-bound cost
+  ▼
+Trusted CapabilityGateway (src/runtime/gateway.ts)
+  │  Strict envelope allowlist, normalized SHA-256 fingerprint, semantic operationId dedup,
+  │  binds trusted context -> RequestInvocation
+  ▼
+Operational Store Boundary (src/runtime/store.ts -> SQLite in Session 6)
+  │  Serialized mutation boundary applying pure kernel transition(state, command)
+  ▼
+Protected Kernel (src/core/*, src/kernel/*) — 2,181 / 2,600 lines (pure, zero I/O)
+  │  5-state goal lifecycle (draft|active|paused|cancelling|closed), grants, reservations,
+  │  policy violations, independent evaluations, accepted intents
+  ▼
+TrustedDispatcher (src/runtime/dispatcher.ts)
+  │  Exclusive StartInvocationDispatch linearization point inside serialized boundary
+  │  External I/O strictly OUTSIDE state lock; conservative unknown on post-dispatch error;
+  │  output schema validation preserving confirmed effects; read-only reconciliation
+  ▼
+Adapters & Independent Environments
+  ├── SyntheticExternalEnvironment (src/runtime/synthetic-env.ts) — independent effect ledger + 8 faults
+  └── RepoProbe Capabilities (src/runtime/repo-probe-capabilities.ts) — symlink-confined reads + trusted-fixture tests
+```
+
+---
+
+## 3. Session-by-Session Evidence
+
+### Pre-Overnight Checkpoints (Sessions 1–4)
+- **Session 1 (`a280ee7`):** Archived V1 (`archive/v1`, `v1-final` at `0a8a82a`), initialized clean-slate V2 TypeScript/Biome/Vitest monolith, `AGENTS.md`, `specs/VISION.md`.
+- **Session 2 (`276c682`):** Built disposable RepoProbe v0 fixture environment (`bench/environments/repo-probe/`), protected independent hidden grader (`bench/grader/`), model clients, and kernel-independent baseline `B0` (`bench/systems/baseline-b0.ts`).
+- **Session 3 (`e351a43`):** Encoded Phase 1 ontology (`specs/ONTOLOGY.md`), execution contract (`specs/EXECUTION.md`), invariants (`specs/INVARIANTS.md`), and pure `src/core/{ids,amounts,types,transitions,validators}.ts`.
+- **Session 4 (`27ce97d`):** Implemented narrow-waist operational kernel (`src/kernel/{types,state,transition}.ts`), `ADR-001` & `ADR-002`, AST kernel budget/purity checker (`scripts/check-kernel.ts`), flexibility tests, and 3-mode state-aware fuzzer (`tests/kernel-invariants.test.ts`, 2,000 ops + 2,000 deep immutability checks).
+
+---
+
+### Session 5 — Capability Gateway, Dispatcher, Synthetic Ledger & RepoProbe Integration
+- **Checkpoint Commit:** `8169f48`
+- **Hypothesis:** Existing RepoProbe benchmark work can execute through a protected capability gateway without sacrificing correctness, while gaining enforceable authorization, semantic operation deduplication, truthful effect observations, and orthogonal cost accounting — with zero kernel changes.
+- **Files Added / Changed:**
+  - Added: `src/runtime/types.ts`, `src/runtime/registry.ts`, `src/runtime/store.ts`, `src/runtime/gateway.ts`, `src/runtime/dispatcher.ts`, `src/runtime/synthetic-env.ts`, `src/runtime/repo-probe-capabilities.ts`, `bench/systems/gateway-runner.ts`, `tests/gateway-{registry,authority,dispatch,uncertainty,repo-probe}.test.ts`
+  - Changed: `specs/INVARIANTS.md`, `README.md`, `tests/baseline-b0.test.ts` (20s test timeout under 14-file concurrency; zero assertions changed)
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged from `27ce97d`).
+- **Verification Results:**
+  - `npm run check`: **EXIT 0** (Biome 44 files, `tsc --noEmit` 0 errors, `check:kernel` `2,181/2,600`, Vitest 14/14 files, 57/57 tests)
+  - `npm run test:invariants`: **EXIT 0** (5/5 files, 28/28 tests)
+- **Benchmark Measurement (Deterministic Scripted B0 vs Gateway-Mediated RepoProbe):**
+  - `cache-retry-stale`: B0 `100/100` (4 calls, 1473ms) vs GW `100/100` (4 calls, 4 settled, 1360ms, GW overhead `1.709ms`)
+  - `dual-regression`: B0 `100/100` (5 calls, 1411ms) vs GW `100/100` (5 calls, 5 settled, 1369ms, GW overhead `1.225ms`)
+  - `sequential-pipeline`: B0 `100/100` (5 calls, 1886ms) vs GW `100/100` (5 calls, 5 settled, 1441ms, GW overhead `0.522ms`)
+- **Known Limitations (Session 5):**
+  - In-memory store only (no process-restart durability — addressed in Session 6).
+  - In-process `TrustedExecutionContext` TypeScript binding (not OS/cryptographic auth).
+  - `repo_probe.run_tests` fails closed unless backed by a hash-verified checked-in fixture (not an untrusted code sandbox).
+  - Real LLM model evaluation remains pending (\$0 external API budget).
+
+---
+
+### Session 6 — Durable SQLite Runtime & Real `SIGKILL` Crash Recovery
+- **Hypothesis:** Replacing the in-memory store boundary with a zero-dependency `node:sqlite` WAL operational store (authoritative relational tables + append-only `events` journal + `BEGIN IMMEDIATE` atomic transactions) preserves identical Session 5 gateway/dispatcher semantics while preventing duplicate consequential external effects and preserving `held_unknown` accounting obligations across real `SIGKILL` crashes at every operational boundary.
+- **Files Added / Changed:**
+  - Added: `src/runtime/sqlite-migrations.ts`, `src/runtime/sqlite-store.ts`, `src/runtime/recovery.ts`, `tests/sqlite-store.test.ts`, `tests/sqlite-crash-recovery.test.ts`, `tests/helpers/crash-worker.ts`
+  - Changed: `src/runtime/store.ts` (`OperationalStore` shared contract + rollback parity on in-memory store), `src/runtime/gateway.ts` & `src/runtime/dispatcher.ts` (moved bindings, traces, denied requests, and ID counters onto `OperationalStore`), `src/runtime/synthetic-env.ts` (optional process-independent disk ledger `ledgerFilePath`), `vitest.config.ts` & `package.json` (`--experimental-sqlite` for built-in `node:sqlite` on Node 22.12.0), `specs/INVARIANTS.md`, `README.md`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Decisions & Tradeoffs:**
+  - Used Node 22.12.0 built-in `node:sqlite` (`DatabaseSync`, SQLite 3.47.0) via `--experimental-sqlite` rather than adding native `better-sqlite3` C++ dependencies, keeping dependencies minimal per Charter §2.
+  - Preserved Map insertion order across restarts on `evaluations`, `advisories`, and `policy_violations` using `seq INTEGER PRIMARY KEY AUTOINCREMENT` with `ON CONFLICT(...) DO UPDATE` (never `INSERT OR REPLACE`, which would rewrite `seq`).
+  - Persisted `runtime_counters` in SQLite so default gateway/dispatcher IDs remain monotonic and collision-free across restarts.
+- **Verification Results:**
+  - `./node_modules/.bin/biome check .` + `./node_modules/.bin/tsc --noEmit` + `./node_modules/.bin/tsx scripts/check-kernel.ts` + `./node_modules/.bin/vitest run`: **EXIT 0** (16/16 test files, 65/65 tests passed in 10.13s).
+  - Real `SIGKILL` crash tests (`tests/sqlite-crash-recovery.test.ts`, 4/4 passed):
+    1. *After intent persistence, before dispatch:* recovers `queued`, deduplicates repeat `operationId`, executes once (external ledger = 1).
+    2. *After `StartInvocationDispatch`, before external effect:* recovers conservatively as `unknown` + `held_unknown` (dispatch rejected!), reconciles to `not_executed` and releases reservation (external ledger = 0).
+    3. *After external effect on disk ledger, before receipt recording:* recovers conservatively as `unknown` + `held_unknown` (no auto-replay!), reconciles to `executed` with receipt & true cost (external ledger STILL = 1).
+    4. *During settlement transaction failure:* SQLite `ROLLBACK` preserves clean prior state, recovery transitions `dispatching -> unknown`, reconciliation settles truthfully (external ledger STILL = 1).
+  - Storage conformance & backup tests (`tests/sqlite-store.test.ts`, 4/4 passed): idempotent migrations, cross-restart dedup/conflict/reconciliation, mid-tx rollback, live WAL `VACUUM INTO` backup + delete-original + full restore, and post-restart dispatch-time grant revocation.
+- **Known Limitations (Session 6):**
+  - Crash recovery is verified for single-node local SQLite WAL + independent disk ledger; multi-host distributed workers and non-SQLite network filesystems are out of scope.
+  - Real hardware power-loss / fsync corruption tests are not simulated beyond OS `SIGKILL` + `PRAGMA synchronous = FULL`.
+
+---
+
+## 4. Experimental Results Summary
+
+### Deterministic Mechanism Demonstrations
+- **Session 5 RepoProbe (Scripted):** Gateway-mediated execution matches B0 `100/100` across all 3 seeds with ~0.5–1.7ms gateway overhead and full authorization/reservation/settlement traces.
+
+### Real-Model Benchmark Results
+- Pre-existing Session 2 live `B0` manifests remain in `bench/results/`; no new live model API calls executed during the overnight run (\$0 API budget).
+
+### Synthetic Environment Results
+- Session 5 synthetic ledger verifies all 8 injected fault modes (`success`, `known_failure_before_effect`, `timeout_after_effect`, `delayed_observation`, `malformed_output`, `cost_overrun`, `unknown_cost`, `failure_with_positive_cost`), post-close reconciliation, and non-replay of unknown non-idempotent effects.
+
+### Untested / Inconclusive Hypotheses
+- Live LLM overhead/intelligence comparison across B0 vs Horizon runtime (pending funded live API run).
+
+---
+
+## 5. Maintainer Review Guide & Next Steps
+
+*(Populated continuously as sessions complete — advancing immediately to Session 6: Durable SQLite Runtime & Crash Recovery.)*

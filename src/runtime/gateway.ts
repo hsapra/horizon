@@ -1,11 +1,8 @@
 import { createHash } from "node:crypto";
 import { createResourceAmount } from "../core/amounts.js";
 import {
-  type GoalId,
-  type GrantId,
   type InvocationId,
   type OperationId,
-  type PrincipalId,
   type ReservationId,
   type UtcTimestamp,
   parseInvocationId,
@@ -15,7 +12,7 @@ import {
 import { RESERVED_AUTHORITY_FIELDS, validateNoSpoofedAuthorityFields } from "../core/validators.js";
 import { operationKey } from "../kernel/state.js";
 import type { CapabilityRegistry } from "./registry.js";
-import type { InMemoryKernelStore } from "./store.js";
+import type { OperationalStore, SemanticOperationBinding } from "./store.js";
 import type {
   CapabilityMetadata,
   CapabilityRef,
@@ -26,6 +23,8 @@ import type {
   SubmitInvocationSuccess,
   TrustedExecutionContext,
 } from "./types.js";
+
+export type { SemanticOperationBinding } from "./store.js";
 
 const ALLOWED_REQUEST_KEYS = new Set(["capability", "input", "operationId"]);
 const ALLOWED_CAPABILITY_REF_KEYS = new Set(["id", "version"]);
@@ -71,19 +70,6 @@ export function fingerprintNormalizedInput(normalized: unknown): string {
   return createHash("sha256").update(canonicalJson(normalized), "utf8").digest("hex");
 }
 
-export type SemanticOperationBinding = {
-  readonly goalId: GoalId;
-  readonly principalId: PrincipalId;
-  readonly grantId: GrantId;
-  readonly operationId: OperationId;
-  readonly invocationId: InvocationId;
-  readonly capabilityId: string;
-  readonly capabilityVersion: string;
-  readonly normalizedInput: unknown;
-  readonly inputFingerprint: string;
-  readonly resourceScope: string;
-};
-
 export type GatewayInternalHandle = {
   readonly getBindingByInvocationId: (
     invocationId: InvocationId,
@@ -120,7 +106,7 @@ export type CapabilityGateway = {
 };
 
 export type CreateCapabilityGatewayOptions = {
-  readonly store: InMemoryKernelStore;
+  readonly store: OperationalStore;
   readonly registry: CapabilityRegistry;
   readonly clock: () => UtcTimestamp;
   readonly nextIds?: () => {
@@ -133,11 +119,10 @@ export function createCapabilityGateway(
   options: CreateCapabilityGatewayOptions,
 ): CapabilityGateway {
   const { store, registry, clock } = options;
-  let seq = 0;
   const nextIds =
     options.nextIds ??
     (() => {
-      seq += 1;
+      const seq = store.nextSequence("gateway_invocation");
       const invocationId = parseInvocationId(`inv-gw-${seq}`);
       const reservationId = parseReservationId(`res-gw-${seq}`);
       if (!invocationId || !reservationId) {
@@ -146,18 +131,13 @@ export function createCapabilityGateway(
       return { invocationId, reservationId };
     });
 
-  const bindingsByOpKey = new Map<string, SemanticOperationBinding>();
-  const bindingsByInvocationId = new Map<InvocationId, SemanticOperationBinding>();
-  const traces = new Map<InvocationId, InvocationTraceRecord>();
-  const deniedRequests: DeniedRequestRecord[] = [];
-
   function deny(
     ctx: TrustedExecutionContext,
     code: GatewayErrorCode,
     message: string,
     meta?: { readonly operationId?: string; readonly capability?: CapabilityRef },
   ): GatewayResult<never> {
-    deniedRequests.push({
+    store.recordDeniedRequest({
       goalId: ctx.goalId,
       principalId: ctx.caller.principalId,
       ...(meta?.operationId ? { operationId: meta.operationId } : {}),
@@ -331,7 +311,7 @@ export function createCapabilityGateway(
     // Steps 8-11: Check semantic operation deduplication & submit RequestInvocation atomically.
     const opKey = operationKey(ctx.goalId, operationId);
     return store.runSerialized<GatewayResult<SubmitInvocationSuccess>>(() => {
-      const existing = bindingsByOpKey.get(opKey);
+      const existing = store.getOperationBindingByKey(opKey);
       if (existing) {
         if (
           ctx.caller.principalKind !== "human_owner" &&
@@ -359,7 +339,7 @@ export function createCapabilityGateway(
           );
         }
         const intent = store.getAcceptedIntent(existing.invocationId);
-        const trace = traces.get(existing.invocationId);
+        const trace = store.getInvocationTrace(existing.invocationId);
         if (!intent || !trace) {
           return deny(
             ctx,
@@ -441,9 +421,8 @@ export function createCapabilityGateway(
         reconciliationHistory: [],
       };
 
-      bindingsByOpKey.set(opKey, binding);
-      bindingsByInvocationId.set(invocationId, binding);
-      traces.set(invocationId, trace);
+      store.saveOperationBinding(opKey, binding);
+      store.saveInvocationTrace(trace);
 
       return {
         ok: true,
@@ -461,7 +440,7 @@ export function createCapabilityGateway(
     ctx: TrustedExecutionContext,
     invocationId: InvocationId,
   ): GatewayResult<InvocationTraceRecord> {
-    const trace = traces.get(invocationId);
+    const trace = store.getInvocationTrace(invocationId);
     if (!trace) {
       return {
         ok: false,
@@ -493,12 +472,13 @@ export function createCapabilityGateway(
   }
 
   function getDeniedRequests(ctx: TrustedExecutionContext): readonly DeniedRequestRecord[] {
-    return deniedRequests.filter(
-      (entry) =>
-        entry.goalId === ctx.goalId &&
-        (ctx.caller.principalKind === "human_owner" ||
-          entry.principalId === ctx.caller.principalId),
-    );
+    return store
+      .listDeniedRequests(ctx.goalId)
+      .filter(
+        (entry) =>
+          ctx.caller.principalKind === "human_owner" ||
+          entry.principalId === ctx.caller.principalId,
+      );
   }
 
   function bindCaller(ctx: TrustedExecutionContext): ScopedCallerGateway {
@@ -511,13 +491,14 @@ export function createCapabilityGateway(
   }
 
   const internal: GatewayInternalHandle = {
-    getBindingByInvocationId: (invocationId) => bindingsByInvocationId.get(invocationId),
-    getTraceRecord: (invocationId) => traces.get(invocationId),
+    getBindingByInvocationId: (invocationId) =>
+      store.getOperationBindingByInvocationId(invocationId),
+    getTraceRecord: (invocationId) => store.getInvocationTrace(invocationId),
     updateTraceRecord: (invocationId, updater) => {
-      const current = traces.get(invocationId);
+      const current = store.getInvocationTrace(invocationId);
       if (!current) return undefined;
       const next = updater(current);
-      traces.set(invocationId, next);
+      store.saveInvocationTrace(next);
       return next;
     },
   };

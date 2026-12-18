@@ -39,7 +39,7 @@ npm run horizon -- --help
 - `npm run horizon -- [args]` — Run the Horizon V2 CLI
 - `npm run bench -- --suite repo-probe --system baseline --seed <1|2|3> [--live]` — Run RepoProbe v0 benchmark (`scripted` by default; `--live` uses `ANTHROPIC_API_KEY` if set or local `claude` CLI)
 
-## Current Layout (Session 5)
+## Current Layout (Session 6)
 
 ```text
 horizon/
@@ -54,7 +54,7 @@ horizon/
 ├── src/
 │   ├── core/                          # Pure IDs, safe integer amounts, types, transitions, validators
 │   ├── kernel/                        # Pure deterministic transition(state, command) kernel & projections
-│   ├── runtime/                       # Versioned capability registry, trusted gateway, in-memory store, dispatcher, synthetic ledger & RepoProbe capabilities
+│   ├── runtime/                       # Versioned capability registry, trusted gateway, SQLite operational store & migrations, dispatcher, crash recovery, synthetic ledger & RepoProbe capabilities
 │   └── cli/                           # Minimal CLI and benchmark runner entry points
 ├── scripts/check-kernel.ts            # TypeScript AST kernel size ceiling & purity boundary gate
 ├── bench/
@@ -67,9 +67,9 @@ horizon/
 └── LICENSE                            # Apache 2.0
 ```
 
-### Session 5 Security & Durability Limitations
+### Security & Durability Status (Session 6)
 
-- **In-memory state only:** `src/runtime/store.ts` provides serialized in-process state/event/intent atomicity, **not** process-restart durability (SQLite transactions and crash recovery enter in Session 6).
+- **Durable SQLite operational store:** `src/runtime/sqlite-store.ts` persists authoritative operational tables, append-only `events` journal, accepted intents, semantic operation bindings, invocation traces, and monotonic counters atomically inside SQLite WAL `BEGIN IMMEDIATE` transactions (`node:sqlite`, zero native dependencies), with `VACUUM INTO` live backup/restore and `recoverOutstandingWork` verified across real `SIGKILL` process termination.
 - **In-process trust context:** `TrustedExecutionContext` is an in-process TypeScript binding, **not** a cryptographic or OS authentication boundary.
 - **Trusted fixtures only:** `repo_probe.run_tests` fails closed unless explicitly backed by a verified checked-in RepoProbe fixture matching its baseline hash; working-directory confinement and scrubbed env are **not** a security sandbox for untrusted arbitrary code.
 

@@ -1,0 +1,273 @@
+import type { DatabaseSync } from "node:sqlite";
+
+export type SqliteMigration = {
+  readonly version: number;
+  readonly name: string;
+  readonly sql: string;
+};
+
+/**
+ * Forward-only versioned SQLite schema migrations.
+ * Ordinary authoritative operational tables + append-only event journal (not full event sourcing).
+ */
+export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
+  {
+    version: 1,
+    name: "001_initial_operational_schema",
+    sql: `
+      CREATE TABLE IF NOT EXISTS goals (
+        goal_id TEXT PRIMARY KEY,
+        contract_version INTEGER NOT NULL,
+        lifecycle_state TEXT NOT NULL,
+        outcome TEXT,
+        outcome_reason TEXT,
+        version INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS contracts (
+        contract_key TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        contract_version INTEGER NOT NULL,
+        objective TEXT NOT NULL,
+        workspace_scope TEXT NOT NULL,
+        acceptance_ref TEXT NOT NULL,
+        completion_policy TEXT NOT NULL,
+        budgets_json TEXT NOT NULL,
+        deadline_at TEXT,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS grants (
+        grant_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        parent_grant_id TEXT,
+        allowed_capabilities_json TEXT NOT NULL,
+        allowed_scopes_json TEXT NOT NULL,
+        allowed_effect_classes_json TEXT NOT NULL,
+        revoked INTEGER NOT NULL,
+        expires_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS invocations (
+        invocation_id TEXT PRIMARY KEY,
+        operation_key TEXT NOT NULL UNIQUE,
+        operation_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        grant_id TEXT NOT NULL,
+        capability_name TEXT NOT NULL,
+        capability_version TEXT NOT NULL,
+        effect_class TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reservation_id TEXT,
+        receipt_hash TEXT,
+        error_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_invocations_goal ON invocations(goal_id);
+      CREATE INDEX IF NOT EXISTS idx_invocations_state ON invocations(state);
+
+      CREATE TABLE IF NOT EXISTS reservations (
+        reservation_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        invocation_id TEXT NOT NULL,
+        reserved_unit TEXT NOT NULL,
+        reserved_value INTEGER NOT NULL,
+        settled_unit TEXT,
+        settled_value INTEGER,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_reservations_goal ON reservations(goal_id);
+
+      CREATE TABLE IF NOT EXISTS budget_ledger (
+        budget_key TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        cap INTEGER NOT NULL,
+        reserved INTEGER NOT NULL,
+        settled INTEGER NOT NULL,
+        held_unknown INTEGER NOT NULL,
+        overrun INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_budget_ledger_goal ON budget_ledger(goal_id);
+
+      CREATE TABLE IF NOT EXISTS evidences (
+        evidence_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        invocation_id TEXT,
+        source_kind TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        learned_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_evidences_goal ON evidences(goal_id);
+
+      CREATE TABLE IF NOT EXISTS deliverables (
+        deliverable_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        submitted_by TEXT NOT NULL,
+        artifact_hash TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        submitted_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS evaluations (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        evaluation_id TEXT NOT NULL UNIQUE,
+        goal_id TEXT NOT NULL,
+        contract_version INTEGER NOT NULL,
+        evaluator_principal_id TEXT NOT NULL,
+        evaluator_principal_kind TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        freshness TEXT NOT NULL,
+        guard_breached INTEGER NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        resolves_violation_ids_json TEXT,
+        score REAL,
+        max_score REAL,
+        summary TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_evaluations_goal ON evaluations(goal_id);
+
+      CREATE TABLE IF NOT EXISTS advisories (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        advisory_id TEXT NOT NULL UNIQUE,
+        goal_id TEXT NOT NULL,
+        reported_by TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        reported_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_advisories_goal ON advisories(goal_id);
+
+      CREATE TABLE IF NOT EXISTS policy_violations (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        violation_id TEXT NOT NULL UNIQUE,
+        goal_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        source_ref_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        resolved INTEGER NOT NULL,
+        resolved_by_evaluation_id TEXT,
+        detected_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_policy_violations_goal ON policy_violations(goal_id);
+
+      CREATE TABLE IF NOT EXISTS accepted_intents (
+        invocation_id TEXT PRIMARY KEY,
+        operation_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        grant_id TEXT NOT NULL,
+        reservation_id TEXT NOT NULL,
+        capability_name TEXT NOT NULL,
+        capability_version TEXT NOT NULL,
+        resource_scope TEXT NOT NULL,
+        effect_class TEXT NOT NULL,
+        reserved_unit TEXT NOT NULL,
+        reserved_value INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_accepted_intents_goal ON accepted_intents(goal_id);
+
+      CREATE TABLE IF NOT EXISTS operation_bindings (
+        op_key TEXT PRIMARY KEY,
+        invocation_id TEXT NOT NULL UNIQUE,
+        goal_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        grant_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        capability_id TEXT NOT NULL,
+        capability_version TEXT NOT NULL,
+        normalized_input_json TEXT NOT NULL,
+        input_fingerprint TEXT NOT NULL,
+        resource_scope TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS invocation_traces (
+        invocation_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        trace_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_invocation_traces_goal ON invocation_traces(goal_id);
+
+      CREATE TABLE IF NOT EXISTS denied_requests (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        goal_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_denied_requests_goal ON denied_requests(goal_id);
+
+      CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        goal_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        event_json TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id);
+
+      CREATE TABLE IF NOT EXISTS runtime_counters (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      );
+    `,
+  },
+];
+
+export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+  const rows = db.prepare("SELECT version FROM schema_migrations ORDER BY version ASC").all() as {
+    readonly version: number;
+  }[];
+  return rows.map((row) => Number(row.version));
+}
+
+export function applySqliteMigrations(
+  db: DatabaseSync,
+  nowIso: () => string = () => new Date().toISOString(),
+  migrations: readonly SqliteMigration[] = SQLITE_MIGRATIONS,
+): readonly number[] {
+  const applied = new Set(getAppliedMigrationVersions(db));
+  const newlyApplied: number[] = [];
+
+  for (const migration of migrations) {
+    if (applied.has(migration.version)) continue;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(migration.sql);
+      db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
+        migration.version,
+        migration.name,
+        nowIso(),
+      );
+      db.exec("COMMIT");
+      newlyApplied.push(migration.version);
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+  return newlyApplied;
+}

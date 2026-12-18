@@ -10,7 +10,7 @@ import type { CallerContext } from "../core/types.js";
 import { isGrantActive } from "../kernel/state.js";
 import type { CapabilityGateway } from "./gateway.js";
 import type { CapabilityRegistry } from "./registry.js";
-import type { InMemoryKernelStore } from "./store.js";
+import type { OperationalStore } from "./store.js";
 import type {
   AdapterDispatchContext,
   CostObservation,
@@ -73,7 +73,7 @@ export type TrustedDispatcher = {
 };
 
 export type CreateTrustedDispatcherOptions = {
-  readonly store: InMemoryKernelStore;
+  readonly store: OperationalStore;
   readonly registry: CapabilityRegistry;
   readonly gateway: CapabilityGateway;
   readonly executorCaller: CallerContext;
@@ -91,11 +91,10 @@ export function createTrustedDispatcher(
     );
   }
 
-  let evSeq = 0;
   const nextEvidenceId =
     options.nextEvidenceId ??
     (() => {
-      evSeq += 1;
+      const evSeq = store.nextSequence("dispatcher_evidence");
       const id = parseEvidenceId(`ev-disp-${evSeq}`);
       if (!id) throw new Error("Failed to generate valid evidenceId.");
       return id;

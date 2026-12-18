@@ -5,6 +5,90 @@ export interface ConnectorOptions {
   readonly apiBaseUrl?: string;
 }
 
+/** Only for a confirmed rejection of the entire write, never an ambiguous transport error. */
+export class WriteRejectedError extends Error {}
+
+const ghHeaders = (token: string) => ({
+  authorization: `Bearer ${token}`,
+  accept: "application/vnd.github+json",
+  "content-type": "application/json",
+  "x-github-api-version": "2022-11-28",
+  "user-agent": "horizon-control-plane/0.1",
+});
+
+interface WorkflowRun {
+  readonly id: number;
+  readonly attempt: number;
+  readonly workflow: string;
+  readonly conclusion: string;
+  readonly startedAt: number;
+  readonly updatedAt: number;
+}
+
+/** Scope is fixed by the owner before discovery, never selected by the model. */
+export async function readWorkflowRuns(
+  repo: string,
+  token: string,
+  fetchImpl = fetch,
+): Promise<WorkflowRun[]> {
+  const url = `https://api.github.com/repos/${requireRepo(repo)}/actions/runs?status=completed&per_page=50`;
+  const response = await fetchImpl(url, {
+    headers: ghHeaders(token),
+    signal: AbortSignal.timeout(15_000),
+    redirect: "error",
+  });
+  if (!response.ok) throw new Error(`GitHub Actions returned HTTP ${response.status}`);
+  const { workflow_runs: rows } = (await response.json()) as { workflow_runs?: unknown };
+  if (!Array.isArray(rows)) throw new Error("Missing GitHub Actions runs");
+  const seen = new Set<number>();
+  return rows.map((row: unknown) => {
+    if (!row || typeof row !== "object") throw new Error("Invalid GitHub Actions run");
+    const { id, run_attempt, name, status, conclusion, repository, run_started_at, updated_at } =
+      row as Record<string, unknown>;
+    const source = (repository as { full_name?: unknown } | null)?.full_name;
+    const startedAt = typeof run_started_at === "string" ? Date.parse(run_started_at) : Number.NaN;
+    const updatedAt = typeof updated_at === "string" ? Date.parse(updated_at) : Number.NaN;
+    if (
+      typeof id !== "number" ||
+      !Number.isSafeInteger(id) ||
+      id <= 0 ||
+      seen.has(id) ||
+      typeof run_attempt !== "number" ||
+      !Number.isSafeInteger(run_attempt) ||
+      run_attempt < 1 ||
+      typeof source !== "string" ||
+      source.toLowerCase() !== repo.toLowerCase() ||
+      status !== "completed" ||
+      typeof conclusion !== "string" ||
+      ![
+        "success",
+        "failure",
+        "timed_out",
+        "cancelled",
+        "startup_failure",
+        "action_required",
+        "neutral",
+        "skipped",
+        "stale",
+      ].includes(conclusion) ||
+      !Number.isFinite(startedAt) ||
+      !Number.isFinite(updatedAt) ||
+      updatedAt < startedAt
+    ) {
+      throw new Error("Invalid GitHub Actions evidence");
+    }
+    seen.add(id);
+    return {
+      id,
+      attempt: run_attempt,
+      workflow: typeof name === "string" ? name.slice(0, 100) : "",
+      conclusion,
+      startedAt,
+      updatedAt,
+    };
+  });
+}
+
 /**
  * Real GitHub REST API v3 connector tools plugged straight into `@horizon/proxy`.
  * Credentials stay strictly on the host vault (`connector: "github"`); every call
@@ -15,14 +99,6 @@ export function createGitHubConnectorTools(
 ): readonly RpcToolDefinition[] {
   const fetchFn = options?.fetchImpl ?? fetch;
   const baseUrl = (options?.apiBaseUrl ?? "https://api.github.com").replace(/\/$/, "");
-
-  const ghHeaders = (token: string) => ({
-    authorization: `Bearer ${token}`,
-    accept: "application/vnd.github+json",
-    "content-type": "application/json",
-    "x-github-api-version": "2022-11-28",
-    "user-agent": "horizon-control-plane/0.1",
-  });
 
   return [
     {
@@ -196,7 +272,9 @@ export function createGitHubConnectorTools(
           body: JSON.stringify({ body }),
         });
         if (!res.ok) {
-          throw new Error(`GitHub commentIssue failed (HTTP ${res.status})`);
+          const message = `GitHub commentIssue failed (HTTP ${res.status})`;
+          if (res.status === 422 && !res.redirected) throw new WriteRejectedError(message);
+          throw new Error(message);
         }
         const data = (await res.json()) as { id?: number; html_url?: string };
         return { commentId: data.id, url: data.html_url };
@@ -762,7 +840,10 @@ export function createSlackConnectorTools(
 
 function requireRepo(raw: unknown): string {
   const repo = typeof raw === "string" ? raw.trim() : "";
-  if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repo)) {
+  if (
+    !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repo) ||
+    repo.split("/").some((part) => part === "." || part === "..")
+  ) {
     throw new Error('repo must be in "owner/name" format');
   }
   return repo;

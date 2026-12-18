@@ -1,11 +1,6 @@
 import { ExternalLink } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import type {
-  ConnectorId,
-  ControlPlane,
-  GmailPollerStatus,
-  OAuthProviderStatus,
-} from "../../api/controlPlane";
+import type { ConnectorId, ControlPlane, OAuthProviderStatus } from "../../api/controlPlane";
 import { CopyField } from "../../components/CopyField";
 import { ProviderLogo } from "../../components/ProviderLogo";
 import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
@@ -31,7 +26,6 @@ export function OAuthConnectorsBand({
   onConnected,
 }: OAuthConnectorsBandProps) {
   const [providers, setProviders] = useState<readonly OAuthProviderStatus[]>([]);
-  const [gmailPoller, setGmailPoller] = useState<GmailPollerStatus | null>(null);
   const resolvedUserId = activeUserId ?? "usr_admin";
 
   const refresh = useCallback(async () => {
@@ -41,7 +35,6 @@ export function OAuthConnectorsBand({
     const personalRes = await api.listOAuthProviders(resolvedUserId);
     if (personalRes.ok) {
       setProviders(personalRes.data.providers);
-      setGmailPoller(personalRes.data.gmailPoller);
     }
   }, [api, offline, resolvedUserId]);
 
@@ -72,7 +65,6 @@ export function OAuthConnectorsBand({
         <PersonalOAuthProviderRow
           key={`${resolvedUserId}:${provider.id}`}
           provider={provider}
-          gmailPoller={provider.id === "google" ? gmailPoller : null}
           api={api}
           offline={offline}
           activeUserId={resolvedUserId}
@@ -88,7 +80,6 @@ export function OAuthConnectorsBand({
 
 function PersonalOAuthProviderRow({
   provider,
-  gmailPoller,
   api,
   offline,
   activeUserId,
@@ -98,7 +89,6 @@ function PersonalOAuthProviderRow({
   onConnected,
 }: {
   readonly provider: OAuthProviderStatus;
-  readonly gmailPoller: GmailPollerStatus | null;
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly activeUserId: string;
@@ -116,7 +106,6 @@ function PersonalOAuthProviderRow({
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [busy, setBusy] = useState(false);
-  const [polling, setPolling] = useState(false);
   const [manualAuthUrl, setManualAuthUrl] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -243,23 +232,6 @@ function PersonalOAuthProviderRow({
       await onRefresh();
     } else {
       setError(res.message ?? "Could not remove account.");
-    }
-  }
-
-  async function pollGmail() {
-    setPolling(true);
-    setError(null);
-    const res = await api.pollGmailNow();
-    setPolling(false);
-    if (res.ok) {
-      setNote(
-        res.data.newMessages > 0
-          ? `Synced ${res.data.newMessages} new thread(s) across ${res.data.polledAccounts.length} inbox(es).`
-          : `Checked ${res.data.polledAccounts.length} inbox(es). All up to date.`,
-      );
-      await onRefresh();
-    } else {
-      setError(res.message ?? "Could not sync Gmail.");
     }
   }
 
@@ -519,24 +491,8 @@ function PersonalOAuthProviderRow({
                       ? "+ Add Google account"
                       : "Sign in with Google"}
                 </RowButton>
-                {accounts.length > 0 ? (
-                  <RowButton disabled={offline || polling} onClick={() => void pollGmail()}>
-                    {polling ? "Syncing…" : "Sync inboxes now"}
-                  </RowButton>
-                ) : null}
               </div>
             </div>
-
-            {gmailPoller && gmailPoller.trackedAccounts.length > 0 ? (
-              <p className="tabular-nums text-[12px] text-[var(--muted)]">
-                Inbound Gmail sync ({gmailPoller.trackedAccounts.length}{" "}
-                {gmailPoller.trackedAccounts.length === 1 ? "inbox" : "inboxes"}):{" "}
-                {gmailPoller.pushActive
-                  ? "Live Pub/Sub push active (/api/webhooks/gmail)"
-                  : `Automatic historyId poll every ${Math.round(gmailPoller.intervalMs / 1000)}s ($0 LLM)`}
-                .
-              </p>
-            ) : null}
 
             {manualAuthUrl ? (
               <p className="text-[12.5px]">

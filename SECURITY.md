@@ -1,14 +1,23 @@
 # Security Policy
 
-## Architectural Security Model
+## Operating boundaries
 
-Horizon is designed around a strict separation between the **Host Control Plane** and **Isolated Execution Sandboxes** (see [ADR 0002](./docs/adr/0002-sandbox-drivers-rpc-and-llm-proxy.md)):
-
-- **Zero Secrets in Sandboxes:** Crew-authored scripts never receive raw API keys, OAuth tokens, or `.env` files. Upstream credentials remain strictly in the host vault inside `@horizon/proxy` and are injected only on the host immediately prior to approved outbound requests.
-- **Zero Direct Internet in Local Sandboxes:** Local Apple Container / OCI sandboxes run with `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges` and communicate solely through the host-mounted Unix domain socket proxy using short-lived (15-minute) Ed25519 capability JWTs.
-- **Personal vs. Service Isolation:** Background crews run in `service-only` mode and cannot access personal user connectors. Background replay & Meta-Loops exclude `scope: "personal"` recordings by default (see [ADR 0004](./docs/adr/0004-meta-loops-bandit-and-canary-rollback.md)).
-- **Hard-Policy Safety Floor:** Automated Meta-Agents may never auto-promote edits to hard firewall policies, spend caps, or connector scopes — those always route to human Inbox approval.
-- **Exposing Horizon Beyond Localhost:** Always pass `--require-auth` and configure `allowedOrigins` when exposing `horizon start` over a Tailscale Serve or Cloudflare Tunnel endpoint.
+- Treat the data directory, its backups, sign-in links, bearer tokens and host
+  login as secrets. Use one dedicated host account. Vault encryption does not
+  protect credentials against an attacker with the adjacent vault key.
+- Complete first setup privately on loopback. Use TLS and a strict origin
+  allowlist for team access. Avoid logging query
+  strings, which can carry session credentials. See [deployment](docs/DEPLOYMENT.md).
+- Measured goals use the host's Claude subscription. The provider sees objectives,
+  feedback, prior findings and results of approved reads. Repository reads use
+  the creator's personal credential. Live grants cover the selected repository's runs, issues and pull requests. The CLI has no
+  ambient tools. Only simulated environments register measured write tools.
+  Treat the local journal as sensitive. It includes complete model requests,
+  tool arguments and results. A missing bill requires [operator reconciliation](docs/DEPLOYMENT.md#reconcile-a-missing-inference-charge).
+  Never delete the database to retry an uncertain action.
+- The goal scheduler has no native shell or sandbox capability. Keep the
+  [sandbox providers](docs/SANDBOX_PLUGINS.md) and credentials isolated.
+  Only the original administrator may import the host's GitHub CLI credential.
 
 ## Reporting a Vulnerability
 

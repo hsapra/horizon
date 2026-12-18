@@ -1,10 +1,10 @@
-import type { CrewMode, CrewModelTier, CrewPlan, OrgMember, SandboxPool } from "@horizon/core";
+import type { SandboxPool } from "@horizon/core";
 import { Check } from "lucide-react";
-import { useEffect, useState } from "react";
-import type { ControlPlane } from "../../api/controlPlane";
+import { useState } from "react";
+import type { AuthenticatedSession, ControlPlane, Org } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { HorizonLogo } from "../../components/HorizonLogo";
-import { NewCrewChat } from "../new-crew/NewCrewChat";
+import { NewGoal } from "../home/NewGoal";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
 import { ModelsConfigPanel } from "../shared/ModelsConfigPanel";
@@ -14,7 +14,6 @@ import { OrgStep } from "./OrgStep";
 import { SandboxStep } from "./SandboxStep";
 import {
   type Connection,
-  DEFAULT_TEAMS,
   type OrgDraft,
   SETUP_STEPS,
   type SetupStep,
@@ -22,17 +21,17 @@ import {
 } from "./setupFlow";
 
 const TITLES: Record<SetupStep, readonly [string, string]> = {
-  org: ["Create your organization", "Name it and list the teams crews will work for."],
-  sandbox: [
-    "Choose where crews run",
-    "This machine is ready. Add cloud or remote pools if you need more.",
+  org: ["Create your organization", "Name it and list your teams."],
+  sandbox: ["Configure sandbox pools", "Choose a local, cloud or remote sandbox."],
+  models: [
+    "Connect models",
+    "Measured goals currently require a signed-in Claude CLI on this host.",
   ],
-  models: ["Connect models", "One pool for the whole org, with a monthly ceiling."],
   access: [
     "Connect your accounts and invite your team",
     "Crews you own act as you. Everything here is optional.",
   ],
-  crew: ["Launch your first crew", "Describe a goal. It simulates before it acts."],
+  crew: ["Set your first goal", "Review the proposal in your workspace."],
 };
 
 interface SetupWizardProps {
@@ -40,19 +39,10 @@ interface SetupWizardProps {
   readonly host: HostInfo;
   readonly connection: Connection;
   readonly controlPlaneUrl: string;
-  readonly takenNames: readonly string[];
-  readonly members?: readonly OrgMember[];
-  readonly activeUserId?: string;
-  readonly onCreateOrg: (org: OrgDraft) => Promise<void>;
+  readonly session: AuthenticatedSession | null;
+  readonly organization: Org;
+  readonly onCreateOrg: (org: OrgDraft) => Promise<string | null>;
   readonly onPoolAdded: (pool: SandboxPool) => void;
-  readonly onPlanGoal?: (goal: string) => Promise<CrewPlan | null>;
-  readonly onLaunch: (input: {
-    readonly name: string;
-    readonly mode: CrewMode;
-    readonly plan: CrewPlan;
-    readonly modelTier?: CrewModelTier;
-    readonly dailyBudgetUsd?: number;
-  }) => void;
   readonly onExit: () => void;
 }
 
@@ -60,48 +50,28 @@ export function SetupWizard(props: SetupWizardProps) {
   const { api, connection, host } = props;
   const [index, setIndex] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [exists, setExists] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const exists = props.organization.initialized;
   const [org, setOrg] = useState<OrgDraft>({
-    orgName: "",
-    adminName: "",
-    teams: DEFAULT_TEAMS,
-    loadSamples: false,
+    orgName: exists ? props.organization.orgName : "",
+    adminName: props.organization.adminName ?? "",
+    teams: props.organization.teams,
   });
   const [orgUrl, setOrgUrl] = useState(props.controlPlaneUrl);
   const live = connection === "live";
   const step = SETUP_STEPS[index]?.id ?? "org";
   const [title, subtitle] = TITLES[step];
 
-  useEffect(() => {
-    if (!live) {
-      return;
-    }
-    void api.getOrg().then((r) => {
-      if (r.ok && r.data.initialized) {
-        setExists(true);
-        setOrg((o) => ({
-          ...o,
-          orgName: r.data.orgName,
-          adminName: r.data.adminName ?? "",
-          teams: r.data.teams,
-        }));
-      }
-    });
-  }, [api, live]);
-
   async function next() {
     if (step === "org" && !exists) {
       setBusy(true);
-      await props.onCreateOrg(org);
-      setExists(true);
+      const failure = await props.onCreateOrg(org);
+      setError(failure);
       setBusy(false);
+      if (failure) return;
     }
     setIndex(index + 1);
   }
-
-  const activeMember =
-    props.members?.find((m) => m.id === props.activeUserId) ?? props.members?.[0];
-  const resolvedUserId = props.activeUserId ?? activeMember?.id ?? "usr_admin";
 
   return (
     <div className="min-h-screen bg-[var(--bg)]">
@@ -110,13 +80,15 @@ export function SetupWizard(props: SetupWizardProps) {
           <HorizonLogo size={22} />
           <span>{org.orgName.trim() || "Horizon"}</span>
         </span>
-        <button
-          type="button"
-          onClick={props.onExit}
-          className="text-[13px] text-[var(--muted)] transition-colors duration-150 hover:text-[var(--ink)]"
-        >
-          Skip to workspace
-        </button>
+        {exists && (
+          <button
+            type="button"
+            onClick={props.onExit}
+            className="text-[13px] text-[var(--muted)] transition-colors duration-150 hover:text-[var(--ink)]"
+          >
+            Skip to workspace
+          </button>
+        )}
       </header>
       <div className="mx-auto w-full max-w-[680px] px-6 pt-10">
         <ol aria-label="Setup steps" className="grid grid-cols-5 gap-3">
@@ -153,46 +125,14 @@ export function SetupWizard(props: SetupWizardProps) {
       </div>
 
       {step === "crew" ? (
-        <NewCrewChat
-          embedded
-          takenNames={props.takenNames}
-          members={props.members ?? []}
-          {...(props.activeUserId ? { activeUserId: props.activeUserId } : {})}
-          teams={org.teams}
-          mentions={[
-            ...(org.adminName.trim()
-              ? [
-                  {
-                    id: "person-admin",
-                    label: org.adminName.trim(),
-                    detail: "You · Org Admin",
-                    kind: "person" as const,
-                  },
-                ]
-              : []),
-            ...org.teams.map((t) => ({
-              id: `team-${t}`,
-              label: t,
-              detail: "Team",
-              kind: "team" as const,
-            })),
-          ]}
-          api={api}
-          offline={!live}
-          host={host}
-          onOpenSettings={() =>
-            setIndex(
-              Math.max(
-                0,
-                SETUP_STEPS.findIndex((s) => s.id === "access"),
-              ),
-            )
-          }
-          {...(props.onPlanGoal ? { onPlanGoal: props.onPlanGoal } : {})}
-          onLaunch={props.onLaunch}
-        />
+        <NewGoal api={api} onCreated={props.onExit} onCancel={() => setIndex(index - 1)} />
       ) : (
         <div className="mx-auto w-full max-w-[680px] px-6 pt-8 pb-16">
+          {error && (
+            <p role="alert" className="text-[var(--danger)]">
+              {error}
+            </p>
+          )}
           {step === "org" ? <OrgStep org={org} onChange={setOrg} exists={exists} /> : null}
           {step === "sandbox" ? (
             <SandboxStep
@@ -224,8 +164,8 @@ export function SetupWizard(props: SetupWizardProps) {
                 api={api}
                 offline={!live}
                 doctor={host.doctor}
-                controlPlaneUrl={orgUrl}
-                activeUserId={resolvedUserId}
+                activeUserId={props.session?.userId}
+                activeUserRole={props.session?.role ?? "member"}
               />
               <div className="border-t border-[var(--border)]">
                 <Band title="Reach this host">

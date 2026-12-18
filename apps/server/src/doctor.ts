@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { isBuiltin } from "node:module";
 import { promisify } from "node:util";
 import { DEFAULT_CONNECTOR_REGISTRY, type OrgConnectorId } from "@horizon/proxy";
 import { detectLocalSandboxDriver } from "@horizon/sandbox";
+import { resolveCliExecutable } from "./cli-executable.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./llm-adapter.js";
+
+export { resolveCliExecutable };
 
 const execFileAsync = promisify(execFile);
 
@@ -196,22 +197,6 @@ const CLI_SPECS: readonly {
   },
 ];
 
-export function resolveCliExecutable(binary: string): string {
-  const home = homedir();
-  for (const dir of [
-    join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    join(home, ".npm-global", "bin"),
-  ]) {
-    const candidate = join(dir, binary);
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return binary;
-}
-
 async function probeCommand(
   binary: string,
   args: readonly string[],
@@ -274,8 +259,6 @@ export async function runHostDoctor(
   fetchImpl: typeof fetch = fetch,
   skipCliProbes = false,
 ): Promise<HostDoctorReport> {
-  const major = Number(process.versions.node.split(".")[0]);
-
   const probeOllama = async (): Promise<{
     readonly reachable: boolean;
     readonly models: readonly string[];
@@ -380,7 +363,7 @@ export async function runHostDoctor(
 
   return {
     nodeVersion: process.versions.node,
-    nodeOk: major >= 22,
+    nodeOk: isBuiltin("node:sqlite"),
     sandbox: driver ? { kind: driver.kind, binary: driver.binary } : null,
     ollamaReachable: ollama.reachable,
     ollamaModels: ollama.models,

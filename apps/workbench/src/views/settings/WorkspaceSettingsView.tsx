@@ -1,4 +1,4 @@
-import type { Crew, ModelRoute, OrgMember, SandboxPool } from "@horizon/core";
+import type { OrgMember, SandboxPool } from "@horizon/core";
 import { Check } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ControlPlane, InviteRole } from "../../api/controlPlane";
@@ -19,16 +19,13 @@ import { PoolBoard } from "./PoolBoard";
 
 interface WorkspaceSettingsViewProps {
   readonly initialTab?: SettingsTab;
-  readonly crews: readonly Crew[];
   readonly pools: readonly SandboxPool[];
   readonly defaultPoolId: string;
-  readonly routes: readonly ModelRoute[];
   readonly members: readonly OrgMember[];
   readonly orgTeams: readonly string[];
   readonly activeUserId?: string;
   readonly activeUserRole?: InviteRole;
   readonly controlPlaneUrl: string;
-  readonly onAssign: (crewId: string, poolId: string) => void;
   readonly onSetDefault: (poolId: string) => void;
   readonly onPoolAdded: (pool: SandboxPool) => void;
   readonly onMemberAdded?: (member: OrgMember, teams: readonly string[]) => void;
@@ -83,21 +80,26 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
               </>
             )}
           </span>
-          <button
-            type="button"
-            onClick={props.onRerunSetup}
-            className="text-[var(--ink)] hover:underline"
-          >
-            Run setup again
-          </button>
-          <button
-            type="button"
-            onClick={props.onPreviewInvite}
-            disabled={props.connection !== "live"}
-            className="text-[var(--ink)] hover:underline disabled:text-[var(--muted)] disabled:no-underline"
-          >
-            Preview teammate invite
-          </button>
+          {props.activeUserRole === "admin" && (
+            <>
+              {" "}
+              <button
+                type="button"
+                onClick={props.onRerunSetup}
+                className="text-[var(--ink)] hover:underline"
+              >
+                Run setup again
+              </button>
+              <button
+                type="button"
+                onClick={props.onPreviewInvite}
+                disabled={props.connection !== "live"}
+                className="text-[var(--ink)] hover:underline disabled:text-[var(--muted)] disabled:no-underline"
+              >
+                Preview teammate invite
+              </button>
+            </>
+          )}
         </div>
 
         <AppearanceRow backdrop={backdrop} onChange={setBackdrop} />
@@ -117,21 +119,18 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
         <div className="mt-8">
           {tab === "sandboxes" ? (
             <PoolBoard
-              crews={props.crews}
               pools={props.pools}
               defaultPoolId={props.defaultPoolId}
               providers={host.providers}
               api={props.api}
               offline={offline}
               controlPlaneUrl={props.controlPlaneUrl}
-              onAssign={props.onAssign}
               onSetDefault={props.onSetDefault}
               onPoolAdded={props.onPoolAdded}
             />
           ) : null}
           {tab === "models" ? (
             <ModelsPanel
-              routes={props.routes}
               rows={host.rows}
               doctor={host.doctor}
               modelStatus={host.modelStatus}
@@ -145,7 +144,6 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
           ) : null}
           {tab === "access" ? (
             <AccessPanel
-              crews={props.crews}
               members={props.members}
               orgTeams={props.orgTeams}
               activeUserId={props.activeUserId}

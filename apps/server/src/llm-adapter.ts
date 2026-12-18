@@ -1,27 +1,32 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { CrewModelTier } from "@horizon/core";
 import type { LlmChatRequest, LlmChatResponse } from "@horizon/proxy";
+import { reconcileGoalCharge } from "@horizon/runtime";
 import { openClaudeToolBridge } from "./claude-tool-bridge.js";
+import { resolveCliExecutable } from "./cli-executable.js";
 import { apiToolOptions, readApiToolCall } from "./native-api-tools.js";
 import type { NativeTool } from "./native-tools.js";
 
 const execFileAsync = promisify(execFile);
+const claudePrint = ["-p", "--output-format", "json", "--no-session-persistence", "--tools", ""];
 
 function runClaudeCli(
   bin: string,
   args: readonly string[],
   stdinText: string,
   timeoutMs: number,
-  turnEnv?: NodeJS.ProcessEnv,
-  maxBytes = 2 * 1024 * 1024,
+  options: { turnEnv?: NodeJS.ProcessEnv; isolated?: { env: NodeJS.ProcessEnv; cwd: string } },
 ): Promise<ClaudeCliJson> {
+  const { turnEnv, isolated } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       ...(turnEnv ? { env: { ...process.env, ...turnEnv } } : {}),
+      ...isolated,
       stdio: ["pipe", "pipe", "pipe"],
     });
     const outChunks: Buffer[] = [];
@@ -43,7 +48,7 @@ function runClaudeCli(
 
     child.stdout.on("data", (chunk: Buffer) => {
       totalOut += chunk.length;
-      if (totalOut <= maxBytes) {
+      if (totalOut <= 2 * 1024 * 1024) {
         outChunks.push(chunk);
       }
     });
@@ -60,6 +65,11 @@ function runClaudeCli(
       // own follow-up. Claude reports this boundary with exit 1 and usage.
       try {
         const parsed = JSON.parse(stdout) as ClaudeCliJson;
+        // A failed print turn (including a budget overrun) can still carry a bill.
+        if (isolated) {
+          done(() => resolve(code === 0 ? parsed : { ...parsed, is_error: true }));
+          return;
+        }
         const turnLimit =
           turnEnv &&
           code === 1 &&
@@ -75,7 +85,7 @@ function runClaudeCli(
       done(() =>
         reject(
           new Error(
-            (!turnEnv && stderr) ||
+            (!turnEnv && !isolated && stderr) ||
               `Claude CLI returned no usable result (exit ${code ?? "unknown"})`,
           ),
         ),
@@ -86,20 +96,24 @@ function runClaudeCli(
   });
 }
 
-function resolveCliBin(binary: string): string {
-  const home = homedir();
-  for (const dir of [
-    join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    join(home, ".npm-global", "bin"),
-  ]) {
-    const candidate = join(dir, binary);
-    if (existsSync(candidate)) {
-      return candidate;
+// npm launchers need Node even when the sanitized PATH has no node binary.
+// Use the running host's Node without adding the install directory to PATH.
+function isolatedClaude() {
+  try {
+    const bin = resolveCliExecutable("claude");
+    const fd = openSync(bin, "r");
+    try {
+      const header = Buffer.alloc(32);
+      readSync(fd, header);
+      return /^#!\/usr\/bin\/env node\r?\n/.test(header.toString())
+        ? { bin: process.execPath, prefix: [bin] }
+        : { bin, prefix: [] };
+    } finally {
+      closeSync(fd);
     }
+  } catch {
+    throw new LiveModelUnavailableError("Install Claude CLI on the host before starting a goal.");
   }
-  return binary;
 }
 
 export class LiveModelUnavailableError extends Error {
@@ -130,17 +144,6 @@ export interface ModelSelection {
 
 export interface OrgModelConfig extends ModelSelection {
   readonly monthlyCapUsd: number;
-  readonly wikiModel?: ModelSelection;
-}
-
-export function resolveWikiModelConfig(config: OrgModelConfig): OrgModelConfig {
-  if (!config.wikiModel) {
-    return config;
-  }
-  return {
-    ...config.wikiModel,
-    monthlyCapUsd: config.monthlyCapUsd,
-  };
 }
 
 export const DEFAULT_ORG_MODEL: OrgModelConfig = {
@@ -149,114 +152,6 @@ export const DEFAULT_ORG_MODEL: OrgModelConfig = {
   model: "sonnet",
   monthlyCapUsd: 500,
 };
-
-export interface FleetModelRouting {
-  readonly lead: string;
-  readonly specialist: string;
-  readonly fast: string;
-}
-
-/**
- * Maps a crew's chosen capability tier (`economy` | `balanced` | `frontier`) onto concrete
- * models for the org's connected provider so lead planning, specialist execution, and fast
- * checks automatically balance quality against budget.
- */
-export function resolveFleetModels(
-  config: OrgModelConfig,
-  tier: CrewModelTier = "balanced",
-): FleetModelRouting {
-  if (config.provider === "anthropic") {
-    const cli = config.mode === "cli";
-    const opus = cli ? "opus" : "claude-opus-4-6";
-    const sonnet = cli ? "sonnet" : "claude-sonnet-4-6";
-    const haiku = cli ? "haiku" : "claude-haiku-4-5";
-    if (tier === "frontier") {
-      return { lead: opus, specialist: sonnet, fast: haiku };
-    }
-    if (tier === "economy") {
-      return { lead: sonnet, specialist: haiku, fast: haiku };
-    }
-    return { lead: sonnet, specialist: sonnet, fast: haiku };
-  }
-  if (config.provider === "openai") {
-    if (config.mode === "cli") {
-      const selected = config.model?.trim();
-      if (tier === "economy") {
-        return {
-          lead: selected || "gpt-6-luna",
-          specialist: "gpt-6-luna",
-          fast: "gpt-6-luna",
-        };
-      }
-      return {
-        lead: selected || "gpt-6.3-astra",
-        specialist: selected || "gpt-6.2-sol",
-        fast: "gpt-6-luna",
-      };
-    }
-    if (tier === "frontier") {
-      return { lead: "gpt-4.1", specialist: "gpt-4.1", fast: "gpt-4o-mini" };
-    }
-    if (tier === "economy") {
-      return { lead: "gpt-4o", specialist: "gpt-4o-mini", fast: "gpt-4o-mini" };
-    }
-    return { lead: "gpt-4.1", specialist: "gpt-4o", fast: "gpt-4o-mini" };
-  }
-  if (config.provider === "gemini") {
-    if (config.mode === "cli") {
-      const selected = config.model?.trim();
-      if (tier === "frontier") {
-        return {
-          lead: selected || "gemini-4-neon-high",
-          specialist: "gemini-4-carbon-medium",
-          fast: "gemini-4-hydrogen-low",
-        };
-      }
-      if (tier === "economy") {
-        return {
-          lead: selected || "gemini-4-carbon-low",
-          specialist: "gemini-4-hydrogen-low",
-          fast: "gemini-4-hydrogen-low",
-        };
-      }
-      return {
-        lead: selected || "gemini-4-carbon-medium",
-        specialist: selected || "gemini-4-carbon-medium",
-        fast: "gemini-4-hydrogen-low",
-      };
-    }
-    if (tier === "frontier") {
-      return { lead: "gemini-2.5-pro", specialist: "gemini-2.5-pro", fast: "gemini-2.5-flash" };
-    }
-    if (tier === "economy") {
-      return { lead: "gemini-2.5-flash", specialist: "gemini-2.5-flash", fast: "gemini-2.5-flash" };
-    }
-    return { lead: "gemini-2.5-pro", specialist: "gemini-2.5-flash", fast: "gemini-2.5-flash" };
-  }
-  if (config.provider === "openrouter") {
-    if (tier === "frontier") {
-      return {
-        lead: "anthropic/claude-opus-4-6",
-        specialist: "anthropic/claude-sonnet-4-6",
-        fast: "anthropic/claude-haiku-4-5",
-      };
-    }
-    if (tier === "economy") {
-      return {
-        lead: "anthropic/claude-sonnet-4-6",
-        specialist: "anthropic/claude-haiku-4-5",
-        fast: "anthropic/claude-haiku-4-5",
-      };
-    }
-    return {
-      lead: "anthropic/claude-sonnet-4-6",
-      specialist: "anthropic/claude-sonnet-4-6",
-      fast: "anthropic/claude-haiku-4-5",
-    };
-  }
-  const base = config.model || "qwen2.5-coder:14b";
-  return { lead: base, specialist: base, fast: base };
-}
 
 interface AgyCliJson {
   readonly response?: string;
@@ -267,121 +162,18 @@ interface AgyCliJson {
 }
 
 interface ClaudeCliJson {
+  readonly type?: string;
+  readonly uuid?: string;
   readonly subtype?: string;
   readonly stop_reason?: string;
   readonly is_error?: boolean;
+  readonly num_turns?: number;
+  readonly duration_ms?: number;
+  readonly duration_api_ms?: number;
   readonly result?: string;
   readonly structured_output?: unknown;
   readonly total_cost_usd?: number;
   readonly usage?: { readonly input_tokens?: number; readonly output_tokens?: number };
-}
-
-const TOOL_BLOCKERS_SCHEMA: Readonly<Record<string, unknown>> = {
-  type: "array",
-  items: {
-    type: "object",
-    required: ["tool"],
-    properties: {
-      tool: { type: "string" },
-      receiptSeq: { type: "integer" },
-    },
-  },
-};
-
-/**
- * JSON Schema for Horizon Lead Orchestrator turns (`tool_call` or `final`).
- * Passed to providers supporting native schema enforcement (e.g. Claude CLI `--json-schema`).
- */
-export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
-  type: "object",
-  required: ["type"],
-  properties: {
-    type: { type: "string", enum: ["tool_call", "final"] },
-    tool: { type: "string" },
-    args: { type: "object" },
-    reason: { type: "string" },
-    status: { type: "string", enum: ["progressed", "waiting", "needs_human_input", "blocked"] },
-    action: { type: "string" },
-    summary: { type: "string" },
-    overallProgress: { type: "string" },
-    nextMilestone: { type: "string" },
-    planUpdate: { type: "string" },
-    memoryUpdate: { type: "string" },
-    nextCheckSeconds: { type: "number" },
-    inboxQuestion: { type: "string" },
-    kpiReadings: {
-      type: "array",
-      items: {
-        type: "object",
-        required: ["label", "value", "evidence"],
-        properties: {
-          label: { type: "string" },
-          value: { type: "number" },
-          evidence: { type: "string" },
-          display: { type: "string" },
-        },
-      },
-    },
-    toolBlockers: TOOL_BLOCKERS_SCHEMA,
-  },
-};
-
-/**
- * JSON Schema for Horizon delegated worker turns (`tool_call` or `final`).
- */
-export const WORKER_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
-  type: "object",
-  required: ["type"],
-  properties: {
-    type: { type: "string", enum: ["tool_call", "final"] },
-    tool: { type: "string" },
-    args: { type: "object" },
-    reason: { type: "string" },
-    summary: { type: "string" },
-    output: { type: "string" },
-    verdict: { type: "string", enum: ["pass", "fail"] },
-    findings: { type: "array", items: { type: "string" } },
-    toolBlockers: TOOL_BLOCKERS_SCHEMA,
-  },
-};
-
-/**
- * Structurally bounds arbitrary JSON tool results without slicing mid-object.
- * Large arrays are capped with `{ items, totalCount, truncated: true }` and long strings trimmed cleanly.
- */
-export function boundJsonValue(
-  value: unknown,
-  maxArrayItems = 30,
-  maxStringChars = 1_200,
-  depth = 0,
-): unknown {
-  if (value === null || typeof value === "boolean" || typeof value === "number") {
-    return value;
-  }
-  if (typeof value === "string") {
-    return value.length <= maxStringChars
-      ? value
-      : `${value.slice(0, maxStringChars)}… (${value.length - maxStringChars} chars omitted)`;
-  }
-  if (depth >= 5) {
-    return "[nested]";
-  }
-  if (Array.isArray(value)) {
-    const items = value
-      .slice(0, maxArrayItems)
-      .map((item) => boundJsonValue(item, maxArrayItems, maxStringChars, depth + 1));
-    return value.length > maxArrayItems
-      ? { items, totalCount: value.length, truncated: true }
-      : items;
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = boundJsonValue(v, maxArrayItems, maxStringChars, depth + 1);
-    }
-    return out;
-  }
-  return String(value);
 }
 
 function splitSystemMessages(messages: LlmChatRequest["messages"]): {
@@ -405,20 +197,245 @@ function splitSystemMessages(messages: LlmChatRequest["messages"]): {
   };
 }
 
-export function resolveWriterModel(config: OrgModelConfig): string | undefined {
-  if (config.provider === "anthropic") {
-    return config.mode === "cli" ? "opus" : "claude-opus-4-6";
+// Keep the exact selection in the operation hash as well as the CLI arguments.
+export function goalModelSelection(config: OrgModelConfig) {
+  const reasoningEffort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
+  return { model: config.model?.trim() || "sonnet", reasoningEffort };
+}
+
+/** A single subscription turn. LiveModelUnavailableError means no inference was dispatched. */
+export async function invokeGoalModel(
+  config: OrgModelConfig,
+  request: LlmChatRequest,
+): Promise<LlmChatResponse> {
+  const { model, reasoningEffort } = goalModelSelection(config);
+  const cap = request.estimatedMaxCostUsd;
+  if (
+    config.provider !== "anthropic" ||
+    config.mode !== "cli" ||
+    (reasoningEffort !== undefined && !REASONING_EFFORTS.includes(reasoningEffort)) ||
+    !/^[a-z0-9][a-z0-9.-]*(?:\[1m\])?$/i.test(model)
+  ) {
+    throw new LiveModelUnavailableError("Measured goals require a Claude CLI subscription.");
   }
-  if (config.provider === "openrouter") {
-    return "anthropic/claude-opus-4-6";
+  const { system, turns } = splitSystemMessages(request.messages);
+  const prompt = turns.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join("\n\n");
+  if (
+    !Number.isFinite(cap) ||
+    cap <= 0 ||
+    !prompt ||
+    Buffer.byteLength(prompt) + Buffer.byteLength(system) > 65_536
+  ) {
+    throw new LiveModelUnavailableError("Invalid goal model budget or prompt size.");
   }
-  if (config.provider === "openai") {
-    return config.mode === "cli" ? config.model || "gpt-6.3-astra" : "gpt-4.1";
+
+  // Managed hooks survive both safe mode and disableAllHooks.
+  const policyDir =
+    process.platform === "darwin" ? "/Library/Application Support/ClaudeCode" : "/etc/claude-code";
+  if (
+    !["darwin", "linux"].includes(process.platform) ||
+    ["managed-settings.json", "managed-settings.d", "managed-mcp.json"].some((file) =>
+      existsSync(join(policyDir, file)),
+    ) ||
+    [
+      "/Library/Managed Preferences",
+      join("/Library/Managed Preferences", process.env.USER ?? ""),
+    ].some((dir) => existsSync(join(dir, "com.anthropic.claudecode.plist")))
+  ) {
+    throw new LiveModelUnavailableError("Measured goals require an unmanaged local Claude CLI.");
   }
-  if (config.provider === "gemini") {
-    return config.mode === "cli" ? config.model || "gemini-4-neon-high" : "gemini-2.5-pro";
+
+  // --bare disables subscription auth. Allow only the home/keychain identity through.
+  const { bin, prefix } = isolatedClaude();
+  const cwd = await mkdtemp(join(tmpdir(), "horizon-goal-"));
+  const isolated = {
+    cwd,
+    env: {
+      HOME: homedir(),
+      USER: process.env.USER,
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "2048",
+    },
+  };
+  const flags = [
+    ...prefix,
+    "--safe-mode",
+    "--restricted",
+    "--setting-sources",
+    "",
+    "--settings",
+    '{"disableAllHooks":true}',
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--no-chrome",
+    "--permission-mode",
+    "dontAsk",
+    "--permission-prompts",
+    "none",
+  ];
+  try {
+    const auth = await execFileAsync(bin, [...flags, "auth", "status", "--json"], {
+      ...isolated,
+      timeout: 10_000,
+      maxBuffer: 65_536,
+    })
+      .then(({ stdout }) => JSON.parse(stdout))
+      .catch(() => null);
+    if (
+      auth?.loggedIn !== true ||
+      auth.authMethod !== "claude.ai" ||
+      auth.apiProvider !== "firstParty" ||
+      !["pro", "max"].includes(auth.subscriptionType)
+    ) {
+      throw new LiveModelUnavailableError("Sign in to Claude CLI with a Pro or Max subscription.");
+    }
+    const result = await runClaudeCli(
+      bin,
+      [
+        ...flags,
+        ...claudePrint,
+        "--disallowedTools",
+        "mcp__*",
+        "--max-turns",
+        "1",
+        "--max-budget-usd",
+        String(cap),
+        "--model",
+        model,
+        ...(reasoningEffort ? ["--effort", reasoningEffort] : []),
+        "--system-prompt",
+        system,
+      ],
+      prompt,
+      120_000,
+      { isolated },
+    ).catch(() => {
+      throw new Error("Claude CLI did not provide a usable receipt.");
+    });
+    return goalTurnReceipt(result);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
   }
-  return config.model;
+}
+
+function goalTurnReceipt(result: ClaudeCliJson) {
+  const { total_cost_usd: actualCostUsd, usage } = result;
+  const inputTokens = usage?.input_tokens;
+  const outputTokens = usage?.output_tokens;
+  const count = (n: unknown): n is number =>
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (
+    typeof actualCostUsd !== "number" ||
+    !Number.isFinite(actualCostUsd) ||
+    actualCostUsd < 0 ||
+    !count(inputTokens) ||
+    !count(outputTokens)
+  ) {
+    throw new Error("Claude CLI returned incomplete usage.");
+  }
+  // One billed dispatch can contain several CLI turns. Keep only bounded
+  // metadata in the host receipt, never the provider's error text.
+  const countersValid = [result.num_turns, result.duration_ms, result.duration_api_ms].every(
+    (n) => n === undefined || count(n),
+  );
+  const stopReason = [
+    "end_turn",
+    "stop_sequence",
+    "max_tokens",
+    "tool_use",
+    "pause_turn",
+    "refusal",
+    "model_context_window_exceeded",
+  ].find((reason) => reason === result.stop_reason);
+  const cliSubtype = [
+    "success",
+    "error_max_turns",
+    "error_max_budget_usd",
+    "error_during_execution",
+  ].find((subtype) => subtype === result.subtype);
+  const content =
+    countersValid &&
+    (result.is_error === undefined || result.is_error === false) &&
+    cliSubtype === "success" &&
+    (result.stop_reason === undefined ||
+      stopReason === "end_turn" ||
+      stopReason === "stop_sequence") &&
+    typeof result.result === "string"
+      ? result.result.trim()
+      : "";
+  return {
+    content,
+    actualCostUsd,
+    inputTokens,
+    outputTokens,
+    evidenceRef:
+      result.type === "result" &&
+      typeof result.uuid === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(result.uuid)
+        ? `sha256:${createHash("sha256").update(result.uuid).digest("hex")}`
+        : undefined,
+    cliSubtype,
+    stopReason,
+    cliError: typeof result.is_error === "boolean" ? result.is_error : undefined,
+    ...(countersValid && {
+      cliTurns: result.num_turns,
+      durationMs: result.duration_ms,
+      apiDurationMs: result.duration_api_ms,
+    }),
+    ...(!content ? { toolError: "Claude CLI did not complete the goal turn." } : {}),
+  };
+}
+
+// Offline only. The database operator must verify provenance and the request
+// binding independently. A CLI result UUID deduplicates a bill, it does not sign it.
+export function reconcileClaudeCharge(
+  path: string,
+  owner: string,
+  id: string,
+  key: string,
+  inputHash: string,
+  attestedJson: string,
+) {
+  let result:
+    | ClaudeCliJson
+    | Pick<
+        ReturnType<typeof goalTurnReceipt>,
+        "evidenceRef" | "actualCostUsd" | "inputTokens" | "outputTokens"
+      >;
+  try {
+    result = JSON.parse(attestedJson);
+  } catch {
+    throw new Error("Invalid Claude result JSON.");
+  }
+  // A provider usage export can survive a lost CLI reply. Accept only the
+  // normalized billing fields. The store validates amounts, binding and reuse.
+  if (result && typeof result === "object" && "evidenceRef" in result) {
+    const { actualCostUsd, inputTokens, outputTokens, evidenceRef, ...extra } = result;
+    if (!evidenceRef || Object.keys(extra).length) throw new Error("Expected usage fields only.");
+    return reconcileGoalCharge(
+      path,
+      owner,
+      id,
+      key,
+      { actualCostUsd, inputTokens, outputTokens, content: "" },
+      evidenceRef,
+      inputHash,
+    );
+  }
+  if (!result || typeof result !== "object" || !("type" in result) || result.type !== "result")
+    throw new Error("Expected a Claude result envelope.");
+  const { actualCostUsd, inputTokens, outputTokens, evidenceRef } = goalTurnReceipt(result);
+  if (!evidenceRef) throw new Error("Missing or invalid Claude result UUID.");
+  return reconcileGoalCharge(
+    path,
+    owner,
+    id,
+    key,
+    { actualCostUsd, inputTokens, outputTokens, content: "" },
+    evidenceRef,
+    inputHash,
+  );
 }
 
 /**
@@ -642,7 +659,7 @@ export async function invokeOrgModel(
     const timeoutMs =
       effort !== undefined && effort !== "low" && effort !== "medium" ? 300_000 : 120_000;
     try {
-      const run = execFileAsync(resolveCliBin("codex"), args, {
+      const run = execFileAsync(resolveCliExecutable("codex"), args, {
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
       });
@@ -708,7 +725,7 @@ export async function invokeOrgModel(
       ...(effort ? ["--effort", effort] : []),
     ];
     try {
-      const { stdout } = await execFileAsync(resolveCliBin("agy"), args, {
+      const { stdout } = await execFileAsync(resolveCliExecutable("agy"), args, {
         timeout: 90_000,
         maxBuffer: 2 * 1024 * 1024,
       });
@@ -741,15 +758,10 @@ export async function invokeOrgModel(
       (request.model !== "default" ? request.model : "haiku");
     const effort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
     const args = [
-      "-p",
-      "--output-format",
-      "json",
-      "--no-session-persistence",
+      ...claudePrint,
       "--setting-sources",
       "",
       "--strict-mcp-config",
-      "--tools",
-      "",
       "--system-prompt",
       system,
       model,
@@ -765,13 +777,9 @@ export async function invokeOrgModel(
     const bridge = tools?.length ? await openClaudeToolBridge(tools) : undefined;
     try {
       if (bridge) args.push(...bridge.args);
-      const parsed = await runClaudeCli(
-        resolveCliBin("claude"),
-        args,
-        prompt,
-        timeoutMs,
-        bridge?.env,
-      );
+      const parsed = await runClaudeCli(resolveCliExecutable("claude"), args, prompt, timeoutMs, {
+        turnEnv: bridge?.env,
+      });
       const structured =
         parsed.structured_output && typeof parsed.structured_output === "object"
           ? JSON.stringify(parsed.structured_output)

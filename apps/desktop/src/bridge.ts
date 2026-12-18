@@ -10,8 +10,8 @@ export interface DaemonStatus {
 export interface MenuBarSummary {
   readonly activeCrews: number;
   readonly runningTasks: number;
-  readonly needsYou: number;
-  readonly spentTodayUsd: number;
+  readonly drafts: number;
+  readonly spentUsd: number;
 }
 
 /**
@@ -24,7 +24,7 @@ export interface DesktopBridge {
   startDaemon(): Promise<DaemonStatus>;
   stopDaemon(): Promise<DaemonStatus>;
   openExternalUrl(url: string): Promise<void>;
-  getMenuBarSummary(): Promise<MenuBarSummary>;
+  getMenuBarSummary(): Promise<MenuBarSummary | null>;
   getSessionToken(): Promise<string | null>;
 }
 

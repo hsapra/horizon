@@ -16,6 +16,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@horizon/core": "*"
+    "@horizon/core": "*",
+    "@horizon/proxy": "*"
   }
 }

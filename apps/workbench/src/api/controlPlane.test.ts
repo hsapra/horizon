@@ -1,6 +1,6 @@
-import { createInitialWorkbenchState, updateCrewSettings } from "@horizon/core";
+import { createInitialWorkbenchState } from "@horizon/core";
 import { describe, expect, it } from "vitest";
-import { createControlPlane, mergeServerState, resolveApiBase, toBusEvent } from "./controlPlane";
+import { createControlPlane, resolveApiBase } from "./controlPlane";
 
 interface Call {
   readonly url: string;
@@ -20,6 +20,30 @@ const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("control plane client", () => {
+  it("sends the signed-in owner's reviewed revision and budget without sending evidence", async () => {
+    const { calls, fetchImpl } = fakeFetch(() => json(200, []));
+    const api = createControlPlane("http://cp", fetchImpl);
+    api.setToken("owner-token");
+    await api.listGoals();
+    await api.createGoal("Reduce response time");
+    const goal = { id: "goal/one", revision: 3, readings: [{ value: 0 }] };
+    await api.updateGoal(goal, "revise", "Check daily");
+    await api.updateGoal(goal, "approve", undefined, 8_500_001);
+    expect(calls.map((c) => c.url)).toEqual([
+      "http://cp/api/goals",
+      "http://cp/api/goals",
+      "http://cp/api/goals/goal%2Fone/revise",
+      "http://cp/api/goals/goal%2Fone/approve",
+    ]);
+    for (const { init } of calls)
+      expect(init?.headers).toMatchObject({ authorization: "Bearer owner-token" });
+    expect(calls.slice(1).map(({ init }) => JSON.parse(String(init?.body)))).toEqual([
+      { objective: "Reduce response time" },
+      { revision: 3, feedback: "Check daily" },
+      { revision: 3, budgetMicroUsd: 8_500_001 },
+    ]);
+  });
+
   it("hydrates state from GET /api/state", async () => {
     const state = createInitialWorkbenchState();
     const { calls, fetchImpl } = fakeFetch(() => json(200, state));
@@ -27,18 +51,6 @@ describe("control plane client", () => {
     const result = await api.getState();
     expect(result.ok && result.data.orgName).toBe("Northstar Labs");
     expect(calls[0]?.url).toBe("http://cp/api/state");
-  });
-
-  it("posts crew status to an encoded crew path", async () => {
-    const { calls, fetchImpl } = fakeFetch(() =>
-      json(200, { ok: true, status: "paused", revokedRuns: 2 }),
-    );
-    const api = createControlPlane("http://cp", fetchImpl);
-    const result = await api.setStatus("crew/revenue", "paused");
-    expect(result.ok).toBe(true);
-    expect(calls[0]?.url).toBe("http://cp/api/crews/crew%2Frevenue/status");
-    expect(calls[0]?.init?.method).toBe("POST");
-    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ status: "paused" });
   });
 
   it("creates an invite and joins with it, mapping 401 and 410 errors", async () => {
@@ -93,43 +105,9 @@ describe("control plane client", () => {
 
     const up = createControlPlane(
       "http://cp",
-      fakeFetch(() => json(200, { status: "ok", crews: 5, openInbox: 4, busSeq: 0 })).fetchImpl,
+      fakeFetch(() => json(200, { status: "ok", busSeq: 0 })).fetchImpl,
     );
-    expect((await up.probe())?.crews).toBe(5);
-  });
-
-  it("merges server-owned daemon and status fields without dropping local-only edits", () => {
-    const local = createInitialWorkbenchState();
-    const baseServer = updateCrewSettings(createInitialWorkbenchState(), "crew/risk", {
-      status: "paused",
-    });
-    const server = {
-      ...baseServer,
-      crews: baseServer.crews.map((c) =>
-        c.id === "crew/risk" ? { ...c, harnessVersion: "v99.0" } : c,
-      ),
-    };
-    const localEdited = updateCrewSettings(local, "crew/risk", { dailyBudgetUsd: 99 });
-    const merged = mergeServerState(localEdited, server);
-    const risk = merged.crews.find((c) => c.id === "crew/risk");
-    expect(risk?.status).toBe("paused");
-    expect(risk?.harnessVersion).toBe("v99.0");
-    expect(risk?.dailyBudgetUsd).toBe(99);
-    expect(merged.inbox).toBe(server.inbox);
-  });
-
-  it("maps a bus frame to an activity event", () => {
-    const evt = toBusEvent({
-      seq: 7,
-      timestampMs: 0,
-      topic: "crew.status.changed",
-      sourcePrincipal: "user/builder",
-      targetScope: "crew/risk",
-      payload: { status: "paused" },
-    });
-    expect(evt.id).toBe("bus_7");
-    expect(evt.summary).toContain("crew/risk");
-    expect(evt.boundaryStatus).toBe("allowed");
+    expect((await up.probe())?.status).toBe("ok");
   });
 
   it("attaches a bearer token once set, stores tokens from setup and join, and clears it", async () => {
@@ -155,11 +133,9 @@ describe("control plane client", () => {
       orgName: "Acme Corp",
       adminName: "Ada",
       teams: ["Sales"],
-      loadSamples: false,
     });
     expect(setup.ok && setup.data.orgName).toBe("Acme Corp");
     expect(JSON.parse(String(calls[1]?.init?.body))).toMatchObject({
-      loadSamples: false,
       teams: ["Sales"],
     });
     const org = await api.getOrg();
@@ -191,7 +167,6 @@ describe("control plane client", () => {
       orgName: "A",
       adminName: "B",
       teams: ["C"],
-      loadSamples: false,
     });
     expect(c.ok ? null : c.error).toBe("conflict");
   });
@@ -268,20 +243,12 @@ describe("control plane client", () => {
     expect(resolveApiBase("http://cp:9000", "5173")).toBe("http://cp:9000");
   });
 
-  it("persists a launched crew and the org default sandbox", async () => {
-    const crew = createInitialWorkbenchState().crews[0];
+  it("persists the org default sandbox", async () => {
     const { calls, fetchImpl } = fakeFetch(() => json(200, { ok: true }));
     const api = createControlPlane("", fetchImpl);
-    if (!crew) {
-      throw new Error("fixture crew missing");
-    }
-    expect((await api.createCrew(crew)).ok).toBe(true);
-    expect(calls[0]?.url).toBe("/api/crews");
-    expect(calls[0]?.init?.method).toBe("POST");
-    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ crew });
     expect((await api.setDefaultSandbox("sb-e2b")).ok).toBe(true);
-    expect(calls[1]?.url).toBe("/api/settings/default-sandbox");
-    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({ poolId: "sb-e2b" });
+    expect(calls[0]?.url).toBe("/api/settings/default-sandbox");
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ poolId: "sb-e2b" });
   });
 
   it("adds sandbox pools and manages MCP servers with typed bodies", async () => {
@@ -339,7 +306,7 @@ describe("control plane client", () => {
     });
   });
 
-  it("queries connector status, connects GitHub CLI, patches crews, and runs crew/meta triggers", async () => {
+  it("queries connector status and connects GitHub CLI", async () => {
     const replies = [
       json(200, {
         connected: {
@@ -365,27 +332,7 @@ describe("control plane client", () => {
     expect(gh.ok && gh.data.healthy).toBe(true);
     expect(calls[1]?.url).toBe("http://cp/api/connectors/test");
     expect(body(1)).toEqual({ connector: "github", mode: "cli" });
-
-    const patched = await api.patchCrew("crew/revenue", {
-      dailyBudgetUsd: 50,
-      guardrails: ["No discounts > 10%"],
-    });
-    expect(patched.ok).toBe(true);
-    expect(calls[2]?.url).toBe("http://cp/api/crews/crew%2Frevenue");
-    expect(calls[2]?.init?.method).toBe("PATCH");
-    expect(body(2)).toEqual({ dailyBudgetUsd: 50, guardrails: ["No discounts > 10%"] });
-
-    const ticked = await api.runCrewNow("crew/revenue");
-    expect(ticked.ok).toBe(true);
-    expect(calls[3]?.url).toBe("http://cp/api/crews/crew%2Frevenue/tick");
-    expect(calls[3]?.init?.method).toBe("POST");
-
-    const meta = await api.runMetaLoopNow("crew/revenue");
-    expect(meta.ok).toBe(true);
-    expect(calls[4]?.url).toBe("http://cp/api/crews/crew%2Frevenue/meta-loop");
-    expect(calls[4]?.init?.method).toBe("POST");
   });
-
   it("supports getMe, team & member CRUD, and personal connector disconnect", async () => {
     const replies = [
       json(200, {
@@ -468,136 +415,5 @@ describe("control plane client", () => {
     const disc = await api.disconnectConnector("github");
     expect(disc.ok && disc.data.disconnected).toBe(true);
     expect(calls[6]?.url).toBe("http://cp/api/connectors/disconnect");
-  });
-
-  it("clears nudges and calls persistent crew thread and chat endpoints", async () => {
-    const thread = {
-      id: "th_live_1",
-      crewId: "crew/revenue",
-      title: "Live check-in",
-      scope: "personal" as const,
-      ownerId: "usr-1",
-      updatedAt: "12:00",
-      messages: [],
-    };
-    const reply = {
-      id: "msg_2",
-      author: "crew" as const,
-      authorName: "Revenue & Outbound",
-      text: "Running Step 2/15 now.",
-      at: "12:01",
-    };
-    const replies = [
-      json(200, { ok: true, text: "Old nudge" }),
-      json(201, { ok: true, thread }),
-      json(200, {
-        ok: true,
-        thread: { ...thread, messages: [reply] },
-        reply,
-        liveRunActive: true,
-        source: "llm",
-      }),
-      json(200, {
-        ok: true,
-        thread: { ...thread, messages: [reply] },
-        reply,
-        liveRunActive: true,
-        source: "fallback",
-      }),
-    ];
-    const { calls, fetchImpl } = fakeFetch(() => replies.shift() ?? json(500, {}));
-    const api = createControlPlane("http://cp", fetchImpl);
-
-    const cleared = await api.clearNudge("crew/revenue", "Old nudge");
-    expect(cleared.ok).toBe(true);
-    expect(calls[0]?.url).toBe("http://cp/api/crews/crew%2Frevenue/nudge/clear");
-
-    const created = await api.createCrewThread("crew/revenue", {
-      title: "Live check-in",
-      scope: "personal",
-      ownerId: "usr-1",
-    });
-    expect(created.ok && created.data.thread.id).toBe("th_live_1");
-    expect(calls[1]?.url).toBe("http://cp/api/crews/crew%2Frevenue/threads");
-
-    const sent = await api.sendCrewThreadMessage("crew/revenue", "th_live_1", {
-      text: "Where are you?",
-      authorId: "usr-1",
-      steer: true,
-    });
-    expect(sent.ok && sent.data.liveRunActive).toBe(true);
-    expect(calls[2]?.url).toBe("http://cp/api/crews/crew%2Frevenue/threads/th_live_1/messages");
-
-    const quick = await api.chatWithCrew("crew/revenue", { text: "Status?", ownerId: "usr-1" });
-    expect(quick.ok && quick.data.reply.text).toContain("Step 2/15");
-    expect(calls[3]?.url).toBe("http://cp/api/crews/crew%2Frevenue/chat");
-  });
-
-  it("posts workspace command chat requests and maps llm_unavailable cleanly", async () => {
-    const replies = [
-      json(200, {
-        ok: true,
-        reply: "Revenue & Outbound daily budget raised to $50.",
-        mode: "configure",
-        crewId: "crew/revenue",
-        model: "gpt-4.1",
-        executedActions: [
-          {
-            type: "update_crew_budget",
-            label: "Updated Revenue & Outbound daily budget",
-            summary: "$25.00 → $50.00/day",
-            ok: true,
-            crewId: "crew/revenue",
-            route: "#crew/crew%2Frevenue/controls",
-          },
-        ],
-        references: [{ label: "Revenue & Outbound", route: "#crew/crew%2Frevenue/controls" }],
-        snapshotSummary: {
-          scope: "crew",
-          crewId: "crew/revenue",
-          crewsTotal: 5,
-          runningCrews: 1,
-          spentTodayUsd: 4.5,
-          spentThisMonthUsd: 12.2,
-          monthlyCapUsd: 500,
-          openInboxCount: 2,
-          pendingProposalsCount: 1,
-          capturedAtMs: 1_760_000_000_000,
-        },
-      }),
-      json(503, {
-        ok: false,
-        error: "llm_unavailable",
-        message: "No live model is configured.",
-      }),
-    ];
-    const { calls, fetchImpl } = fakeFetch(() => replies.shift() ?? json(500, {}));
-    const api = createControlPlane("http://cp", fetchImpl);
-
-    const res = await api.postWorkspaceChat({
-      message: "Raise budget to $50",
-      crewId: "crew/revenue",
-      mode: "configure",
-      attachments: [{ name: "brief.md", content: "Q4 budget notes" }],
-    });
-    expect(res.ok).toBe(true);
-    if (res.ok) {
-      expect(res.data.executedActions).toHaveLength(1);
-      expect(res.data.executedActions[0]?.ok).toBe(true);
-    }
-    expect(calls[0]?.url).toBe("http://cp/api/chat");
-    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
-      message: "Raise budget to $50",
-      crewId: "crew/revenue",
-      mode: "configure",
-      attachments: [{ name: "brief.md", content: "Q4 budget notes" }],
-    });
-
-    const unavail = await api.postWorkspaceChat({ message: "Status?" });
-    expect(unavail.ok).toBe(false);
-    if (!unavail.ok) {
-      expect(unavail.error).toBe("llm_unavailable");
-      expect(unavail.message).toBe("No live model is configured.");
-    }
   });
 });

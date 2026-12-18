@@ -1,37 +1,79 @@
-# Horizon System Architecture
+# Following a goal through Horizon
 
-## 1. Architectural Philosophy: Two Planes, One Source of Truth
+Workbench, the desktop shell and CLI use one authenticated goal API. The
+server owns all scheduled work. Simulations supply a clock, evidence and
+capabilities to the same runtime.
 
-Horizon separates **Organizational State & Governance (Control Plane)** from **Code & Tool Execution (Sandbox Plane)**, connected by a **Global Event Bus**:
+```mermaid
+flowchart TD
+  UI[Workbench and desktop] --> API[Server auth and owner session]
+  CLI[CLI] --> API
+  API -->|/api/goals| G[Goal commands and scheduler]
+  G --> T[Assignments and child results]
+  I -->|approved tool| A[Scoped host connector]
+  T --> I
+  T --> S
+  G --> K[Pure lifecycle and measurement rules]
+  G --> S[(goals-v2.sqlite)]
+  G --> I[GoalStore.invoke]
+  I --> S
+  I -->|scoped read| GH[GitHub Actions]
+  I -->|bounded subscription call| C[Claude CLI]
+  S -->|due time and unfinished work| G
+  G -->|private update| UI
+```
 
-1. **Control Plane (Stateful, Durable, Single-Host Capable):**
-   - Stores every canonical entity, decision trace, procedural playbook, org role, responsibility metric, and event in one durable Postgres (+ `pgvector`) Intelligence of Record.
-   - Enforces the **Policy Firewall**, **Sub-Session RBAC**, and **Inter-Crew Boundary Monitor** synchronously before any side effect leaves the host.
-   - Runs **Background Meta-Loops** that observe traces and metrics to propose versioned `HarnessPatch` upgrades.
-2. **Sandbox Plane (Isolated, Swappable, Drag-and-Drop Assignable):**
-   - Executes crew-authored deterministic `scripts/`, `routines/`, and tool commands inside isolated sandboxes.
-   - Ships with a **Built-in Local Sandbox** on the host Mac mini / Linux box (Apple `container` / Docker with `--read-only` rootfs and dropped capabilities).
-   - Supports **External Sandbox Pools** (E2B, Modal, Daytona, Kubernetes) and **Outbound Remote Machine Daemons (`horizond`, planned)** with zero inbound ports required.
-3. **Global Event Bus:**
-   - Typed, replayable, ACL-enforced pub/sub backbone connecting Systems of Record, Crews, Inbox, Metrics, and Meta-Agents.
-   - Enables both reactive crew-to-crew workflows and deterministic time-range replay for simulations.
+## Trace one investigation
 
----
+1. [The route](../apps/server/src/routes/goals.ts) takes the principal from the
+   session. A builder or admin supplies an objective. No caller
+   controls the owner, readings, status or operation key.
+2. [The scheduler](../packages/runtime/src/goals.ts) creates a draft with a
+   pending discovery. A single host owns scheduling. The same FIFO with three
+   slots handles owner commands, due checks and interrupted work.
+3. [The store](../packages/runtime/src/goal-store.ts) checks the pending
+   generation and allowance and commits the operation before calling an adapter.
+   The [source adapter](../apps/server/src/goal-sources.ts) checks access on
+   each read, including current role, repository and run identity through the
+   personal connector. The
+   [model adapter](../apps/server/src/llm-adapter.ts) checks subscription login,
+   disables ambient tools and returns a single metered decision. The host
+   [matches tool calls](../packages/runtime/src/goal-tools.ts) to the approved
+   catalog and checks live access before dispatch. Credentials stay on the host.
+4. [Core](../packages/core/src/goals.ts) validates the proposal and computes
+   the target and guard values over the latest N samples. The newest sample
+   determines freshness. A repeated fetch cannot extend it. Approval binds
+   the owner, revision, source, tools, budget, rules and baseline.
+5. The scheduler commits a distinct reading before asking for an explanation.
+   [Investigators](../packages/runtime/src/crew.ts) see the approved window,
+   baseline, recent corrections, prior action and findings. Each can acquire
+   evidence incrementally or suspend. Children can only read. A finished child
+   wakes dependents. The lead may act through an approved write capability.
+   Only a subsequent independent measurement can establish the outcome. A failed explanation cannot erase a measured guard breach.
+   Workbench receives a private invalidation and fetches the owner's view.
+6. Restart takes an exclusive SQLite lock, advances the owner epoch and fences
+   abandoned dispatches. A confirmed receipt can satisfy the same intent. A
+   missing cost holds the reservation. A pause or cancellation invalidates the
+   continuation while accepted costs can still settle.
 
-## 2. How Each Core Loop Works
+## Authoritative state
 
-### A. Two-Phase Onboarding: Bootstrapping & Refining
-1. **Bootstrapping:** Builder declares **Responsibilities**, **Outcomes**, and **Target Metrics**. The crew scans connected context (past tickets, Slack threads, SOPs, CRM records) and emits an initial workspace draft plus a **Known Unknowns Register**.
-2. **Refining:** Builder answers unwritten tacit questions, then reviews a **broad scenario matrix** spanning the crew's entire action space (e.g., in-app notifications, discounts, direct outreach). Builder corrects *both* the action selected and the exact execution phrasing — compiling directly into `skills/`, `policies/`, and `evals/`.
+| Fact | Writer and location |
+| --- | --- |
+| Workspace, roles and provider selection | Server in `workbench-state.json` |
+| Accounts, session credentials and vault key | Host vault in `vault.enc` and `vault.key` |
+| Goal, owner, current revision, work generation and wake | Goal commands in SQLite `goals` |
+| Owner epoch | Exclusive writer in `runtime` |
+| Accepted inputs, usage, uncertainty and source receipts | Gateway in `operations`, keyed by goal and logical operation |
+| Proposals, approval hashes, observations and transitions | Append-only `events`, linked by goal, revision and generation |
+| Task identity, parent, prerequisite, progress and result | Scheduler in `tasks`, with suspended graphs resumed on changed evidence |
+| Health, history and spend shown to the owner | Derived at query time, baseline plus up to 27 recent points |
 
-### B. Self-Authoring Workspace & Background Meta-Loops
-Every crew owns a versioned workspace (`scripts/`, `skills/`, `routines/`, `evals/`, `traces/`):
-- **Cost / Script Compressor:** Identifies repetitive cognitive trajectories in `traces/` and compiles them into deterministic scripts that run at \$0 token cost.
-- **Model-Bias Skill Calibrator:** Detects model-specific tool call failure patterns and patches `skills/` to compensate.
-- **Entropy & Exploration Optimizer:** Introduces controlled counterfactual trials in shadow/sim slices when responsibility metrics plateau.
-- **Eval Synthesizer & Boundary Auditor:** Turns every resolved Inbox correction into a regression test and audits cross-crew context flows.
+The [mailbox](../packages/runtime/src/mailbox.ts) serializes each goal and
+drains accepted work on shutdown. The event bus delivers private invalidations.
+Recovery depends only on persisted authority, the journal and current access.
+The fleet daemon, its second ledger, file checkpoints, activation routes and
+background model calls have been removed. Sandbox providers, connector and
+wiki libraries remain separate from goal authority.
 
-### C. Multiplayer Isolation & Cross-Crew Trust Boundaries
-- **One Canonical Crew, Many Scoped Sub-Sessions:** Each user interacts with the shared crew in a sub-session scoped to `Crew Privileges ∩ User Role + User Personal Connectors`.
-- **Context Promotion Policy:** Personal connector data cannot leak into shared org memory unless allowed by policy (`deny` | `redact-and-confirm` | `allow-classified`).
-- **Crew-to-Crew Contracts:** Crews are distinct principals. Cross-crew communication passes through the Global Event Bus Boundary Monitor, which enforces explicit contracts, blocks context extraction attempts, and logs every interaction.
+See [ADR 0008](adr/0008-measured-goals.md) and [invariants](../INVARIANTS.md).

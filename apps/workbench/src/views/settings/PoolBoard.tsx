@@ -1,10 +1,8 @@
-import type { Crew, SandboxPool, SandboxProvider } from "@horizon/core";
-import { GripVertical } from "lucide-react";
+import type { SandboxPool, SandboxProvider } from "@horizon/core";
 import { useState } from "react";
 import type { ControlPlane, SandboxProviderManifest } from "../../api/controlPlane";
 import { ProviderLogo, type ProviderLogoId } from "../../components/ProviderLogo";
 import { StatusDot } from "../../components/StatusDot";
-import { crewsInPool } from "../onboarding/setupFlow";
 import { CheckLine, useCheck } from "../shared/CheckLine";
 import { ConfigFields } from "../shared/ConfigFields";
 import { RowButton } from "../shared/Rows";
@@ -33,67 +31,40 @@ function resolvePoolProviderId(pool: SandboxPool): string {
 }
 
 interface PoolBoardProps {
-  readonly crews: readonly Crew[];
   readonly pools: readonly SandboxPool[];
   readonly defaultPoolId: string;
   readonly providers: readonly SandboxProviderManifest[];
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly controlPlaneUrl: string;
-  readonly onAssign: (crewId: string, poolId: string) => void;
   readonly onSetDefault: (poolId: string) => void;
   readonly onPoolAdded: (pool: SandboxPool) => void;
 }
 
 export function PoolBoard({
-  crews,
   pools,
   defaultPoolId,
   providers,
   api,
   offline,
   controlPlaneUrl,
-  onAssign,
   onSetDefault,
   onPoolAdded,
 }: PoolBoardProps) {
-  const [dragCrewId, setDragCrewId] = useState<string | null>(null);
-  const [overPoolId, setOverPoolId] = useState<string | null>(null);
   const [editingPoolId, setEditingPoolId] = useState<string | null>(null);
 
   return (
     <div className="space-y-10">
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {pools.map((pool) => {
-          const members = crewsInPool(crews, pool.id);
-          const isOver = overPoolId === pool.id && dragCrewId !== null;
           return (
             <section
               key={pool.id}
               aria-label={pool.name}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setOverPoolId(pool.id);
-              }}
-              onDragLeave={() => setOverPoolId((id) => (id === pool.id ? null : id))}
-              onDrop={(e) => {
-                e.preventDefault();
-                const crewId = e.dataTransfer.getData("text/plain");
-                if (crewId) {
-                  onAssign(crewId, pool.id);
-                }
-                setDragCrewId(null);
-                setOverPoolId(null);
-              }}
-              className={`rounded-[12px] border p-5 transition-[border-color,background-color] duration-150 ${
-                isOver
-                  ? "border-[var(--ink)] bg-[var(--surface-subtle)]"
-                  : "border-[var(--border)] bg-[var(--surface-panel-strong)]"
-              }`}
+              className="rounded-[12px] border border-[var(--border)] bg-[var(--surface-panel-strong)] p-5"
             >
               <PoolHeader
                 pool={pool}
-                used={members.length}
                 isDefault={pool.id === defaultPoolId}
                 configurable={Boolean(
                   providers.find((p) => p.id === resolvePoolProviderId(pool))?.configFields.length,
@@ -114,56 +85,6 @@ export function PoolBoard({
                   }}
                 />
               ) : null}
-              <ul className="mt-4 min-h-[44px] divide-y divide-[var(--border)] border-t border-[var(--border)]">
-                {members.map((crew) => (
-                  <li
-                    key={crew.id}
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData("text/plain", crew.id);
-                      e.dataTransfer.effectAllowed = "move";
-                      setDragCrewId(crew.id);
-                    }}
-                    onDragEnd={() => {
-                      setDragCrewId(null);
-                      setOverPoolId(null);
-                    }}
-                    className={`flex h-10 cursor-grab items-center gap-2 bg-[var(--bg)] pr-0.5 active:cursor-grabbing ${
-                      dragCrewId === crew.id ? "opacity-40" : ""
-                    }`}
-                  >
-                    <GripVertical aria-hidden="true" className="h-3.5 w-3.5 text-[var(--faint)]" />
-                    <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--ink)]">
-                      {crew.name}
-                    </span>
-                    <label className="sr-only" htmlFor={`pool-${crew.id}`}>
-                      Move {crew.name} to pool
-                    </label>
-                    <select
-                      id={`pool-${crew.id}`}
-                      value=""
-                      onChange={(e) => onAssign(crew.id, e.target.value)}
-                      className="h-7 cursor-pointer rounded-[6px] bg-transparent px-1.5 text-[12px] text-[var(--muted)] outline-none hover:bg-[var(--surface-hover)] focus-visible:bg-[var(--surface-hover)]"
-                    >
-                      <option value="" disabled>
-                        Move to
-                      </option>
-                      {pools
-                        .filter((p) => p.id !== pool.id)
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                    </select>
-                  </li>
-                ))}
-                {members.length === 0 ? (
-                  <li className="flex h-10 items-center text-[12.5px] text-[var(--muted)]">
-                    {crews.length === 0 ? "No crews yet" : "Drop a crew here"}
-                  </li>
-                ) : null}
-              </ul>
             </section>
           );
         })}
@@ -185,7 +106,6 @@ export function PoolBoard({
 
 function PoolHeader({
   pool,
-  used,
   isDefault,
   configurable,
   editing,
@@ -193,14 +113,12 @@ function PoolHeader({
   onSetDefault,
 }: {
   readonly pool: SandboxPool;
-  readonly used: number;
   readonly isDefault: boolean;
   readonly configurable: boolean;
   readonly editing: boolean;
   readonly onToggleEdit: () => void;
   readonly onSetDefault: () => void;
 }) {
-  const percent = Math.min(100, Math.round((used / Math.max(1, pool.capacityMax)) * 100));
   return (
     <div>
       <div className="flex items-center justify-between gap-3">
@@ -222,15 +140,7 @@ function PoolHeader({
         {pool.isolation} · {pool.location}
       </p>
       <div className="tabular-nums mt-3 flex items-center gap-3 text-[12px] text-[var(--muted)]">
-        <span className="h-1 min-w-8 flex-1 rounded-full bg-[var(--surface-hover)]">
-          <span
-            className="block h-1 rounded-full bg-[var(--ink-secondary)] transition-[width] duration-200"
-            style={{ width: `${percent}%` }}
-          />
-        </span>
-        <span>
-          {used}/{pool.capacityMax} slots
-        </span>
+        <span>{pool.capacityMax} slots</span>
         <span>{pool.latencyLabel}</span>
         {configurable ? (
           <button

@@ -12,12 +12,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@horizon/bus": "*",
-    "@horizon/meta": "*",
-    "@horizon/proxy": "*",
-    "@horizon/runtime": "*",
+    "@horizon/core": "*",
     "@horizon/sandbox": "*",
-    "@horizon/server": "*",
-    "@horizon/wiki": "*"
+    "@horizon/server": "*"
   }
 }

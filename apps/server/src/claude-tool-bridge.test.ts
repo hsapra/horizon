@@ -1,20 +1,17 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInitialWorkbenchState } from "@horizon/core";
-import { createRuntimeStore } from "@horizon/runtime";
-import { createOrgWiki } from "@horizon/wiki";
 import { expect, it, vi } from "vitest";
 import { openClaudeToolBridge } from "./claude-tool-bridge.js";
-import { executeCrewRun } from "./crew-runner.js";
-import { LEAD_STEP_JSON_SCHEMA } from "./llm-adapter.js";
+import { invokeOrgModel } from "./llm-adapter.js";
 import { buildNativeTools } from "./native-tools.js";
-import { createEncryptedHostVault } from "./vault.js";
+
+const finishSchema = { properties: { status: { type: "string" }, summary: { type: "string" } } };
 
 it("binds requests to one turn, rejects ambiguous dispatch and closes the endpoint", async () => {
   const tools = buildNativeTools(
     [{ name: "sandbox.status", description: "Inspect sandbox" }],
-    LEAD_STEP_JSON_SCHEMA,
+    finishSchema,
   );
   const bridge = await openClaudeToolBridge(tools);
   const config = JSON.parse(bridge.args[bridge.args.indexOf("--mcp-config") + 1] ?? "");
@@ -46,9 +43,7 @@ it("binds requests to one turn, rejects ambiguous dispatch and closes the endpoi
   await expect(call({ authorization })).rejects.toThrow();
 });
 
-// A stand-in CLI speaks real MCP over loopback. It has no workspace or connector
-// implementation. Only Horizon can produce the observation on the second turn.
-it("runs a CLI tool once through the host, preserves metering and keeps a blocked finish blocked", async () => {
+it("meters native CLI requests and preserves a blocked finish", async () => {
   const dir = mkdtempSync(join(tmpdir(), "horizon-cli-test-"));
   try {
     const bin = join(dir, ".local", "bin");
@@ -83,32 +78,28 @@ const rpc = async (method,params) => {
       { mode: 0o700 },
     );
     vi.stubEnv("HOME", dir);
-    const crew = createInitialWorkbenchState().crews[0];
-    if (!crew) throw new Error("Missing crew fixture");
-    const result = await executeCrewRun({
-      runId: "native-mcp",
-      crew,
-      assignee: { name: "Alex", role: "Admin" },
-      dataDir: dir,
-      store: createRuntimeStore(),
-      wiki: createOrgWiki(join(dir, "wiki")),
-      secretVault: createEncryptedHostVault(dir),
-      mcpServers: [],
-      pendingWrites: new Map(),
-      orgModel: { mode: "cli", provider: "anthropic", monthlyCapUsd: 50 },
-      allowLiveCli: true,
-      fetchImpl: async () => {
-        throw new Error("Unexpected provider call");
-      },
-      nowMs: Date.now,
-      maxSteps: 3,
+    const tools = buildNativeTools(
+      [{ name: "workspace.listFiles", description: "List files" }],
+      finishSchema,
+    );
+    const turn = (content: string) =>
+      invokeOrgModel(
+        { mode: "cli", provider: "anthropic", monthlyCapUsd: 50 },
+        { model: "default", estimatedMaxCostUsd: 1, messages: [{ role: "user", content }] },
+        { allowLiveCli: true, nativeTools: tools },
+      );
+    const request = await turn("Locate the source snapshot.");
+    expect(JSON.parse(request.content)).toMatchObject({
+      type: "tool_call",
+      tool: "workspace.listFiles",
     });
-    expect(result.session.events.filter((e) => e.kind === "tool_call").map((e) => e.tool)).toEqual([
-      "workspace.listFiles",
-    ]);
-    expect(result.status).toBe("blocked");
-    expect(result.session.outcome?.passed).toBe(false);
-    expect(result.costUsd).toBeCloseTo(0.04);
+    const finish = await turn("Tool result (workspace.listFiles): []");
+    expect(JSON.parse(finish.content)).toMatchObject({
+      type: "final",
+      status: "blocked",
+      summary: "Missing source snapshot.",
+    });
+    expect(request.actualCostUsd + finish.actualCostUsd).toBeCloseTo(0.04);
   } finally {
     vi.unstubAllEnvs();
     rmSync(dir, { force: true, recursive: true });

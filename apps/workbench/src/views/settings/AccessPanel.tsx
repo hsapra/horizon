@@ -1,4 +1,4 @@
-import { type Crew, type OrgMember, memberTeams } from "@horizon/core";
+import { type OrgMember, memberTeams } from "@horizon/core";
 import { useCallback, useEffect, useState } from "react";
 import type {
   ControlPlane,
@@ -12,14 +12,6 @@ import { ROLE_LABEL } from "../onboarding/setupFlow";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
 import { Band, INPUT } from "../shared/Rows";
-import { WebhooksBand } from "./WebhooksBand";
-
-const POLICY_COPY: Record<Crew["access"]["personalToSharedPolicy"], string> = {
-  deny: "Deny",
-  "redact-and-confirm": "Redact and confirm",
-  "allow-classified": "Allow classified",
-};
-
 function memberRoleKey(roleLabel: string): InviteRole {
   const lower = roleLabel.trim().toLowerCase();
   if (lower.includes("admin") || lower.includes("owner")) {
@@ -32,7 +24,6 @@ function memberRoleKey(roleLabel: string): InviteRole {
 }
 
 export function AccessPanel({
-  crews,
   members,
   orgTeams,
   activeUserId,
@@ -48,7 +39,6 @@ export function AccessPanel({
   onMembersImported,
   onTeamsChanged,
 }: {
-  readonly crews: readonly Crew[];
   readonly members: readonly OrgMember[];
   readonly orgTeams: readonly string[];
   readonly activeUserId?: string;
@@ -64,7 +54,6 @@ export function AccessPanel({
   readonly onMembersImported?: (members: readonly OrgMember[], teams: readonly string[]) => void;
   readonly onTeamsChanged?: (teams: readonly string[]) => void;
 }) {
-  const activeMember = members.find((m) => m.id === activeUserId) ?? members[0];
   const isAdmin = activeUserRole === "admin";
   const allTeams = [
     ...new Set([...orgTeams, ...members.flatMap((m) => memberTeams(m)), ...(team ? [team] : [])]),
@@ -202,8 +191,7 @@ export function AccessPanel({
           api={api}
           offline={offline}
           doctor={doctor}
-          controlPlaneUrl={effectiveUrl}
-          activeUserId={activeMember?.id}
+          activeUserId={activeUserId}
           activeUserRole={activeUserRole}
           onConnectorChanged={(id, isConnected) => {
             if (id === "slack") {
@@ -227,7 +215,6 @@ export function AccessPanel({
               onOrgUrlChange={setEffectiveUrl}
             />
           </Band>
-          <WebhooksBand api={api} offline={offline} orgUrl={effectiveUrl} />
           <Band title="Team">
             <InviteRow
               api={api}
@@ -251,8 +238,8 @@ export function AccessPanel({
                     </div>
                     <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
                       {unlinkedSlackMembers.length > 0
-                        ? `Assign teams and roles so crews can route approvals directly in Slack (${slackChannels.length} channels synced).`
-                        : "All Slack teammates are linked. Crews can route approvals and updates to your Slack channels."}
+                        ? "Choose teams and roles before importing members."
+                        : "All Slack teammates are linked."}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
@@ -361,58 +348,6 @@ export function AccessPanel({
           </Band>
         </div>
       </div>
-      <section aria-labelledby="connectors-heading">
-        <h2 id="connectors-heading" className="text-[15px] font-semibold">
-          Connector access by crew
-        </h2>
-        <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-          Each crew uses its owner's connected accounts and the workspace Slack bot.
-        </p>
-        {crews.length === 0 ? (
-          <p className="mt-4 border-y border-[var(--border)] py-3 text-[13px] text-[var(--muted)]">
-            No crews yet.
-          </p>
-        ) : (
-          <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[760px] text-left text-[13px]">
-              <thead>
-                <tr className="text-[12px] text-[var(--muted)]">
-                  <th className="pb-2 font-normal">Crew</th>
-                  <th className="pb-2 font-normal">Service accounts</th>
-                  <th className="pb-2 font-normal">Personal connectors</th>
-                  <th className="pb-2 font-normal">Personal to shared</th>
-                </tr>
-              </thead>
-              <tbody>
-                {crews.map((crew) => (
-                  <tr key={crew.id} className="border-t border-[var(--border)] align-top">
-                    <td className="py-3 pr-6">
-                      <div className="font-medium text-[var(--ink)]">{crew.name}</div>
-                      <div className="tabular-nums text-[12px] text-[var(--muted)]">
-                        {crew.access.activeUsers}{" "}
-                        {crew.access.activeUsers === 1 ? "person" : "people"} ·{" "}
-                        {crew.access.surfaces.join(", ")}
-                      </div>
-                    </td>
-                    <td className="py-3 pr-6 text-[var(--ink-secondary)]">
-                      {crew.access.serviceConnectors.join(", ") || "None"}
-                    </td>
-                    <td className="py-3 pr-6 text-[var(--ink-secondary)]">
-                      {crew.access.personalConnectors.length > 0
-                        ? crew.access.personalConnectors.join(", ")
-                        : "None"}
-                    </td>
-                    <td className="py-3 whitespace-nowrap text-[var(--ink)]">
-                      {POLICY_COPY[crew.access.personalToSharedPolicy]}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
       <section aria-labelledby="members-heading">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 id="members-heading" className="text-[15px] font-semibold">

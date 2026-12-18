@@ -1,81 +1,163 @@
-# Self-Hosted Deployment & AWS Setup
+# Run Horizon on one host
 
-Horizon runs as a single-process Control Plane + Workbench UI (`@horizon/server` + `@horizon/workbench`) with zero mandatory SaaS dependencies, pluggable BYOK cloud sandboxes (Modal, E2B, Daytona, Custom MicroVM API, or local containers), and built-in GitHub/Slack/generic webhook ingestion.
+Run one control plane per data directory, with a writable local filesystem that
+supports SQLite locking. The same process serves Workbench, the API, events and
+the goal scheduler. A second writer will fail to open the database. Keep the
+data off shared network filesystems and disable overlapping deployments.
 
----
+## Local install
 
-## 1. Local Appliance (Mac / Linux — 2 Minutes)
+Use Git, Make, npm and Node with built-in SQLite (22.13 or later on the 22.x
+line, or 23.4+). Run these commands from the repository root.
 
-```bash
-make setup && make build
-node packages/cli/dist/cli.js start --port 4310
+```sh
+make setup
+make build
+node packages/cli/dist/cli.js start
 ```
 
-Or launch the native desktop shell (`make desktop`). On localhost installations without an inbound tunnel, Horizon's built-in **GitHub ETag Event Poller** polls connected repos every 60s using `If-None-Match` (`304 Not Modified` uses zero GitHub rate limit and `$0` LLM cost) and publishes PR merges, review comments, and pushes straight onto the Global Event Bus.
+Open `http://127.0.0.1:4310` and complete setup privately. The first successful
+setup creates the administrator. An interactive terminal can display a sign-in
+link. Treat it as a password. Use `HORIZON_DATA_DIR` to change the default
+`~/.horizon`. Protect this directory and run Horizon as a dedicated user.
 
----
+For [measured goals](../README.md), sign in to an unmanaged Claude CLI
+with a Pro or Max subscription as that user. Select Claude CLI in the model
+settings. To read Actions
+metadata, connect your personal GitHub account with Actions read access.
+Additional issue and pull request reads require the corresponding repository
+permissions and owner approval. Horizon sends the objective, scoped metadata
+and tool results to Claude. The host computes the measurement. Other configured integrations
+can contact their own services. This path needs network access and has no
+dependency on a Horizon telemetry or control service.
 
-## 2. AWS Self-Hosted Deployment (EC2 + Docker Compose or ECS + EFS)
+## Docker Compose
 
-### Quickstart on an AWS EC2 Instance (Ubuntu / Amazon Linux)
+Use a current Docker Engine with Compose. Supply a durable, randomly generated
+admin token from your secret manager. This example creates one for a trial.
+Keep it available to subsequent Compose commands. Anyone with Docker access
+can inspect environment variables and read the volume.
 
-1. Provision an EC2 instance (e.g. `t4g.medium` or `t3.medium`, 30 GB EBS) behind an ALB or Caddy/Nginx TLS reverse proxy pointing `https://horizon.yourcompany.com` → port `4310` with health check `GET /api/health`.
-2. Set your own BYOK environment variables (never commit secrets to git):
-
-```bash
-export HORIZON_PUBLIC_URL="https://horizon.yourcompany.com"
-export HORIZON_ADMIN_TOKEN="$(openssl rand -hex 24)"
-export HORIZON_REQUIRE_AUTH="true"
-export HORIZON_REQUIRE_SIGNED_WEBHOOKS="true"
-export HORIZON_GITHUB_WEBHOOK_SECRET="$(openssl rand -hex 24)"
-export HORIZON_SLACK_WEBHOOK_SECRET="$(openssl rand -hex 24)"
-
-# Optional: native Modal cloud sandboxes (or configure later in Workspace Settings → Sandboxes)
-export MODAL_TOKEN_ID="ak-..."
-export MODAL_TOKEN_SECRET="as-..."
-
-docker compose up -d --build
+```sh
+export HORIZON_ADMIN_TOKEN="$(openssl rand -hex 32)"
+docker compose up -d --build --wait
+curl -fsS http://127.0.0.1:4310/api/health
+docker compose exec -T horizon node packages/cli/dist/cli.js goals
 ```
 
-3. Open `https://horizon.yourcompany.com`, finish one-time org setup, and connect your LLM provider + GitHub/Slack connectors.
+Finish setup privately before sharing the host. To sign in again, open
+`http://127.0.0.1:4310/#signin=<token>` in a trusted browser using your own
+hex token. Keep URLs with tokens out of logs and messages. The image runs as
+UID 10001 with the volume `horizon-data` at `/data`. It includes the control plane
+and built UI. It does **not** bundle provider CLIs, their login sessions or a
+sandbox daemon. Use the local install for subscription-backed goals. In the
+stock container, missing credentials leave a visible blocked draft.
+Never mount the Docker socket or your personal home directory into the image.
 
-### Configuring Live Webhooks (GitHub, Slack, Custom)
+The container smoke test used Linux ARM64, Node 22.24, Docker Engine 29.5.3
+and Compose 5.1.4. The control plane, setup, a blocked draft and restore were
+tested with 1 CPU and 512 MiB of RAM. Build, live inference, sandboxes and
+larger histories need separate sizing. Allow disk for the image and growing
+receipts, wiki, workspaces and backups. Monitor free space and volume growth.
 
-In **Workspace Settings → Connectors & team → Webhooks & live events** (or `GET /api/webhooks/config`):
+## Single-server deployment
 
-| Source | Endpoint | Signing Header |
-| :--- | :--- | :--- |
-| GitHub | `POST https://<your-host>/api/webhooks/github` | `X-Hub-Signature-256` (`HMAC-SHA256` with `webhook:github`) |
-| Slack | `POST https://<your-host>/api/webhooks/slack` | `X-Slack-Signature` (`v0` HMAC with `webhook:slack`) |
-| Generic / Linear / Sentry / PostHog | `POST https://<your-host>/api/webhooks/event` | `X-Horizon-Signature-256` (`HMAC-SHA256` with `webhook:<source>` or `webhook:generic`) |
+A private VM such as a single EC2 instance with encrypted local block storage
+can use the same layout. The AWS configuration is a deployment suggestion.
+The container check ran locally. Install on persistent storage and use an SSH
+tunnel for first setup. Compose publishes only on `127.0.0.1`. Keep port 4310
+private. For team access put a TLS reverse proxy on the same host, forward
+to the loopback port, allow long-lived unbuffered SSE responses, and omit query
+strings and authorization headers from logs. Restrict access at the network
+edge. Bootstrap, doctor, and health routes include public information.
 
-When live push webhooks arrive for a repo, the local GitHub ETag poller automatically steps aside for that repo so events are never delivered twice.
+| Setting | Behavior |
+| --- | --- |
+| `HORIZON_PORT` | Local HTTP port or host port for Compose. Defaults to 4310. |
+| `HORIZON_ADMIN_TOKEN` | Required by Compose. Local startup can generate and store a token in the host vault. |
+| `HORIZON_PUBLIC_URL` | External HTTPS origin for OAuth redirects and invite links. |
+| `HORIZON_ALLOWED_ORIGINS` | Comma-separated CORS allowlist. Set the exact browser origin. |
 
----
+A successful health check
+means HTTP is responsive. Check the goal's latest evidence, held usage
+and next scheduled check to verify useful work.
 
-## 3. Pluggable Cloud Sandboxes (Modal, E2B, Daytona, Custom MicroVM API)
+## Back up and restore
 
-All sandbox providers are **BYOK** and configurable directly in **Workspace Settings → Sandboxes** (both when creating a pool and by clicking **Configure** on any existing pool):
+Stop the writer before copying the **entire** data directory. Compose allows
+155 seconds for graceful shutdown. For a local install send SIGTERM or Ctrl-C
+and wait for exit. Keep the database and any journals, workspace files,
+`vault.enc` and `vault.key` together. Encrypt the archive at rest. Preserve
+external configuration and the image or source revision separately.
 
-- **Modal (Native SDK):** Supply your own `Modal Token ID` (`ak-...`) and `Modal Token Secret` (`as-...`), plus optional `App name`, `Container image`, `GPU profile` (`T4`, `L4`, `A10G`, `A100`), `Region`, `Modal environment`, `Persistent volume prefix`, and `Block outbound internet`. Each crew mounts a persistent Modal Volume at `/workspace`, and `sandbox.fs`, `sandbox.exec`, `sandbox.repoSync`, `sandbox.worktree`, and `sandbox.runCode` run directly inside the remote Modal container with zero host credentials injected.
-- **E2B / Daytona / Custom MicroVM API:** Configure API key, custom `baseUrl`, `template` / image, `region`, and optional CPU/memory limits.
-- **Local Host Container:** Zero-cost Apple Container, Podman, or Docker with `--network=none --read-only --cap-drop=ALL`.
+```sh
+umask 077
+backup="$HOME/horizon-$(date -u +%Y%m%dT%H%M%SZ).tar"
+docker compose stop horizon
+docker compose run --rm --no-deps -T horizon tar -C /data -cf - . > "$backup"
+shasum -a 256 "$backup" > "$backup.sha256"
+```
 
----
+Keep the original writer stopped. Restore to a fresh project with an empty
+volume. Use the matching source revision and the same environment. Isolate
+egress and incoming traffic while checking an old backup. An older snapshot
+can lack records of external actions that already happened.
 
-## 4. CLI Flags & Environment Variables
+```sh
+shasum -a 256 -c "$backup.sha256"
+export COMPOSE_PROJECT_NAME=horizon-restore
+docker compose build horizon
+docker compose run --rm --no-deps -T horizon sh -ec \
+  'test -z "$(ls -A /data)" && tar -C /data -xf -' < "$backup"
+docker compose up -d --wait
+docker compose exec -T horizon node packages/cli/dist/cli.js goals
+```
 
-| CLI Flag | Environment Variable | Default | Purpose |
-| :--- | :--- | :--- | :--- |
-| `--host` | `HORIZON_HOST` | `127.0.0.1` | Bind interface (`0.0.0.0` in Docker/AWS) |
-| `--port` | `HORIZON_PORT` | `4310` | HTTP + SSE + Workbench port |
-| `--data-dir` | `HORIZON_DATA_DIR` | `~/.horizon` | Persistent state, encrypted vault, `org-wiki/`, workspaces |
-| `--require-auth` | `HORIZON_REQUIRE_AUTH` | `false` | Require Bearer auth on all API reads & writes |
-| `--public-url` | `HORIZON_PUBLIC_URL` | local URL | External HTTPS origin for webhook URLs & invites |
-| `--allowed-origins` | `HORIZON_ALLOWED_ORIGINS` | local | Comma-separated CORS allowlist |
-| — | `HORIZON_ADMIN_TOKEN` | auto-persisted | Admin Bearer token (persisted in host vault if unset) |
-| — | `HORIZON_REQUIRE_SIGNED_WEBHOOKS` | `= requireAuth` | Reject unsigned webhooks (`401`) when no secret is set |
-| — | `HORIZON_GITHUB_WEBHOOK_SECRET` | — | Seeds `webhook:github` signing secret on boot |
-| — | `HORIZON_SLACK_WEBHOOK_SECRET` | — | Seeds `webhook:slack` signing secret on boot |
-| — | `HORIZON_WEBHOOK_SECRET` | — | Seeds `webhook:generic` signing secret on boot |
-| — | `HORIZON_GITHUB_REPOS` | — | Optional comma-separated `owner/repo` list for ETag polling |
+Check the organization, existing login, approved revisions, history and
+outstanding operations. Reconcile uncertain effects against provider records
+before restoring connectivity. Unknown charges stay reserved. Never delete
+receipts to force a retry.
+
+For an upgrade, take a stopped backup, retain the prior image and deploy the
+new build with the same project and volume. If startup reports a locked
+database, locate the other writer. For a vault, workspace, schema version
+or integrity error, keep the failed volume intact and restore a known-good
+snapshot. For rollback pair the previous build with its matching backup.
+Older releases do not resume measured goals. Avoid `docker compose down -v`
+on a data-bearing installation.
+
+## Reconcile a missing inference charge
+
+Stop the service. As the account that owns the data directory, inspect the
+unresolved operations in `goals-v2.sqlite` using a read-only SQLite client.
+
+```sql
+SELECT g.owner, o.goal, o.key, o.inputHash
+FROM operations o JOIN goals g ON g.id = o.goal
+WHERE o.status = 'unknown' AND o.capability = 'model.inference.v1';
+```
+
+Independently match the provider charge to that exact request. Use the
+original Claude CLI result if available. When the reply was lost, an
+operator may instead attest a verified usage record with only
+`actualCostUsd`, `inputTokens`, `outputTokens` and `evidenceRef`. The last field
+is `sha256:` followed by the lowercase SHA-256 digest of the unique provider
+charge identifier. Use the original result UUID when available so the same
+bill cannot settle a second reservation. Never estimate an unknown charge.
+Free scheduled measurements continue while paid work is blocked.
+The command below is an operator attestation. A result
+UUID deduplicates a bill but does not authenticate it. If attribution is
+uncertain, leave the reservation held. Use operator-owned regular files
+without group or public write access.
+
+```sh
+node packages/cli/dist/cli.js goal "$GOAL_ID" reconcile \
+  --owner "$OWNER" --key "$KEY" --input-hash "$INPUT_HASH" \
+  --attest-claude-receipt "$RECEIPT" --data-dir "$HORIZON_DATA_DIR"
+```
+
+Check the returned spend, held amount and state before restarting. This
+records the full cost, even on overrun. It never supplies an answer, repeats
+the operation or schedules work. The last resolved liability can finish
+cancellation. For an active goal, review the blocker and request a fresh
+check when appropriate. This command cannot resolve an unknown write.

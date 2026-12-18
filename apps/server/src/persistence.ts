@@ -29,12 +29,10 @@ export interface PersistedControlPlaneData {
   readonly mcpServers?: Record<string, readonly ConnectedMcpServer[]>;
   readonly orgModel?: OrgModelConfig;
   readonly connectorAccounts?: Partial<Record<OrgConnectorId, string>>;
-  readonly teamConnectorAccounts?: Record<string, Partial<Record<OrgConnectorId, string>>>;
   readonly personalConnectorAccounts?: Record<string, Partial<Record<OrgConnectorId, string>>>;
   /** Non-secret configuration per sandbox pool (image, gpu, region, baseUrl, appName, etc.). Secrets stay strictly in EncryptedHostVault. */
   readonly sandboxPoolConfigs?: Record<string, Record<string, string>>;
   readonly publicUrl?: string;
-  readonly requireSignedWebhooks?: boolean;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -53,15 +51,21 @@ export function loadPersistedData(dataDir: string): PersistedControlPlaneData | 
   if (!existsSync(filePath)) {
     return null;
   }
+  const data = readFileSync(filePath, "utf8");
+  let parsed: PersistedControlPlaneData;
   try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as PersistedControlPlaneData;
-    if (parsed && typeof parsed === "object" && parsed.state && parsed.org) {
-      return parsed;
-    }
-    return null;
+    parsed = JSON.parse(data);
   } catch {
-    return null;
+    throw new Error("Cannot parse workbench-state.json. Restore it from backup.");
   }
+  if (
+    typeof parsed?.org?.initialized !== "boolean" ||
+    typeof parsed.org.orgName !== "string" ||
+    !Array.isArray(parsed.org.teams) ||
+    !Array.isArray(parsed.state?.orgMembers)
+  )
+    throw new Error("Invalid workspace in workbench-state.json. Restore it from backup.");
+  return parsed;
 }
 
 export function savePersistedData(dataDir: string, data: PersistedControlPlaneData): void {
@@ -69,7 +73,7 @@ export function savePersistedData(dataDir: string, data: PersistedControlPlaneDa
   const filePath = join(dataDir, "workbench-state.json");
   const tmpPath = `${filePath}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
     renameSync(tmpPath, filePath);
   } catch (err) {
     try {

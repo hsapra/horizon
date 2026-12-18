@@ -1,0 +1,12 @@
+# Enforced approval also requires a branch ruleset on the host.
+/.github/ @hsapra
+/AGENTS.md @hsapra
+/INVARIANTS.md @hsapra
+/docs/adr/ @hsapra
+/packages/core/src/goals* @hsapra
+/packages/runtime/src/ @hsapra
+/packages/proxy/src/ @hsapra
+/apps/server/src/architecture-guards.test.ts @hsapra
+/apps/server/src/goal* @hsapra
+/apps/server/src/routes/goals.ts @hsapra
+/apps/server/src/llm-adapter.ts @hsapra

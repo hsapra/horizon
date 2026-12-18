@@ -1,7 +1,7 @@
-import type { SessionRecord } from "@horizon/core";
+import { type SessionRecord, evaluatePromotionGate } from "@horizon/core";
 import { describe, expect, it } from "vitest";
 import { createLlmPerToolMock, createLlmWorldScheduler } from "./llm-world-agent.js";
-import { type SimTask, evaluatePromotionGate, evaluateWithControlArm } from "./meta.js";
+import { type SimTask, evaluateWithControlArm } from "./meta.js";
 import { type WorldScheduler, createCounterfactualWorld } from "./world.js";
 
 const T0 = 1_760_000_000_000;

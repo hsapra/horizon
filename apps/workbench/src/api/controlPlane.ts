@@ -1,23 +1,9 @@
 import type {
-  AutonomyTier,
-  Crew,
-  CrewAccessConfig,
-  CrewDevEnvironment,
-  CrewModelTier,
-  CrewPlan,
-  CrewStatus,
-  GlobalBusEvent,
-  HarnessArtifact,
+  Goal,
+  GoalAction,
   HorizonWorkbenchState,
-  InboxResolutionInput,
   OrgMember,
-  RefiningScenario,
-  Responsibility,
   SandboxPool,
-  SessionRecord,
-  SessionThread,
-  ThreadMessage,
-  ThreadScope,
 } from "@horizon/core";
 import type { ProviderLogoId } from "../components/ProviderLogo";
 
@@ -34,16 +20,12 @@ export type ApiError =
   | "offline"
   | "unauthorized"
   | "forbidden"
-  | "not_crew_owner"
   | "team_access_denied"
   | "not_found"
   | "conflict"
   | "invalid_invite"
   | "invite_expired"
   | "invite_used"
-  | "llm_unavailable"
-  | "llm_error"
-  | "empty_message"
   | "bad_request"
   | "server_error";
 
@@ -53,8 +35,6 @@ export type ApiResult<T> =
 
 export interface Health {
   readonly status: string;
-  readonly crews: number;
-  readonly openInbox: number;
   readonly busSeq: number;
 }
 
@@ -132,7 +112,6 @@ export interface OrgSetupInput {
   readonly adminName: string;
   readonly adminEmail?: string;
   readonly teams: readonly string[];
-  readonly loadSamples: boolean;
 }
 
 export type ModelProvider = "anthropic" | "openai" | "gemini" | "ollama" | "openrouter";
@@ -273,39 +252,11 @@ export interface OAuthProviderStatus {
   readonly hasRefreshToken: boolean;
 }
 
-export interface GmailPollerStatus {
-  readonly running: boolean;
-  readonly intervalMs: number;
-  readonly lastPollAtMs: number | null;
-  readonly lastHistoryId: string | null;
-  readonly trackedAccounts: readonly string[];
-  readonly pushActive: boolean;
-}
 export type McpToolPermission = "ask_inbox" | "allow" | "disabled";
 
 export interface ConnectorStatusEntry {
   readonly connected: boolean;
   readonly account?: string;
-}
-
-export interface CrewPatch {
-  readonly status?: CrewStatus;
-  readonly autonomy?: AutonomyTier;
-  readonly modelTier?: CrewModelTier;
-  readonly guardrails?: readonly string[];
-  readonly pausedGuardrails?: readonly string[];
-  readonly nudges?: readonly string[];
-  readonly dailyBudgetUsd?: number;
-  readonly ownerId?: string;
-  readonly collaboratorIds?: readonly string[];
-  readonly channels?: readonly string[];
-  readonly sharedTeams?: readonly string[];
-  readonly personalToSharedPolicy?: CrewAccessConfig["personalToSharedPolicy"];
-  readonly sandboxPoolId?: string;
-  readonly responsibilities?: readonly Responsibility[];
-  readonly devEnvironment?: CrewDevEnvironment;
-  readonly archived?: boolean;
-  readonly rollbackProposalId?: string;
 }
 
 export interface SlackDirectoryMember {
@@ -326,68 +277,6 @@ export interface SlackDirectoryResponse {
   readonly members: readonly SlackDirectoryMember[];
   readonly channels: readonly SlackDirectoryChannel[];
   readonly warnings?: readonly string[];
-}
-
-export interface CrewChatResponse {
-  readonly ok: true;
-  readonly thread: SessionThread;
-  readonly reply: ThreadMessage;
-  readonly appliedNudge?: string;
-  readonly liveRunActive: boolean;
-  readonly source: "llm" | "fallback";
-}
-
-export type WorkspaceChatMode = "inspect" | "guide" | "configure";
-
-export interface WorkspaceChatHistoryTurn {
-  readonly role: "user" | "assistant";
-  readonly content: string;
-}
-
-export interface WorkspaceChatAttachment {
-  readonly name: string;
-  readonly content: string;
-}
-
-export interface WorkspaceChatActionReceipt {
-  readonly type: string;
-  readonly label: string;
-  readonly summary: string;
-  readonly ok: boolean;
-  readonly error?: string;
-  readonly crewId?: string;
-  readonly route?: string;
-}
-
-export interface WorkspaceChatReference {
-  readonly label: string;
-  readonly route: string;
-}
-
-export interface WorkspaceChatSnapshotSummary {
-  readonly scope: "workspace" | "crew";
-  readonly crewId: string | null;
-  readonly crewName?: string;
-  readonly crewsTotal: number;
-  readonly runningCrews: number;
-  readonly spentTodayUsd: number;
-  readonly spentThisMonthUsd: number;
-  readonly monthlyCapUsd: number;
-  readonly openInboxCount: number;
-  readonly pendingProposalsCount: number;
-  readonly capturedAtMs: number;
-}
-
-export interface WorkspaceChatResponse {
-  readonly ok: true;
-  readonly reply: string;
-  readonly mode: WorkspaceChatMode;
-  readonly crewId: string | null;
-  readonly model: string;
-  readonly executedActions: readonly WorkspaceChatActionReceipt[];
-  readonly references: readonly WorkspaceChatReference[];
-  readonly snapshotSummary: WorkspaceChatSnapshotSummary;
-  readonly updatedState?: HorizonWorkbenchState;
 }
 
 export interface McpPreset {
@@ -426,7 +315,6 @@ export interface ModelSelection {
 export interface OrgModelStatus {
   readonly orgModel: ModelSelection & {
     readonly monthlyCapUsd: number;
-    readonly wikiModel?: ModelSelection;
   };
   readonly savedApiKeys: Readonly<Record<Exclude<ModelProvider, "ollama">, boolean>>;
 }
@@ -446,37 +334,11 @@ export interface SandboxPoolConfigResponse {
   readonly savedSecrets: Record<string, boolean>;
 }
 
-export interface WebhookConfigResponse {
-  readonly publicUrl: string;
-  readonly urls: {
-    readonly github: string;
-    readonly slack: string;
-    readonly event: string;
-  };
-  readonly secrets: {
-    readonly github: boolean;
-    readonly slack: boolean;
-    readonly generic: boolean;
-  };
-  readonly requireSignedWebhooks: boolean;
-  readonly poller: {
-    readonly running: boolean;
-    readonly intervalMs: number;
-    readonly lastPollAtMs: number | null;
-    readonly trackedRepos: readonly string[];
-    readonly liveWebhookRepos: readonly string[];
-  };
-}
-
 const KNOWN_ERRORS: readonly ApiError[] = [
   "invalid_invite",
   "invite_expired",
   "invite_used",
   "team_access_denied",
-  "llm_unavailable",
-  "llm_error",
-  "empty_message",
-  "not_crew_owner",
 ];
 
 export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof fetch = fetch) {
@@ -532,9 +394,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     call<T>(path, { method: "POST", body: JSON.stringify(body) });
   const patch = <T>(path: string, body: object) =>
     call<T>(path, { method: "PATCH", body: JSON.stringify(body) });
-  const crewPath = (crewId: string, action: string) =>
-    `/api/crews/${encodeURIComponent(crewId)}/${action}`;
-
   function keepToken<T extends { readonly sessionToken?: string }>(
     result: ApiResult<T>,
   ): ApiResult<T> {
@@ -560,77 +419,19 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       return result.ok ? result.data : null;
     },
     getState: () => call<HorizonWorkbenchState>("/api/state"),
-    setStatus: (crewId: string, status: CrewStatus) => post(crewPath(crewId, "status"), { status }),
-    patchCrew: (crewId: string, body: CrewPatch) =>
-      patch<{ ok: true }>(`/api/crews/${encodeURIComponent(crewId)}`, body),
-    runCrewNow: (crewId: string) =>
-      post<{ ok: true; session?: unknown }>(crewPath(crewId, "tick"), {}),
-    runMetaLoopNow: (crewId: string) => post<{ ok: true }>(crewPath(crewId, "meta-loop"), {}),
-    listCrewSessions: (crewId: string) =>
-      call<{ sessions: readonly SessionRecord[] }>(crewPath(crewId, "sessions")),
-    nudge: (crewId: string, text: string) =>
-      post<{
-        readonly ok: true;
-        readonly text: string;
-        readonly liveApplied?: boolean;
-        readonly suggested?: boolean;
-        readonly inboxItemId?: string;
-        readonly assignedTo?: string;
-      }>(crewPath(crewId, "nudge"), { text }),
-    clearNudge: (crewId: string, text: string) =>
-      post<{ ok: true; text: string }>(crewPath(crewId, "nudge/clear"), { text }),
-    createCrewThread: (
-      crewId: string,
-      input?: {
-        readonly title?: string;
-        readonly scope?: ThreadScope;
-        readonly ownerId?: string;
-      },
-    ) => post<{ ok: true; thread: SessionThread }>(crewPath(crewId, "threads"), input ?? {}),
-    sendCrewThreadMessage: (
-      crewId: string,
-      threadId: string,
-      input: {
-        readonly text: string;
-        readonly authorId?: string;
-        readonly steer?: boolean;
-      },
+    listGoals: () => call<readonly Goal[]>("/api/goals"),
+    createGoal: (objective: string) => post<Goal>("/api/goals", { objective }),
+    updateGoal: (
+      { id, revision }: Pick<Goal, "id" | "revision">,
+      action: GoalAction,
+      feedback?: string,
+      budgetMicroUsd?: number,
     ) =>
-      post<CrewChatResponse>(
-        `${crewPath(crewId, "threads")}/${encodeURIComponent(threadId)}/messages`,
-        input,
-      ),
-    chatWithCrew: (
-      crewId: string,
-      input: {
-        readonly text: string;
-        readonly threadId?: string;
-        readonly ownerId?: string;
-        readonly scope?: ThreadScope;
-        readonly steer?: boolean;
-      },
-    ) => post<CrewChatResponse>(crewPath(crewId, "chat"), input),
-    postWorkspaceChat: (input: {
-      readonly message: string;
-      readonly crewId?: string | null;
-      readonly mode?: WorkspaceChatMode;
-      readonly history?: readonly WorkspaceChatHistoryTurn[];
-      readonly attachments?: readonly WorkspaceChatAttachment[];
-    }) => post<WorkspaceChatResponse>("/api/chat", input),
-    planCrew: (goal: string) =>
-      post<{ plan: CrewPlan; source: "llm" | "fallback" }>("/api/crews/plan", { goal }),
-    refineCrewPlan: (plan: CrewPlan, message: string, slackChannels?: readonly string[]) =>
-      post<{ plan: CrewPlan; reply: string; source: "llm" | "fallback" }>(
-        "/api/crews/plan/refine",
-        { plan, message, ...(slackChannels ? { slackChannels } : {}) },
-      ),
-    createCrew: (
-      crew: Crew,
-      extras?: {
-        readonly artifacts?: readonly HarnessArtifact[];
-        readonly scenarios?: readonly RefiningScenario[];
-      },
-    ) => post<{ ok: true; crew: Crew }>("/api/crews", { crew, ...extras }),
+      post<Goal>(`/api/goals/${encodeURIComponent(id)}/${action}`, {
+        revision,
+        feedback,
+        budgetMicroUsd,
+      }),
     setDefaultSandbox: (poolId: string) =>
       post<{ ok: true; defaultSandboxPoolId: string }>("/api/settings/default-sandbox", { poolId }),
     setOrgUrl: (url: string) => post<{ ok: true; url: string }>("/api/settings/org-url", { url }),
@@ -666,16 +467,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         toolName,
         permission,
       }),
-    resolveInbox: ({ itemId, ...rest }: InboxResolutionInput) =>
-      post<{
-        readonly ok: true;
-        readonly executedSummary?: string;
-        readonly executedWrite?: {
-          readonly tool: string;
-          readonly result: unknown;
-          readonly alreadyExecuted: boolean;
-        };
-      }>(`/api/inbox/${encodeURIComponent(itemId)}/resolve`, rest),
     getSlackDirectory: () => call<SlackDirectoryResponse>("/api/connectors/slack/directory"),
     importSlackMembers: (
       members: readonly {
@@ -767,22 +558,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         config,
         ...(poolId ? { poolId } : {}),
       }),
-    getWebhookConfig: () => call<WebhookConfigResponse>("/api/webhooks/config"),
-    updateWebhookConfig: (input: {
-      readonly publicUrl?: string;
-      readonly requireSignedWebhooks?: boolean;
-      readonly githubSecret?: string;
-      readonly slackSecret?: string;
-      readonly genericSecret?: string;
-    }) => post<{ ok: true } & Omit<WebhookConfigResponse, "poller">>("/api/webhooks/config", input),
-    triggerWebhookPoll: () =>
-      post<{
-        readonly ok: true;
-        readonly polledRepos: readonly string[];
-        readonly newEvents: number;
-        readonly notModified: number;
-        readonly poller: WebhookConfigResponse["poller"];
-      }>("/api/webhooks/poll", {}),
     createRunnerPairing: (controlPlaneUrl: string) =>
       post<{ pairingToken: string; command: string }>("/api/sandboxes/pairing", {
         controlPlaneUrl,
@@ -801,7 +576,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       readonly reasoningEffort?: ReasoningEffort;
       readonly speedMode?: SpeedMode;
       readonly monthlyCapUsd?: number;
-      readonly wikiModel?: ModelSelection | null;
     }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
     getConnectorStatus: () =>
       call<{
@@ -831,7 +605,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       const qs = userId ? `?${new URLSearchParams({ userId }).toString()}` : "";
       return call<{
         readonly providers: readonly OAuthProviderStatus[];
-        readonly gmailPoller: GmailPollerStatus;
       }>(`/api/oauth/providers${qs}`);
     },
     saveOAuthConfig: (providerId: string, clientId: string, clientSecret: string) =>
@@ -891,20 +664,10 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly removed: readonly ConnectorId[];
         readonly provider?: OAuthProviderStatus;
       }>(`/api/oauth/${encodeURIComponent(providerId)}/disconnect`, opts ?? {}),
-    pollGmailNow: () =>
-      post<{
-        readonly ok: true;
-        readonly connected: boolean;
-        readonly polledAccounts: readonly string[];
-        readonly newMessages: number;
-        readonly historyId: string | null;
-        readonly poller: GmailPollerStatus;
-      }>("/api/oauth/gmail/poll", {}),
     listWikiPages: () =>
       call<{
         readonly pages: readonly WikiPageSummary[];
         readonly lint: WikiLintSummary;
-        readonly log: readonly string[];
         readonly schema: string;
       }>("/api/wiki/pages"),
     searchWiki: (q: string) =>
@@ -914,6 +677,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     getWikiPage: (path: string) =>
       call<{ readonly page: WikiPageDetail }>(`/api/wiki/page?path=${encodeURIComponent(path)}`),
     saveWikiPage: (input: {
+      readonly visibility: WikiPageDetail["visibility"];
       readonly path: string;
       readonly title: string;
       readonly body: string;
@@ -923,25 +687,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         method: "PUT",
         body: JSON.stringify(input),
       }),
-    bootstrapWiki: () =>
-      post<{
-        readonly ok: true;
-        readonly archivedSources: readonly string[];
-        readonly writtenPages: readonly string[];
-        readonly detail: string;
-      }>("/api/wiki/bootstrap", {}),
-    ingestWiki: (input: {
-      readonly title: string;
-      readonly content: string;
-      readonly namespaceHint?: string;
-    }) =>
-      post<{
-        readonly ok: true;
-        readonly skipped: boolean;
-        readonly reason: string;
-        readonly rawPath: string;
-        readonly updatedPages: readonly string[];
-      }>("/api/wiki/ingest", input),
     lintWiki: () =>
       post<{
         readonly ok: true;
@@ -958,85 +703,3 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
 }
 
 export type ControlPlane = ReturnType<typeof createControlPlane>;
-
-export function mergeServerState(
-  local: HorizonWorkbenchState,
-  server: HorizonWorkbenchState,
-): HorizonWorkbenchState {
-  const localIds = new Set(local.crews.map((c) => c.id));
-  const mergedCrews = local.crews.map((c) => {
-    const remote = server.crews.find((s) => s.id === c.id);
-    return remote
-      ? {
-          ...c,
-          status: remote.status,
-          modelTier: remote.modelTier ?? c.modelTier,
-          responsibilities: remote.responsibilities,
-          goal: remote.goal,
-          evalPassRate: remote.evalPassRate,
-          spentTodayUsd: remote.spentTodayUsd,
-          ...(remote.spentDate !== undefined ? { spentDate: remote.spentDate } : {}),
-          harnessVersion: remote.harnessVersion,
-          codeShareHistory: remote.codeShareHistory,
-          codeShareTimestamps: remote.codeShareTimestamps,
-          fleet: remote.fleet ?? c.fleet,
-          access: remote.access,
-          ...(remote.ownerId !== undefined
-            ? { ownerId: remote.ownerId }
-            : c.ownerId !== undefined
-              ? { ownerId: c.ownerId }
-              : {}),
-          ...(remote.collaboratorIds !== undefined
-            ? { collaboratorIds: remote.collaboratorIds }
-            : c.collaboratorIds !== undefined
-              ? { collaboratorIds: c.collaboratorIds }
-              : {}),
-          ...(remote.channels !== undefined
-            ? { channels: remote.channels }
-            : c.channels !== undefined
-              ? { channels: c.channels }
-              : {}),
-          ...(remote.devEnvironment !== undefined
-            ? { devEnvironment: remote.devEnvironment }
-            : c.devEnvironment !== undefined
-              ? { devEnvironment: c.devEnvironment }
-              : {}),
-          ...(remote.nudges !== undefined ? { nudges: remote.nudges } : {}),
-        }
-      : c;
-  });
-  const addedCrews = server.crews.filter((s) => !localIds.has(s.id));
-  const mergedThreads = server.threads.map((st) => {
-    const lt = local.threads.find((t) => t.id === st.id);
-    return lt && lt.messages.length > st.messages.length ? lt : st;
-  });
-  return {
-    ...local,
-    hostAppliance: server.hostAppliance,
-    crews: [...mergedCrews, ...addedCrews],
-    artifacts: server.artifacts,
-    workingNow: server.workingNow,
-    metaProposals: server.metaProposals,
-    sandboxPools: server.sandboxPools,
-    defaultSandboxPoolId: server.defaultSandboxPoolId,
-    modelRoutes: server.modelRoutes,
-    inbox: server.inbox,
-    orgMembers: server.orgMembers,
-    threads: mergedThreads,
-    proceduralMemory: server.proceduralMemory,
-    decisionLedger: server.decisionLedger,
-  };
-}
-
-export function toBusEvent(evt: WireBusEvent): GlobalBusEvent {
-  return {
-    id: `bus_${evt.seq}`,
-    timestamp: new Date(evt.timestampMs).toISOString().slice(11, 19),
-    topic: evt.topic,
-    sourcePrincipal: evt.sourcePrincipal,
-    targetScope: evt.targetScope,
-    boundaryStatus: "allowed",
-    summary: `${evt.topic.replaceAll(".", " ")} · ${evt.targetScope}`,
-    payloadPreview: JSON.stringify(evt.payload),
-  };
-}

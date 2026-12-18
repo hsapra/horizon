@@ -19,7 +19,7 @@ export interface AuthenticatedSession {
 export interface SessionStoreOptions {
   readonly secretVault: EncryptedHostVault;
   readonly adminToken: string;
-  readonly getAdminSession: () => AuthenticatedSession;
+  readonly getAdminSession: () => AuthenticatedSession | null;
   readonly nowMs?: () => number;
 }
 

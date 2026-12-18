@@ -1,11 +1,16 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Crew, createInitialWorkbenchState } from "@horizon/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { createInitialWorkbenchState } from "@horizon/core";
+import { createPostHogConnectorTools } from "@horizon/proxy";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPersistedData, savePersistedData } from "./persistence.js";
-import { buildLiveConnectorTools, invokeLiveTool } from "./runner-connectors.js";
-import { type HorizonControlPlane, createHorizonControlPlane } from "./server.js";
+import { invokeLiveTool, resolveScopedConnectorSecret } from "./runner-connectors.js";
+import {
+  type ControlPlaneOptions,
+  type HorizonControlPlane,
+  createHorizonControlPlane,
+} from "./server.js";
 import { filterStateForCaller } from "./sessions.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -24,36 +29,6 @@ function authHeaders(token: string, extra?: Record<string, string>): Record<stri
     "content-type": "application/json",
     authorization: `Bearer ${token}`,
     ...(extra ?? {}),
-  };
-}
-
-function makeTestCrew(id: string, name: string): Crew {
-  return {
-    id,
-    name,
-    domain: "revenue",
-    summary: `Autonomously run ${name}`,
-    status: "active",
-    autonomy: "guarded",
-    modelTier: "balanced",
-    harnessVersion: "v1.0.0",
-    monthlySavingsUsd: 0,
-    evalPassRate: 100,
-    dailyBudgetUsd: 10,
-    spentTodayUsd: 0,
-    sandboxPoolId: "pool-local-host",
-    guardrails: ["Never deploy without passing tests"],
-    responsibilities: [],
-    collaborations: [],
-    access: {
-      owner: "Bob",
-      activeUsers: 1,
-      serviceConnectors: ["GitHub"],
-      personalConnectors: [],
-      surfaces: ["Web"],
-      sharedTeams: ["Engineering"],
-      personalToSharedPolicy: "deny",
-    },
   };
 }
 
@@ -99,16 +74,15 @@ async function inviteAndJoin(
   };
 }
 
-async function bootAuthServer(opts?: {
-  readonly dataDir?: string;
-  readonly fetchImpl?: typeof fetch;
-}) {
+async function bootAuthServer(
+  opts?: Partial<Pick<ControlPlaneOptions, "dataDir" | "fetchImpl" | "readGitHubCliToken">>,
+) {
   const dataDir = opts?.dataDir ?? mkdtempSync(join(tmpdir(), "horizon-iso-"));
   const ownsDir = !opts?.dataDir;
   const cp: HorizonControlPlane = createHorizonControlPlane({
+    ...opts,
     dataDir,
     skipCliProbes: true,
-    ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
   });
   const baseUrl = await cp.listen(0);
   cleanups.push(async () => {
@@ -121,6 +95,160 @@ async function bootAuthServer(opts?: {
 }
 
 describe("multi-user session isolation & RBAC enforcement", () => {
+  it.each([{ role: "member" }, { team: "Sales" }, null])(
+    "rejects a bound invitation after its member changes (%j)",
+    async (patch) => {
+      const { cp, baseUrl } = await bootAuthServer();
+      const headers = authHeaders(cp.adminToken);
+      const members = `${baseUrl}/api/org/members`;
+      const created = await fetch(members, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name: "Pat", role: "admin", team: "Engineering" }),
+      });
+      expect(created.status).toBe(201);
+      const { member, invite } = (await created.json()) as {
+        member: { id: string };
+        invite: { token: string };
+      };
+      const changed = await fetch(`${members}/${member.id}`, {
+        method: patch ? "PATCH" : "DELETE",
+        headers,
+        body: patch ? JSON.stringify(patch) : undefined,
+      });
+      expect(changed.status).toBe(200);
+      const roster = cp.getState().orgMembers;
+      const joined = await fetch(`${baseUrl}/api/auth/join`, {
+        method: "POST",
+        body: JSON.stringify({ token: invite.token }),
+      });
+      expect(joined.status).toBe(410);
+      expect(cp.sessionStore.count()).toBe(0);
+      expect(cp.getState().orgMembers).toEqual(roster);
+    },
+  );
+
+  it("keeps the original sample workspace owner and vault scope on upgrade", async () => {
+    const legacy = await bootAuthServer();
+    const state = createInitialWorkbenchState();
+    const host = legacy.cp.adminToken;
+    legacy.cp.secretVault.setNamed("personal:usr-1:github", "previous");
+    await legacy.cp.close();
+    savePersistedData(legacy.dataDir, {
+      org: { initialized: true, orgName: "Acme", adminName: "Dana", teams: ["Sales"] },
+      state: { ...state, orgMembers: [...state.orgMembers].reverse() },
+    });
+
+    const readGitHubCliToken = vi.fn(async () => "gho_host");
+    const { cp, baseUrl } = await bootAuthServer({
+      dataDir: legacy.dataDir,
+      readGitHubCliToken,
+      fetchImpl: async () => Response.json({ login: "host-owner" }),
+    });
+    const headers = authHeaders(host);
+    const status = await fetch(`${baseUrl}/api/connectors/status`, { headers });
+    expect(await status.json()).toMatchObject({
+      userId: "usr-1",
+      connected: { github: { connected: true } },
+    });
+    const other = await inviteAndJoin(baseUrl, host, {
+      name: "Dana",
+      role: "admin",
+      team: "Sales",
+    });
+    const connect = (token: string) =>
+      fetch(`${baseUrl}/api/connectors/test`, {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ connector: "github", mode: "cli" }),
+      });
+    expect((await connect(other.token)).status).toBe(403);
+    expect((await connect(host)).status).toBe(200);
+    expect(readGitHubCliToken).toHaveBeenCalledTimes(1);
+    expect(cp.secretVault.getNamed("personal:usr-1:github")).toBe("gho_host");
+    expect(cp.secretVault.getNamed("personal:usr_admin:github")).toBeUndefined();
+
+    const demoted = await fetch(`${baseUrl}/api/org/members/usr-1`, {
+      method: "PATCH",
+      headers: authHeaders(other.token),
+      body: JSON.stringify({ role: "member" }),
+    });
+    expect(demoted.status).toBe(200);
+    await cp.close();
+    const restarted = await bootAuthServer({ dataDir: legacy.dataDir });
+    expect(restarted.cp.sessionStore.resolveToken(host)).toMatchObject({
+      userId: "usr-1",
+      role: "member",
+    });
+  });
+
+  it("keeps the host token bound to the setup account through demotion and removal", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "horizon-iso-bootstrap-"));
+    cleanups.push(async () => rmSync(dataDir, { recursive: true, force: true }));
+    savePersistedData(dataDir, {
+      org: { initialized: false, orgName: "", teams: [] },
+      state: { ...createInitialWorkbenchState(), orgMembers: [] },
+    });
+    const readGitHubCliToken = vi.fn(async () => "gho_host");
+    const fetchImpl = vi.fn<typeof fetch>();
+    const { cp, baseUrl } = await bootAuthServer({ dataDir, readGitHubCliToken, fetchImpl });
+    const list = (url: string, token: string) =>
+      fetch(`${url}/api/goals`, { headers: authHeaders(token) });
+    const me = await fetch(`${baseUrl}/api/auth/me`, { headers: authHeaders(cp.adminToken) });
+    expect(await me.json()).toMatchObject({ session: { userId: "usr_admin", role: "admin" } });
+    const setup = await fetch(`${baseUrl}/api/org/setup`, {
+      method: "POST",
+      headers: authHeaders(cp.adminToken),
+      body: JSON.stringify({ orgName: "Acme", adminName: "Dana" }),
+    });
+    expect(setup.status).toBe(200);
+    const { sessionToken } = (await setup.json()) as { sessionToken: string };
+    const connectHost = (token: string) =>
+      fetch(`${baseUrl}/api/connectors/test`, {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ connector: "github", mode: "cli" }),
+      });
+    fetchImpl.mockImplementationOnce(async () => {
+      cp.sessionStore.revoke(sessionToken);
+      return Response.json({ login: "host-owner" });
+    });
+    expect((await connectHost(sessionToken)).status).toBe(403);
+    expect(cp.secretVault.getNamed("personal:usr_admin:github")).toBeUndefined();
+    const builder = await inviteAndJoin(baseUrl, cp.adminToken, {
+      name: "Builder",
+      role: "builder",
+      team: "Engineering",
+    });
+    const second = await inviteAndJoin(baseUrl, cp.adminToken, {
+      name: "Second admin",
+      role: "admin",
+      team: "Engineering",
+    });
+    expect((await connectHost(second.token)).status).toBe(403);
+    const demoted = await fetch(`${baseUrl}/api/org/members/usr_admin`, {
+      method: "PATCH",
+      headers: authHeaders(second.token),
+      body: JSON.stringify({ role: "member", teams: ["Engineering"] }),
+    });
+    expect(demoted.status).toBe(200);
+    expect((await connectHost(cp.adminToken)).status).toBe(403);
+    expect(readGitHubCliToken).toHaveBeenCalledTimes(1);
+    expect((await list(baseUrl, cp.adminToken)).status).toBe(403);
+    const removed = await fetch(`${baseUrl}/api/org/members/usr_admin`, {
+      method: "DELETE",
+      headers: authHeaders(second.token),
+    });
+    expect(removed.status).toBe(200);
+    expect(cp.getState().orgMembers[0]?.id).toBe(builder.userId);
+    expect((await list(baseUrl, cp.adminToken)).status).toBe(401);
+    await cp.close();
+    const restarted = await bootAuthServer({ dataDir });
+    expect((await list(restarted.baseUrl, restarted.cp.adminToken)).status).toBe(401);
+    expect((await list(restarted.baseUrl, builder.token)).status).toBe(200);
+    expect((await list(restarted.baseUrl, second.token)).status).toBe(200);
+  });
+
   it("persists sessions across restarts, registers teammates in orgMembers, and revokes on logout", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-iso-persist-"));
     cleanups.push(async () => {
@@ -280,16 +408,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     expect(
       (
-        await fetch(`${baseUrl}/api/webhooks/config`, {
-          method: "POST",
-          headers: authHeaders(alice.token),
-          body: JSON.stringify({ requireSignedWebhooks: false }),
-        })
-      ).status,
-    ).toBe(403);
-
-    expect(
-      (
         await fetch(`${baseUrl}/api/sandboxes/pools`, {
           method: "POST",
           headers: authHeaders(alice.token),
@@ -300,10 +418,10 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     expect(
       (
-        await fetch(`${baseUrl}/api/crews`, {
+        await fetch(`${baseUrl}/api/goals`, {
           method: "POST",
           headers: authHeaders(alice.token),
-          body: JSON.stringify({ crew: makeTestCrew("crew/alice-denied", "Denied Crew") }),
+          body: JSON.stringify({ objective: "Reduce waiting time" }),
         })
       ).status,
     ).toBe(403);
@@ -319,24 +437,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
             visibility: "org-shared",
             body: "Unauthorized org edit",
           }),
-        })
-      ).status,
-    ).toBe(403);
-
-    expect(
-      (
-        await fetch(`${baseUrl}/api/wiki/bootstrap`, {
-          method: "POST",
-          headers: authHeaders(alice.token),
-        })
-      ).status,
-    ).toBe(403);
-
-    expect(
-      (
-        await fetch(`${baseUrl}/api/webhooks/poll`, {
-          method: "POST",
-          headers: authHeaders(alice.token),
         })
       ).status,
     ).toBe(403);
@@ -364,16 +464,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     expect(
       (
-        await fetch(`${baseUrl}/api/webhooks/config`, {
-          method: "POST",
-          headers: authHeaders(bob.token),
-          body: JSON.stringify({ requireSignedWebhooks: false }),
-        })
-      ).status,
-    ).toBe(403);
-
-    expect(
-      (
         await fetch(`${baseUrl}/api/sandboxes/pools`, {
           method: "POST",
           headers: authHeaders(bob.token),
@@ -392,13 +482,13 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       ).status,
     ).toBe(403);
 
-    // Bob (builder) succeeds on builder routes: POST /api/crews (201) & org-shared wiki write (200)
-    const createCrewRes = await fetch(`${baseUrl}/api/crews`, {
+    // Bob (builder) succeeds on builder routes: goal creation and shared wiki writes
+    const createGoalRes = await fetch(`${baseUrl}/api/goals`, {
       method: "POST",
       headers: authHeaders(bob.token),
-      body: JSON.stringify({ crew: makeTestCrew("crew/bob-ops", "Bob Ops") }),
+      body: JSON.stringify({ objective: "Reduce waiting time" }),
     });
-    expect(createCrewRes.status).toBe(201);
+    expect(createGoalRes.status).toBe(201);
 
     const orgWikiRes = await fetch(`${baseUrl}/api/wiki/page`, {
       method: "PUT",
@@ -629,7 +719,17 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(bobPagesRes.status).toBe(200);
     const bobPages = (await bobPagesRes.json()) as { pages: { path: string }[] };
     expect(bobPages.pages.some((p) => p.path === written.page.path)).toBe(false);
-    expect(bobPages.pages.some((p) => p.path === "sales/q4-quota.md")).toBe(false);
+    expect(JSON.stringify(bobPages)).not.toContain("sales/q4-quota");
+    expect(JSON.stringify(bobPages)).not.toContain("alice-private-deal");
+    const edit = (token: string, path: string, visibility: string) =>
+      fetch(`${baseUrl}/api/wiki/page`, {
+        method: "PUT",
+        headers: authHeaders(token),
+        body: JSON.stringify({ path, visibility, title: "Edit", body: "New content" }),
+      });
+    expect((await edit(bob.token, "notes/./alice-private-deal", "personal")).status).toBe(400);
+    expect((await edit(bob.token, written.page.path, "org-shared")).status).toBe(400);
+    expect((await edit(bob.token, "sales/q4-quota", "team:Sales")).status).toBe(403);
 
     const bobSearchRes = await fetch(`${baseUrl}/api/wiki/search?q=cobalt-viper`, {
       headers: spoofHeaders,
@@ -651,6 +751,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(aliceSearchRes.status).toBe(200);
     const aliceSearch = (await aliceSearchRes.json()) as { hits: { path: string }[] };
     expect(aliceSearch.hits.some((h) => h.path === written.page.path)).toBe(true);
+    expect((await edit(alice.token, written.page.path, written.page.visibility)).status).toBe(200);
     expect(aliceSearch.hits.some((h) => h.path === "sales/q4-quota.md")).toBe(true);
   });
 
@@ -908,13 +1009,13 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     });
     expect(carolDeniedTeam.status).toBe(403);
 
-    // Carol (member) cannot create crews yet (403)
-    const carolCrewBefore = await fetch(`${url1}/api/crews`, {
+    // Carol (member) cannot create goals yet (403)
+    const carolGoalBefore = await fetch(`${url1}/api/goals`, {
       method: "POST",
       headers: authHeaders(carolJoin.sessionToken),
-      body: JSON.stringify({ crew: makeTestCrew("crew/carol-test", "Carol Crew") }),
+      body: JSON.stringify({ objective: "Reduce waiting time" }),
     });
-    expect(carolCrewBefore.status).toBe(403);
+    expect(carolGoalBefore.status).toBe(403);
 
     // Admin reassigns Carol to Sales + builder role -> takes effect IMMEDIATELY on live session!
     const patchRes = await fetch(`${url1}/api/org/members/${encodeURIComponent(added.member.id)}`, {
@@ -935,12 +1036,12 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(carolMe.session.role).toBe("builder");
     expect(carolMe.session.teams).toContain("Sales");
 
-    const carolCrewAfter = await fetch(`${url1}/api/crews`, {
+    const carolGoalAfter = await fetch(`${url1}/api/goals`, {
       method: "POST",
       headers: authHeaders(carolJoin.sessionToken),
-      body: JSON.stringify({ crew: makeTestCrew("crew/carol-test", "Carol Crew") }),
+      body: JSON.stringify({ objective: "Reduce waiting time" }),
     });
-    expect(carolCrewAfter.status).toBe(201);
+    expect(carolGoalAfter.status).toBe(201);
 
     // Restart control plane -> teams, Carol's assignment, and updated session survive
     await cp1.close();
@@ -1160,270 +1261,215 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(sBob).not.toContain("sales-only-evt-777");
   });
 
-  it("scopes crew runtime connector credentials strictly to ownerId personal keys and never borrows org, team, or other users' tokens", async () => {
-    const seenTokens: string[] = [];
-    const fakeFetch: typeof fetch = async (_input, init) => {
-      const auth = new Headers(init?.headers).get("authorization") ?? "";
-      seenTokens.push(auth);
-      return new Response(JSON.stringify([{ number: 1, title: "Demo issue" }]), { status: 200 });
-    };
-
-    const { cp } = await bootAuthServer({ fetchImpl: fakeFetch });
-    cp.secretVault.setNamed("personal:usr_alice:github", "ghp_alice_only_secret");
-    cp.secretVault.setNamed("personal:usr_bob:github", "ghp_bob_only_secret");
-    cp.secretVault.setNamed("github", "ghp_org_admin_secret");
-    cp.secretVault.setNamed("team:operations:github", "ghp_ops_team_secret");
-
-    const aliceCrew: Crew = {
-      ...makeTestCrew("crew/alice-only", "Alice Crew"),
-      ownerId: "usr_alice",
-    };
-    const unownedCrew: Crew = {
-      ...makeTestCrew("crew/no-owner", "Unowned Crew"),
-      access: {
-        ...makeTestCrew("crew/no-owner", "Unowned Crew").access,
-        sharedTeams: ["Operations"],
-      },
-    };
-    const charlieCrew: Crew = {
-      ...makeTestCrew("crew/charlie-only", "Charlie Crew"),
-      ownerId: "usr_charlie",
-      access: {
-        ...makeTestCrew("crew/charlie-only", "Charlie Crew").access,
-        sharedTeams: ["Operations"],
-      },
-    };
-
-    // Alice's crew discovers github tools and injects Alice's personal secret (never Bob's or org)
-    const aliceTools = buildLiveConnectorTools({
-      secretVault: cp.secretVault,
-      mcpServers: [],
-      fetchImpl: fakeFetch,
-      userId: aliceCrew.ownerId,
-    });
-    const listIssues = aliceTools.get("github.listIssues");
-    expect(listIssues).toBeDefined();
-
-    if (listIssues) {
-      const invoked = await invokeLiveTool({
-        def: listIssues.def,
-        runId: "run_alice_1",
-        crew: aliceCrew,
-        crewId: aliceCrew.id,
-        args: { repo: "acme/app" },
-        secretVault: cp.secretVault,
-        nowSec: Math.floor(Date.now() / 1000),
-        userId: aliceCrew.ownerId,
-      });
-      expect(invoked.ok).toBe(true);
-      expect(seenTokens).toEqual(["Bearer ghp_alice_only_secret"]);
+  it("uses only the owner's personal credentials for goal tools and rejects writes", async () => {
+    const { cp } = await bootAuthServer();
+    const vault = cp.secretVault;
+    vault.setNamed("personal:alice:github", "alice-only");
+    vault.setNamed("personal:bob:github", "bob-only");
+    vault.setNamed("github", "org");
+    vault.setNamed("team:operations:github", "team");
+    vault.setNamed("slack", "org-bot");
+    vault.setNamed("personal:alice:slack", "personal");
+    expect(resolveScopedConnectorSecret(vault, "github", "alice")).toBe("alice-only");
+    expect(resolveScopedConnectorSecret(vault, "github", "bob")).toBe("bob-only");
+    for (const user of ["", "  ", "charlie"]) {
+      expect(resolveScopedConnectorSecret(vault, "github", user)).toBeUndefined();
     }
-
-    // Charlie has no personal github secret (even though org and Operations team secrets exist) -> zero github tools!
-    const charlieTools = buildLiveConnectorTools({
-      secretVault: cp.secretVault,
-      mcpServers: [],
-      fetchImpl: fakeFetch,
-      userId: charlieCrew.ownerId,
+    expect(resolveScopedConnectorSecret(vault, "slack", "alice")).toBe("personal");
+    expect(resolveScopedConnectorSecret(vault, "slack", "bob")).toBeUndefined();
+    const handler = vi.fn(async () => ({ ok: true }));
+    const def = {
+      name: "github.issues",
+      connector: "github",
+      scope: "service",
+      effect: "read",
+      handler,
+    } as const;
+    const params = {
+      def,
+      runId: "read",
+      crewId: "measured-goal",
+      args: {},
+      secretVault: vault,
+      nowSec: 1,
+      userId: "alice",
+    };
+    expect(await invokeLiveTool({ ...params, userId: "charlie" })).toEqual({ ok: false });
+    expect(await invokeLiveTool({ ...params, def: { ...def, effect: "write" } })).toEqual({
+      ok: false,
     });
-    expect(charlieTools.has("github.listIssues")).toBe(false);
-
-    // Crew with no ownerId fails closed -> zero github tools!
-    const unownedTools = buildLiveConnectorTools({
-      secretVault: cp.secretVault,
-      mcpServers: [],
-      fetchImpl: fakeFetch,
-      ...(unownedCrew.ownerId ? { userId: unownedCrew.ownerId } : {}),
-    });
-    expect(unownedTools.has("github.listIssues")).toBe(false);
-
-    if (listIssues) {
-      const denied = await invokeLiveTool({
-        def: listIssues.def,
-        runId: "run_charlie_1",
-        crew: charlieCrew,
-        crewId: charlieCrew.id,
-        args: { repo: "acme/app" },
-        secretVault: cp.secretVault,
-        nowSec: Math.floor(Date.now() / 1000),
-        userId: charlieCrew.ownerId,
-      });
-      expect(denied).toEqual({ ok: false, error: "missing_credential:github" });
-
-      const deniedUnowned = await invokeLiveTool({
-        def: listIssues.def,
-        runId: "run_unowned_1",
-        crew: unownedCrew,
-        crewId: unownedCrew.id,
-        args: { repo: "acme/app" },
-        secretVault: cp.secretVault,
-        nowSec: Math.floor(Date.now() / 1000),
-      });
-      expect(deniedUnowned).toEqual({ ok: false, error: "missing_credential:github" });
-    }
+    expect(handler).not.toHaveBeenCalled();
+    expect(await invokeLiveTool(params)).toMatchObject({ ok: true });
+    expect(handler).toHaveBeenCalledWith(
+      expect.objectContaining({
+        injectedSecret: "alice-only",
+        claims: expect.objectContaining({
+          authMode: "user-scoped",
+          userId: "alice",
+          allowedTools: [def.name],
+        }),
+      }),
+    );
   });
-
-  it("deduplicates repeated open Inbox items by contextEntity and keeps item open on write failure", async () => {
-    let failGithubWrite = true;
-    let tickCall = 0;
-    const fakeFetch: typeof fetch = async (input, init) => {
+  it("falls back to public channels on missing groups:read, and surfaces scope warnings", async () => {
+    const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
-      if (url.includes("api.anthropic.com/v1/messages")) {
-        const bodyStr = String(init?.body ?? "");
-        const request = JSON.parse(bodyStr) as { tools?: unknown[] };
-        const queued = bodyStr.includes("queued_for_inbox");
-        if (!queued) tickCall += 1;
-        const input = queued
-          ? {
-              status: "progressed",
-              action: "Queued comment",
-              summary: "Waiting on approval for issue #7.",
-              nextCheckSeconds: 60,
-            }
-          : {
-              args: {
-                repo: "acme/app",
-                issueNumber: 7,
-                body: `Shipped fix attempt #${tickCall}`,
-              },
-              reason: `Attempt #${tickCall} to comment on acme/app#7`,
-            };
-        const block = request.tools?.length
-          ? {
-              type: "tool_use",
-              id: "toolu_fixture",
-              name: queued ? "finish" : "github__commentIssue",
-              input,
-            }
-          : {
-              type: "text",
-              text: JSON.stringify(
-                queued
-                  ? { type: "final", ...input }
-                  : { type: "tool_call", tool: "github.commentIssue", ...input },
-              ),
-            };
-        return Response.json({
-          content: [block],
-          usage: { input_tokens: 10, output_tokens: 10 },
+      if (url.includes("slack.com/api/auth.test")) {
+        return new Response(JSON.stringify({ ok: true, team: "Northstar", user: "horizon-bot" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
         });
       }
-      if (url.includes("api.github.com")) {
-        if (init?.method === "POST") {
-          if (failGithubWrite) {
-            return new Response(JSON.stringify({ message: "Branch protection blocked push" }), {
-              status: 422,
-            });
-          }
-          return new Response(
-            JSON.stringify({ html_url: "https://github.com/acme/app/issues/7#issuecomment-1" }),
-            { status: 201 },
-          );
-        }
-        return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("slack.com/api/users.list")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            members: [
+              {
+                id: "U_ADMIN_1",
+                name: "admin",
+                profile: { real_name: "Maya Chen", email: "maya@northstar.dev" },
+              },
+              {
+                id: "U_NEW_2",
+                name: "alex",
+                profile: { real_name: "Alex Rivera", email: "alex@northstar.dev" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
       }
-      return new Response(JSON.stringify({}), { status: 200 });
+      if (url.includes("types=public_channel,private_channel")) {
+        return new Response(
+          JSON.stringify({ ok: false, error: "missing_scope", needed: "groups:read" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("types=public_channel")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            channels: [{ id: "C_GENERAL", name: "general", is_private: false, is_archived: false }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
 
-    const dir = mkdtempSync(join(tmpdir(), "horizon-iso-inbox-"));
-    cleanups.push(async () => {
-      rmSync(dir, { recursive: true, force: true });
+    const { cp, baseUrl } = await bootAuthServer({ fetchImpl: mockFetch });
+    const headers = authHeaders(cp.adminToken);
+    const setup = await fetch(`${baseUrl}/api/org/setup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ orgName: "Acme", adminName: "Maya Chen" }),
     });
-
-    const cp = createHorizonControlPlane({
-      dataDir: dir,
-      skipCliProbes: true,
-      fetchImpl: fakeFetch,
-    });
-    const baseUrl = await cp.listen(0);
-    cleanups.push(async () => {
-      await cp.close();
-    });
-
-    // Configure Anthropic API key + owner's personal GitHub token + propose-mode crew
-    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
-    cp.secretVault.setNamed("llm:anthropic", "sk-ant-test");
-    cp.secretVault.setNamed(`personal:${adminUserId}:github`, "ghp_test_token");
-    await fetch(`${baseUrl}/api/models/config`, {
+    expect(setup.status).toBe(200);
+    const owner = cp.getState().orgMembers[0];
+    // Connect Slack via POST /api/connectors/test
+    const connectRes = await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
       headers: authHeaders(cp.adminToken),
-      body: JSON.stringify({ provider: "anthropic", mode: "api_key", model: "claude-sonnet-4-5" }),
+      body: JSON.stringify({ connector: "slack", token: "xoxb-test-token", scope: "service" }),
     });
+    expect(connectRes.status).toBe(200);
+    const connectJson = (await connectRes.json()) as { healthy: boolean };
+    expect(connectJson.healthy).toBe(true);
 
-    const crew: Crew = {
-      ...makeTestCrew("crew/inbox-dedup", "Inbox Dedup Crew"),
-      ownerId: adminUserId,
-      autonomy: "propose",
-    };
-    const createRes = await fetch(`${baseUrl}/api/crews`, {
-      method: "POST",
+    // Directory returns members, falls back to public channels, and reports groups:read warning
+    const dirRes = await fetch(`${baseUrl}/api/connectors/slack/directory`, {
       headers: authHeaders(cp.adminToken),
-      body: JSON.stringify({ crew }),
     });
-    expect(createRes.status).toBe(201);
-
-    // Run TWO consecutive crew ticks attempting to write to the SAME contextEntity (acme/app#7)
-    await cp.daemon.tickCrew(crew.id);
-    await cp.daemon.tickCrew(crew.id);
-
-    const openForCrew = cp
-      .getState()
-      .inbox.filter((i) => i.crewId === crew.id && i.status === "open");
-    // Deduplicated: still exactly ONE open approval item (updated in place with latest write)
-    expect(openForCrew).toHaveLength(1);
-    const dedupItem = openForCrew[0];
-    expect(dedupItem).toBeDefined();
-    if (!dedupItem) {
-      return;
-    }
-
-    // First approval attempt fails upstream (GitHub 422) -> server returns 422 write_failed
-    // AND keeps the Inbox item OPEN so the user never loses their message or edits!
-    const failedResolve = await fetch(
-      `${baseUrl}/api/inbox/${encodeURIComponent(dedupItem.id)}/resolve`,
-      {
-        method: "POST",
-        headers: authHeaders(cp.adminToken),
-        body: JSON.stringify({
-          decision: "approve",
-          resolutionNote: "Approved comment",
-          crystallizeToMemory: false,
-          addToEvalSuite: false,
-        }),
-      },
-    );
-    expect(failedResolve.status).toBe(422);
-    expect(await failedResolve.json()).toMatchObject({ error: "write_failed" });
-    expect(cp.getState().inbox.find((i) => i.id === dedupItem.id)?.status).toBe("open");
-
-    // Retry once upstream succeeds -> executes the migrated pending write and resolves cleanly!
-    failGithubWrite = false;
-    const okResolve = await fetch(
-      `${baseUrl}/api/inbox/${encodeURIComponent(dedupItem.id)}/resolve`,
-      {
-        method: "POST",
-        headers: authHeaders(cp.adminToken),
-        body: JSON.stringify({
-          decision: "approve",
-          resolutionNote: "Approved comment",
-          crystallizeToMemory: false,
-          addToEvalSuite: false,
-        }),
-      },
-    );
-    expect(okResolve.status).toBe(200);
-    const resolvedBody = (await okResolve.json()) as {
-      ok: boolean;
-      executedSummary?: string;
+    expect(dirRes.status).toBe(200);
+    const dirJson = (await dirRes.json()) as {
+      connected: boolean;
+      members: readonly { slackUserId: string; name: string }[];
+      channels: readonly { id: string; name: string }[];
+      warnings: readonly string[];
     };
-    expect(resolvedBody.ok).toBe(true);
-    expect(resolvedBody.executedSummary).toContain(
-      "https://github.com/acme/app/issues/7#issuecomment-1",
-    );
-    const finalItem = cp.getState().inbox.find((i) => i.id === dedupItem.id);
-    expect(finalItem?.status).toBe("resolved");
-    expect(finalItem?.resolutionNote).toContain(
-      "https://github.com/acme/app/issues/7#issuecomment-1",
-    );
+    expect(dirJson.connected).toBe(true);
+    expect(dirJson.members.map((m) => m.slackUserId)).toEqual(["U_ADMIN_1", "U_NEW_2"]);
+    expect(dirJson.channels.map((c) => c.name)).toEqual(["general"]);
+    expect(dirJson.warnings.some((w) => w.includes("groups:read"))).toBe(true);
+    expect(cp.getState().orgMembers).toEqual([owner]);
+    const importMember = (role: string) =>
+      fetch(`${baseUrl}/api/org/members/import-slack`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ members: [{ ...dirJson.members[0], role }] }),
+      });
+    expect((await importMember("member")).status).toBe(200);
+    expect((await importMember("admin")).status).toBe(200);
+    expect(cp.getState().orgMembers).toEqual([
+      owner,
+      expect.objectContaining({ slackUserId: "U_ADMIN_1", role: "Team Member" }),
+    ]);
+  });
+  it("supports limit up to 2,000 in posthog.queryHogQL with totalRows, rowsReturned, and truncated metadata", async () => {
+    const rows75 = Array.from({ length: 75 }, (_, i) => [`user_${i}`, i + 1]);
+    const fakeFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          columns: ["user_id", "events"],
+          results: rows75,
+          hasMore: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const tools = createPostHogConnectorTools({ fetchImpl: fakeFetch });
+    const hogql = tools.find((t) => t.name === "posthog.queryHogQL");
+    expect(hogql).toBeDefined();
+
+    const fullRes = (await hogql?.handler({
+      claims: {
+        runId: "r1",
+        crewId: "c1",
+        responsibilityId: "resp",
+        goalId: "goal",
+        authMode: "service-only",
+        allowedTools: ["posthog.queryHogQL"],
+        budgetCapUsd: 5,
+        iat: 1,
+        exp: 100,
+      },
+      injectedSecret: "phx_test#12345",
+      args: { query: "SELECT user_id, count() FROM events GROUP BY user_id", limit: 200 },
+    })) as {
+      rows: unknown[][];
+      totalRows: number;
+      rowsReturned: number;
+      truncated: boolean;
+      hasMore: boolean;
+    };
+    expect(fullRes.rows).toHaveLength(75);
+    expect(fullRes.totalRows).toBe(75);
+    expect(fullRes.rowsReturned).toBe(75);
+    expect(fullRes.truncated).toBe(false);
+
+    const cappedRes = (await hogql?.handler({
+      claims: {
+        runId: "r2",
+        crewId: "c1",
+        responsibilityId: "resp",
+        goalId: "goal",
+        authMode: "service-only",
+        allowedTools: ["posthog.queryHogQL"],
+        budgetCapUsd: 5,
+        iat: 1,
+        exp: 100,
+      },
+      injectedSecret: "phx_test#12345",
+      args: { query: "SELECT user_id, count() FROM events GROUP BY user_id", limit: 25 },
+    })) as {
+      rows: unknown[][];
+      totalRows: number;
+      rowsReturned: number;
+      truncated: boolean;
+    };
+    expect(cappedRes.rows).toHaveLength(25);
+    expect(cappedRes.totalRows).toBe(75);
+    expect(cappedRes.rowsReturned).toBe(25);
+    expect(cappedRes.truncated).toBe(true);
   });
 });

@@ -1,57 +1,31 @@
-import type {
-  BoundaryAuditEntry,
-  Crew,
-  DecisionRecord,
-  GlobalBusEvent,
-  ProceduralRule,
-} from "@horizon/core";
-import { useState } from "react";
+import type { WireBusEvent } from "../../api/controlPlane";
 import { PageHeader } from "../../components/PageHeader";
-import { Tabs } from "../../components/Tabs";
-import { BoundariesPanel } from "./BoundariesPanel";
-import { EventBusPanel } from "./EventBusPanel";
-import { LedgerPanel, MemoryPanel } from "./RecordsPanels";
 
-type ActivityTab = "bus" | "handoffs" | "ledger" | "memory";
-
-interface ActivityViewProps {
-  readonly crews: readonly Crew[];
-  readonly events: readonly GlobalBusEvent[];
-  readonly audits: readonly BoundaryAuditEntry[];
-  readonly ledger: readonly DecisionRecord[];
-  readonly memory: readonly ProceduralRule[];
-  readonly onProbe: () => void;
-}
-
-export function ActivityView(props: ActivityViewProps) {
-  const [tab, setTab] = useState<ActivityTab>("bus");
+export function ActivityView({ events }: { readonly events: readonly WireBusEvent[] }) {
   return (
-    <div className="mx-auto w-full max-w-[1080px] px-8 pt-8 pb-16">
+    <div className="mx-auto w-full max-w-[1080px] px-4 py-8 sm:px-8">
       <PageHeader
         title="Activity"
-        description="Everything every crew did, live: the global event bus, cross-crew handoffs, decisions, and the rules they learned."
+        description="Latest workspace events received in this session."
       />
-      <div className="glass-sheet mt-6">
-        <Tabs
-          label="Activity sections"
-          active={tab}
-          onChange={setTab}
-          tabs={[
-            { id: "bus", label: "Event bus", count: props.events.length },
-            { id: "handoffs", label: "Handoffs", count: props.audits.length },
-            { id: "ledger", label: "Decisions", count: props.ledger.length },
-            { id: "memory", label: "Memory", count: props.memory.length },
-          ]}
-        />
-        <div className="mt-6">
-          {tab === "bus" ? <EventBusPanel events={props.events} onProbe={props.onProbe} /> : null}
-          {tab === "handoffs" ? (
-            <BoundariesPanel crews={props.crews} audits={props.audits} />
-          ) : null}
-          {tab === "ledger" ? <LedgerPanel records={props.ledger} /> : null}
-          {tab === "memory" ? <MemoryPanel rules={props.memory} /> : null}
-        </div>
-      </div>
+      <ul className="mt-6 divide-y divide-[var(--border)]">
+        {events.map((event) => (
+          <li key={event.seq}>
+            <details>
+              <summary className="cursor-pointer py-3 text-[13px]">
+                <span className="tabular-nums mr-4 text-[var(--muted)]">
+                  {new Date(event.timestampMs).toLocaleString()}
+                </span>
+                <span className="font-medium break-all">{event.topic}</span>
+              </summary>
+              <pre className="max-h-72 overflow-auto rounded-lg bg-[var(--surface-subtle)] p-3 text-[12px]">
+                {JSON.stringify(event.payload, null, 2)}
+              </pre>
+            </details>
+          </li>
+        ))}
+      </ul>
+      {!events.length && <p className="text-[13px] text-[var(--muted)]">No events yet.</p>}
     </div>
   );
 }

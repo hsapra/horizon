@@ -20,7 +20,6 @@ interface LineChartProps {
 }
 
 const W = 600;
-const PAD_LEFT = 44;
 const PAD_RIGHT = 8;
 const PAD_TOP = 10;
 const PAD_BOTTOM = 22;
@@ -66,10 +65,6 @@ export function LineChart({
   const min = rawMax > rawMin ? rawMin : (minValue ?? rawMin - 1);
   const max = rawMax > min ? rawMax : Math.max(maxValue ?? min + 1, min + 1);
   const plotH = height - PAD_TOP - PAD_BOTTOM;
-  const x = (i: number) => PAD_LEFT + (i / (points.length - 1)) * (W - PAD_LEFT - PAD_RIGHT);
-  const y = (v: number) => PAD_TOP + (1 - (v - min) / (max - min)) * plotH;
-  const xy = points.map((p, i) => [x(i), y(p.value)] as const);
-  const line = smoothPath(xy);
   const rawTicks = [0, 1, 2, 3].map((t) => min + ((max - min) * t) / 3);
   const seenLabels = new Set<string>();
   const ticks = rawTicks.filter((t) => {
@@ -80,6 +75,12 @@ export function LineChart({
     seenLabels.add(formatted);
     return true;
   });
+  // Leave room for units and sub-cent readings in the axis labels.
+  const plotLeft = Math.max(44, ...ticks.map((t) => 8 + format(t).length * 7));
+  const x = (i: number) => plotLeft + (i / (points.length - 1)) * (W - plotLeft - PAD_RIGHT);
+  const y = (v: number) => PAD_TOP + (1 - (v - min) / (max - min)) * plotH;
+  const xy = points.map((p, i) => [x(i), y(p.value)] as const);
+  const line = smoothPath(xy);
   const color = "var(--accent)";
   const pinned =
     selectedIndex !== undefined
@@ -92,7 +93,7 @@ export function LineChart({
 
   function indexFromClientX(clientX: number, rect: DOMRect): number {
     const ratio = ((clientX - rect.left) / rect.width) * W;
-    const t = (ratio - PAD_LEFT) / (W - PAD_LEFT - PAD_RIGHT);
+    const t = (ratio - plotLeft) / (W - plotLeft - PAD_RIGHT);
     return Math.round(Math.min(1, Math.max(0, t)) * (points.length - 1));
   }
 
@@ -113,8 +114,8 @@ export function LineChart({
       role="slider"
       tabIndex={0}
       aria-label={label}
-      aria-valuemin={Math.round(lo)}
-      aria-valuemax={Math.round(hi)}
+      aria-valuemin={lo}
+      aria-valuemax={hi}
       aria-valuenow={point?.value ?? 0}
       aria-valuetext={point ? `${point.label}: ${format(point.value)}` : undefined}
       onKeyDown={onKey}
@@ -145,7 +146,7 @@ export function LineChart({
         {ticks.map((t) => (
           <g key={t}>
             <line
-              x1={PAD_LEFT}
+              x1={plotLeft}
               x2={W - PAD_RIGHT}
               y1={y(t)}
               y2={y(t)}
@@ -153,7 +154,7 @@ export function LineChart({
               strokeDasharray="3 5"
             />
             <text
-              x={PAD_LEFT - 8}
+              x={plotLeft - 8}
               y={y(t) + 3.5}
               textAnchor="end"
               className="tabular-nums fill-[var(--muted)] text-[10.5px]"
@@ -179,7 +180,7 @@ export function LineChart({
         {target !== undefined ? (
           <g>
             <line
-              x1={PAD_LEFT}
+              x1={plotLeft}
               x2={W - PAD_RIGHT}
               y1={y(target)}
               y2={y(target)}
@@ -188,7 +189,7 @@ export function LineChart({
               strokeWidth="1"
             />
             <text
-              x={PAD_LEFT + 4}
+              x={plotLeft + 4}
               y={y(target) - 5}
               textAnchor="start"
               className="fill-[var(--ink-secondary)] text-[10.5px]"
@@ -198,7 +199,7 @@ export function LineChart({
           </g>
         ) : null}
         <path
-          d={`${line} L${x(points.length - 1)} ${PAD_TOP + plotH} L${PAD_LEFT} ${PAD_TOP + plotH} Z`}
+          d={`${line} L${x(points.length - 1)} ${PAD_TOP + plotH} L${plotLeft} ${PAD_TOP + plotH} Z`}
           fill={`url(#${gradientId})`}
         />
         <path d={line} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" />

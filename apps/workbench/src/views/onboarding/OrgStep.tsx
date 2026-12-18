@@ -55,15 +55,6 @@ export function OrgStep({
           className={`${INPUT} h-9 w-full`}
         />
       </Field>
-      <label className="flex cursor-pointer items-center gap-2 text-[13px] text-[var(--ink-secondary)]">
-        <input
-          type="checkbox"
-          checked={org.loadSamples}
-          onChange={(e) => onChange({ ...org, loadSamples: e.target.checked })}
-          className="h-3.5 w-3.5 accent-[var(--accent)]"
-        />
-        Load sample crews to explore
-      </label>
       {errors.length > 0 && (org.orgName || org.adminName) ? (
         <p className="text-[12.5px] text-[var(--muted)]">{errors.join(" ")}</p>
       ) : null}

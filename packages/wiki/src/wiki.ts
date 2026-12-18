@@ -64,7 +64,6 @@ export interface OrgWiki {
   readSchema(): string;
   hasRaw(relPath: string): boolean;
   archiveRaw(relPath: string, content: string): string;
-  readLog(limit?: number): readonly string[];
   writePage(relPath: string, input: WikiPageInput): WikiPage;
   readPage(relPath: string, caller: WikiCaller): WikiPage | null;
   listPages(caller: WikiCaller): readonly WikiSearchHit[];
@@ -343,22 +342,22 @@ export function createOrgWiki(
       return normalized;
     },
 
-    readLog(limit = 40): readonly string[] {
-      const logPath = join(absRoot, "log.md");
-      if (!existsSync(logPath)) {
-        return [];
-      }
-      return readFileSync(logPath, "utf8")
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .slice(-Math.max(1, limit))
-        .reverse();
-    },
-
     writePage(relPath, input): WikiPage {
       ensureSchema();
       const { abs, normalized } = safeResolve(relPath);
+      // Editing must never reclassify an existing document, including via a path alias.
+      if (existsSync(abs)) {
+        const previous = parseMarkdownPage(normalized, readFileSync(abs, "utf8"));
+        if (previous?.visibility !== input.visibility) throw new Error("Page scope mismatch");
+      }
+      const fields = [
+        input.title,
+        input.visibility,
+        input.ownerCrew,
+        ...(input.tags ?? []),
+        ...(input.sources ?? []),
+      ];
+      if (fields.some((field) => /[\r\n]/.test(field))) throw new Error("Invalid page metadata");
       const updatedAt = nowIso();
       const links = extractWikiLinks(input.body);
       const summary =

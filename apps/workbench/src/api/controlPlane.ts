@@ -136,7 +136,7 @@ export interface OrgSetupInput {
 
 export type ModelProvider = "anthropic" | "openai" | "gemini" | "ollama" | "openrouter";
 export type ModelMode = "cli" | "api_key" | "local";
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 export type SpeedMode = "standard" | "fast";
 type CliProvider = "anthropic" | "openai" | "gemini";
 
@@ -725,9 +725,9 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       keepToken(
         await post<{ ok: true; orgName: string; sessionToken: string }>("/api/org/setup", input),
       ),
-    async getDoctor(): Promise<ApiResult<Doctor>> {
+    async getDoctor(refresh = false): Promise<ApiResult<Doctor>> {
       const result = await call<Partial<Doctor> & Omit<Doctor, "clis" | "ollamaModels">>(
-        "/api/doctor",
+        refresh ? "/api/doctor?refresh=1" : "/api/doctor",
       );
       return result.ok
         ? {

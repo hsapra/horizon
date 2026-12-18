@@ -22,6 +22,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ControlPlane, SlackDirectoryChannel } from "../../api/controlPlane";
 import type { MentionOption } from "../../components/MentionInput";
+import type { HostInfo } from "../shared/useHostInfo";
 import { CardBubble, CrewBubble, ProgressBubble, UserBubble } from "./ChatBubbles";
 import { LaunchBar } from "./ChatCards";
 import { ComposerBar } from "./ComposerBar";
@@ -52,6 +53,7 @@ interface NewCrewChatProps {
   readonly embedded?: boolean;
   readonly api?: ControlPlane;
   readonly offline?: boolean;
+  readonly host?: HostInfo;
   readonly onOpenSettings?: () => void;
   readonly onPlanGoal?: (goal: string) => Promise<CrewPlan | null>;
   readonly onLaunch: (input: {
@@ -104,6 +106,7 @@ export function NewCrewChat({
   embedded,
   api,
   offline = false,
+  host,
   onOpenSettings,
   onPlanGoal,
   onLaunch,
@@ -429,6 +432,10 @@ export function NewCrewChat({
         composerRef={composerRef}
         api={api}
         offline={offline}
+        doctor={host?.doctor}
+        modelStatus={host?.modelStatus}
+        onModelSaved={host?.setOrgModel}
+        onRefreshModels={host?.refresh}
         connectedTools={connected}
         onDraftChange={setDraft}
         onSubmit={() => send(draft)}

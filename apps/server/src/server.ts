@@ -16,7 +16,7 @@ import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
 import { createCodeModeBridge } from "./code-mode-bridge.js";
 import type { PendingToolWrite } from "./crew-runner.js";
 import { type CrewDaemon, createCrewDaemon } from "./daemon.js";
-import { readGitHubCliToken } from "./doctor.js";
+import { type HostDoctorReport, readGitHubCliToken, runHostDoctor } from "./doctor.js";
 import { type ConnectorEventPoller, createConnectorEventPoller } from "./event-poller.js";
 import { type GmailEventPoller, createGmailEventPoller } from "./gmail-poller.js";
 import { DEFAULT_ORG_MODEL, type OrgModelConfig, invokeOrgModel } from "./llm-adapter.js";
@@ -338,6 +338,51 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     return null;
   };
   let server: Server | null = null;
+  const DOCTOR_CACHE_TTL_MS = 60_000;
+  let doctorCache: { readonly report: HostDoctorReport; readonly fetchedAtMs: number } | null =
+    null;
+  let doctorInflight: Promise<HostDoctorReport> | null = null;
+  let doctorGeneration = 0;
+
+  const refreshDoctor = (): Promise<HostDoctorReport> => {
+    if (doctorInflight) {
+      return doctorInflight;
+    }
+    const gen = doctorGeneration;
+    const pending = runHostDoctor(fetchImpl, options.skipCliProbes ?? false)
+      .then((report) => {
+        if (gen === doctorGeneration) {
+          doctorCache = { report, fetchedAtMs: nowMs() };
+        }
+        return report;
+      })
+      .finally(() => {
+        if (doctorInflight === pending) {
+          doctorInflight = null;
+        }
+      });
+    doctorInflight = pending;
+    return pending;
+  };
+
+  const invalidateDoctor = () => {
+    doctorGeneration += 1;
+    doctorCache = null;
+    doctorInflight = null;
+  };
+
+  const getDoctor = (refresh = false): Promise<HostDoctorReport> => {
+    if (!refresh && doctorCache) {
+      if (nowMs() - doctorCache.fetchedAtMs >= DOCTOR_CACHE_TTL_MS) {
+        void refreshDoctor().catch(() => {});
+      }
+      return Promise.resolve(doctorCache.report);
+    }
+    if (refresh) {
+      invalidateDoctor();
+    }
+    return refreshDoctor();
+  };
 
   bus.subscribe("*", (evt) => {
     const frame = `event: bus\ndata: ${JSON.stringify(evt)}\n\n`;
@@ -397,6 +442,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     usedInvites,
     resolveCaller,
     readGitHubCliToken: options.readGitHubCliToken ?? readGitHubCliToken,
+    getDoctor,
+    invalidateDoctor,
     getState: () => state,
     setState: (next) => {
       state = next;

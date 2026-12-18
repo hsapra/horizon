@@ -1,5 +1,5 @@
 import { ArrowUp, ChevronDown, Plug } from "lucide-react";
-import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useMemo, useRef, useState } from "react";
 import type {
   ControlPlane,
   Doctor,
@@ -39,6 +39,10 @@ interface ComposerBarProps {
   readonly composerRef: RefObject<HTMLTextAreaElement | null>;
   readonly api?: ControlPlane | undefined;
   readonly offline: boolean;
+  readonly doctor?: Doctor | null | undefined;
+  readonly modelStatus?: OrgModelStatus | null | undefined;
+  readonly onModelSaved?: ((orgModel: OrgModelStatus["orgModel"]) => void) | undefined;
+  readonly onRefreshModels?: (() => void) | undefined;
   readonly connectedTools: readonly ConnectedIntegration[];
   readonly onDraftChange: (value: string) => void;
   readonly onSubmit: () => void;
@@ -52,13 +56,15 @@ export function ComposerBar({
   composerRef,
   api,
   offline,
+  doctor = null,
+  modelStatus = null,
+  onModelSaved,
+  onRefreshModels,
   connectedTools,
   onDraftChange,
   onSubmit,
   onOpenSettings,
 }: ComposerBarProps) {
-  const [doctor, setDoctor] = useState<Doctor | null>(null);
-  const [modelStatus, setModelStatus] = useState<OrgModelStatus | null>(null);
   const [popover, setPopover] = useState<"models" | "tools" | null>(null);
   const [savingModel, setSavingModel] = useState(false);
   const toolsRef = useRef<HTMLElement>(null);
@@ -67,26 +73,13 @@ export function ComposerBar({
   const closePopover = () => setPopover(null);
   useDismiss([toolsRef, toolsTriggerRef], popover === "tools", closePopover);
 
-  useEffect(() => {
-    if (!api || offline) {
-      return;
+  function toggleModelsPopover() {
+    const opening = popover !== "models";
+    setPopover(opening ? "models" : null);
+    if (opening) {
+      onRefreshModels?.();
     }
-    let cancelled = false;
-    void Promise.all([api.getDoctor(), api.getModelStatus()]).then(([docRes, modRes]) => {
-      if (cancelled) {
-        return;
-      }
-      if (docRes.ok) {
-        setDoctor(docRes.data);
-      }
-      if (modRes.ok) {
-        setModelStatus(modRes.data);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, offline]);
+  }
 
   const providers = useMemo(
     () => resolveModelProviders(doctor, modelStatus),
@@ -113,14 +106,7 @@ export function ComposerBar({
     });
     setSavingModel(false);
     if (res.ok) {
-      setModelStatus((prev) =>
-        prev
-          ? { ...prev, orgModel: res.data.orgModel }
-          : {
-              orgModel: res.data.orgModel,
-              savedApiKeys: { anthropic: false, openai: false, gemini: false, openrouter: false },
-            },
-      );
+      onModelSaved?.(res.data.orgModel);
     }
   }
 
@@ -275,8 +261,8 @@ export function ComposerBar({
               ref={modelsTriggerRef}
               type="button"
               aria-expanded={popover === "models"}
-              onClick={() => setPopover(popover === "models" ? null : "models")}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-[8px] border px-2 text-[12px] font-medium transition-colors duration-150 ${
+              onClick={toggleModelsPopover}
+              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2 text-[12px] font-medium transition-colors duration-150 ${
                 popover === "models"
                   ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]"
                   : "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink)] hover:bg-[var(--surface-hover)]"

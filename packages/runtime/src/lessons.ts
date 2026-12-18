@@ -43,10 +43,11 @@ export function lessons(store: GoalStore, goal: Goal): GoalLesson[] {
     LEFT JOIN events s ON s.goal=f.goal AND s.revision=f.revision AND s.kind='share'
       AND json_extract(s.data,'$.lesson')=f.seq
     WHERE f.goal=? AND f.revision=? AND f.kind='finding' AND json_extract(f.data,'$.lesson') IS NOT NULL
+      AND json_extract(f.data,'$.reading') IN (SELECT value FROM json_each(?))
       AND NOT EXISTS (SELECT 1 FROM events w WHERE w.goal=f.goal AND w.revision=f.revision
         AND w.kind='withdraw' AND json_extract(w.data,'$.lesson')=f.seq)
-    ORDER BY f.seq DESC LIMIT 8`)
-    .all(id, revision);
+    ORDER BY f.seq DESC`)
+    .all(id, revision, JSON.stringify(readings.map((r) => r.seq)));
   return rows.flatMap((row) => {
     const reading = Number(row.reading);
     const index = readings.findIndex((r) => r.seq === reading);
@@ -146,9 +147,15 @@ export function recall(
     .prepare(`
     SELECT e.goal,e.data FROM events e JOIN goals g ON g.id=e.goal AND g.revision=e.revision
     WHERE e.kind='share' AND e.goal<>? AND g.state IN ('active','paused')
-    AND json_extract(e.data,'$.source')=? ORDER BY e.seq DESC LIMIT 8`)
+    AND json_extract(e.data,'$.source')=?
+    AND NOT EXISTS (SELECT 1 FROM events w WHERE w.goal=e.goal AND w.revision=e.revision
+      AND w.kind='withdraw' AND json_extract(w.data,'$.lesson')=json_extract(e.data,'$.lesson'))
+    ORDER BY e.seq DESC LIMIT 8`)
     .all(task.id, digest(source));
-  const local = lessons(store, current).filter((l) => l.reading !== reading);
+  // Limit what goes into a prompt, never the owner's ability to revoke a grant.
+  const local = lessons(store, current)
+    .filter((l) => l.reading !== reading && !contradicted(l))
+    .slice(0, 8);
   const shared = records.flatMap((row) => {
     const peer = store.task(String(row.goal));
     try {

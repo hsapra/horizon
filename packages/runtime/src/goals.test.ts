@@ -1370,3 +1370,33 @@ it("does not relaunch a report with unconfirmed cleanup after restart", async ()
   expect(latest?.readings.at(-1)?.finding).toBe("Manual review");
   expect(latest?.blocker).toBeUndefined();
 });
+
+it("keeps a shared version visible and revocable after eight newer private findings", async () => {
+  const { open, clock, infer } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Review damage");
+  const note = (text: string) =>
+    charge(JSON.stringify({ finding: text, lesson: { kind: "procedure", text } }));
+  infer.mockResolvedValueOnce(note("Original"));
+  const first = await runtime.command("owner", id, "approve", 1);
+  const seq = Number(first.lessons?.[0]?.seq);
+  runtime.review("owner", id, 1, seq, "share");
+  for (let i = 0; i < 8; i++) {
+    clock.day++;
+    infer.mockResolvedValueOnce(note(`Private ${i}`));
+    await runtime.command("owner", id, "check", 1);
+  }
+  await runtime.close();
+  runtime = open();
+  const notes = runtime.list("owner")[0]?.lessons;
+  expect(notes?.at(-1)).toMatchObject({ seq, shared: true });
+  const { id: peer } = await runtime.create("peer", "Review shipments");
+  await runtime.command("peer", peer, "approve", 1);
+  const context = () => JSON.parse(infer.mock.calls.at(-1)?.[0].messages[1]?.content ?? "{}");
+  expect(context().lessons).toMatchObject([{ seq, text: "Original" }]);
+  runtime.review("owner", id, 1, seq, "withdraw");
+  runtime.review("owner", id, 1, Number(notes?.[0]?.seq), "withdraw");
+  clock.day++;
+  await runtime.command("peer", peer, "check", 1);
+  expect(context().lessons).toBeUndefined();
+});

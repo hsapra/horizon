@@ -46,8 +46,22 @@ import { BASELINE_B0_TURN_JSON_SCHEMA, parseBaselineTurn } from "./baseline-b0.j
 import type { ModelClient, ModelMessage } from "./model-clients.js";
 
 const SYSTEM_PROMPT = [
-  "You are an engineering investigator running inside Horizon V2 (H1 persistent single-agent runtime).",
-  "Respond with strictly valid JSON matching tool_call or final report schema.",
+  "You are an engineering investigator running on a disposable read-only copy of a small TypeScript repository.",
+  "You have ONLY these allowlisted tools:",
+  '  1. list_files: { "dir"?: string }',
+  '  2. read_file: { "path": string, "startLine"?: number, "endLine"?: number }',
+  '  3. search_text: { "query": string, "pathPrefix"?: string }',
+  "  4. read_logs: {}",
+  '  5. run_tests: { "file"?: string }',
+  "",
+  "Rules:",
+  "- Respond with strictly valid JSON matching ONE of two shapes (no surrounding prose):",
+  '  Shape A: { "type": "tool_call", "tool": "<tool_name>", "args": { ... }, "reason": "<brief reason>" }',
+  '  Shape B: { "type": "final", "report": { "seedId": "<seedId>", "rootCauseSummary": "...", "reproductionCommand": "...", "reproductionReceiptId": "<receiptId from run_tests>", "citations": [{ "path": "src/...", "startLine": 1, "endLine": 10, "receiptId": "<receiptId from read_file or search_text>", "claim": "..." }], "proposedPatch": { "edits": [{ "path": "src/...", "search": "<exact unique code snippet>", "replace": "<replacement code snippet>" }] }, "recommendation": "...", "confidence": "low"|"medium"|"high", "unresolvedAlternatives": ["..."], "limitations": ["..."] } }',
+  "- Reproduce the failure with run_tests and read the causal source file(s) before submitting your final report.",
+  "- Cite ONLY real receiptIds returned in toolResult messages and exact line numbers observed in read_file.",
+  "- Propose minimal fixes ONLY under src/ — NEVER edit or delete test files.",
+  "- Explicitly note limitations or unresolved alternatives honestly.",
 ].join("\n");
 
 export type HorizonH1BenchmarkReport = {
@@ -57,6 +71,12 @@ export type HorizonH1BenchmarkReport = {
   readonly status: string;
   readonly turnsExecuted: number;
   readonly durationMs: number;
+  readonly usage: {
+    readonly knownInputTokens: number;
+    readonly knownOutputTokens: number;
+    readonly knownCostUsd: number;
+    readonly hasUnknownCost: boolean;
+  };
   readonly grade?: GradeResult;
   readonly receipts: readonly ToolReceipt[];
   readonly metrics: {
@@ -79,7 +99,15 @@ export type HorizonH1BenchmarkReport = {
 function adaptModelClientToRuntimeProvider(
   seedId: RepoProbeSeedId,
   client: ModelClient,
-): RuntimeModelProvider {
+): {
+  readonly provider: RuntimeModelProvider;
+  readonly getUsage: () => {
+    readonly knownInputTokens: number;
+    readonly knownOutputTokens: number;
+    readonly knownCostUsd: number;
+    readonly hasUnknownCost: boolean;
+  };
+} {
   const seed = getSeedDefinition(seedId);
   const messages: ModelMessage[] = [
     {
@@ -93,12 +121,16 @@ function adaptModelClientToRuntimeProvider(
   ];
   let publishedReport = false;
   let syncedTurnCount = 0;
+  let knownInputTokens = 0;
+  let knownOutputTokens = 0;
+  let knownCostUsd = 0;
+  let hasUnknownCost = false;
 
-  return {
+  const provider: RuntimeModelProvider = {
     providerId: client.provider,
     model: client.model,
     nextTurn: async (ctx) => {
-      // Sync newly completed gateway invocation outputs back into the model conversation.
+      // Sync newly completed gateway invocation outputs (or denials) back into the model conversation.
       while (syncedTurnCount < ctx.priorTurns.length) {
         const prev = ctx.priorTurns[syncedTurnCount];
         syncedTurnCount += 1;
@@ -108,15 +140,30 @@ function adaptModelClientToRuntimeProvider(
           prev.output
         ) {
           const out = prev.output as RepoProbeCapabilityOutput;
+          const serialized = JSON.stringify({
+            toolResult: {
+              receiptId: out.receipt.receiptId,
+              tool: out.receipt.tool,
+              ok: true,
+              ...(out.receipt.exitCode !== undefined ? { exitCode: out.receipt.exitCode } : {}),
+              data: out.data,
+            },
+          });
+          messages.push({
+            role: "user",
+            content:
+              serialized.length > 5_000
+                ? `${serialized.slice(0, 5_000)}... [truncated]`
+                : serialized,
+          });
+        } else if (prev && (prev.outcome === "denied" || prev.outcome === "rejected")) {
           messages.push({
             role: "user",
             content: JSON.stringify({
               toolResult: {
-                receiptId: out.receipt.receiptId,
-                tool: out.receipt.tool,
-                ok: true,
-                ...(out.receipt.exitCode !== undefined ? { exitCode: out.receipt.exitCode } : {}),
-                data: out.data,
+                ok: false,
+                errorCode: prev.errorCode ?? "REJECTED",
+                error: prev.summary,
               },
             }),
           });
@@ -139,10 +186,25 @@ function adaptModelClientToRuntimeProvider(
         messages,
         jsonSchema: BASELINE_B0_TURN_JSON_SCHEMA,
       });
+      if (typeof rawResp.usage.inputTokens === "number") {
+        knownInputTokens += rawResp.usage.inputTokens;
+      }
+      if (typeof rawResp.usage.outputTokens === "number") {
+        knownOutputTokens += rawResp.usage.outputTokens;
+      }
+      if (typeof rawResp.usage.costUsd === "number") {
+        knownCostUsd += rawResp.usage.costUsd;
+      } else {
+        hasUnknownCost = true;
+      }
       messages.push({ role: "assistant", content: rawResp.content });
 
       const parsed = parseBaselineTurn(rawResp.content, seedId);
       if (!parsed.ok) {
+        messages.push({
+          role: "user",
+          content: `Your previous response could not be parsed (${parsed.error}). Respond ONLY with valid JSON matching Shape A (tool_call) or Shape B (final).`,
+        });
         return {
           rawText: rawResp.content,
           usage: {
@@ -193,6 +255,16 @@ function adaptModelClientToRuntimeProvider(
         },
       };
     },
+  };
+
+  return {
+    provider,
+    getUsage: () => ({
+      knownInputTokens,
+      knownOutputTokens,
+      knownCostUsd: Math.round(knownCostUsd * 1_000_000) / 1_000_000,
+      hasUnknownCost,
+    }),
   };
 }
 
@@ -294,13 +366,13 @@ export async function runHorizonH1RepoProbe(options: {
 
     await recoverOutstandingWork({ store, executorCaller: executor, clock });
 
-    const modelProvider = adaptModelClientToRuntimeProvider(options.seedId, options.client);
+    const adapted = adaptModelClientToRuntimeProvider(options.seedId, options.client);
     const actRes = await runBoundedActivation({
       store,
       activationStore,
       gateway,
       dispatcher,
-      modelProvider,
+      modelProvider: adapted.provider,
       ctx: { goalId, grantId, caller: agent },
       clock,
       maxTurns,
@@ -366,6 +438,7 @@ export async function runHorizonH1RepoProbe(options: {
       status,
       turnsExecuted,
       durationMs: Math.max(0, Date.now() - startedMs),
+      usage: adapted.getUsage(),
       ...(grade ? { grade } : {}),
       receipts,
       metrics: {

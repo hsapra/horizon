@@ -383,6 +383,8 @@ export async function runBoundedActivation(
       }
 
       const d = dispatched.value;
+      const failedObs =
+        d.trace.effectObservation?.kind === "failed_known" ? d.trace.effectObservation : undefined;
       turns.push({
         turn,
         actionKind: "invoke_capability",
@@ -390,12 +392,15 @@ export async function runBoundedActivation(
         operationId,
         invocationId: invId,
         outcome: d.outcome,
+        ...(failedObs ? { errorCode: failedObs.errorCode } : {}),
         summary:
           d.outcome === "confirmed"
             ? d.outputValid
               ? `Confirmed ${decision.capability.id}@${decision.capability.version}.`
               : `Confirmed effect with invalid output: ${d.outputValidationError ?? "schema error"}`
-            : `Invocation ended with ${d.outcome}.`,
+            : failedObs
+              ? `Invocation failed (${failedObs.errorCode}): ${failedObs.message}`
+              : `Invocation ended with ${d.outcome}.`,
         ...(d.outputValid ? { output: d.validatedOutput } : {}),
         ...(d.trace.evidenceId ? { evidenceId: d.trace.evidenceId } : {}),
       });

@@ -18,6 +18,7 @@ type Options = Parameters<typeof openGoalRuntime>[0];
 export type Arm =
   | "single"
   | "specialists"
+  | "standing"
   | "adaptive"
   | "hold"
   | "heuristic"

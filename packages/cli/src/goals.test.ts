@@ -192,13 +192,26 @@ describe("goal commands", () => {
     writeFileSync(file, receipt.replace("0.0914124", "0.01"));
     await expect(run()).rejects.toThrow("already recorded");
     expect(fetchImpl).not.toHaveBeenCalled();
+    const bill = {
+      actualCostUsd: 0.0321,
+      inputTokens: 11,
+      outputTokens: 52,
+      evidenceRef: `sha256:${createHash("sha256").update("provider-charge-42").digest("hex")}`,
+    };
+    writeFileSync(file, JSON.stringify({ ...bill, content: "untrusted" }));
+    await expect(run(other.id)).rejects.toThrow("usage fields only");
+    writeFileSync(file, JSON.stringify(bill));
+    expect(JSON.parse(await run(other.id))).toMatchObject({
+      spentMicroUsd: 32100,
+      heldMicroUsd: 0,
+    });
     const db = new DatabaseSync(path, { readOnly: true });
     onTestFinished(() => db.close());
     const row = db.prepare("SELECT receipt FROM operations WHERE status='confirmed'").get();
     expect(row?.receipt).not.toContain("Untrusted answer");
-    expect(db.prepare("SELECT count(*) n FROM events WHERE kind='reconciled'").get()?.n).toBe(1);
+    expect(db.prepare("SELECT count(*) n FROM events WHERE kind='reconciled'").get()?.n).toBe(2);
     expect(db.prepare("SELECT status FROM operations WHERE goal=?").get(other.id)?.status).toBe(
-      "unknown",
+      "confirmed",
     );
   });
 });

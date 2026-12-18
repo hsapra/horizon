@@ -295,7 +295,7 @@ export function ConnectorsAndMcpPanel({
               ghCli={
                 s.id === "github" &&
                 isAdmin &&
-                activeUserId === "usr_admin" &&
+                (activeUserId === "usr_admin" || activeUserId === "usr-1") &&
                 doctor?.githubCli?.authenticated
                   ? doctor.githubCli
                   : undefined

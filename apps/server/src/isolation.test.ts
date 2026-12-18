@@ -128,6 +128,60 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     },
   );
 
+  it("keeps the original sample workspace owner and vault scope on upgrade", async () => {
+    const legacy = await bootAuthServer();
+    const state = createInitialWorkbenchState();
+    const host = legacy.cp.adminToken;
+    legacy.cp.secretVault.setNamed("personal:usr-1:github", "previous");
+    await legacy.cp.close();
+    savePersistedData(legacy.dataDir, {
+      org: { initialized: true, orgName: "Acme", adminName: "Dana", teams: ["Sales"] },
+      state: { ...state, orgMembers: [...state.orgMembers].reverse() },
+    });
+
+    const readGitHubCliToken = vi.fn(async () => "gho_host");
+    const { cp, baseUrl } = await bootAuthServer({
+      dataDir: legacy.dataDir,
+      readGitHubCliToken,
+      fetchImpl: async () => Response.json({ login: "host-owner" }),
+    });
+    const headers = authHeaders(host);
+    const status = await fetch(`${baseUrl}/api/connectors/status`, { headers });
+    expect(await status.json()).toMatchObject({
+      userId: "usr-1",
+      connected: { github: { connected: true } },
+    });
+    const other = await inviteAndJoin(baseUrl, host, {
+      name: "Dana",
+      role: "admin",
+      team: "Sales",
+    });
+    const connect = (token: string) =>
+      fetch(`${baseUrl}/api/connectors/test`, {
+        method: "POST",
+        headers: authHeaders(token),
+        body: JSON.stringify({ connector: "github", mode: "cli" }),
+      });
+    expect((await connect(other.token)).status).toBe(403);
+    expect((await connect(host)).status).toBe(200);
+    expect(readGitHubCliToken).toHaveBeenCalledTimes(1);
+    expect(cp.secretVault.getNamed("personal:usr-1:github")).toBe("gho_host");
+    expect(cp.secretVault.getNamed("personal:usr_admin:github")).toBeUndefined();
+
+    const demoted = await fetch(`${baseUrl}/api/org/members/usr-1`, {
+      method: "PATCH",
+      headers: authHeaders(other.token),
+      body: JSON.stringify({ role: "member" }),
+    });
+    expect(demoted.status).toBe(200);
+    await cp.close();
+    const restarted = await bootAuthServer({ dataDir: legacy.dataDir });
+    expect(restarted.cp.sessionStore.resolveToken(host)).toMatchObject({
+      userId: "usr-1",
+      role: "member",
+    });
+  });
+
   it("keeps the host token bound to the setup account through demotion and removal", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "horizon-iso-bootstrap-"));
     cleanups.push(async () => rmSync(dataDir, { recursive: true, force: true }));
@@ -1305,6 +1359,14 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     };
 
     const { cp, baseUrl } = await bootAuthServer({ fetchImpl: mockFetch });
+    const headers = authHeaders(cp.adminToken);
+    const setup = await fetch(`${baseUrl}/api/org/setup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ orgName: "Acme", adminName: "Maya Chen" }),
+    });
+    expect(setup.status).toBe(200);
+    const owner = cp.getState().orgMembers[0];
     // Connect Slack via POST /api/connectors/test
     const connectRes = await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
@@ -1330,6 +1392,19 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(dirJson.members.map((m) => m.slackUserId)).toEqual(["U_ADMIN_1", "U_NEW_2"]);
     expect(dirJson.channels.map((c) => c.name)).toEqual(["general"]);
     expect(dirJson.warnings.some((w) => w.includes("groups:read"))).toBe(true);
+    expect(cp.getState().orgMembers).toEqual([owner]);
+    const importMember = (role: string) =>
+      fetch(`${baseUrl}/api/org/members/import-slack`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ members: [{ ...dirJson.members[0], role }] }),
+      });
+    expect((await importMember("member")).status).toBe(200);
+    expect((await importMember("admin")).status).toBe(200);
+    expect(cp.getState().orgMembers).toEqual([
+      owner,
+      expect.objectContaining({ slackUserId: "U_ADMIN_1", role: "Team Member" }),
+    ]);
   });
   it("supports limit up to 2,000 in posthog.queryHogQL with totalRows, rowsReturned, and truncated metadata", async () => {
     const rows75 = Array.from({ length: 75 }, (_, i) => [`user_${i}`, i + 1]);

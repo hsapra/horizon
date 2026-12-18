@@ -663,11 +663,11 @@ export async function handleMutatingSetupRoutes(
     const hostLogin = connector === "github" && body.mode === "cli";
     const requireHostOwner = () => {
       const session = ctx.resolveCaller(req);
-      const owner = ctx.getState().orgMembers.find((member) => member.id === SETUP_ADMIN_ID);
+      const owner = ctx.getSetupAdmin();
       if (
-        session?.userId === SETUP_ADMIN_ID &&
-        session.role === "admin" &&
         owner &&
+        session?.userId === owner.id &&
+        session.role === "admin" &&
         roleFromLabel(owner.role) === "admin"
       )
         return true;
@@ -700,23 +700,16 @@ export async function handleMutatingSetupRoutes(
           const state = ctx.getState();
           let linkedAny = false;
           const nextMembers = state.orgMembers.map((m) => {
-            if (m.slackUserId) {
+            const email = m.email?.toLowerCase();
+            if (m.slackUserId || !email) {
               return m;
             }
-            const match = directory.members.find(
-              (sm) =>
-                (sm.email && m.email && sm.email.toLowerCase() === m.email.toLowerCase()) ||
-                sm.name.trim().toLowerCase() === m.name.trim().toLowerCase(),
-            );
+            const match = directory.members.find((sm) => sm.email?.toLowerCase() === email);
             if (!match) {
               return m;
             }
             linkedAny = true;
-            return {
-              ...m,
-              slackUserId: match.slackUserId,
-              ...(!m.email && match.email ? { email: match.email } : {}),
-            };
+            return { ...m, slackUserId: match.slackUserId };
           });
           if (linkedAny) {
             ctx.setState({ ...state, orgMembers: nextMembers });

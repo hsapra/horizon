@@ -136,7 +136,7 @@ describe("measured goals", () => {
       health: "guard_breached",
       readings: [
         baseline,
-        { seq: 2, observedAt: 2000, value: 0, guardValue: 12, evidence: evidence(6, 5) },
+        { seq: 2, observedAt: Date.now(), value: 0, guardValue: 12, evidence: evidence(6, 5) },
       ],
     });
     expect(html).toContain("Guard breached");
@@ -157,11 +157,11 @@ describe("measured goals", () => {
       ...draft,
       state: "active",
       health: "guard_breached",
-      checkedAt: 2000,
+      checkedAt: Date.now(),
       blocker: "Model unavailable",
       readings: [
         baseline,
-        { seq: 2, observedAt: 2000, value: 0, guardValue: 12, evidence: evidence(6, 5) },
+        { seq: 2, observedAt: Date.now(), value: 0, guardValue: 12, evidence: evidence(6, 5) },
       ],
     });
     expect(html).toContain("Active · Guard breached");
@@ -239,6 +239,13 @@ describe("measured goals", () => {
     expect(html).toContain("Evidence");
     expect(html).toContain("$1 held");
     expect(html).not.toContain("<button");
+  });
+
+  it("downgrades an on-track snapshot whose sample has since expired", () => {
+    const html = render({ ...draft, state: "active", health: "on_track" });
+    expect(html).toContain("Active · Unverified");
+    expect(html).toContain("Last known result");
+    expect(html).not.toContain("On track");
   });
 
   it("keeps the original finding and labels an expired observation as historical", () => {

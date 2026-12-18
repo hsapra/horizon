@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { GlobalEventBus } from "@horizon/bus";
-import type { HorizonWorkbenchState } from "@horizon/core";
+import type { HorizonWorkbenchState, OrgMember } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { SandboxProviderRegistry } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
@@ -40,6 +40,7 @@ export interface RouteContext {
   readonly readGitHubCliToken: () => Promise<string | null>;
   getDoctor(refresh?: boolean): Promise<HostDoctorReport>;
   invalidateDoctor(): void;
+  getSetupAdmin(): OrgMember | undefined;
   getState(): HorizonWorkbenchState;
   setState(next: HorizonWorkbenchState): void;
   getOrgMeta(): PersistedOrgMeta;

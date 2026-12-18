@@ -81,6 +81,22 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     orgName: state.orgName,
     teams: ["Engineering", "Product", "Sales", "Operations"],
   };
+  // Sample setup on main issued the owner session to usr-1 but kept its fixture role.
+  // Keep the original ID for personal data and respect explicitly changed roles.
+  const legacyOwner =
+    orgMeta.initialized && !state.orgMembers.some((m) => m.id === SETUP_ADMIN_ID)
+      ? state.orgMembers.find((m) => m.id === "usr-1")
+      : undefined;
+  const setupAdminId = legacyOwner?.id ?? SETUP_ADMIN_ID;
+  if (legacyOwner?.role === "VP RevOps (Builder)") {
+    state = {
+      ...state,
+      orgMembers: state.orgMembers.map((m) =>
+        m === legacyOwner ? { ...m, role: "Org Admin" } : m,
+      ),
+    };
+  }
+  const getSetupAdmin = () => state.orgMembers.find((m) => m.id === setupAdminId);
   let mcpServersByUser: Record<string, readonly ConnectedMcpServer[]> =
     persisted?.mcpServers && !Array.isArray(persisted.mcpServers)
       ? { ...persisted.mcpServers }
@@ -157,12 +173,11 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     adminToken,
     nowMs,
     getAdminSession: () => {
-      // Personal authority belongs to the configured admin, never the first roster entry.
-      const adminMember = state.orgMembers.find((m) => m.id === SETUP_ADMIN_ID);
+      const adminMember = getSetupAdmin();
       if (!adminMember && orgMeta.initialized) return null;
       const role = adminMember ? roleFromLabel(adminMember.role) : "admin";
       return {
-        userId: SETUP_ADMIN_ID,
+        userId: setupAdminId,
         name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
         role,
         teams: adminMember && role !== "admin" ? memberTeams(adminMember) : orgMeta.teams,
@@ -264,6 +279,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     readGitHubCliToken: options.readGitHubCliToken ?? readGitHubCliToken,
     getDoctor,
     invalidateDoctor,
+    getSetupAdmin,
     getState: () => state,
     setState: (next) => {
       state = next;

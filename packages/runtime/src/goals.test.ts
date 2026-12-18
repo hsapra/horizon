@@ -1402,3 +1402,102 @@ it("keeps a shared version visible and revocable after eight newer private findi
   await runtime.command("peer", peer, "check", 1);
   expect(context().lessons).toBeUndefined();
 });
+
+it.each(["timeout", "overrun"])(
+  "keeps free evidence current after a model %s, including a prior unscheduled goal",
+  async (reason) => {
+    const { open, clock, infer, path, read } = fixture();
+    let runtime = open();
+    const draft = await runtime.create("owner", "Reduce damage");
+    if (reason === "timeout") infer.mockRejectedValueOnce(new Error("lost"));
+    else infer.mockResolvedValueOnce(charge("{}", 9.99));
+    const blocked = await runtime.command("owner", draft.id, "approve", 1);
+    expect(blocked.blocker).toBeTruthy();
+    expect(blocked.nextCheckAt).toBe(2 * DAY);
+    await runtime.close();
+    const db = new DatabaseSync(path);
+    db.exec("UPDATE goals SET due=NULL");
+    db.close();
+    runtime = open();
+    await runtime.start();
+    clock.day++;
+    await runtime.runDue();
+    expect(runtime.list("owner")[0]).toMatchObject({
+      heldMicroUsd: blocked.heldMicroUsd,
+      spentMicroUsd: blocked.spentMicroUsd,
+      nextCheckAt: 3 * DAY,
+      health: "on_track",
+      tasks: [],
+      blocker: expect.stringContaining("earlier charge"),
+      readings: [{ value: 50 }, { value: 0 }],
+    });
+    expect(infer).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(3);
+  },
+);
+
+it("repeats only an interrupted free source read after restart", async () => {
+  const { open, path, read } = fixture();
+  let runtime = open();
+  const draft = await runtime.create("owner", "Reduce damage");
+  await runtime.close();
+  const db = new DatabaseSync(path);
+  db.exec(`DELETE FROM events WHERE seq > (SELECT seq FROM events WHERE kind='intent' ORDER BY seq LIMIT 1);
+  DELETE FROM operations WHERE capability='model.inference.v1';
+  UPDATE operations SET status='dispatching',cost=NULL,receipt=NULL,finished=NULL;
+  UPDATE goals SET pending='', checked=NULL`);
+  db.close();
+  runtime = open();
+  await runtime.start();
+  expect(runtime.list("owner")[0]).toMatchObject({ id: draft.id, proposal, heldMicroUsd: 0 });
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("records a sanitized failure for a free investigation read and lets the model try another source", async () => {
+  const tool = (name: string, execute: GoalTool["execute"]): GoalTool => ({
+    name,
+    scope: "personal",
+    effect: "read",
+    validate: () => true,
+    execute,
+  });
+  const denied = vi.fn(async () => {
+    throw new Error("403 owner-secret");
+  });
+  const { open, infer, path } = fixture(() => [
+    tool("private", denied),
+    tool("public", async () => 17),
+  ]);
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  const read = (tool: string) => charge(JSON.stringify({ type: "tool_call", tool, args: {} }));
+  infer
+    .mockResolvedValueOnce(read("private"))
+    .mockResolvedValueOnce(read("public"))
+    .mockResolvedValueOnce(finding("17 parcels inspected"));
+  const result = await runtime.command("owner", id, "approve", 1);
+  expect(result.blocker).toBeUndefined();
+  expect(result.readings.at(-1)?.finding).toBe("17 parcels inspected");
+  const input = JSON.parse(infer.mock.calls.at(-1)?.[0].messages[1]?.content ?? "{}");
+  expect(input.observations).toMatchObject([
+    { tool: "private", result: { ok: false, error: "read_failed" } },
+    { tool: "public", result: 17 },
+  ]);
+  expect(denied).toHaveBeenCalledOnce();
+  await runtime.close();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    expect(
+      db.prepare("SELECT 1 FROM events WHERE instr(data,'owner-secret') > 0").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT count(*) n FROM operations WHERE status='confirmed' AND capability='tool.read.v1'",
+        )
+        .get()?.n,
+    ).toBe(2);
+  } finally {
+    db.close();
+  }
+});

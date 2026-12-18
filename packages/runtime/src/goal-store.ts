@@ -135,7 +135,8 @@ export class GoalStore {
         db.prepare("UPDATE runtime SET epoch=epoch+1 RETURNING epoch").get()?.epoch,
       );
       // A reader never runs recovery. Only the new exclusive writer reaches this point.
-      db.exec(`UPDATE operations SET status='unknown' WHERE status='dispatching';
+      db.exec(`UPDATE operations SET status='failed',cost=0 WHERE status='dispatching' AND capability='evidence.read.v1' AND reserved=0;
+        UPDATE operations SET status='unknown' WHERE status='dispatching';
         UPDATE tasks SET status='ready' WHERE status='running'; COMMIT;`);
     } catch (error) {
       db.close();
@@ -338,6 +339,7 @@ export class GoalStore {
       .prepare(`SELECT COALESCE(SUM(cost),0) spent,
       COALESCE(SUM(CASE WHEN cost IS NULL THEN reserved ELSE 0 END),0) held,
       MAX(status='unknown' AND (reserved>0 OR capability='tool.write.v1')) unresolved,
+      MAX(status='unknown' AND (capability='tool.write.v1' OR (capability='tool.read.v1' AND reserved>0))) effectPending,
       MAX(cost IS NULL AND (reserved>0 OR capability='tool.write.v1')) pending, MAX(cost > reserved) overrun FROM operations WHERE goal=?`)
       .get(id);
     return {
@@ -346,6 +348,7 @@ export class GoalStore {
       overrun: Boolean(row?.overrun),
       unresolved: Boolean(row?.unresolved),
       pending: Boolean(row?.pending),
+      effectPending: Boolean(row?.effectPending),
     };
   }
 
@@ -506,10 +509,15 @@ export class GoalStore {
       if (reserve && this.availableMicroUsd && !(this.availableMicroUsd() >= reserve))
         throw new GoalConflict("Organization monthly usage limit reached");
       const balance = this.balance(task.id);
+      // Existing monitor authority covers independent, zero-cost source reads.
+      // It never authorizes inference, another action or a retry of an unknown write.
+      const monitor = capability === "evidence.read.v1" && reserve === 0 && task.state === "active";
       if (
-        balance.overrun ||
-        balance.unresolved ||
-        balance.spentMicroUsd + balance.heldMicroUsd + reserve > this.budget(task)
+        balance.effectPending ||
+        (!monitor &&
+          (balance.overrun ||
+            balance.unresolved ||
+            balance.spentMicroUsd + balance.heldMicroUsd + reserve > this.budget(task)))
       )
         throw new GoalConflict("Usage limit exceeded or an earlier charge is unresolved");
       this.db

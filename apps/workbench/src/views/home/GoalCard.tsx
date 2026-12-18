@@ -5,7 +5,7 @@ import {
   TURN_BUDGET_MICRO_USD,
   parseGoalBudgetUsd,
 } from "@horizon/core";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LineChart } from "../../components/LineChart";
@@ -69,7 +69,19 @@ export function GoalCard({
   const metric = proposal && source?.metrics[proposal.metric];
   const guard = proposal && source?.metrics[proposal.guard];
   const latest = readings.at(-1);
-  const historical = state !== "draft" && (goal.health === "unknown" || state !== "active");
+  // Expire the displayed reading once, even if no new server event arrives.
+  const expiresAt =
+    state === "active" && goal.health !== "unknown" && latest && proposal
+      ? latest.observedAt + proposal.intervalHours * 3_600_000
+      : undefined;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (expiresAt === undefined || now >= expiresAt) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), expiresAt - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [expiresAt, now]);
+  const status = expiresAt !== undefined && now >= expiresAt ? "unknown" : goal.health;
+  const historical = state !== "draft" && (status === "unknown" || state !== "active");
   const canApprove =
     metric &&
     guard &&
@@ -130,7 +142,7 @@ export function GoalCard({
           <h2 className="min-w-[10rem] flex-1 text-[15px] font-semibold">{goal.objective}</h2>
           <span className="text-[12px]">
             {states[state]}
-            {state === "active" && ` · ${health[goal.health]}`}
+            {state === "active" && ` · ${health[status]}`}
           </span>
         </div>
         {source && <p className="mt-1 text-[var(--muted)]">{source.label}</p>}

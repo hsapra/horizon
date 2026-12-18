@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type { LlmChatRequest, LlmChatResponse } from "@horizon/proxy";
 import { reconcileGoalCharge } from "@horizon/runtime";
 import { openClaudeToolBridge } from "./claude-tool-bridge.js";
+import { resolveCliExecutable } from "./cli-executable.js";
 import { apiToolOptions, readApiToolCall } from "./native-api-tools.js";
 import type { NativeTool } from "./native-tools.js";
 
@@ -95,20 +96,24 @@ function runClaudeCli(
   });
 }
 
-function resolveCliBin(binary: string): string {
-  const home = homedir();
-  for (const dir of [
-    join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    join(home, ".npm-global", "bin"),
-  ]) {
-    const candidate = join(dir, binary);
-    if (existsSync(candidate)) {
-      return candidate;
+// npm launchers need Node even when the sanitized PATH has no node binary.
+// Use the running host's Node without adding the install directory to PATH.
+function isolatedClaude() {
+  try {
+    const bin = resolveCliExecutable("claude");
+    const fd = openSync(bin, "r");
+    try {
+      const header = Buffer.alloc(32);
+      readSync(fd, header);
+      return /^#!\/usr\/bin\/env node\r?\n/.test(header.toString())
+        ? { bin: process.execPath, prefix: [bin] }
+        : { bin, prefix: [] };
+    } finally {
+      closeSync(fd);
     }
+  } catch {
+    throw new LiveModelUnavailableError("Install Claude CLI on the host before starting a goal.");
   }
-  return binary;
 }
 
 export class LiveModelUnavailableError extends Error {
@@ -241,7 +246,7 @@ export async function invokeGoalModel(
   }
 
   // --bare disables subscription auth. Allow only the home/keychain identity through.
-  const bin = resolveCliBin("claude");
+  const { bin, prefix } = isolatedClaude();
   const cwd = await mkdtemp(join(tmpdir(), "horizon-goal-"));
   const isolated = {
     cwd,
@@ -254,6 +259,7 @@ export async function invokeGoalModel(
     },
   };
   const flags = [
+    ...prefix,
     "--safe-mode",
     "--restricted",
     "--setting-sources",
@@ -391,13 +397,34 @@ export function reconcileClaudeCharge(
   inputHash: string,
   attestedJson: string,
 ) {
-  let result: ClaudeCliJson;
+  let result:
+    | ClaudeCliJson
+    | Pick<
+        ReturnType<typeof goalTurnReceipt>,
+        "evidenceRef" | "actualCostUsd" | "inputTokens" | "outputTokens"
+      >;
   try {
     result = JSON.parse(attestedJson);
   } catch {
     throw new Error("Invalid Claude result JSON.");
   }
-  if (!result || result.type !== "result") throw new Error("Expected a Claude result envelope.");
+  // A provider usage export can survive a lost CLI reply. Accept only the
+  // normalized billing fields. The store validates amounts, binding and reuse.
+  if (result && typeof result === "object" && "evidenceRef" in result) {
+    const { actualCostUsd, inputTokens, outputTokens, evidenceRef, ...extra } = result;
+    if (!evidenceRef || Object.keys(extra).length) throw new Error("Expected usage fields only.");
+    return reconcileGoalCharge(
+      path,
+      owner,
+      id,
+      key,
+      { actualCostUsd, inputTokens, outputTokens, content: "" },
+      evidenceRef,
+      inputHash,
+    );
+  }
+  if (!result || typeof result !== "object" || !("type" in result) || result.type !== "result")
+    throw new Error("Expected a Claude result envelope.");
   const { actualCostUsd, inputTokens, outputTokens, evidenceRef } = goalTurnReceipt(result);
   if (!evidenceRef) throw new Error("Missing or invalid Claude result UUID.");
   return reconcileGoalCharge(
@@ -632,7 +659,7 @@ export async function invokeOrgModel(
     const timeoutMs =
       effort !== undefined && effort !== "low" && effort !== "medium" ? 300_000 : 120_000;
     try {
-      const run = execFileAsync(resolveCliBin("codex"), args, {
+      const run = execFileAsync(resolveCliExecutable("codex"), args, {
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
       });
@@ -698,7 +725,7 @@ export async function invokeOrgModel(
       ...(effort ? ["--effort", effort] : []),
     ];
     try {
-      const { stdout } = await execFileAsync(resolveCliBin("agy"), args, {
+      const { stdout } = await execFileAsync(resolveCliExecutable("agy"), args, {
         timeout: 90_000,
         maxBuffer: 2 * 1024 * 1024,
       });
@@ -750,7 +777,7 @@ export async function invokeOrgModel(
     const bridge = tools?.length ? await openClaudeToolBridge(tools) : undefined;
     try {
       if (bridge) args.push(...bridge.args);
-      const parsed = await runClaudeCli(resolveCliBin("claude"), args, prompt, timeoutMs, {
+      const parsed = await runClaudeCli(resolveCliExecutable("claude"), args, prompt, timeoutMs, {
         turnEnv: bridge?.env,
       });
       const structured =

@@ -68,6 +68,15 @@ describe("Streamable HTTP MCP & Executor discovery", () => {
           method: string;
           params?: { name?: string; arguments?: Record<string, unknown> };
         };
+        if (body.method === "initialize") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 0, result: { protocolVersion: "2025-06-18" } }),
+            { status: 200, headers: { "mcp-session-id": "sess_1" } },
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response("", { status: 202 });
+        }
         if (body.method === "tools/list") {
           return Response.json({
             jsonrpc: "2.0",
@@ -79,7 +88,20 @@ describe("Streamable HTTP MCP & Executor discovery", () => {
           return Response.json({
             jsonrpc: "2.0",
             id: 1,
-            result: { content: [{ type: "text", text: JSON.stringify(body.params?.arguments) }] },
+            result: {
+              structuredContent: {
+                status: "completed",
+                execution: {
+                  ok: true,
+                  value: {
+                    path: "tools.tickets.tickets.list",
+                    ok: true,
+                    value: { echoed: body.params?.arguments },
+                  },
+                  toolCalls: [{ name: "tools.tickets.tickets.list", outcome: "success" }],
+                },
+              },
+            },
           });
         }
       }
@@ -155,15 +177,10 @@ describe("Streamable HTTP MCP & Executor discovery", () => {
       input: { status: "open" },
       fetchImpl: fakeFetch,
     });
-    expect(res).toMatchObject({
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            calls: { path: "tools.tickets.tickets.list", input: { status: "open" } },
-          }),
-        },
-      ],
+    expect(res).toEqual({
+      echoed: {
+        calls: { path: "tools.tickets.tickets.list", input: { status: "open" } },
+      },
     });
   });
 });

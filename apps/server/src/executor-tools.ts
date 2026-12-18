@@ -21,9 +21,7 @@ export function mcpVaultKey(
   const slug = serverId.replace(/[^a-zA-Z0-9_-]/g, "");
   if (!slug) return "";
   const connector = `mcp:${slug}`;
-  if (scope === "service") {
-    return companyConnectorVaultKey(connector);
-  }
+  if (scope === "service") return companyConnectorVaultKey(connector);
   const owner = ownerUserId?.trim() ?? "";
   return owner ? personalConnectorVaultKey(owner, connector) : "";
 }
@@ -39,13 +37,9 @@ export function readMcpToken(
 }
 
 function isValidExecutorInput(args: Record<string, unknown>): boolean {
-  if (!args || typeof args !== "object" || Array.isArray(args)) {
-    return false;
-  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
   for (const key of Object.keys(args)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") {
-      return false;
-    }
+    if (key === "__proto__" || key === "constructor" || key === "prototype") return false;
   }
   try {
     return JSON.stringify(args).length <= 32_768;
@@ -61,10 +55,6 @@ function checkGoalOwner(ctx: ExecutorToolContext, owner: string): void {
   }
 }
 
-// Exposes enabled read-only Executor tools as ordinary GoalTools.
-// Shared goals see company ("service") Executor connections only; private goals see
-// owner personal connections first, then company. Every call rechecks owner, scope,
-// enabled state, token, and live Executor read-only metadata before invoking `call`.
 export function executorGoalTools(
   ctx: ExecutorToolContext,
   owner: string,
@@ -82,8 +72,7 @@ export function executorGoalTools(
     if (server.kind !== "executor" || server.status !== "connected") continue;
     if (!isPrivate && server.scope !== "service") continue;
     if (server.scope === "personal" && server.ownerUserId !== owner) continue;
-    const initialToken = readMcpToken(ctx.secretVault, server.scope, server.id, owner);
-    if (server.hasToken && !initialToken) continue;
+    if (server.hasToken && !readMcpToken(ctx.secretVault, server.scope, server.id, owner)) continue;
 
     for (const tool of server.tools) {
       if (!tool.enabled || tool.effect !== "read") continue;
@@ -95,11 +84,12 @@ export function executorGoalTools(
 
       const boundServerId = server.id;
       const boundScope = server.scope;
+      const canonical = norm.canonical;
       tools.push({
         name: goalToolName,
         effect: "read",
         scope: boundScope,
-        description: tool.description || `${server.name} · ${norm.canonical}`,
+        description: tool.description || `${server.name} · ${canonical}`,
         inputSchema: tool.inputSchema || "{}",
         validate: isValidExecutorInput,
         async execute(args) {
@@ -107,19 +97,14 @@ export function executorGoalTools(
           if (!isPrivate && boundScope !== "service") {
             throw new GoalConflict("Executor tool scope is not allowed for this goal.");
           }
-          const liveServers = getMcpServers(
-            boundScope,
-            boundScope === "personal" ? owner : undefined,
-          );
-          const liveServer = liveServers.find(
+          const ownerId = boundScope === "personal" ? owner : undefined;
+          const liveServer = getMcpServers(boundScope, ownerId).find(
             (s) => s.id === boundServerId && s.kind === "executor" && s.status === "connected",
           );
           if (!liveServer) {
             throw new GoalConflict("Executor connection is no longer connected.");
           }
-          const liveTool = liveServer.tools.find(
-            (t) => normalizeExecutorToolPath(t.name)?.canonical === norm.canonical,
-          );
+          const liveTool = liveServer.tools.find((t) => t.name === canonical);
           if (!liveTool || !liveTool.enabled || liveTool.effect !== "read") {
             throw new GoalConflict("Executor tool is disabled.");
           }
@@ -132,7 +117,7 @@ export function executorGoalTools(
           const liveMeta = await lookupExecutorToolMetadata({
             url: liveServer.url,
             ...(liveToken ? { token: liveToken } : {}),
-            path: norm.canonical,
+            path: canonical,
             fetchImpl: boundedFetch,
           });
           if (!liveMeta || liveMeta.effect !== "read") {
@@ -141,7 +126,7 @@ export function executorGoalTools(
           return invokeExecutorReadTool({
             url: liveServer.url,
             ...(liveToken ? { token: liveToken } : {}),
-            path: norm.canonical,
+            path: canonical,
             input: args,
             fetchImpl: boundedFetch,
           });

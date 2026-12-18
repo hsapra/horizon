@@ -402,7 +402,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(defRes.status).toBe(200);
     expect(cp.getState().defaultSandboxPoolId).toBe(pool.id);
 
-    // Connect Linear MCP preset -> all tools start disabled -> read tool can be enabled, write tool is rejected
+    // Connect Linear MCP preset -> all tools start disabled; non-Executor toggle is rejected
     const mcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
       method: "POST",
       headers: authHeaders(cp.adminToken),
@@ -414,19 +414,13 @@ describe("@horizon/server live control plane integration", () => {
     };
     expect(linear.tools.every((t) => t.enabled === false)).toBe(true);
 
-    const writeToggle = await fetch(`${baseUrl}/api/mcp/servers/linear/tools`, {
-      method: "PATCH",
-      headers: authHeaders(cp.adminToken),
-      body: JSON.stringify({ toolName: "update_issue", enabled: true }),
-    });
-    expect(writeToggle.status).toBe(400);
-
-    const readToggle = await fetch(`${baseUrl}/api/mcp/servers/linear/tools`, {
+    const toggleRes = await fetch(`${baseUrl}/api/mcp/servers/linear/tools`, {
       method: "PATCH",
       headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ toolName: "list_issues", enabled: true }),
     });
-    expect(readToggle.status).toBe(200);
+    expect(toggleRes.status).toBe(400);
+    expect(await toggleRes.json()).toMatchObject({ error: "unsupported_server_kind" });
 
     const listMcp = (await (
       await fetch(`${baseUrl}/api/mcp/servers`, { headers: authHeaders(cp.adminToken) })
@@ -435,8 +429,7 @@ describe("@horizon/server live control plane integration", () => {
       servers: { id: string; tools: { name: string; enabled: boolean }[] }[];
     };
     expect(listMcp.presets).toHaveLength(5);
-    expect(listMcp.servers[0]?.tools.find((t) => t.name === "list_issues")?.enabled).toBe(true);
-    expect(listMcp.servers[0]?.tools.find((t) => t.name === "update_issue")?.enabled).toBe(false);
+    expect(listMcp.servers[0]?.tools.every((t) => t.enabled === false)).toBe(true);
 
     // Microsoft Teams webhook check succeeds
     const teamsRes = await fetch(`${baseUrl}/api/connectors/test`, {

@@ -1,5 +1,105 @@
 # Horizon convergence validation
 
+## Post-convergence checkpoint · 6db515a
+
+The starting point was the green draft #55 at `bcd2209`. The following changes
+are separate. Immutable finding events identify lesson versions. The view
+resolves the confirmed model receipt and authenticated reading. Owners can
+share a reviewed version or withdraw it. An approved recipient, including an
+older goal, must have access to the same source, tools, metrics, sample size
+and cadence. New decisions recheck access. Replaying a paid decision uses its
+recorded advice. A prediction is checked only against the next fresh close
+within the approved interval. A mismatch suppresses that version. Prose stays
+unverified. No new tables, queues, packages or background jobs.
+
+**Transfer test.** One Sonnet training run on a private simulated book
+recorded three allocations, followed by an explicit request for a quantitative
+lesson. Freeze the last hypothesis, finding 59, before evaluation. Its three
+observations were correct. All used four slots, so extra rescues and fewer
+sales were perfectly confounded. The developer knew the missing counterfactual.
+Even without action CX loses 5.4 points a week. Each rescue offsets 1.8.
+Sales have no direct effect. The new [failure fixtures](../../apps/server/src/retention-world.test.ts)
+reproduce two choices to stop at the target. Both slipped from 45 to 39.6.
+Continuing from those same checkpoints kept 45 and reached the revenue target.
+
+One trial per arm and book. Pass requires final annual recurring revenue (ARR)
+≥ $1.9M and CX ≥ 45 at **every** close. Each close averages two daily samples.
+Breaches count trials that recovered before the end / trials ending below 45.
+Usage is summed subscription-equivalent USD including simulated operations.
+
+| Environment | Initial advice | Pass | Mean final ARR | Breaches | Calls | Usage |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Stable | None | 1/6 | $1,919,833 | 2 / 3 | 44 | $0.501 |
+| Stable | Discovered | 4/6 | $1,920,167 | 0 / 2 | 44 | $0.559 |
+| Stable | Developer | 6/6 | $1,978,500 | 0 / 0 | 50 | $0.626 |
+| Late change | None | 1/3 | $1,936,333 | 0 / 2 | 23 | $0.263 |
+| Late change | Discovered | 1/3 | $1,932,333 | 0 / 2 | 22 | $0.266 |
+| Late change | Developer | 2/3 | $1,981,667 | 0 / 1 | 24 | $0.290 |
+| One more decision | None | 0/3 | $1,956,333 | 0 / 3 | 31 | $0.396 |
+| One more decision | Discovered | 2/3 | $1,935,000 | 0 / 1 | 31 | $0.416 |
+| One more decision | Developer | 1/3 | $1,998,333 | 0 / 2 | 27 | $0.353 |
+
+Training and 36 new goals ran through the production gateway in separate
+SQLite files with unique principals. The paused donor was reopened for review,
+then reopened again for the fresh goal. All 608 operations reconciled,
+307 model calls and 75 writes, $3.821536 total, zero held. One discovery
+is reused, not 36 independent training runs. The developer rule was in the
+objective. The learned text first appeared after approval. Its exact revision
+reached 85/85 shared investigation inputs and zero control inputs. On book 1
+the lead cited the lesson twice and used one sale and three rescues both weeks.
+ARR rose from $1.88M to $1.969M while CX held at 46.8. The fresh arm ended
+at $1.990M but dropped to 43.2 before recovering to 45. In a separate fork,
+a later independent close of 41.4 contradicted the donor forecast of 46.8 and
+ended sharing. This extra check used one call ($0.015244). This rejects that
+prediction, without proving or disproving the entire explanation.
+
+The late change repeats books 4, 5 and 8 with 1.8 more points of weekly
+pressure after week one. It first appears at the final close. On new books
+9, 10 and 12 the agents had one further decision. All nine selected four
+rescues. That could only hold CX steady. Six had already breached. These
+results suggest a benefit to protection in stable settings, with no evidence
+of durable cost savings, causal identification or recovery from this change.
+
+**Actual use.** Three Claude CLI drafts on the same 50 public Horizon CI runs
+survived restart. The investigator compared against 86 seconds in 7.24 s.
+Improvement targeted 81 seconds with failures ≤2% in 5.74 s. Maintenance
+targeted success ≥80% with median ≤86 seconds in 8.28 s. The three cost
+$0.107356 equivalent. No approvals or external writes. One rationale overstated
+the cancellation pattern. Eight of nine were under the median. These are
+verified baselines, with no demonstrated CI improvement. Authenticated desktop
+and mobile Workbench checks exercised review, denial, withdrawal and restart.
+
+**Other evidence.** Five local V1 journals through 20:35 UTC contained 2,152
+sessions, including 32 traceable receipt reuses. No session had both delivery
+and independent verification flags. Use them only as behavioral evidence.
+The cutoff replay at `e31124c` compares exact prior decisions and hides the
+suffix. Four day-15 patches took the solo case to $1,916,102 / 47.9 and the
+adaptive case to $1,863,102 / 44.3. Corrupting a prefix failed. Removing the
+suffix changed neither result. The mixed-worker test confirmed a waiting task
+kept its identity while a completed assignment needed fresh delegation.
+
+**Reproduce this checkpoint.** Use `6db515a` and the documented Claude
+subscription. Each goal has a $3 ceiling. Inspect training output and select
+a private lesson with a forecast before sharing within the isolated copies.
+Retain negative trials. Replays of older prompts require their matching commit.
+
+```sh
+export HORIZON_RETENTION_DIR="$(mktemp -d)"
+trial=apps/server/src/knowledge-transfer.test.ts
+node_modules/.bin/vitest run "$trial"
+# Replace 59 with the finding sequence you reviewed in this training run.
+export HORIZON_LESSON_SEQ=59
+node_modules/.bin/vitest run "$trial"
+HORIZON_RETENTION_PANEL=paired node_modules/.bin/vitest run "$trial"
+HORIZON_RETENTION_PANEL=response node_modules/.bin/vitest run "$trial"
+# Uses an already cached Docker image with sh and sleep. No pull.
+HORIZON_TEST_OCI_IMAGE=python:3.12-slim node_modules/.bin/vitest run packages/sandbox/src/sandbox.test.ts -t 'real Docker job'
+# At e31124c with the original private #55 trial journal
+HORIZON_REPLAY_FORK=1 HORIZON_REPLAY_REVOPS=/path/to/b-single.sqlite node_modules/.bin/vitest run apps/server/src/goal-replay.test.ts
+```
+
+## Convergence checkpoint · PR #55
+
 18 December 2026 · Runtime experiments at `f187b99583815fb2d6130488f049293373c895c2` on main
 `4ba91a6630284e6947caa87c35c419c44edbf4c8`.
 

@@ -9,7 +9,7 @@ import type {
 } from "../../api/controlPlane";
 import { ProviderLogo } from "../../components/ProviderLogo";
 import { Switch } from "../../components/Switch";
-import { Band, INPUT, Panel, Row, RowButton } from "./Rows";
+import { Band, ConfirmRemoveButton, INPUT, Panel, Row, RowButton } from "./Rows";
 
 const FALLBACK_PRESETS: readonly McpPreset[] = [
   ["linear", "Linear", "Issues, projects, and triage."],
@@ -403,13 +403,14 @@ function ServerRow({
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const canEdit = !readOnly && !offline;
   const isExecutor = server.kind === "executor";
   const tools = server.tools;
   const enabledCount = tools.filter((t) => t.enabled).length;
   const toolCountLabel = `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
 
   async function toggleTool(tool: McpTool) {
-    if (readOnly || offline || !isExecutor || tool.effect !== "read") {
+    if (!canEdit || !isExecutor || tool.effect !== "read") {
       return;
     }
     setBusyTool(tool.name);
@@ -424,7 +425,7 @@ function ServerRow({
   }
 
   async function handleRemove() {
-    if (readOnly || offline) {
+    if (!canEdit) {
       return;
     }
     setRemoving(true);
@@ -453,19 +454,16 @@ function ServerRow({
           </span>
         }
         trailing={
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             <RowButton aria-expanded={open} onClick={() => setOpen((v) => !v)}>
               {open ? "Done" : "Tools"}
             </RowButton>
-            {!readOnly && !offline ? (
-              <button
-                type="button"
+            {canEdit ? (
+              <ConfirmRemoveButton
+                label={`Remove ${server.name}`}
                 disabled={removing}
-                onClick={() => void handleRemove()}
-                className="text-[12px] text-[var(--muted)] hover:text-[var(--danger)] hover:underline disabled:opacity-50"
-              >
-                {removing ? "Removing…" : "Remove"}
-              </button>
+                onConfirm={() => void handleRemove()}
+              />
             ) : null}
           </div>
         }
@@ -494,13 +492,13 @@ function ServerRow({
               {tools.map((tool) => (
                 <li
                   key={tool.name}
-                  className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 py-2"
+                  className="flex min-h-10 items-center justify-between gap-3 py-2"
                 >
-                  <div className="min-w-0 flex-1 basis-44 text-[13px]">
+                  <div className="min-w-0 flex-1 text-[13px]">
                     <span className="font-mono-code break-all text-[12.5px] text-[var(--ink)]">
                       {tool.name}
                     </span>
-                    {!isExecutor ? (
+                    {!isExecutor || tool.effect === "write" ? (
                       <span className="text-[var(--muted)]">
                         {" "}
                         · {tool.effect === "write" ? "Write" : "Read only"}
@@ -515,13 +513,13 @@ function ServerRow({
                   {isExecutor ? (
                     tool.effect === "write" ? (
                       <span className="shrink-0 text-[12px] text-[var(--muted)]">
-                        Not available (write)
+                        Not available
                       </span>
                     ) : (
                       <Switch
                         checked={tool.enabled}
                         label={`${tool.enabled ? "Disable" : "Enable"} ${tool.name}`}
-                        disabled={offline || readOnly || busyTool === tool.name}
+                        disabled={!canEdit || busyTool === tool.name}
                         onChange={() => void toggleTool(tool)}
                       />
                     )

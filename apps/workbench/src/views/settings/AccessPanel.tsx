@@ -520,13 +520,14 @@ export function AccessPanel({
                   </div>
                 </div>
                 {isAdmin && !offline ? (
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:shrink-0">
                     <SelectField
                       aria-label={`Team for ${member.name}`}
                       value={member.team}
                       disabled={isBusy}
                       onChange={(e) => void handleUpdateMember(member.id, { team: e.target.value })}
-                      className="h-7 py-0 text-[12px]"
+                      wrapperClassName="min-w-0 flex-1 sm:flex-none"
+                      className="h-7 w-full py-0 text-[12px] sm:w-auto"
                     >
                       {!member.team ? <option value="">No team</option> : null}
                       {allTeams.map((t) => (
@@ -544,7 +545,8 @@ export function AccessPanel({
                           role: e.target.value as InviteRole,
                         })
                       }
-                      className="h-7 py-0 text-[12px]"
+                      wrapperClassName="min-w-0 flex-1 sm:flex-none"
+                      className="h-7 w-full py-0 text-[12px] sm:w-auto"
                     >
                       {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
                         <option key={r} value={r}>

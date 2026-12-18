@@ -29,7 +29,7 @@ const TITLES: Record<SetupStep, readonly [string, string]> = {
   ],
   access: [
     "Connect your accounts and invite your team",
-    "Crews you own act as you. Everything here is optional.",
+    "Connect personal or company accounts. Everything here is optional.",
   ],
   crew: ["Set your first goal", "Review the proposal in your workspace."],
 };

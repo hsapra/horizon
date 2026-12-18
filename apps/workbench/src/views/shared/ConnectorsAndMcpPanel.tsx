@@ -12,7 +12,7 @@ import { ProviderLogo } from "../../components/ProviderLogo";
 import { CheckLine, useCheck } from "./CheckLine";
 import { McpPanel } from "./McpPanel";
 import { OAuthConnectorsBand } from "./OAuthConnectorsBand";
-import { Band, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
+import { Band, ConfirmRemoveButton, INPUT, Panel, Ready, Row, RowButton } from "./Rows";
 
 interface SurfaceItem {
   readonly id: ConnectorId;
@@ -287,6 +287,27 @@ export function ConnectorsAndMcpPanel({
     onConnectorChanged?.(id, true);
   }
 
+  function renderBand(title: string, items: readonly SurfaceItem[]) {
+    return (
+      <Band title={title}>
+        {items.map((s) => (
+          <SurfaceRow
+            key={`${activeScope}:${s.id}`}
+            surface={s}
+            scope={activeScope}
+            readOnly={readOnly}
+            ghCli={s.id === "github" && canUseGhCli ? doctor?.githubCli : undefined}
+            api={api}
+            offline={offline}
+            entry={activeStatus[s.id]}
+            onDisconnect={() => void handleDisconnect(s.id, activeScope)}
+            onConnected={(account) => handleConnected(s.id, activeScope, account)}
+          />
+        ))}
+      </Band>
+    );
+  }
+
   return (
     <section aria-labelledby={hideWorkspace ? undefined : "connections-heading"}>
       {!hideWorkspace ? (
@@ -345,22 +366,7 @@ export function ConnectorsAndMcpPanel({
         </p>
       ) : null}
 
-      <Band title="Surfaces">
-        {surfaces.map((s) => (
-          <SurfaceRow
-            key={`${activeScope}:${s.id}`}
-            surface={s}
-            scope={activeScope}
-            readOnly={readOnly}
-            ghCli={s.id === "github" && canUseGhCli ? doctor?.githubCli : undefined}
-            api={api}
-            offline={offline}
-            entry={activeStatus[s.id]}
-            onDisconnect={() => void handleDisconnect(s.id, activeScope)}
-            onConnected={(account) => handleConnected(s.id, activeScope, account)}
-          />
-        ))}
-      </Band>
+      {renderBand("Surfaces", surfaces)}
 
       <OAuthConnectorsBand
         key={`oauth:${activeUserId ?? "anon"}:${activeScope}`}
@@ -372,37 +378,8 @@ export function ConnectorsAndMcpPanel({
         canManageOrgConfig={isAdmin}
       />
 
-      <Band title="Observability">
-        {OBSERVABILITY.map((s) => (
-          <SurfaceRow
-            key={`${activeScope}:${s.id}`}
-            surface={s}
-            scope={activeScope}
-            readOnly={readOnly}
-            api={api}
-            offline={offline}
-            entry={activeStatus[s.id]}
-            onDisconnect={() => void handleDisconnect(s.id, activeScope)}
-            onConnected={(account) => handleConnected(s.id, activeScope, account)}
-          />
-        ))}
-      </Band>
-
-      <Band title="Business">
-        {BUSINESS.map((s) => (
-          <SurfaceRow
-            key={`${activeScope}:${s.id}`}
-            surface={s}
-            scope={activeScope}
-            readOnly={readOnly}
-            api={api}
-            offline={offline}
-            entry={activeStatus[s.id]}
-            onDisconnect={() => void handleDisconnect(s.id, activeScope)}
-            onConnected={(account) => handleConnected(s.id, activeScope, account)}
-          />
-        ))}
-      </Band>
+      {renderBand("Observability", OBSERVABILITY)}
+      {renderBand("Business", BUSINESS)}
 
       <McpPanel
         key={`mcp:${activeUserId ?? "anon"}:${activeScope}`}
@@ -444,6 +421,7 @@ function SurfaceRow({
   const account = entry?.account;
   const ghLogin = ghCli?.login ? `@${ghCli.login.replace(/^@/, "")}` : undefined;
   const manifest = surface.id === "slack" ? slackAppManifest() : null;
+  const canEdit = !readOnly && !offline;
 
   return (
     <div>
@@ -453,17 +431,14 @@ function SurfaceRow({
         detail={surface.detail}
         trailing={
           connected ? (
-            <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-2 text-[12.5px] text-[var(--ink-secondary)]">
+            <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1.5 text-[12.5px] text-[var(--ink-secondary)]">
               {account ? <span>{account}</span> : null}
               <Ready />
-              {!offline && !readOnly ? (
-                <button
-                  type="button"
-                  onClick={onDisconnect}
-                  className="text-[12px] text-[var(--muted)] hover:text-[var(--danger)] hover:underline"
-                >
-                  Disconnect
-                </button>
+              {canEdit ? (
+                <ConfirmRemoveButton
+                  label={`Disconnect ${surface.name}`}
+                  onConfirm={onDisconnect}
+                />
               ) : null}
             </span>
           ) : readOnly ? (

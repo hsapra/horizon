@@ -1,97 +1,90 @@
-# AGENTS.md — Horizon Engineering Contract
+# AGENTS.md — Horizon V2 Engineering Constitution
 
-This repository is **Horizon**, an open-source, multiplayer harness for persistent, self-improving crews with replay-gated Meta-Loops and pluggable sandboxes.
-
-Every AI coding agent and human contributor working in this repository MUST follow these architectural boundaries, code quality standards, and verification gates.
+This repository branch (`v2`) is a clean-slate rebuild of **Horizon** as a goal-native runtime. Every coding agent and human contributor MUST follow this constitution.
 
 ---
 
-## 1. Repository Map & Package Boundaries
+## 1. Architecture & Boundaries
 
-```text
-horizon/
-├── packages/
-│   ├── core/          # Pure TypeScript domain models, replay contracts, control-arm gate & state transitions (ZERO React or Node-only runtime side effects)
-│   ├── proxy/         # Fail-closed RPC & LLM proxy, Ed25519 capability JWTs, host secret vault, TraceEvent recorder, GitHub/Slack connectors
-│   ├── runtime/       # Durable step checkpoints, transactional outbox, per-entity mailbox, GoalReconciler, FleetKernel
-│   ├── sandbox/       # Apple Container / OCI drivers, plug-and-play SandboxProviderRegistry (E2B, Daytona, HTTP MicroVM, Remote Runner), Python Code-Mode SDK
-│   ├── bus/           # Monotonic replayable Global Event Bus & Two-Layer Inter-Crew NL Delegation
-│   ├── wiki/          # Git-versioned Markdown Org LLM Wiki with deterministic frontmatter RBAC
-│   ├── meta/          # CounterfactualWorld (4-tier mock + separate WorldScheduler), control-arm replay, case mining, mock holdout test, NL bootstrap loop
-│   └── cli/           # Horizon CLI (doctor, start, create, demo)
-├── apps/
-│   ├── server/        # Headless local Control Plane HTTP + SSE server, persistence, Bearer auth, static Workbench serving
-│   ├── desktop/       # Thin native desktop IPC bridge contract
-│   └── workbench/     # Horizon Workbench UI (React + Vite + Tailwind v4). Consumes @horizon/core; never duplicates core domain types
-└── docs/              # System architecture, ADRs, deployment & sandbox plugin guides
-```
+Horizon V2 runs as a single-package TypeScript modular monolith backed by SQLite, separating four responsibilities cleanly:
 
-### Strict Dependency Rules
-1. `packages/core` MUST remain runtime-agnostic (no `react`, no DOM globals, no direct network I/O). It is the single source of truth for Crew, Responsibility, Metric, TraceEvent, SessionRecord, ReplayCase, ReplayVerdict, PromotionGateDecision, HarnessPatch, SandboxPool, Policy, and Inbox contracts.
-2. `apps/workbench` imports domain types and fixtures from `@horizon/core` — never re-declare core entity interfaces inside UI components.
-3. No circular imports between packages or feature modules.
+1. **Control and truth (protected kernel):** Goal contracts, caller identity, scoped grants, deterministic state transitions, resource reservations, and independently accepted evidence. Zero model calls, network I/O, or database I/O inside pure transition logic.
+2. **Execution:** Event-driven scheduler, bounded resumable activations, unified capability gateway, durable intents/receipts (`UNKNOWN` preserved until reconciled), and fail-closed OS isolation.
+3. **Working intelligence:** Revisable strategy, small dynamic organization (single-agent default), scoped freshness-aware knowledge, and progressive determinization under one capability contract.
+4. **Evolution:** Trace-driven immutable candidates, independent held-out experiments, protected promotion gate, and atomic version-pointer rollback.
+
+Do not create empty directories, inert stub CLI commands, or speculative package workspaces ahead of working code.
 
 ---
 
-## 2. Non-Negotiable Architectural Invariants
+## 2. Rules for Coding Agents
 
-1. **Recordable, Auditable Execution First:** Every tool call, inbound trigger, human Inbox resolution, and cross-crew delegation MUST flow through the recordable boundary (`TraceEvent` / `SessionRecord` + Global Event Bus) and persist durable institutional knowledge in the git-versioned Org Wiki (`org-wiki/`), so every decision is auditable and replayable.
-2. **Dual-Plane Hybrid Execution:** Crews combine deterministic code (`scripts/`, `routines/`) with bounded AI skills (`skills/`). Deterministic scripts execute inside isolated, pluggable sandboxes (`SandboxProviderPlugin`) with zero raw credentials or unrestricted internet — all tool and LLM calls route through the fail-closed host proxy (`@horizon/proxy`) using short-lived Ed25519 capability JWTs.
-3. **Multiplayer & Privilege Isolation:**
-   - Org **Service Accounts** run shared background work.
-   - Per-user **Personal Connectors** execute strictly inside that user's scoped sub-session.
-   - Context promotion from `personal` → `shared` domains MUST pass an explicit boundary policy (`deny` | `redact-and-confirm` | `allow-classified`). Background Meta-Loops exclude `scope: "personal"` recordings by default.
-   - Inter-crew communication MUST traverse the monitored **Global Event Bus** and obey explicit peer contracts.
-4. **Safe Self-Improvement (Meta-Loops):** Neither a crew nor a background Meta-Agent may mutate live production `scripts/`, `skills/`, or `policies/` directly. Every change MUST be proposed as a versioned `HarnessPatch`, verified via paired control-arm replay (target + guard cases over `N` trials, with JWT expiry kept on real wall-clock time), and promoted according to policy or routed to the human Inbox. Hard-policy, budget-cap, and connector-scope edits NEVER auto-promote.
-5. **Action Firewall:** All external side effects pass synchronous deterministic policy checks and respect autonomy tiers (`shadow` → `propose` → `guarded` → `autonomous`).
-
----
-
-## 3. Code Quality & Static Verification Gates
-
-Before finishing any task or opening a PR, you MUST run:
-
-```bash
-make check
-```
-
-Which enforces:
-1. `make lint` — Biome static analysis (zero errors, zero warnings on unused imports/vars, strict hooks/a11y/correctness rules).
-2. `make typecheck` — `tsc --noEmit` across all workspaces with `strict: true`, `noUncheckedIndexedAccess: true`, and `noImplicitOverride: true`.
-3. `make test` — Vitest unit & contract tests across `@horizon/core` and app logic.
-4. `make build` — Full production bundle build.
-
-### Coding Standards
-- **TypeScript:** Prefer explicit discriminated unions over loose `string` flags. Never use `any` or `@ts-ignore` (use `unknown` + narrowing).
-- **No Heuristic NLP / Keyword-List Hardcoding:** Never parse, classify, reconcile, or route natural-language prose (user prompts, chat refinements, steering nudges, run summaries, guardrails, `PLAN.md`/`MEMORY.md`, or trigger labels) using stop-word lists (`STOP_WORDS`), bag-of-words overlap, multi-term English intent/negation regexes, or `.includes("<english phrase>")` checks on display strings:
-  - For deterministic system state (budget caps, connector routing, PR URLs, backlog IDs, tool outcomes), check the **typed structured field** directly — never parse a human-readable string.
-  - For tasks that genuinely require understanding natural language (reconciling steering, compacting memory, refining a crew charter, evaluating guardrails), **route through the org's LLM** with typed JSON output validated against real domain state (e.g., org member rosters, enums).
-- **No Destructive Deterministic Fallbacks:** Never ship a crude regex or markdown bullet-scraper fallback that overwrites canonical state (`PLAN.md`, `MEMORY.md`, charters, policies) or stamps reconciliation markers when an LLM is unavailable or errors out. Leave canonical state intact so the next live run retries cleanly, and test LLM-backed paths with a mocked `fetchImpl` rather than inventing fake offline NLP heuristics.
-- **Small, composable modules:** Keep components and domain modules focused and readable. Avoid monolithic files where sub-views or pure helpers can be cleanly separated.
-- **Immutability & Pure Transforms:** State transitions (Inbox resolution, Refining scenario edits, Sandbox reassignment, Meta-Patch promotion) must be pure, predictable functions that emit typed Global Event Bus entries.
-- **Original First-Principles Engineering:** Never copy code from external repositories and never label Horizon architecture, comments, or UI copy with third-party product comparisons. Describe all mechanisms cleanly from first principles.
+- **Design before writing:** State the problem, smallest change, affected invariants, tests, and alternatives. Wait for maintainer approval before making any architectural change.
+- **One scoped change at a time:** No broad multi-session implementations, speculative layers, surprise dependencies, or silent architectural decisions.
+- **Never weaken verification:** Never weaken tests or alter expected outputs merely to get green. Never modify protected graders or holdout fixtures to help a candidate pass.
+- **One authoritative command/effect path:** All protected transitions and side effects flow through the real kernel and gateway. Prompts are never a substitute for permissions or state transitions.
+- **Strict boundaries & determinism:** Validate external inputs at trust boundaries and return typed errors. Never derive canonical state from display strings or Markdown. Avoid hidden globals, wall-clock reads, or unseeded randomness in pure logic; inject clocks and seeded sources.
+- **Honest limitations:** Explicitly state what is not guaranteed (e.g., external provider idempotency, model correctness, environment-blocked tests).
+- **Evidence-backed reporting:** Report exact commands run, observed output, failure cases tested, diff summary, and a concise code walkthrough. Never fabricate test runs.
+- **Human ownership:** Agent generation and review assist the maintainer; the maintainer owns semantics, architecture, and acceptance. No autonomous multi-session implementation.
 
 ---
 
-## 4. UI & Design System Rules (`apps/workbench`)
+## 3. Architectural Changes & Protected Paths
 
-- **Information architecture:** Three layers. *Org* (Inbox, Activity), *Crews* as the hero objects, and *Workspace settings* (sandboxes, models, connectors, team) at the bottom. Home is the Crews board: one card per crew with its goal/KPI progress, what it is executing now, and its guardrails; a guardrail-paused item links straight to that Inbox message. The Inbox is an email-style split pane (filters, unread dots, `j`/`k`, reply composer that auto-advances). New crews are created in a chat, never a form. Every crew has one reversible status in its header (`Active` / `Dry run` / `Paused`) and exactly three tabs: **Live** (nudge bar, waiting on you, goals & KPIs, working now, up next), **Guardrails & Controls** (autonomy mode, guardrails + rule tests, budget & access, collapsed Advanced), and **How it runs** (execution strip, self-improvement with rollback, collapsed harness files). No internal schema IDs or enum names in the main UI.
-- **Palette (calm neutrals, one accent):** Pure white canvas, whisper-cool neutrals matching the sidebar (`--sidebar`, `--surface-*`, `--border*`, `--ink*`, `--muted`, `--faint`), near-black `--primary` buttons. Hierarchy comes from type weight, gray steps, and hairlines, not hue. Color is a rare signal, never decoration: `--accent` (warm orange) for data visualization (chart and sparkline lines with a soft fill), unread/needs-you dots, and focus rings; `--live` only for the single running status dot; `--danger` only for blocked/error. Code diffs always use the red/green convention (`--diff-add`, `--diff-del` + `-ink`). Interactive state uses the accent: selected rows and tabs (`--accent-soft` fill / `--accent` underline), on-toggles, checkboxes, and counts; running spinners use `--live`. Static content and callouts stay neutral. No tinted callout boxes, no colored progress bars. Code vs AI agent is icon + type (`script · $0` vs `agent`). Crew emblems are monochrome tiles. Tokens live in `apps/workbench/src/styles/tokens.css`, OKLCH only, no raw hex in components.
-- **Layout:** Sticky sidebar, breadcrumb top bar (`⌘K`, active user), hairline-divided lists over boxed cards, card radius ≤ 12px, shadows only on overlays. First-run appliance onboarding (`#setup`: Org creation + plug-and-play sandboxes, CLI/API models, Slack/GitHub connectors, first crew chat) and teammate invite join (`#join`) run in a calm sidebar-free single-column shell. Shared primitives in `apps/workbench/src/components/`: `Button`, `Tabs`, `PageHeader`, `StatusDot`, `LiveSpinner`, `Sparkline`, `LineChart`, `Switch`, `DiffReview`, `Count`, `CopyField`, `CrewEmblem`, `ProviderLogo`, `Choice`, `SettingRow`.
-- **Product Register:** Dense, calm, high-contrast operational clarity. Tabular numerals (`tabular-nums`) for all metrics, latencies, costs, and IDs.
-- **Accessibility:** Full keyboard operability for every interactive control, including non-drag fallbacks for sandbox assignment, semantic landmarks, and ≥ 4.5:1 text contrast.
-- **Motion:** Subtle, interruptible transitions (150–220ms) on specific properties only — never `transition: all`. Respect `prefers-reduced-motion`. Animate only things that are actually changing (running-work spinners, progress resolving); no pulsing dots, no entrance animations on in-page content (fades are for overlays like menus and toasts only).
-- **Anti-patterns (do not ship):** all-caps eyebrow labels above headings; badges or dots that carry no information (e.g. a "Live" dot on every card); monospace for anything other than code, paths, IDs, and copyable commands; boxes nested inside bordered boxes (group with spacing and hairlines instead); colored side-stripes as decoration; placeholder avatars or initials circles; numbers written as words in UI copy; gradients, glow, glassmorphism on static cards; light-gray (`--faint`) text for anything a person needs to read; matching shadows on every element (shadows are for overlays only).
+An **architectural change** is anything that alters semantics or authority, including:
+
+- `specs/**`, `src/core/**`, `src/kernel/**`, and protected execution interfaces under `src/runtime/**`
+- DB migrations, schema definitions, and public command/API/capability contracts
+- Sandbox/egress controls, identity/grant rules, evaluator/promoter policies, and holdout graders (`bench/grader/**`)
+- Dependency direction, major dependencies, architecture CI, and invariant tests
+
+### Protected Paths (Conservative Proxy)
+
+- `AGENTS.md`
+- `specs/**`
+- `src/core/**`
+- `src/kernel/**`
+- `src/runtime/**`
+- `bench/grader/**`
+- `docs/decisions/**`
+- `.github/**`
+- `package.json`, `package-lock.json`, `tsconfig.json`, `biome.json`, `vitest.config.ts`
+
+Path matching is a conservative proxy: architectural changes outside these paths still require review. Any protected change requires maintainer sign-off, matching spec/ADR updates, and invariant/contract tests. No agent-controlled CI bypass or override is permitted.
+
 ---
 
-## 5. Common Commands
+## 4. Hard Kernel Size Budget
 
-| Command | Purpose |
-| :--- | :--- |
-| `make setup` | Install workspace dependencies |
-| `make dev` | Start Horizon Workbench on `http://localhost:5173` |
-| `make check` | Run lint + typecheck + test + build (full CI parity) |
-| `make lint-fix` | Auto-fix safe Biome lint & formatting issues |
-| `make doctor` | Verify local Node/npm toolchain & workspace health |
-| `node packages/cli/dist/cli.js start --port 4310` | Start local Control Plane + built Workbench UI on one port |
-| `node packages/cli/dist/cli.js create "<brief>"` | Auto-bootstrap a crew + counterfactual world + Meta-Loop from plain English |
+The protected kernel has a hard ceiling of **2,000 nonblank production TypeScript lines**, covering authority checks, transition/invariant rules, mutation entry points, and any enforcement logic wherever located (do not move enforcement logic out of `src/kernel/` to evade the ceiling).
+
+- Excluded: tests, generated schema types, and adapters containing no enforcement decisions. Pure domain types with no enforcement belong outside the kernel.
+- Changing the ceiling requires an explicit maintainer-approved ADR in `docs/decisions/`.
+- Treat the ceiling as a design forcing function, never an excuse to compress or obscure code.
+
+---
+
+## 5. V1 Porting Policy
+
+V1 (`archive/v1`, tag `v1-final` at `0a8a82a`) is reference code only, never an architectural dependency.
+
+- For any salvaged function or adapter, record: original path and commit SHA, why a working V2 slice needs it, contract/authority impact, compatibility test, and known weaknesses.
+- Copy only the smallest useful unit with relevant tests and attribution.
+- Never port the V1 crew aggregate, crew daemon, duplicated dispatch path, JSON backlog, or Workbench-state canonical model as V2 internals.
+
+---
+
+## 6. PR Size, Verification & Definition of Done
+
+- **Target diff size:** One behavior change per PR, generally under 300 changed production lines (excluding lockfiles, tests, and fixtures). Split competing abstractions and incidental refactors.
+- **Required local gate:** Run `npm run check` (`lint` + `typecheck` + `test`) before finishing any change.
+- **Definition of done:**
+  - Scope and hypothesis are explicit.
+  - Design and code are small and understandable; no unexplained helpers or dependencies.
+  - Both accepted and rejected paths are tested.
+  - Actual commands and results are reported honestly (including any skips or environment limits).
+  - Semantic or behavioral changes are reflected in `specs/` and `docs/decisions/ADR-XXX.md` when applicable.
+  - Recovery/rollback path and real-effect limitations are explicit.
+  - No secrets, protected holdouts, local DBs, or user state committed.
+  - Maintainer review and sign-off recorded.

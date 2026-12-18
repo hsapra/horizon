@@ -1,31 +1,25 @@
-# Dependencies & build outputs
+# Dependencies and build outputs
 node_modules/
 dist/
-build/
 coverage/
-.turbo/
-.vite/
 
-# Local data & runtime state
+# Local runtime state and databases (never commit)
 .horizon/
-*.sqlite
+.horizon-v2/
 *.db
-*.log
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 
-# Environment & secrets
+# Secrets and local environment overrides
 .env
 .env.*
 !.env.example
 
-# OS & editor artifacts
+# Logs and OS junk
+*.log
+npm-debug.log*
 .DS_Store
 Thumbs.db
-*.swp
-.idea/
-.vscode/*
-!.vscode/settings.json
-!.vscode/extensions.json
-
-# Transient local handoff & design reference scratch files
-HANDOFF.md
-docs/design-references/

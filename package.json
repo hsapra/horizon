@@ -1,27 +1,26 @@
 {
   "name": "horizon",
-  "version": "0.1.0",
+  "version": "0.0.1-v2.0",
+  "description": "Horizon V2 — goal-native runtime with deterministic authority boundaries and independent verification",
   "private": true,
-  "description": "Open-source multiplayer harness for persistent, self-improving crews with replay-gated Meta-Loops and pluggable sandboxes.",
-  "license": "Apache-2.0",
   "type": "module",
-  "workspaces": ["packages/*", "apps/*"],
   "engines": {
-    "node": ">=22.0.0"
+    "node": "22.12.0",
+    "npm": "10.9.0"
   },
   "scripts": {
-    "dev": "npm --workspace @horizon/workbench run dev",
-    "build:libs": "npm -w @horizon/core run build && npm -w @horizon/bus -w @horizon/proxy -w @horizon/wiki run build && npm -w @horizon/runtime -w @horizon/sandbox -w @horizon/meta run build && npm -w @horizon/server run build",
-    "build": "npm run build:libs && npm -w @horizon/cli -w @horizon/desktop -w @horizon/workbench run build",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "format": "biome format --write .",
-    "typecheck": "npm run build:libs && npm run typecheck --workspaces --if-present",
-    "test": "vitest run"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run lint && npm run typecheck && npm run test",
+    "horizon": "tsx src/cli/index.ts"
   },
   "devDependencies": {
-    "@biomejs/biome": "^1.9.4",
-    "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "@biomejs/biome": "1.9.4",
+    "@types/node": "22.20.8",
+    "tsx": "4.19.3",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
   }
 }

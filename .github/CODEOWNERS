@@ -1,0 +1,17 @@
+# Horizon V2 Protected Paths
+# Note: CODEOWNERS requests review only; branch protection / rulesets are required
+# to enforce approval and passing status checks on protected branches.
+
+/AGENTS.md @hsapra
+/specs/ @hsapra
+/src/core/ @hsapra
+/src/kernel/ @hsapra
+/src/runtime/ @hsapra
+/bench/grader/ @hsapra
+/docs/decisions/ @hsapra
+/.github/ @hsapra
+/package.json @hsapra
+/package-lock.json @hsapra
+/tsconfig.json @hsapra
+/biome.json @hsapra
+/vitest.config.ts @hsapra

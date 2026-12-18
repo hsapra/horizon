@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "ignore": ["node_modules", "dist", "coverage", "*.min.js"]
+    "ignore": ["node_modules", "dist", "coverage", ".horizon", ".horizon-v2"]
   },
   "formatter": {
     "enabled": true,
@@ -22,13 +22,9 @@
     "enabled": true,
     "rules": {
       "recommended": true,
-      "a11y": {
-        "noSvgWithoutTitle": "off"
-      },
       "correctness": {
         "noUnusedImports": "error",
-        "noUnusedVariables": "error",
-        "useExhaustiveDependencies": "error"
+        "noUnusedVariables": "error"
       },
       "style": {
         "noNonNullAssertion": "error",
@@ -36,13 +32,7 @@
         "useImportType": "error"
       },
       "suspicious": {
-        "noExplicitAny": "error",
-        "noConsole": {
-          "level": "warn",
-          "options": {
-            "allow": ["warn", "error"]
-          }
-        }
+        "noExplicitAny": "error"
       }
     }
   }

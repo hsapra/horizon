@@ -2,6 +2,18 @@
 
 ## PR #56 integration · 18 December 2026
 
+A later three-worker control exposed a temporary reservation bug. Two
+siblings held most of a $3 budget. The third received a $0.004538 cap and
+returned a billed $0.030513 error. The ledger charged the receipt, froze
+further inference and preserved independent observations. At `37e17b0`
+a turn waits for known in-flight reservations before taking a reduced cap.
+Unknown bills still block dispatch. A lost bill, cancellation and normal
+settlement are regression cases. Clean installation and `make check` passed
+366 tests with 11 opt-in skips. A separate Sonnet control completed three
+assigned workers and synthesis in six calls ($0.062, no holds) on a
+$2.0065 goal. This verifies the scheduling fix under contention. It provides
+no evidence for autonomous staffing. The original failed trial still counts.
+
 At `88b4bcf` with the #55 fixes through `dcb2081`, clean `npm ci` and
 `make check` passed 363 tests with 11 opt-in skips. The separate local
 Docker panel passed 12 tests, including job termination. The open Workbench

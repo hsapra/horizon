@@ -128,6 +128,12 @@ export function containerLaunchEnv(options: SandboxStartOptions): NodeJS.Process
 }
 
 export function createContainerDriver(kind: LocalSandboxKind, binary: string): SandboxDriver {
+  const remove = (handle: SandboxHandle) =>
+    execFileAsync(binary, ["rm", "-f", handle.containerName], {
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+
   return {
     kind,
     binary,
@@ -159,17 +165,33 @@ export function createContainerDriver(kind: LocalSandboxKind, binary: string): S
         safeEnvEntries.length > 0
           ? { ...process.env, ...Object.fromEntries(safeEnvEntries) }
           : process.env;
+      const signal = timeoutMs === 0 ? undefined : AbortSignal.timeout(timeoutMs);
       try {
         const { stdout, stderr } = await execFileAsync(
           binary,
           ["exec", ...envFlags, handle.containerName, ...command],
-          { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env: childEnv },
+          { signal, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024, env: childEnv },
         );
         return { exitCode: 0, stdout, stderr, timedOut: false };
       } catch (err) {
+        if (signal?.aborted) {
+          // Stopping the CLI can leave the command running inside the container.
+          // A timed-out sandbox must be discarded before the caller resumes.
+          const removed = await remove(handle).then(
+            () => true,
+            () => false,
+          );
+          return {
+            exitCode: 124,
+            stdout: "",
+            stderr: removed
+              ? "Sandbox timed out and was removed."
+              : "Sandbox timed out. Removal could not be confirmed.",
+            timedOut: true,
+          };
+        }
         const e = err as {
           code?: number | string;
-          killed?: boolean;
           stdout?: string;
           stderr?: string;
         };
@@ -177,14 +199,14 @@ export function createContainerDriver(kind: LocalSandboxKind, binary: string): S
           exitCode: typeof e.code === "number" ? e.code : 1,
           stdout: e.stdout ?? "",
           stderr: e.stderr ?? (err instanceof Error ? err.message : String(err)),
-          timedOut: Boolean(e.killed),
+          timedOut: false,
         };
       }
     },
 
     async stop(handle): Promise<void> {
       try {
-        await execFileAsync(binary, ["rm", "-f", handle.containerName], { timeout: 10_000 });
+        await remove(handle);
       } catch {
         // Container may already be stopped/removed via --rm.
       }

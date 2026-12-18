@@ -1,12 +1,17 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { type HorizonProxyServer, createHorizonProxyServer } from "@horizon/proxy";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildContainerRunArgs, containerLaunchEnv, detectLocalSandboxDriver } from "./drivers.js";
+import {
+  buildContainerRunArgs,
+  containerLaunchEnv,
+  createContainerDriver,
+  detectLocalSandboxDriver,
+} from "./drivers.js";
 import { writePythonSdk } from "./sdk.js";
 
 const execFileAsync = promisify(execFile);
@@ -29,6 +34,32 @@ afterEach(async () => {
 });
 
 describe("@horizon/sandbox isolation invariants & Python Code-Mode integration", () => {
+  it("removes the sandbox on timeout even when the container CLI exits successfully on SIGTERM", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "horizon-timeout-"));
+    cleanupFns.push(() => rmSync(dir, { recursive: true, force: true }));
+    const binary = join(dir, "runtime.cjs");
+    writeFileSync(
+      binary,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "rm") require("node:fs").writeFileSync(__filename + ".removed", args.join(" "));
+if (args[0] === "exec" && args.at(-1) === "slow") {
+  process.on("SIGTERM", () => process.exit(0));
+  setTimeout(() => process.exit(1), 3000);
+}
+`,
+      { mode: 0o700 },
+    );
+    const driver = createContainerDriver("oci", binary);
+    const handle = { id: "trial", containerName: "trial", kind: driver.kind };
+    expect(await driver.exec(handle, ["fast"])).toMatchObject({ exitCode: 0, timedOut: false });
+    expect(await driver.exec(handle, ["slow"], 200)).toMatchObject({
+      exitCode: 124,
+      timedOut: true,
+    });
+    expect(readFileSync(`${binary}.removed`, "utf8")).toBe("rm -f trial");
+  });
+
   it("enforces zero-network, read-only, dropped caps, zero host secret leakage & driver priority", async () => {
     const opts = {
       sandboxId: "run_42",

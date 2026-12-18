@@ -1,5 +1,22 @@
 # Horizon convergence validation
 
+## PR #56 integration · 18 December 2026
+
+At `88b4bcf` with the #55 fixes through `dcb2081`, clean `npm ci` and
+`make check` passed 363 tests with 11 opt-in skips. The separate local
+Docker panel passed 12 tests, including job termination. The open Workbench
+card expired without a refresh. Sharing, withdrawal, owner isolation and
+restart passed at desktop and phone widths. Replaying the twelve earlier
+procedure trials still returned **revise**. A failed program stays disabled
+even though ordinary free lookup failures now let the investigator continue.
+
+A Sonnet subscription recheck of the revised connector verified three draft
+baselines on 50 public CI runs each, then restored all three after restart.
+Investigation proposed 87 seconds against an 86-second median (8.1 s to
+baseline). Improvement targeted 78 seconds (5.9 s). Maintenance held 80%
+success (8.6 s). Usage was $0.117 with nothing held. No goal was activated.
+The investigation target drifted a second above the comparison point.
+
 ## Integrated validation · 18 December 2026
 
 Code at `8405189` on local `post-convergence`. PR #55 was reviewed at `bcd2209`.

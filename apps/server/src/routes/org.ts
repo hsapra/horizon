@@ -85,9 +85,8 @@ export async function handlePublicOrgRoutes(
     const caller = resolveWikiCaller(ctx, req);
     const pages = ctx.wiki.listPages(caller);
     const lint = ctx.wiki.lint(caller);
-    const log = ctx.wiki.readLog(30);
     const schema = ctx.wiki.readSchema();
-    sendJson(res, 200, { pages, lint, log, schema });
+    sendJson(res, 200, { pages, lint, schema });
     return true;
   }
 
@@ -267,6 +266,10 @@ export async function handleMutatingOrgRoutes(
         bodyTeams[0]?.trim() ||
         caller.teams[0] ||
         "general";
+      if (caller.role !== "admin" && !caller.teams.includes(teamName)) {
+        sendJson(res, 403, { error: "team_membership_required" });
+        return true;
+      }
       visibility = `team:${teamName}`;
     }
     try {
@@ -287,7 +290,11 @@ export async function handleMutatingOrgRoutes(
       await ctx.bus.publish({
         topic: "wiki.page.updated",
         sourcePrincipal: `user/${caller.userId}`,
-        targetScope: isPersonal ? `personal/${caller.userId}` : "org",
+        targetScope: isPersonal
+          ? `personal/${caller.userId}`
+          : visibility.startsWith("team:")
+            ? `team/${teamSlug(visibility.slice(5))}`
+            : "org",
         payload: {
           path: page.path,
           title: page.title,
@@ -295,7 +302,9 @@ export async function handleMutatingOrgRoutes(
           ...(isPersonal ? { scope: "personal", ownerUserId: caller.userId } : {}),
         },
       });
-      sendJson(res, 200, { ok: true, page });
+      // Only expose backlinks visible to the caller, as on GET.
+      const visible = ctx.wiki.readPage(page.path, resolveWikiCaller(ctx, req));
+      sendJson(res, 200, { ok: true, page: visible ?? { ...page, backlinks: [] } });
     } catch (err) {
       sendJson(res, 400, { error: err instanceof Error ? err.message : "invalid_wiki_write" });
     }

@@ -668,7 +668,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       call<{
         readonly pages: readonly WikiPageSummary[];
         readonly lint: WikiLintSummary;
-        readonly log: readonly string[];
         readonly schema: string;
       }>("/api/wiki/pages"),
     searchWiki: (q: string) =>
@@ -678,6 +677,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     getWikiPage: (path: string) =>
       call<{ readonly page: WikiPageDetail }>(`/api/wiki/page?path=${encodeURIComponent(path)}`),
     saveWikiPage: (input: {
+      readonly visibility: WikiPageDetail["visibility"];
       readonly path: string;
       readonly title: string;
       readonly body: string;

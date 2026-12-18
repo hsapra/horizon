@@ -302,7 +302,6 @@ function renderWikiMarkdown(body: string, onOpenLink: (target: string) => void) 
 export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: KnowledgeViewProps) {
   const [pages, setPages] = useState<readonly WikiPageSummary[]>([]);
   const [lint, setLint] = useState<WikiLintSummary | null>(null);
-  const [log, setLog] = useState<readonly string[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [detail, setDetail] = useState<WikiPageDetail | null>(null);
   const [query, setQuery] = useState("");
@@ -320,7 +319,6 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
     if (res.ok) {
       setPages(res.data.pages);
       setLint(res.data.lint);
-      setLog(res.data.log);
       setSelectedPath((prev) => prev ?? res.data.pages[0]?.path ?? null);
     }
   }, [api, offline]);
@@ -405,6 +403,7 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
     setBusy("save");
     const res = await api.saveWikiPage({
       path: detail.path,
+      visibility: detail.visibility,
       title: editTitle,
       body: editBody,
     });
@@ -414,7 +413,7 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
       setEditing(false);
       onNotify(`Saved ${detail.path}.`);
       await loadList();
-    }
+    } else onNotify(res.message ?? "Couldn’t save the page.");
   }
 
   return (
@@ -619,21 +618,6 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
                 </p>
               </div>
             )}
-
-            {log.length > 0 ? (
-              <details className="mt-8 border-t border-[var(--border)] pt-4">
-                <summary className="cursor-pointer text-[12.5px] font-medium text-[var(--muted)] hover:text-[var(--ink)]">
-                  Recent wiki log ({log.length})
-                </summary>
-                <ul className="font-mono-code mt-2 space-y-1 text-[11.5px] text-[var(--muted)]">
-                  {log.slice(0, 15).map((entry) => (
-                    <li key={entry} className="break-words leading-snug">
-                      {entry}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            ) : null}
           </section>
         </div>
       </div>

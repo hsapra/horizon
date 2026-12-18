@@ -665,7 +665,17 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(bobPagesRes.status).toBe(200);
     const bobPages = (await bobPagesRes.json()) as { pages: { path: string }[] };
     expect(bobPages.pages.some((p) => p.path === written.page.path)).toBe(false);
-    expect(bobPages.pages.some((p) => p.path === "sales/q4-quota.md")).toBe(false);
+    expect(JSON.stringify(bobPages)).not.toContain("sales/q4-quota");
+    expect(JSON.stringify(bobPages)).not.toContain("alice-private-deal");
+    const edit = (token: string, path: string, visibility: string) =>
+      fetch(`${baseUrl}/api/wiki/page`, {
+        method: "PUT",
+        headers: authHeaders(token),
+        body: JSON.stringify({ path, visibility, title: "Edit", body: "New content" }),
+      });
+    expect((await edit(bob.token, "notes/./alice-private-deal", "personal")).status).toBe(400);
+    expect((await edit(bob.token, written.page.path, "org-shared")).status).toBe(400);
+    expect((await edit(bob.token, "sales/q4-quota", "team:Sales")).status).toBe(403);
 
     const bobSearchRes = await fetch(`${baseUrl}/api/wiki/search?q=cobalt-viper`, {
       headers: spoofHeaders,
@@ -687,6 +697,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(aliceSearchRes.status).toBe(200);
     const aliceSearch = (await aliceSearchRes.json()) as { hits: { path: string }[] };
     expect(aliceSearch.hits.some((h) => h.path === written.page.path)).toBe(true);
+    expect((await edit(alice.token, written.page.path, written.page.visibility)).status).toBe(200);
     expect(aliceSearch.hits.some((h) => h.path === "sales/q4-quota.md")).toBe(true);
   });
 

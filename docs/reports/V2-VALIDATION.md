@@ -1,6 +1,6 @@
 # Horizon convergence validation
 
-18 December 2026 · Code `f187b99583815fb2d6130488f049293373c895c2` on main
+18 December 2026 · Runtime experiments at `f187b99583815fb2d6130488f049293373c895c2` on main
 `4ba91a6630284e6947caa87c35c419c44edbf4c8`.
 
 **Conclusion.** Horizon resumes investigations and can act through scoped tools.
@@ -118,7 +118,7 @@ on unseen cases. Autonomous retention requires a real runtime choice first.
 - CLI, Workbench and desktop use one server scheduler. Removed the fleet daemon,
   second ledger, polling and webhook activations, background model loops,
   legacy UI and obsolete session metric. Five SQLite tables remain. Production
-  TypeScript under app/package src fell by 37,570 lines against main, excluding
+  TypeScript under app/package src fell by 37,578 lines against main, excluding
   tests, test fixtures and declarations. The protected-file check counts 1,672
   nonblank lines. [GoalTool](../../packages/runtime/src/goal-tools.ts) reuses
   existing descriptors and adds executable argument validation, fixed cost
@@ -126,7 +126,10 @@ on unseen cases. Autonomous retention requires a real runtime choice first.
 - Clean install and local `make check` passed with 319 tests and three opt-in
   cases skipped. The suite is smaller after retiring daemon tests. The 180-day
   invariant simulation uses a fixture model. Chromium checked setup, creation,
-  revision, reload and settings at widths 1430 and 390. The compiled CLI with
+  revision, reload and settings at widths 1430 and 390. A subsequent wiki
+  isolation fix passed the full local suite and a browser edit preserving
+  personal scope. Shared views no longer expose the host's raw wiki log.
+  The compiled CLI with
   real Claude and synthetic connector responses resumed after server restart,
   50% to 0% failures at one minute, five model calls, two reads, $0.052865.
   Source changes were supplied externally. Production goal tools are read-only.

@@ -25,6 +25,15 @@ describe("@horizon/wiki Markdown LLM Wiki & frontmatter RBAC", () => {
   it("writes Markdown pages with frontmatter and auto-maintains index.md and append-only log.md", () => {
     const { dir, wiki } = tempWiki();
 
+    expect(() =>
+      wiki.writePage("notes/private", {
+        title: "Personal notes",
+        visibility: "personal:owner",
+        ownerCrew: "writer",
+        tags: ["tag\nvisibility: org-shared"],
+        body: "private",
+      }),
+    ).toThrow("Invalid page metadata");
     wiki.writePage("playbooks/renewal-discounts", {
       title: "Renewal Discounts",
       visibility: "org-shared",

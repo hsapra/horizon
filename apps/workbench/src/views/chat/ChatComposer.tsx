@@ -71,21 +71,23 @@ export function ChatComposer(props: ChatComposerProps) {
         </div>
 
         <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
-          <SelectField
-            aria-label="Crew scope"
-            value={goalId ?? ""}
-            disabled={pending}
-            onChange={(e) => onGoalChange(e.target.value || null)}
-            wrapperClassName="min-w-0 flex-1 max-w-[280px]"
-            className="w-full truncate"
-          >
-            <option value="">All crews</option>
-            {goals.map((goal) => (
-              <option key={goal.id} value={goal.id}>
-                {goal.objective}
-              </option>
-            ))}
-          </SelectField>
+          <div className="min-w-0 flex-1 max-w-[280px]">
+            <SelectField
+              aria-label="Crew scope"
+              value={goalId ?? ""}
+              disabled={pending}
+              onChange={(e) => onGoalChange(e.target.value || null)}
+              wrapperClassName="w-full"
+              className="w-full truncate"
+            >
+              <option value="">All crews</option>
+              {goals.map((goal) => (
+                <option key={goal.id} value={goal.id}>
+                  {goal.objective}
+                </option>
+              ))}
+            </SelectField>
+          </div>
 
           <button
             type="button"

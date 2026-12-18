@@ -144,7 +144,7 @@ export function goalTools(ctx: SourceContext, owner: string, source: GoalSource)
           nowSec: Math.floor(Date.now() / 1000),
           args: { repo, state, limit: 10 },
         });
-        if (!response.ok) throw new GoalConflict("Connector unavailable.");
+        if (!response.ok) throw new Error("Connector unavailable.");
         return response.result;
       },
     }));

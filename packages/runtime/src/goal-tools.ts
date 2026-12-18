@@ -67,12 +67,17 @@ export async function invokeTool(
     key,
     write ? "tool.write.v1" : "tool.read.v1",
     { reading, operationId, ...request },
-    async () => ({
-      operationId,
-      tool: call.tool,
-      args: call.args,
-      result: await def.execute(call.args, operationId),
-    }),
+    async () => {
+      const receipt = { operationId, tool: call.tool, args: call.args };
+      try {
+        return { ...receipt, result: await def.execute(call.args, operationId) };
+      } catch (error) {
+        // The attempt still uses a call slot. Never send connector diagnostics
+        // or turn an authority failure or an uncertain effect into an observation.
+        if (write || grant.costMicroUsd || error instanceof GoalConflict) throw error;
+        return { ...receipt, result: { ok: false, error: "read_failed" } };
+      }
+    },
     undefined,
     assignment,
     grant.costMicroUsd,

@@ -1008,3 +1008,52 @@ it("repeats only an interrupted free source read after restart", async () => {
   expect(runtime.list("owner")[0]).toMatchObject({ id: draft.id, proposal, heldMicroUsd: 0 });
   expect(read).toHaveBeenCalledTimes(2);
 });
+
+it("records a sanitized failure for a free investigation read and lets the model try another source", async () => {
+  const tool = (name: string, execute: GoalTool["execute"]): GoalTool => ({
+    name,
+    scope: "personal",
+    effect: "read",
+    validate: () => true,
+    execute,
+  });
+  const denied = vi.fn(async () => {
+    throw new Error("403 owner-secret");
+  });
+  const { open, infer, path } = fixture(() => [
+    tool("private", denied),
+    tool("public", async () => 17),
+  ]);
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  const read = (tool: string) => charge(JSON.stringify({ type: "tool_call", tool, args: {} }));
+  infer
+    .mockResolvedValueOnce(read("private"))
+    .mockResolvedValueOnce(read("public"))
+    .mockResolvedValueOnce(finding("17 parcels inspected"));
+  const result = await runtime.command("owner", id, "approve", 1);
+  expect(result.blocker).toBeUndefined();
+  expect(result.readings.at(-1)?.finding).toBe("17 parcels inspected");
+  const input = JSON.parse(infer.mock.calls.at(-1)?.[0].messages[1]?.content ?? "{}");
+  expect(input.observations).toMatchObject([
+    { tool: "private", result: { ok: false, error: "read_failed" } },
+    { tool: "public", result: 17 },
+  ]);
+  expect(denied).toHaveBeenCalledOnce();
+  await runtime.close();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    expect(
+      db.prepare("SELECT 1 FROM events WHERE instr(data,'owner-secret') > 0").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT count(*) n FROM operations WHERE status='confirmed' AND capability='tool.read.v1'",
+        )
+        .get()?.n,
+    ).toBe(2);
+  } finally {
+    db.close();
+  }
+});

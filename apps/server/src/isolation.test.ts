@@ -1308,6 +1308,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       secretVault: vault,
       nowSec: 1,
       userId: "alice",
+      isPrivate: true,
     };
     expect(await invokeLiveTool({ ...params, userId: "charlie" })).toEqual({ ok: false });
     expect(await invokeLiveTool({ ...params, isPrivate: false })).toEqual({ ok: false });

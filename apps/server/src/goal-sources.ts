@@ -48,7 +48,7 @@ export function goalSources(
   ctx: SourceContext,
   owner: string,
   context: string,
-  isPrivate = true,
+  isPrivate: boolean,
 ): GoalSource[] {
   checkOwner(ctx, owner);
   const choices: GoalSource[] = [];
@@ -75,7 +75,7 @@ export function goalSources(
   return choices;
 }
 
-function authorize(ctx: SourceContext, owner: string, source: GoalSource, isPrivate = true) {
+function authorize(ctx: SourceContext, owner: string, source: GoalSource, isPrivate: boolean) {
   checkOwner(ctx, owner);
   const prefix = [github, githubV1].find((id) => source.id.startsWith(id));
   const repo = prefix && source.id.slice(prefix.length);
@@ -89,7 +89,7 @@ export function checkGoalSource(
   ctx: SourceContext,
   owner: string,
   source: GoalSource | null,
-  isPrivate = true,
+  isPrivate: boolean,
 ): void {
   if (source) authorize(ctx, owner, source, isPrivate);
   else checkOwner(ctx, owner);
@@ -99,7 +99,7 @@ export async function readGoalEvidence(
   ctx: SourceContext,
   owner: string,
   source: GoalSource,
-  isPrivate = true,
+  isPrivate: boolean,
 ): Promise<readonly GoalSample[]> {
   const { repo, token, legacy } = authorize(ctx, owner, source, isPrivate);
   const samples: GoalSample[] = [];
@@ -133,7 +133,7 @@ export function goalTools(
   ctx: SourceContext,
   owner: string,
   source: GoalSource,
-  isPrivate = true,
+  isPrivate: boolean,
 ): GoalTool[] {
   const access = authorize(ctx, owner, source, isPrivate);
   const tools: GoalTool[] = createGitHubConnectorTools({

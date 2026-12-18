@@ -19,6 +19,10 @@ type ParsedAudienceResult =
   | { readonly ok: true; readonly present: true; readonly audience: CrewAudience | null }
   | { readonly ok: false; readonly error: Record<string, unknown> };
 
+function isStringList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
 function parseAudienceInput(
   raw: unknown,
   field: "viewers" | "editors",
@@ -27,74 +31,41 @@ function parseAudienceInput(
 ): ParsedAudienceResult {
   if (raw === undefined) return { ok: true, present: false };
   if (raw === null) return { ok: true, present: true, audience: null };
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    return { ok: false, error: { error: "invalid_audience", field } };
-  }
-  const rec = raw as Record<string, unknown>;
-  for (const key of Object.keys(rec)) {
-    if (key !== "memberIds" && key !== "teams" && key !== "everyone") {
-      return { ok: false, error: { error: "invalid_audience", field } };
-    }
-  }
-  if (rec.everyone !== undefined && typeof rec.everyone !== "boolean") {
-    return { ok: false, error: { error: "invalid_audience", field } };
-  }
+  const rec =
+    typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
   if (
-    rec.memberIds !== undefined &&
-    (!Array.isArray(rec.memberIds) || rec.memberIds.some((id) => typeof id !== "string"))
-  ) {
-    return { ok: false, error: { error: "invalid_audience", field } };
-  }
-  if (
-    rec.teams !== undefined &&
-    (!Array.isArray(rec.teams) || rec.teams.some((t) => typeof t !== "string"))
+    !rec ||
+    Object.keys(rec).some((k) => k !== "memberIds" && k !== "teams" && k !== "everyone") ||
+    (rec.everyone !== undefined && typeof rec.everyone !== "boolean") ||
+    (rec.memberIds !== undefined && !isStringList(rec.memberIds)) ||
+    (rec.teams !== undefined && !isStringList(rec.teams))
   ) {
     return { ok: false, error: { error: "invalid_audience", field } };
   }
 
   const state = ctx.getState();
-  const knownMemberIds = new Set(state.orgMembers.map((m) => m.id));
-  const rawMemberIds = (rec.memberIds as readonly string[] | undefined) ?? [];
-  const validMemberIds: string[] = [];
-  for (const id of rawMemberIds) {
-    const clean = id.trim();
-    if (!clean) continue;
-    if (!knownMemberIds.has(clean)) {
-      return { ok: false, error: { error: "unknown_member", field, memberId: clean } };
-    }
-    validMemberIds.push(clean);
-  }
-
+  const knownMembers = new Set(state.orgMembers.map((m) => m.id));
   const canonicalTeams = new Map<string, string>();
-  for (const team of ctx.getOrgMeta().teams) {
+  for (const team of [...ctx.getOrgMeta().teams, ...state.orgMembers.flatMap(memberTeams)]) {
     const slug = teamSlug(team);
     if (slug && !canonicalTeams.has(slug)) canonicalTeams.set(slug, team);
   }
-  for (const member of state.orgMembers) {
-    for (const team of memberTeams(member)) {
-      const slug = teamSlug(team);
-      if (slug && !canonicalTeams.has(slug)) canonicalTeams.set(slug, team);
-    }
-  }
-  const rawTeams = (rec.teams as readonly string[] | undefined) ?? [];
-  const validTeams: string[] = [];
-  for (const t of rawTeams) {
-    const clean = t.trim();
-    const slug = teamSlug(clean);
-    if (!clean || !slug) continue;
+  const memberIds = (rec.memberIds ?? []).map((id) => id.trim()).filter(Boolean);
+  const badMember = memberIds.find((id) => !knownMembers.has(id));
+  if (badMember)
+    return { ok: false, error: { error: "unknown_member", field, memberId: badMember } };
+  const teams: string[] = [];
+  for (const rawTeam of rec.teams ?? []) {
+    const slug = teamSlug(rawTeam);
+    if (!slug) continue;
     const canonical = canonicalTeams.get(slug);
-    if (!canonical) {
-      return { ok: false, error: { error: "unknown_team", field, team: clean } };
-    }
-    validTeams.push(canonical);
+    if (!canonical)
+      return { ok: false, error: { error: "unknown_team", field, team: rawTeam.trim() } };
+    teams.push(canonical);
   }
 
   const normalized = normalizeCrewAudience(
-    {
-      memberIds: validMemberIds,
-      teams: validTeams,
-      ...(rec.everyone === true ? { everyone: true } : {}),
-    },
+    { memberIds, teams, ...(rec.everyone === true ? { everyone: true } : {}) },
     ownerId,
   );
   return { ok: true, present: true, audience: normalized ?? null };
@@ -144,11 +115,6 @@ export function createGoalRoutes(ctx: RouteContext) {
     if (!caller) return;
     const person = { userId: caller.userId, teams: caller.teams, role: caller.role };
     if (path === "/api/goals" && method === "GET") return sendJson(res, 200, runtime.list(person));
-    const singleMatch = /^\/api\/goals\/([0-9a-f-]+)$/.exec(path);
-    if (singleMatch?.[1] && method === "GET") {
-      const goal = runtime.get(person, singleMatch[1]);
-      return goal ? sendJson(res, 200, goal) : sendJson(res, 404, { error: "not_found" });
-    }
 
     const accessMatch = /^\/api\/goals\/([0-9a-f-]+)\/access$/.exec(path);
     if (accessMatch?.[1] && method === "PATCH") {
@@ -217,7 +183,7 @@ export function createGoalRoutes(ctx: RouteContext) {
         const nextEditors = editors.present ? (editors.audience ?? undefined) : undefined;
         if (
           isPrivateCrew({ owner: caller.userId, viewers: nextViewers, editors: nextEditors }) &&
-          runtime.get(person, shareCopyMatch[1])?.owner === caller.userId
+          runtime.access(shareCopyMatch[1])?.owner === caller.userId
         ) {
           return sendJson(res, 400, {
             error: "shared_audience_required",

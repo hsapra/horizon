@@ -33,10 +33,10 @@ export interface SessionStoreOptions {
 
 export function roleFromLabel(label: string): SessionRole {
   const lower = label.trim().toLowerCase();
-  if (lower.includes("admin") || lower.includes("owner")) {
+  if (lower === "org admin" || lower === "admin") {
     return "admin";
   }
-  if (lower.includes("builder")) {
+  if (lower === "crew builder" || lower === "builder" || lower === "vp revops (builder)") {
     return "builder";
   }
   return "member";

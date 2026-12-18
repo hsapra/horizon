@@ -658,11 +658,6 @@ export function openGoalRuntime(options: Options) {
         | undefined;
       return row ? goalAccessOf(row) : null;
     },
-    get(actor: GoalActor, id: string): Goal | null {
-      const row = db.prepare("SELECT * FROM goals WHERE id=?").get(id) as Activation | undefined;
-      if (!row || crewAccessLevel(goalAccessOf(row), asPerson(actor)) === "none") return null;
-      return inspect(row);
-    },
     list(actor: GoalActor) {
       const person = asPerson(actor);
       return db

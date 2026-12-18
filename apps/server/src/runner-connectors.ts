@@ -13,7 +13,7 @@ export function resolveScopedConnectorSecret(
   secretVault: EncryptedHostVault,
   connectorId: string,
   userId: string,
-  isPrivate = true,
+  isPrivate: boolean,
 ): string | undefined {
   const connector = connectorId.trim();
   if (!connector) return undefined;
@@ -38,9 +38,9 @@ export async function invokeLiveTool(params: {
   readonly secretVault: EncryptedHostVault;
   readonly nowSec: number;
   readonly userId: string;
-  readonly isPrivate?: boolean;
+  readonly isPrivate: boolean;
 }) {
-  const { def, crewId, runId, userId, nowSec, args, isPrivate = true } = params;
+  const { def, crewId, runId, userId, nowSec, args, isPrivate } = params;
   if (def.effect !== "read") return { ok: false } as const;
   const secret = resolveScopedConnectorSecret(params.secretVault, def.connector, userId, isPrivate);
   if (!secret) return { ok: false } as const;

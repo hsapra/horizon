@@ -31,7 +31,7 @@ function fixture() {
 it("only offers explicit HTTPS repository links and rechecks membership and connection scope", async () => {
   const { ctx, state } = fixture();
   ctx.secretVault.setNamed("personal:other:github", "other");
-  expect(() => goalSources(ctx, owner, url)).toThrow("Connect");
+  expect(() => goalSources(ctx, owner, url, true)).toThrow("Connect");
   const slot = `personal:${owner}:github`;
   ctx.secretVault.setNamed(slot, "personal");
   expect(() => goalSources(ctx, owner, url, false)).toThrow("company GitHub");
@@ -45,6 +45,7 @@ it("only offers explicit HTTPS repository links and rechecks membership and conn
       ctx,
       owner,
       "CI/CD acme/app http://github.com/me/app https://example.com/a/b https://github.com/a/.. https://github.com.evil.test/a/b",
+      true,
     ),
   ).toEqual([]);
   expect(
@@ -52,12 +53,13 @@ it("only offers explicit HTTPS repository links and rechecks membership and conn
       ctx,
       owner,
       `${url}/pull/0 ${url}/pull/5/files ${url}/actions/../other ${url}/actions/runs/2 ${url}/pull/5?repo=other/app https://github.com/Acme/../actions`,
+      true,
     ),
   ).toEqual([]);
-  const choices = goalSources(ctx, owner, `Inspect [CI](${url})\n${url}/`);
+  const choices = goalSources(ctx, owner, `Inspect [CI](${url})\n${url}/`, true);
   expect(choices.map((s) => s.id)).toEqual(["github.actions.v2:acme/app"]);
-  expect(goalSources(ctx, owner, `[checks](${url}/actions/)`)).toEqual(choices);
-  expect(goalSources(ctx, owner, `${url}/pull/5.`)).toEqual(choices);
+  expect(goalSources(ctx, owner, `[checks](${url}/actions/)`, true)).toEqual(choices);
+  expect(goalSources(ctx, owner, `${url}/pull/5.`, true)).toEqual(choices);
   expect(ctx.fetchImpl).not.toHaveBeenCalled();
   const source = choices[0];
   if (!source) throw new Error("No source");
@@ -78,7 +80,7 @@ it("only offers explicit HTTPS repository links and rechecks membership and conn
       ),
     }),
   );
-  const samples = await readGoalEvidence(ctx, owner, source);
+  const samples = await readGoalEvidence(ctx, owner, source, true);
   expect(new Headers(ctx.fetchImpl.mock.calls[0]?.[1]?.headers).get("authorization")).toBe(
     "Bearer personal",
   );
@@ -91,18 +93,18 @@ it("only offers explicit HTTPS repository links and rechecks membership and conn
   expect(samples.map((s) => s.values.failureRate)).toEqual([0, 100, 100, 100, 0]);
   expect(samples.at(-1)?.values.successRate).toBe(100);
   ctx.secretVault.deleteNamed(slot);
-  await expect(readGoalEvidence(ctx, owner, source)).rejects.toThrow("Connect");
-  expect(() => checkGoalSource(ctx, owner, source)).toThrow("Connect");
+  await expect(readGoalEvidence(ctx, owner, source, true)).rejects.toThrow("Connect");
+  expect(() => checkGoalSource(ctx, owner, source, true)).toThrow("Connect");
   state.orgMembers = [];
-  expect(() => checkGoalSource(ctx, owner, null)).toThrow("no longer");
-  expect(() => goalSources(ctx, owner, url)).toThrow("no longer");
+  expect(() => checkGoalSource(ctx, owner, null, true)).toThrow("no longer");
+  expect(() => goalSources(ctx, owner, url, true)).toThrow("no longer");
   expect(ctx.fetchImpl).toHaveBeenCalledTimes(1);
 });
 
 it("excludes unstarted runs from every new metric while preserving approved v1 windows", async () => {
   const { ctx } = fixture();
   ctx.secretVault.setNamed(`personal:${owner}:github`, "personal");
-  const [source] = goalSources(ctx, owner, url);
+  const [source] = goalSources(ctx, owner, url, true);
   if (!source) throw new Error("Missing source");
   const rows = ["success", "failure", "cancelled", "success", "skipped", "action_required"].map(
     (conclusion, i) => {
@@ -120,7 +122,7 @@ it("excludes unstarted runs from every new metric while preserving approved v1 w
     },
   );
   ctx.fetchImpl.mockImplementation(async () => Response.json({ workflow_runs: rows }));
-  const current = await readGoalEvidence(ctx, owner, source);
+  const current = await readGoalEvidence(ctx, owner, source, true);
   expect(current.map((r) => r.id)).toEqual(["4:1", "3:1", "2:1", "1:1"]);
   expect(measure(source, "successRate", current)).toBe(50);
   expect(measure(source, "failureRate", current)).toBe(25);
@@ -132,14 +134,14 @@ it("excludes unstarted runs from every new metric while preserving approved v1 w
     id: "github.actions.v1:acme/app",
     label: "GitHub Actions · acme/app · All branches",
   };
-  const old = await readGoalEvidence(ctx, owner, pinned);
+  const old = await readGoalEvidence(ctx, owner, pinned, true);
   expect(old.map((r) => r.id)).toEqual(["6:1", "5:1", "4:1", "3:1", "2:1", "1:1"]);
   expect(measure(pinned, "successRate", old)).toBeCloseTo(100 / 3);
   expect(measure(pinned, "medianMinutes", old)).toBe(2);
   ctx.fetchImpl.mockResolvedValueOnce(Response.json({ workflow_runs: rows.slice(4) }));
-  expect(await readGoalEvidence(ctx, owner, source)).toEqual([]);
+  expect(await readGoalEvidence(ctx, owner, source, true)).toEqual([]);
   expect(() =>
-    checkGoalSource(ctx, owner, { ...source, id: "github.actions.v3:acme/app" }),
+    checkGoalSource(ctx, owner, { ...source, id: "github.actions.v3:acme/app" }, true),
   ).toThrow("Unknown");
 });
 
@@ -285,9 +287,9 @@ it("pins connector reads to the approved repository and rechecks the owner's cre
   const { ctx } = fixture();
   const slot = `personal:${owner}:github`;
   ctx.secretVault.setNamed(slot, "scoped-secret");
-  const [source] = goalSources(ctx, owner, url);
+  const [source] = goalSources(ctx, owner, url, true);
   if (!source) throw new Error("Missing source");
-  const tools = goalTools(ctx, owner, source);
+  const tools = goalTools(ctx, owner, source, true);
   expect(tools.map((t) => t.effect)).toEqual(["read", "read"]);
   const tool = tools.find((t) => t.name === "github.listIssues");
   expect(tool?.validate({ state: "open", repo: "someone/else" })).toBe(false);

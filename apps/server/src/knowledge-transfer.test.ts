@@ -1,18 +1,18 @@
 import { createHash } from "node:crypto";
-import { constants, copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   type CaseRunSummary,
   type Goal,
   type GoalLesson,
-  type GoalSample,
   evaluatePromotionGate,
 } from "@horizon/core";
 import type { LlmChatRequest } from "@horizon/proxy";
 import { type GoalTool, openGoalRuntime } from "@horizon/runtime";
 import { expect, it } from "vitest";
 import { runTrial } from "./test/goal-trial.js";
+import records from "./test/retention-failure.json" with { type: "json" };
 import { retention, retentionBrief, retentionContract, retentionSource } from "./test/retention.js";
 
 const directory = process.env.HORIZON_RETENTION_DIR;
@@ -20,7 +20,6 @@ const review = Number(process.env.HORIZON_LESSON_SEQ);
 const panel = process.env.HORIZON_RETENTION_PANEL ?? "initial";
 const extended = panel === "extended";
 const history = panel === "history" || extended;
-const archive = process.env.HORIZON_RETENTION_HISTORY;
 const training = history ? "review" : "diagnostic";
 const followup = panel === "paired" || panel === "history";
 const response = panel === "response";
@@ -39,37 +38,17 @@ const diagnose = `Investigate this settled portfolio against USD 1,900,000 and a
 using the latest two daily closes every 168 hours. Read the previous team's decision history.
 Explain the observed outcome and uncertainty. Include one reusable procedure as a lesson for
 a future team facing the same objective. The book is closed. Take no actions.`;
-const sha = (input: string | Buffer) => createHash("sha256").update(input).digest("hex");
+const sha = (input: string) => createHash("sha256").update(input).digest("hex");
 
-// Only the closed M6 shared-3 synthetic book. Omit the earlier donor, provider
-// metadata, the postmortem after the last close and all counterfactual outcomes.
+// M6 shared transfer-3, projected after verifying nine receipt hashes against
+// the synthetic journal SHA-256 483646b38b2839d7675402ee2ec62a9a72f7c832732ec67301d501d480dd9155.
 function failedBook() {
-  if (!archive || existsSync(`${archive}-wal`))
-    throw new Error("Use the closed M6 shared-3 journal.");
-  expect(sha(readFileSync(archive))).toBe(
-    "483646b38b2839d7675402ee2ec62a9a72f7c832732ec67301d501d480dd9155",
+  expect(sha(JSON.stringify(records))).toBe(
+    "13dc7c84bb781b4837699f3e4ed1470d438d3e9c3943f540d5ca54ad0c5fd2f4",
   );
-  const db = new DatabaseSync(archive, { readOnly: true });
-  try {
-    const rows = db
-      .prepare(`SELECT e.seq,o.capability,o.receipt,json_extract(e.data,'$.receiptHash') hash
-      FROM events e JOIN operations o ON o.goal=e.goal AND o.revision=e.revision AND o.key=json_extract(e.data,'$.key')
-      JOIN goals g ON g.id=e.goal AND g.revision=e.revision
-      WHERE g.owner='operator' AND g.state='paused' AND g.objective=? AND e.kind='receipt'
-      AND o.status='confirmed' AND e.seq BETWEEN 72 AND 93 ORDER BY e.seq`)
-      .all(retentionBrief);
-    expect(rows.map((r) => r.seq)).toEqual([72, 74, 76, 78, 80, 82, 86, 89, 93]);
-    const records = rows.map(({ seq, capability, receipt, hash }) => {
-      expect(sha(String(receipt))).toEqual(hash);
-      const { samples, content, tool, result } = JSON.parse(String(receipt));
-      const data: unknown = samples ?? (tool ? { tool, result } : JSON.parse(content));
-      return { seq, capability, data };
-    });
-    const samples = records.at(-1)?.data as GoalSample[];
-    return { records, samples };
-  } finally {
-    db.close();
-  }
+  const samples = records.at(-1)?.data;
+  if (!Array.isArray(samples)) throw new Error("Missing final close.");
+  return { records, samples };
 }
 
 // Pin the same source catalog for transfer. After opening the evidence
@@ -191,7 +170,22 @@ function freeze(goal: Goal) {
   return sha(JSON.stringify([goal.id, goal.revision, candidate]));
 }
 
-it.skipIf(!archive)("isolates the historical review from the next book", async () => {
+it("reproduces the archived decisions and each independent close", async () => {
+  const world = retention("transfer-3", 2, 28);
+  for (const [index, { seq, data }] of failedBook().records.entries()) {
+    if (Array.isArray(data)) {
+      expect(await world.read()).toEqual(data);
+    } else if (data.type === "tool_call") {
+      const tool: GoalTool | undefined = world.tools.find((t) => t.name === data.tool);
+      if (!tool || !data.args || !tool.validate(data.args))
+        throw new Error(`Invalid call at ${seq}`);
+      const result = await tool.execute(data.args, `replay-${seq}`);
+      expect({ tool: tool.name, result }).toEqual(records[index + 1]?.data);
+    } else if (data.finding) world.advance();
+  }
+});
+
+it("isolates the historical review from the next book", async () => {
   const reviewer = scopedBook(retention(training), failedBook());
   const recipient = scopedBook(retention("unscored"));
   expect(reviewer.tools.map((t) => t.name)).toEqual(recipient.tools.map((t) => t.name));
@@ -219,24 +213,21 @@ async function reference({ messages }: LlmChatRequest) {
 
 // First run without a lesson number. Inspect the original journal before
 // authorizing one exact discovery in isolated copies of that training run.
-// For HORIZON_RETENTION_PANEL=history set HORIZON_RETENTION_HISTORY to the M6
-// shared-3 file for review. Set HORIZON_LESSON_SEQ and HORIZON_REVIEW_HASH from
-// that review to run the matched panel in the same HORIZON_RETENTION_DIR.
-// For panel=extended use the same review number and hash with a copy of
-// train/review-single.sqlite in a fresh directory. Never reopen the archive.
+// Run HORIZON_RETENTION_PANEL=history with a fresh HORIZON_RETENTION_DIR.
+// Set HORIZON_LESSON_SEQ and HORIZON_REVIEW_HASH from the reviewed result
+// to evaluate the history and extended panels against that frozen procedure.
 it.skipIf(!directory)(
   "measures a frozen discovery on fresh books",
   async () => {
     if (!directory) return;
-    if (extended && (archive || review !== 18 || !process.env.HORIZON_REVIEW_HASH))
-      throw new Error("The 98-day panel requires frozen procedure 18 and no history feed.");
+    if (extended && (!review || !process.env.HORIZON_REVIEW_HASH))
+      throw new Error("The 98-day panel requires a reviewed procedure.");
     const replay = process.env.HORIZON_REPLAY_FROM;
     if (replay && (panel !== "history" || !review))
       throw new Error("Replay requires a frozen history panel.");
     const cases: CaseRunSummary[] = [];
     const cost = { fresh: 0, shared: 0 };
     const score = { fresh: 0, shared: 0 };
-    if (archive && !history) throw new Error("Set HORIZON_RETENTION_PANEL=history.");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     async function trial(
       seed: string,

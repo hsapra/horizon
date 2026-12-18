@@ -252,6 +252,14 @@ export function openGoalRuntime(options: Options) {
       }
       const previous = before.readings.at(-1);
       if (task.state === "active" && (changed || !previous?.finding)) {
+        // A free measurement can advance without creating work that cannot run.
+        const { unresolved, overrun } = store.balance(task.id);
+        if (unresolved || overrun)
+          throw new GoalConflict(
+            overrun
+              ? "An earlier charge exceeded its reservation."
+              : "An earlier charge is unresolved.",
+          );
         const baseline = store.evidence(task, source, proposal.sampleSize, "baseline");
         if (!baseline) throw new GoalConflict("Original source evidence is missing.");
         const prior = changed ? previous : before.readings.at(-2);

@@ -985,6 +985,8 @@ it.each(["timeout", "overrun"])(
       spentMicroUsd: blocked.spentMicroUsd,
       nextCheckAt: 3 * DAY,
       health: "on_track",
+      tasks: [],
+      blocker: expect.stringContaining("earlier charge"),
       readings: [{ value: 50 }, { value: 0 }],
     });
     expect(infer).toHaveBeenCalledTimes(2);

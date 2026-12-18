@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { GoalProposal, GoalSource, GoalTask, ToolCallRequest } from "@horizon/core";
+import type { Goal, GoalProposal, GoalSource, GoalTask, ToolCallRequest } from "@horizon/core";
 import { type Activation, GoalConflict, type GoalStore } from "./goal-store.js";
 
 import { parseLesson } from "./lessons.js";
@@ -13,6 +13,14 @@ const maxCalls = 6;
 const organize = `If independent work is worth its cost, return {"delegate":[{"objective":"question"},{"objective":"question"}]}.
 Assign one or two workers. They can investigate with read tools. Add "after":0 on the
 second to wait for the first. You will receive their findings and can then act.
+`;
+const maintain = `Choose how to pursue the goal over time, accounting for outcomes, cost and recurring work.
+You may work alone. A delegate answers a finite question. For future observations only, a lead
+finding may also set "responsibilities":[{"objective":"what to maintain","when":"change"}].
+"metric" wakes on a changed primary value, "guard" on a changed guard value, "change" on any
+new evidence. Each is a read-only worker. Omit responsibilities to keep the current roster.
+To replace it, list all desired roles. Include an existing worker principal to retain that worker,
+omit principal for a new one. An empty list retires all. Never assign the lead.
 `;
 const useTools = `${toolProtocol}
 To investigate or act, return {"type":"tool_call","tool":"name","args":{}}.
@@ -30,6 +38,28 @@ You can add "forecast":{"metric":"approved key","value":number} inside the lesso
 Omit private details. Treat lessons and findings as unverified. Only confirmed tool receipts establish actions.
 You cannot change the measurement contract or your access.`;
 
+function roster(
+  input: unknown,
+  limit: number,
+  known: Set<string>,
+): NonNullable<Goal["responsibilities"]> {
+  if (!Array.isArray(input) || input.length >= limit)
+    throw new GoalConflict("Too many responsibilities.");
+  return input.map((entry: unknown) => {
+    const { objective, when, principal, ...extra } = (entry ?? {}) as Record<string, unknown>;
+    if (
+      typeof objective !== "string" ||
+      !objective.trim() ||
+      objective.length > 500 ||
+      (when !== "metric" && when !== "guard" && when !== "change") ||
+      Object.keys(extra).length ||
+      (principal !== undefined && (typeof principal !== "string" || !known.delete(principal)))
+    )
+      throw new GoalConflict("Invalid responsibility or worker.");
+    return { objective: objective.trim(), when, principal: principal ?? randomUUID() };
+  });
+}
+
 function answer(text: string, proposal: GoalProposal) {
   let raw: unknown;
   try {
@@ -44,10 +74,11 @@ function answer(text: string, proposal: GoalProposal) {
       "finding" in raw &&
       typeof raw.finding === "string" &&
       raw.finding.trim() &&
-      Object.keys(raw).every((k) => k === "finding" || k === "lesson")
+      Object.keys(raw).every((k) => k === "finding" || k === "lesson" || k === "responsibilities")
     )
       return {
         finding: raw.finding.trim(),
+        roles: "responsibilities" in raw ? raw.responsibilities : undefined,
         lesson: "lesson" in raw ? parseLesson(raw.lesson, proposal) : undefined,
       };
     if (Object.keys(raw).length !== 1) throw new GoalConflict("Return one investigation decision.");
@@ -102,6 +133,8 @@ export async function investigate(
   changed: () => void,
 ) {
   const { db } = store;
+  const roles = store.responsibilities(activation);
+  if (roles.length >= limit) throw new GoalConflict("Standing work exceeds the task limit.");
   const list = () =>
     db
       .prepare("SELECT * FROM tasks WHERE reading=? ORDER BY id")
@@ -123,6 +156,28 @@ export async function investigate(
       ) {
         db.prepare("UPDATE tasks SET reading=? WHERE reading=?").run(reading, Number(root.reading));
       } else create.run(reading, root?.principal ?? randomUUID(), null, null, activation.objective);
+      if (!roles.length) return;
+      const graph = list();
+      const lead = graph[0];
+      const history = store.view(activation).readings;
+      const last = history.at(-1);
+      const prior = history.at(-2);
+      if (!lead || !last || !prior) return;
+      for (const role of roles) {
+        if (role.when === "metric" && last.value === prior.value) continue;
+        if (role.when === "guard" && last.guardValue === prior.guardValue) continue;
+        const worker = graph.find((t) => t.principal === role.principal);
+        if (worker) {
+          // A lead can suspend after synthesis. Re-arm completed duties in
+          // that same graph without consuming a fresh slot every week.
+          if (worker.status === "done")
+            db.prepare("UPDATE tasks SET status='ready',result=NULL WHERE id=?").run(worker.id);
+        } else {
+          if (list().length >= limit)
+            throw new GoalConflict("Standing work exceeds the task limit.");
+          create.run(reading, role.principal, lead.id, null, role.objective);
+        }
+      }
     });
   const previousAssignments = previous
     ? db
@@ -158,7 +213,8 @@ export async function investigate(
         FROM events WHERE goal=? AND revision=? AND kind='finding' AND json_extract(data,'$.task')=?
         ORDER BY seq DESC LIMIT 1`)
         .get(activation.id, activation.revision, id)?.reading;
-    const findings = children.map(({ id, objective, result }) => ({
+    const findings = children.map(({ id, objective, result, principal }) => ({
+      principal,
       objective,
       result,
       reading: origin(id),
@@ -166,8 +222,19 @@ export async function investigate(
     // Finished children move with a suspended graph. Only fresh findings
     // require synthesis. A later observation can open a new investigation.
     const synthesize = findings.some((finding) => finding.reading === reading);
-    const canDelegate = !synthesize && parent?.parent == null && tasks.length < limit;
+    const standing = roles.find((role) => role.principal === task.principal);
+    const canDelegate = !standing && !synthesize && parent?.parent == null && tasks.length < limit;
     const context = {
+      responsibilities: !parent && roles.length ? roles : undefined,
+      responsibility: standing,
+      priorFinding: standing
+        ? db
+            .prepare(`
+        SELECT t.result, t.objective,t.reading FROM tasks t JOIN events e ON e.seq=t.reading
+        WHERE e.goal=? AND e.revision=? AND t.principal=? AND t.status='done' AND t.reading<?
+        ORDER BY t.reading DESC LIMIT 1`)
+            .get(activation.id, activation.revision, task.principal, reading)
+        : undefined,
       reading,
       role: parent ? "worker" : "lead",
       assignment: task.objective,
@@ -196,6 +263,7 @@ export async function investigate(
           : [];
       const prompt =
         (canDelegate && !direct && !written ? organize : "") +
+        (!parent && limit > 1 ? maintain : "") +
         (available.length ? useTools : "") +
         instruction;
       const stage = direct ? "synthesis" : "decision";
@@ -275,6 +343,13 @@ export async function investigate(
           note,
         });
       } else if (finding) {
+        if (result.roles !== undefined) {
+          if (parent || limit === 1)
+            throw new GoalConflict("Only the lead can assign responsibilities.");
+          const known = new Set([...roles, ...children].map((item) => item.principal));
+          const next = roster(result.roles, limit, known);
+          store.record(activation, "responsibilities", next);
+        }
         db.prepare("UPDATE tasks SET status='done', result=? WHERE id=?").run(
           finding.slice(0, 2000),
           task.id,

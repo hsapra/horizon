@@ -1220,3 +1220,84 @@ it("never checks a prediction with stale data or publishes a changed provider re
   expect(runtime.list("a")[0]?.lessons).toBeUndefined();
   expect(() => runtime.review("a", id, 1, Number(goal.lessons?.[0]?.seq), "share")).toThrow();
 });
+
+it("wakes only matching responsibilities and preserves workers when duties merge across restarts", async () => {
+  const { open, clock, read, infer } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Protect shipments");
+  const staff = (responsibilities: unknown[]) =>
+    charge(JSON.stringify({ finding: "Observing.", responsibilities }));
+  infer.mockResolvedValueOnce(
+    staff([
+      { objective: "Inspect packaging", when: "metric" },
+      { objective: "Track late deliveries", when: "guard" },
+    ]),
+  );
+  const initial = await runtime.command("owner", id, "approve", 1);
+  const [packaging, delays] = initial.responsibilities ?? [];
+  if (!packaging || !delays) throw new Error("No standing workers");
+  expect(initial.tasks).toHaveLength(1);
+  const step = async (condition: string) => {
+    await runtime.close();
+    runtime = open();
+    clock.day++;
+    read.mockResolvedValueOnce(samples(clock.day, condition));
+    infer.mockClear();
+    await runtime.runDue();
+    return infer.mock.calls.map(([req]) => JSON.parse(req.messages[1]?.content ?? "{}"));
+  };
+  expect((await step("delivered")).map((c) => c.principal)).toEqual([
+    packaging.principal,
+    expect.any(String),
+  ]);
+  expect((await step("late")).map((c) => c.principal)).toEqual([
+    delays.principal,
+    expect.any(String),
+  ]);
+  expect(await step("late")).toHaveLength(1);
+  infer
+    .mockResolvedValueOnce(finding("Packaging secure."))
+    .mockResolvedValueOnce(finding("On time."))
+    .mockResolvedValueOnce(
+      staff([
+        { principal: delays.principal, objective: "Maintain both shipping checks", when: "change" },
+      ]),
+    );
+  const both = await step("damaged");
+  expect(both).toHaveLength(3);
+  expect(both[0]?.priorFinding.result).toContain("Compare");
+  expect(both[1]?.principal).toBe(delays.principal);
+  infer.mockResolvedValueOnce(finding("All checked.")).mockResolvedValueOnce(staff([]));
+  const merged = await step("damaged");
+  expect(merged[0]).toMatchObject({
+    principal: delays.principal,
+    assignment: "Maintain both shipping checks",
+    priorFinding: { result: "On time." },
+  });
+  expect(merged[1].findings).toHaveLength(1);
+  expect(runtime.list("owner")[0]?.responsibilities).toBeUndefined();
+  expect(await step("delivered")).toHaveLength(1);
+});
+
+it("does not let workers grant standing authority or the lead nominate foreign principals", async () => {
+  const { open, clock, infer } = fixture();
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Protect shipments");
+  const entry = { objective: "Monitor delays", when: "change" };
+  const reply = (role: unknown) =>
+    charge(JSON.stringify({ finding: "Ready", responsibilities: [role] }));
+  infer.mockResolvedValueOnce(reply({ ...entry, principal: "foreign" }));
+  expect((await runtime.command("owner", id, "approve", 1)).blocker).toContain(
+    "Invalid responsibility",
+  );
+  clock.day++;
+  infer.mockResolvedValueOnce(reply(entry));
+  const goal = await runtime.command("owner", id, "check", 1);
+  expect(goal.responsibilities).toHaveLength(1);
+  clock.day++;
+  infer.mockResolvedValueOnce(reply(entry));
+  const blocked = await runtime.command("owner", id, "check", 1);
+  expect(blocked.blocker).toContain("Only the lead");
+  expect(blocked.responsibilities).toEqual(goal.responsibilities);
+  expect((await runtime.command("owner", id, "cancel", 1)).responsibilities).toBeUndefined();
+});

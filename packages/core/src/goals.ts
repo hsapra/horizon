@@ -74,6 +74,11 @@ export interface GoalLesson {
 }
 
 export interface Goal {
+  readonly responsibilities?: readonly {
+    readonly principal: string;
+    readonly objective: string;
+    readonly when: "metric" | "guard" | "change";
+  }[];
   readonly lessons?: readonly GoalLesson[];
   readonly tasks?: readonly GoalTask[];
   readonly id: string;

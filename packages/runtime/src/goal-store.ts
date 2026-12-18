@@ -60,6 +60,7 @@ type EventKind =
   | "proposal"
   | "reading"
   | "delegate"
+  | "responsibilities"
   | "suspend"
   | "finding"
   | "share"
@@ -172,13 +173,18 @@ export class GoalStore {
     return Number(result.lastInsertRowid);
   }
 
-  latest(task: Activation, kind: "proposal" | "approve" | "source") {
+  latest(task: Activation, kind: "proposal" | "approve" | "source" | "responsibilities") {
     const row = this.db
       .prepare(
         "SELECT data FROM events WHERE goal=? AND revision=? AND kind=? ORDER BY seq DESC LIMIT 1",
       )
       .get(task.id, task.revision, kind);
     return row ? (JSON.parse(String(row.data)) as unknown) : null;
+  }
+
+  responsibilities(task: Activation) {
+    if (task.state !== "active" && task.state !== "paused") return [];
+    return (this.latest(task, "responsibilities") as Goal["responsibilities"]) ?? [];
   }
 
   source(task: Activation) {
@@ -329,7 +335,9 @@ export class GoalStore {
       source && proposal && last && readings.length === points.length && (draft || approved);
     const invalid = proposal && !valid;
     const { spentMicroUsd, heldMicroUsd } = this.balance(id);
+    const roles = this.responsibilities(task);
     return {
+      ...(valid && roles.length ? { responsibilities: roles } : {}),
       id,
       revision,
       state,

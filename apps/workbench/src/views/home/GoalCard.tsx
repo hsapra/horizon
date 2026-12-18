@@ -216,6 +216,23 @@ export function GoalCard({
           </ul>
         </details>
       )}
+      {!!goal.responsibilities?.length && (
+        <details>
+          <summary className="cursor-pointer font-medium">
+            Standing responsibilities · {goal.responsibilities.length}
+          </summary>
+          {goal.responsibilities.map(({ principal, objective, when }) => (
+            <p key={principal} className="mt-2">
+              {objective} ·{" "}
+              {when === "change"
+                ? "New evidence"
+                : when === "metric"
+                  ? "Metric changes"
+                  : "Guard changes"}
+            </p>
+          ))}
+        </details>
+      )}
       {tasks.length > 1 && (
         <details>
           <summary className="cursor-pointer font-medium">

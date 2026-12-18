@@ -473,7 +473,6 @@ describe("@horizon/server live control plane integration", () => {
       "/api/crews/plan",
       `/api/crews/${encodeURIComponent(crew.id)}/tick`,
       `/api/crews/${encodeURIComponent(crew.id)}/meta-loop`,
-      "/api/chat",
       "/api/inbox/a/resolve",
       "/api/oauth/gmail/poll",
       "/api/wiki/bootstrap",

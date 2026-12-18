@@ -18,6 +18,7 @@ import {
   savePersistedData,
   serveStaticAsset,
 } from "./persistence.js";
+import { createChatRoutes } from "./routes/chat.js";
 import {
   InvalidJsonError,
   PayloadTooLargeError,
@@ -412,6 +413,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   };
 
   const goals = createGoalRoutes(ctx);
+  const chat = createChatRoutes(ctx, goals);
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
@@ -479,6 +481,10 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       if (path === "/api/goals" || path.startsWith("/api/goals/")) {
         await goals.handle(req, res, method, path);
+        return;
+      }
+      if (path === "/api/chat") {
+        await chat.handle(req, res, method);
         return;
       }
       if (method === "GET" && path === "/api/state") {

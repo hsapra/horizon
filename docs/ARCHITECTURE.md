@@ -28,7 +28,9 @@ flowchart TD
 1. [The route](../apps/server/src/routes/goals.ts) takes the principal from the
    live hydrated session. A builder or admin creates a goal with an objective
    and optional reader/steerer audiences (private by default). Members granted
-   read or steer access on a goal can inspect or steer it; the owner alone
+   read or steer access on a goal can inspect or steer it (active and paused
+   goals accept `steer` feedback that feeds later decisions without changing
+   approved targets, budget, tools, access or approval); the owner alone
    changes access, cancels, shares a copy, or shares/withdraws lessons. No
    caller controls the owner, readings, status or operation key.
 2. [The scheduler](../packages/runtime/src/goals.ts) creates a draft with a

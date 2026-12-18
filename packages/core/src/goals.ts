@@ -109,7 +109,15 @@ export interface Goal {
   readonly heldMicroUsd: number;
 }
 
-export const goalActions = ["approve", "revise", "check", "pause", "resume", "cancel"] as const;
+export const goalActions = [
+  "approve",
+  "revise",
+  "steer",
+  "check",
+  "pause",
+  "resume",
+  "cancel",
+] as const;
 export type GoalAction = (typeof goalActions)[number];
 export const GOAL_BUDGET_MICRO_USD = 5_000_000;
 export const TURN_BUDGET_MICRO_USD = 1_000_000;

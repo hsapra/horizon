@@ -212,7 +212,10 @@ export function createGoalRoutes(ctx: RouteContext) {
         !Number.isSafeInteger(revision) ||
         revision < 1 ||
         (budgetMicroUsd !== undefined && (action !== "approve" || !isGoalBudget(budgetMicroUsd))) ||
-        (feedback !== undefined &&
+        (action === "steer" &&
+          (typeof feedback !== "string" || !feedback.trim() || feedback.length > 2000)) ||
+        (action !== "steer" &&
+          feedback !== undefined &&
           (action !== "revise" || typeof feedback !== "string" || feedback.length > 2000))
       )
         return sendJson(res, 400, { error: "invalid_command" });
@@ -221,7 +224,7 @@ export function createGoalRoutes(ctx: RouteContext) {
         match[1],
         action,
         revision,
-        feedback,
+        typeof feedback === "string" ? feedback : undefined,
         budgetMicroUsd,
       );
       return sendGoalIfVisible(req, res, 200, updated);

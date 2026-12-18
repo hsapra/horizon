@@ -202,7 +202,7 @@ export function openGoalRuntime(options: Options) {
   function corrections(task: Activation) {
     return db
       .prepare(`SELECT json_extract(data,'$.feedback') AS text FROM events
-      WHERE goal=? AND kind='revise' AND json_extract(data,'$.feedback')<>'' ORDER BY seq DESC LIMIT 4`)
+      WHERE goal=? AND kind IN ('revise','steer') AND json_extract(data,'$.feedback')<>'' ORDER BY seq DESC LIMIT 4`)
       .all(task.id)
       .reverse()
       .map((row) => String(row.text));
@@ -398,9 +398,18 @@ export function openGoalRuntime(options: Options) {
       store.atomic(() => {
         if (blocker) store.record(task, "blocked", blocker);
         const { effectPending } = store.balance(task.id);
+        const steered = Boolean(
+          db
+            .prepare(
+              "SELECT 1 FROM events WHERE goal=? AND revision=? AND kind='steer' AND generation=? LIMIT 1",
+            )
+            .get(task.id, task.revision, task.generation),
+        );
         const due =
           proposal && task.state === "active" && !effectPending
-            ? now() + proposal.intervalHours * 3_600_000
+            ? steered
+              ? now()
+              : now() + proposal.intervalHours * 3_600_000
             : null;
         db.prepare("UPDATE goals SET pending=NULL, checked=?, due=?, blocker=? WHERE id=?").run(
           checked,
@@ -479,6 +488,26 @@ export function openGoalRuntime(options: Options) {
     const actorId = asPerson(actor).userId;
     let revision = task.revision;
     if (revision !== expectedRevision) throw new GoalConflict("Unknown goal or stale revision");
+    if (action === "steer") {
+      if (stopping) throw new GoalConflict("Goal is busy");
+      if (task.state !== "active" && task.state !== "paused")
+        throw new GoalConflict("Only active or paused goals can be steered");
+      const note = feedback.trim();
+      if (!note || feedback.length > 2000) throw new GoalConflict("Steering feedback is required.");
+      const next = store.atomic(() => {
+        if (task.state === "active" && !mailbox.has(id) && task.pending === null) {
+          db.prepare(
+            "UPDATE goals SET due=CASE WHEN due IS NULL OR due>? THEN ? ELSE due END WHERE id=?",
+          ).run(now(), now(), id);
+        }
+        const current = store.task(id);
+        store.record(current, "steer", { owner, actor: actorId, feedback: note });
+        return current;
+      });
+      options.changed(next.id);
+      schedule();
+      return inspect(next);
+    }
     const stop = action === "pause" || action === "cancel";
     if (stopping || (!stop && (mailbox.has(id) || task.pending !== null)))
       throw new GoalConflict("Goal is busy");

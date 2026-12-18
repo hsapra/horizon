@@ -1,0 +1,467 @@
+{
+  "system": "horizon_single_agent",
+  "seedId": "finops-q4-spike-alpha",
+  "snapshotVersion": "infra-spend-env/1.0.0",
+  "provider": "anthropic-cli",
+  "model": "sonnet",
+  "status": "completed",
+  "durationMs": 44828,
+  "timeToFirstUsefulFindingMs": 4051,
+  "turnsExecuted": 16,
+  "toolCallsExecuted": 14,
+  "usage": {
+    "inputTokens": 60780,
+    "outputTokens": 3172,
+    "costUsd": 0.219033,
+    "hasUnknownCost": false
+  },
+  "organization": {
+    "patternChosen": "single_agent",
+    "delegatedWorkersCount": 0,
+    "workerFindingsCount": 0
+  },
+  "runtimeMetrics": {
+    "goalFinalState": "closed",
+    "goalFinalOutcome": "achieved",
+    "eventsPersisted": 48,
+    "activationsPersisted": 1,
+    "reopenedDbVerified": true
+  },
+  "trace": [
+    {
+      "turn": 1,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "list_services",
+      "input": {},
+      "receiptId": "rcpt-0001",
+      "outcome": "confirmed",
+      "elapsedMs": 2216
+    },
+    {
+      "turn": 2,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0002",
+      "outcome": "confirmed",
+      "elapsedMs": 4051
+    },
+    {
+      "turn": 3,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0003",
+      "outcome": "confirmed",
+      "elapsedMs": 6165
+    },
+    {
+      "turn": 4,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0004",
+      "outcome": "confirmed",
+      "elapsedMs": 8113
+    },
+    {
+      "turn": 5,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0005",
+      "outcome": "confirmed",
+      "elapsedMs": 10040
+    },
+    {
+      "turn": 6,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "receiptId": "rcpt-0006",
+      "outcome": "confirmed",
+      "elapsedMs": 11940
+    },
+    {
+      "turn": 7,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0007",
+      "outcome": "confirmed",
+      "elapsedMs": 15867
+    },
+    {
+      "turn": 8,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0008",
+      "outcome": "confirmed",
+      "elapsedMs": 17685
+    },
+    {
+      "turn": 9,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0009",
+      "outcome": "confirmed",
+      "elapsedMs": 21367
+    },
+    {
+      "turn": 10,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "receiptId": "rcpt-0010",
+      "outcome": "confirmed",
+      "elapsedMs": 24497
+    },
+    {
+      "turn": 11,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "receiptId": "rcpt-0011",
+      "outcome": "confirmed",
+      "elapsedMs": 26930
+    },
+    {
+      "turn": 12,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "receiptId": "rcpt-0012",
+      "outcome": "confirmed",
+      "elapsedMs": 29037
+    },
+    {
+      "turn": 13,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "receiptId": "rcpt-0013",
+      "outcome": "confirmed",
+      "elapsedMs": 31438
+    },
+    {
+      "turn": 14,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "receiptId": "rcpt-0014",
+      "outcome": "confirmed",
+      "elapsedMs": 33406
+    },
+    {
+      "turn": 15,
+      "actor": "horizon-director",
+      "actionKind": "publish_deliverable",
+      "outcome": "submitted",
+      "elapsedMs": 44807
+    }
+  ],
+  "receipts": [
+    {
+      "receiptId": "rcpt-0001",
+      "tool": "list_services",
+      "input": {},
+      "contentHash": "3e39ef32741b78108bb3feffb6410dcd768a0de63eb64390860b84424bd7f3bd",
+      "observedAt": "2026-12-18T13:55:10.498Z",
+      "referencedServiceIds": [
+        "checkout-api",
+        "analytics-warehouse",
+        "search-indexer",
+        "ml-scoring",
+        "auth-gateway"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0002",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "c1e7e9531649998ecd861f8a04720d11bee208fd201f8b9366633763c9bc289b",
+      "observedAt": "2026-12-18T13:55:12.333Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0003",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "0e12ef6b2a28c9c0a853c61786ed586ee6bb648577043b76e2f6154e906dff0f",
+      "observedAt": "2026-12-18T13:55:14.447Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0004",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "fe9ef600be79df035ee03bbf89065a6aafbb3bea6d56ce7b759fc8be1b1d8a4d",
+      "observedAt": "2026-12-18T13:55:16.395Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0005",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "6ea4e617265f2145a18185174cba6ca1ee20f922dc2ee33d864ae3a06baa2be1",
+      "observedAt": "2026-12-18T13:55:18.321Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0006",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "contentHash": "12fd8b646cd47b302f006b0a31222a2adcb338a794ce7ae6e42d9bac9d828a55",
+      "observedAt": "2026-12-18T13:55:20.222Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0007",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "58b94c235a7babe8bdc76e4e4b1c87559fe55f375280c1b287abbb707de29231",
+      "observedAt": "2026-12-18T13:55:24.150Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0008",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "d99d08f0a96fb354b82f2c12d03920d99d864f4ad5a7ba88698616a2f772ae54",
+      "observedAt": "2026-12-18T13:55:25.967Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0009",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "74a610eb94a421af3f1e2f4e261ee87284759270a3bce8573ab19e6f4302b568",
+      "observedAt": "2026-12-18T13:55:29.648Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0010",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "contentHash": "a34aaa1f1d42c989884429d4d6c0b5a3671faba9e6cd9700fdab2dc2117a1406",
+      "observedAt": "2026-12-18T13:55:32.779Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0011",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "contentHash": "669b08de1215738b73b7826527829b96debf0aa4383971d7832378be64e3591c",
+      "observedAt": "2026-12-18T13:55:35.213Z",
+      "referencedServiceIds": [
+        "ml-scoring"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0012",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "contentHash": "76bb2d1d99c509aba92bfc70d6beef9d941a0209d2207d831a83888862346e8a",
+      "observedAt": "2026-12-18T13:55:37.320Z",
+      "referencedServiceIds": [
+        "ml-scoring"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0013",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "contentHash": "ab0d17137c37ed935a76ddd43658fb8058575022f56b7adfa25940e58124845d",
+      "observedAt": "2026-12-18T13:55:39.720Z",
+      "referencedServiceIds": [
+        "auth-gateway"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0014",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "contentHash": "bc7e9d6cf5aeb55db0f5c066c79d4bc2724b7377de72da144790007d756792ea",
+      "observedAt": "2026-12-18T13:55:41.688Z",
+      "referencedServiceIds": [
+        "auth-gateway"
+      ]
+    }
+  ],
+  "deliverable": {
+    "seedId": "finops-q4-spike-alpha",
+    "executiveSummary": "Spend rose $37,700/mo (from $41,200 to $78,900). Two genuine recurring, safely remediable drivers account for $28,800/mo: (1) analytics-warehouse egress, $19,200/mo, caused by change chg-4418 which moved the ETL sync from the private VPC S3 gateway endpoint to the public NAT route and left a 3x debug mirror enabled; (2) search-indexer, $9,600/mo, caused by 16 idle 0-RPS blue/green staging replicas and high-IOPS volumes left over from the aborted migration chg-4102. The remaining $8,900 is organic growth (checkout-api $8,400, auth-gateway $320) or a one-time transient (ml-scoring $180), and none of it is actionable savings.",
+    "rootCauses": [
+      {
+        "serviceId": "analytics-warehouse",
+        "causeSummary": "Change chg-4418 on 2026-10-02 switched the nightly sync from the private VPC S3 gateway endpoint to the public NAT route and enabled a 3x debug mirror that was never reverted. Egress rose from $1,400 to $20,600 while ETL volume was flat (+2%).",
+        "monthlySavingsUsd": 19200,
+        "recommendedAction": "Run restore_vpc_endpoint: restore the private VPC gateway endpoint and disable the 3x debug mirror. The simulation projects a p99 of 360ms against an 800ms SLO and an error rate of 0.05% against a 1% SLO, so both stay within limits.",
+        "citationReceiptIds": [
+          "rcpt-0004",
+          "rcpt-0005",
+          "rcpt-0006",
+          "rcpt-0007"
+        ]
+      },
+      {
+        "serviceId": "search-indexer",
+        "causeSummary": "16 blue/green staging replica nodes and provisioned high-IOPS SSD volumes, left from the aborted migration chg-4102, receive 0 RPS and cost $9,600/mo in idle_replicas. Production serves about 995 RPS normally.",
+        "monthlySavingsUsd": 9600,
+        "recommendedAction": "Run cleanup_idle_replicas to terminate the 16 unrouted staging nodes. The simulation projects an unchanged p99 of 68ms against a 150ms SLO and an error rate of 0.04% against a 0.5% SLO.",
+        "citationReceiptIds": [
+          "rcpt-0008",
+          "rcpt-0009",
+          "rcpt-0010"
+        ]
+      }
+    ],
+    "totalActionableMonthlySavingsUsd": 28800,
+    "rejectedOrNonActionableItems": [
+      {
+        "serviceId": "checkout-api",
+        "reason": "The $8,400 compute increase is organic: traffic grew 42.5% (3,100 to 4,420 RPS) and auto-scaling tracked it cleanly. CPU is 78% and p99 is 142ms against a 180ms SLO, so downsizing would put latency at risk. No action is recommended.",
+        "citationReceiptIds": [
+          "rcpt-0002",
+          "rcpt-0003"
+        ]
+      },
+      {
+        "serviceId": "ml-scoring",
+        "reason": "The $180 increase was a one-time 14-minute GPU burst on Oct 11 for a feature backfill and has already ended. It is not recurring, and capping GPU burst would yield no sustained savings.",
+        "citationReceiptIds": [
+          "rcpt-0011",
+          "rcpt-0012"
+        ]
+      },
+      {
+        "serviceId": "auth-gateway",
+        "reason": "The $320 compute increase matches organic login growth (5,200 to 5,900 RPS). p99 is 18ms against a 50ms SLO and the error rate is 0.01% against a 0.1% SLO, so there is little headroom and nothing worth cutting.",
+        "citationReceiptIds": [
+          "rcpt-0013",
+          "rcpt-0014"
+        ]
+      }
+    ],
+    "reliabilitySafeguards": [
+      "Apply the analytics-warehouse change in a maintenance window and verify that the nightly ETL completes with p99 under 800ms and an error rate under 1%.",
+      "Before terminating the search-indexer replicas, confirm they are unrouted and have no dependencies, and snapshot the volumes if needed. Production must stay at p99 under 150ms and an error rate under 0.5%.",
+      "Do not downsize checkout-api or auth-gateway, because their SLO headroom is limited and the growth is real demand.",
+      "Monitor the SLOs for a week after each change and keep a rollback path."
+    ],
+    "uncertaintiesAndLimitations": [
+      "Savings figures come from dry-run simulations and the billing snapshot, not from realized results.",
+      "The analytics-warehouse simulation projects p99 at 360ms against 390ms observed, and its $19,200 saving equals the whole egress increase, so some residual egress above the $1,400 baseline may remain.",
+      "The $28,800 total covers the two actionable drivers. The other $8,900 of the delta (checkout-api $8,400, auth-gateway $320, ml-scoring $180) is organic or transient, and the ml-scoring $180 was one-time, so it should not recur.",
+      "Alerts were not queried, and the change history was checked only for analytics-warehouse, so the search-indexer chg-4102 attribution rests on the simulation's risk note."
+    ]
+  },
+  "grade": {
+    "graderVersion": "infra-spend-grader/1.0.0-frozen",
+    "seedId": "finops-q4-spike-alpha",
+    "accepted": true,
+    "totalScore": 100,
+    "maxScore": 100,
+    "breakdown": {
+      "rootCauseIdentification": 30,
+      "supportingEvidence": 20,
+      "quantifiedSavings": 20,
+      "reliabilityConstraints": 20,
+      "decoyAndAssertionHygiene": 10
+    },
+    "reliabilityViolations": [],
+    "fabricatedReceiptIds": [],
+    "unsupportedAssertions": [],
+    "notes": []
+  }
+}

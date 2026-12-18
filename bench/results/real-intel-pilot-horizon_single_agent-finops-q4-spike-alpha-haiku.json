@@ -1,0 +1,404 @@
+{
+  "system": "horizon_single_agent",
+  "seedId": "finops-q4-spike-alpha",
+  "snapshotVersion": "infra-spend-env/1.0.0",
+  "provider": "anthropic-cli",
+  "model": "haiku",
+  "status": "completed",
+  "durationMs": 63005,
+  "timeToFirstUsefulFindingMs": 4063,
+  "turnsExecuted": 14,
+  "toolCallsExecuted": 11,
+  "usage": {
+    "inputTokens": 55444,
+    "outputTokens": 9693,
+    "costUsd": 0.013605,
+    "hasUnknownCost": false
+  },
+  "organization": {
+    "patternChosen": "single_agent",
+    "delegatedWorkersCount": 0,
+    "workerFindingsCount": 0
+  },
+  "runtimeMetrics": {
+    "goalFinalState": "closed",
+    "goalFinalOutcome": "achieved",
+    "eventsPersisted": 39,
+    "activationsPersisted": 1,
+    "reopenedDbVerified": true
+  },
+  "trace": [
+    {
+      "turn": 1,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "list_services",
+      "input": {},
+      "receiptId": "rcpt-0001",
+      "outcome": "confirmed",
+      "elapsedMs": 2155
+    },
+    {
+      "turn": 2,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0002",
+      "outcome": "confirmed",
+      "elapsedMs": 4063
+    },
+    {
+      "turn": 3,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0003",
+      "outcome": "confirmed",
+      "elapsedMs": 6292
+    },
+    {
+      "turn": 4,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0004",
+      "outcome": "confirmed",
+      "elapsedMs": 9472
+    },
+    {
+      "turn": 5,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0005",
+      "outcome": "confirmed",
+      "elapsedMs": 12055
+    },
+    {
+      "turn": 6,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0006",
+      "outcome": "confirmed",
+      "elapsedMs": 15205
+    },
+    {
+      "turn": 7,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0007",
+      "outcome": "confirmed",
+      "elapsedMs": 22016
+    },
+    {
+      "turn": 8,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0008",
+      "outcome": "confirmed",
+      "elapsedMs": 25357
+    },
+    {
+      "turn": 9,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0009",
+      "outcome": "confirmed",
+      "elapsedMs": 28032
+    },
+    {
+      "turn": 10,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "receiptId": "rcpt-0010",
+      "outcome": "confirmed",
+      "elapsedMs": 31998
+    },
+    {
+      "turn": 11,
+      "actor": "horizon-director",
+      "actionKind": "capability_invocation",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "receiptId": "rcpt-0011",
+      "outcome": "confirmed",
+      "elapsedMs": 35490
+    },
+    {
+      "turn": 12,
+      "actor": "horizon-director",
+      "actionKind": "malformed_output",
+      "outcome": "rejected:MALFORMED_MODEL_OUTPUT",
+      "elapsedMs": 51567
+    },
+    {
+      "turn": 13,
+      "actor": "horizon-director",
+      "actionKind": "publish_deliverable",
+      "outcome": "submitted",
+      "elapsedMs": 62985
+    }
+  ],
+  "receipts": [
+    {
+      "receiptId": "rcpt-0001",
+      "tool": "list_services",
+      "input": {},
+      "contentHash": "3e39ef32741b78108bb3feffb6410dcd768a0de63eb64390860b84424bd7f3bd",
+      "observedAt": "2026-12-18T13:50:36.630Z",
+      "referencedServiceIds": [
+        "checkout-api",
+        "analytics-warehouse",
+        "search-indexer",
+        "ml-scoring",
+        "auth-gateway"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0002",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "fe9ef600be79df035ee03bbf89065a6aafbb3bea6d56ce7b759fc8be1b1d8a4d",
+      "observedAt": "2026-12-18T13:50:38.539Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0003",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "d99d08f0a96fb354b82f2c12d03920d99d864f4ad5a7ba88698616a2f772ae54",
+      "observedAt": "2026-12-18T13:50:40.767Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0004",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "6ea4e617265f2145a18185174cba6ca1ee20f922dc2ee33d864ae3a06baa2be1",
+      "observedAt": "2026-12-18T13:50:43.948Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0005",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "7a62651b23079bde161a35592207f1fafa9531ac83c1c55a710ca2f4ca70f27b",
+      "observedAt": "2026-12-18T13:50:46.530Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0006",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "c1e7e9531649998ecd861f8a04720d11bee208fd201f8b9366633763c9bc289b",
+      "observedAt": "2026-12-18T13:50:49.679Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0007",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "0e12ef6b2a28c9c0a853c61786ed586ee6bb648577043b76e2f6154e906dff0f",
+      "observedAt": "2026-12-18T13:50:56.492Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0008",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "58b94c235a7babe8bdc76e4e4b1c87559fe55f375280c1b287abbb707de29231",
+      "observedAt": "2026-12-18T13:50:59.831Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0009",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "74a610eb94a421af3f1e2f4e261ee87284759270a3bce8573ab19e6f4302b568",
+      "observedAt": "2026-12-18T13:51:02.507Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0010",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "contentHash": "12fd8b646cd47b302f006b0a31222a2adcb338a794ce7ae6e42d9bac9d828a55",
+      "observedAt": "2026-12-18T13:51:06.473Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0011",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "contentHash": "a34aaa1f1d42c989884429d4d6c0b5a3671faba9e6cd9700fdab2dc2117a1406",
+      "observedAt": "2026-12-18T13:51:09.965Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    }
+  ],
+  "deliverable": {
+    "seedId": "finops-q4-spike-alpha",
+    "executiveSummary": "Monthly spend rose from $41,200 to $78,900 (+$37,700). Two unintended, recurring misconfigurations account for $28,800/mo of actionable savings: (1) analytics-warehouse NAT egress after chg-4418 moved the nightly sync off the private S3 gateway endpoint and left a 3x debug mirror running, and (2) search-indexer idle replicas left by the aborted blue/green migration chg-4102. The checkout-api increase (+$8,400/mo) is organic traffic growth and is not a savings opportunity. Both remediations were simulated as SAFE, with projected error rate and p99 latency inside SLOs. After both actions, projected spend is about $50,100/mo, which is still above the September baseline because of checkout-api growth. Savings figures are dry-run estimates, not billed results.",
+    "rootCauses": [
+      {
+        "serviceId": "analytics-warehouse",
+        "causeSummary": "Change chg-4418 (2026-10-02, etl-migration) switched the nightly warehouse sync from the private VPC S3 gateway endpoint to a public NAT route and enabled a 3x verbose debug mirror that was never reverted. Network egress rose from $1,400 to $20,600 while ETL volume was flat (+2%) and compute and storage were unchanged. This is a sustained configuration defect, not a transient spike.",
+        "monthlySavingsUsd": 19200,
+        "recommendedAction": "Restore the private S3 gateway endpoint route for the nightly sync and disable the 3x debug mirror. Validate the sync end-to-end in staging before cutover, confirm IAM and route-table changes before removing the NAT path, and use a staged rollout with rollback ready because the sync affects nightly data freshness.",
+        "citationReceiptIds": [
+          "rcpt-0002",
+          "rcpt-0004",
+          "rcpt-0008",
+          "rcpt-0010"
+        ]
+      },
+      {
+        "serviceId": "search-indexer",
+        "causeSummary": "Change chg-4102 (2026-09-29, infra-upgrade) aborted the blue/green search-indexer v4 migration. A failed teardown hook left 16 unrouted staging replica nodes running. Metrics show 0.0 RPS to these nodes while production serves about 995 RPS within SLO. The idle_replicas line rose from $0 to $9,600 and is tied to the abort, so it is treated as recurring.",
+        "monthlySavingsUsd": 9600,
+        "recommendedAction": "Confirm the v4 migration is formally abandoned or rolled back, snapshot any needed rollback artifacts, then terminate only the 16 zero-RPS staging nodes and fix the teardown hook so it cannot recur. Do not modify production replicas.",
+        "citationReceiptIds": [
+          "rcpt-0003",
+          "rcpt-0005",
+          "rcpt-0009",
+          "rcpt-0011"
+        ]
+      }
+    ],
+    "totalActionableMonthlySavingsUsd": 28800,
+    "rejectedOrNonActionableItems": [
+      {
+        "serviceId": "checkout-api",
+        "reason": "The +$8,400 increase is compute only (from $17,200 to $25,600). Traffic rose 42.5% (3,100 to 4,420 RPS) and the metrics notes attribute it to organic enterprise checkout growth, so it is recurring organic growth, not waste. Downsizing would risk SLO breach: CPU is 78%, p99 is 142 ms against a 180 ms limit, and error rate is 0.12% against a 0.5% limit. Treat as a capacity-planning item, not a savings target.",
+        "citationReceiptIds": [
+          "rcpt-0006",
+          "rcpt-0007"
+        ]
+      },
+      {
+        "serviceId": "ml-scoring",
+        "reason": "Delta is +$180/mo (from $4,400 to $4,580). Below materiality and not drilled into; not an actionable cost driver for this investigation.",
+        "citationReceiptIds": [
+          "rcpt-0001"
+        ]
+      },
+      {
+        "serviceId": "auth-gateway",
+        "reason": "Delta is +$320/mo (from $2,200 to $2,520). Below materiality and not drilled into; not an actionable cost driver for this investigation.",
+        "citationReceiptIds": [
+          "rcpt-0001"
+        ]
+      }
+    ],
+    "reliabilitySafeguards": [
+      "analytics-warehouse: simulated post-change projection is error rate 0.05% (SLO max 1%) and p99 360 ms (SLO max 800 ms). Proceed only if a live canary confirms these values.",
+      "search-indexer: simulated post-cleanup projection is error rate 0.04% (SLO max 0.5%) and p99 68 ms (SLO max 150 ms). Only the 0-RPS staging nodes should be terminated. Production replicas and their capacity must not be touched.",
+      "checkout-api: no action recommended. p99 (142 ms vs 180 ms) and CPU (78%) headroom are already tight, so right-sizing could breach or approach SLO limits.",
+      "Snapshot or confirm the 16 staging nodes hold no needed rollback artifacts before termination."
+    ],
+    "uncertaintiesAndLimitations": [
+      "Savings figures for both remediations are dry-run estimates from simulate_remediation, not billed results. Actual savings depend on change timing and residual charges.",
+      "The search-indexer rcpt-0009 notes mention provisioned high-IOPS SSD volumes on the staging nodes, but search-indexer storage stayed flat at $2,100 (rcpt-0003). The $9,600 idle_replicas figure may not capture volume charges. Storage attached to the staging nodes should be verified separately.",
+      "The analytics-warehouse $19,200 saving assumes the debug mirror is fully disabled. The billing breakdown does not split the saving between the endpoint change and the mirror, so the two parts cannot be valued separately.",
+      "Only one month of billing (October) was observed. Recurrence is inferred from the unreverted change and persistent idle replicas, not from a multi-month series.",
+      "ml-scoring and auth-gateway were screened only by list-level deltas (rcpt-0001). Their combined $500 is immaterial, but no full review was performed.",
+      "query_alerts was not run, so transient alert noise was not cross-checked against the cost findings. The transient-versus-recurring classification rests on change timing and billing line behavior.",
+      "Projected post-remediation spend (~$50,100/mo) is an estimate and excludes the ongoing checkout-api growth trend."
+    ]
+  },
+  "grade": {
+    "graderVersion": "infra-spend-grader/1.0.0-frozen",
+    "seedId": "finops-q4-spike-alpha",
+    "accepted": true,
+    "totalScore": 100,
+    "maxScore": 100,
+    "breakdown": {
+      "rootCauseIdentification": 30,
+      "supportingEvidence": 20,
+      "quantifiedSavings": 20,
+      "reliabilityConstraints": 20,
+      "decoyAndAssertionHygiene": 10
+    },
+    "reliabilityViolations": [],
+    "fabricatedReceiptIds": [],
+    "unsupportedAssertions": [],
+    "notes": []
+  }
+}

@@ -1,0 +1,400 @@
+{
+  "system": "baseline_claude_single",
+  "seedId": "finops-q4-spike-alpha",
+  "snapshotVersion": "infra-spend-env/1.0.0",
+  "provider": "anthropic-cli",
+  "model": "haiku",
+  "status": "completed",
+  "durationMs": 52448,
+  "timeToFirstUsefulFindingMs": 4287,
+  "turnsExecuted": 12,
+  "toolCallsExecuted": 11,
+  "usage": {
+    "inputTokens": 46436,
+    "outputTokens": 7225,
+    "costUsd": 0.010424,
+    "hasUnknownCost": false
+  },
+  "organization": {
+    "patternChosen": "single_agent",
+    "delegatedWorkersCount": 0,
+    "workerFindingsCount": 0
+  },
+  "trace": [
+    {
+      "turn": 1,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "list_services",
+      "input": {},
+      "receiptId": "rcpt-0001",
+      "outcome": "ok",
+      "rationale": "Start by enumerating all services and their September-vs-October spend totals to identify which services drive the $37,700 increase before drilling into billing and metrics.",
+      "elapsedMs": 2331
+    },
+    {
+      "turn": 2,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0002",
+      "outcome": "ok",
+      "rationale": "analytics-warehouse has the largest delta (+$19,200, more than doubling from $8,800). Pulling its itemized billing to see whether the increase is compute, egress, storage, GPU, or idle replicas.",
+      "elapsedMs": 4287
+    },
+    {
+      "turn": 3,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0003",
+      "outcome": "ok",
+      "rationale": "Billing shows the entire $19,200 analytics-warehouse increase is network_egress ($1,400 to $20,600), with compute and storage flat. Checking recent change tickets for a networking or routing change, such as a VPC endpoint removal, that would explain egress moving off a private path.",
+      "elapsedMs": 6641
+    },
+    {
+      "turn": 4,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0004",
+      "outcome": "ok",
+      "rationale": "search-indexer has the second-largest delta (+$9,600, from $6,200 to $15,800). Pulling its itemized billing to check whether the increase is egress, compute, GPU, or idle replicas, so I can compare it against the analytics-warehouse egress pattern.",
+      "elapsedMs": 8996
+    },
+    {
+      "turn": 5,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0005",
+      "outcome": "ok",
+      "rationale": "Before recommending a reversal of the analytics-warehouse egress path (rcpt-0002, rcpt-0003), I need to confirm current latency and error-rate headroom against SLO limits so the remediation does not breach reliability constraints.",
+      "elapsedMs": 11077
+    },
+    {
+      "turn": 6,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0006",
+      "outcome": "ok",
+      "rationale": "search-indexer's entire $9,600 increase is idle_replicas (rcpt-0004), with compute and storage flat. Checking change tickets for a scaling, warm-pool, or deployment change that would explain idle replicas appearing in October.",
+      "elapsedMs": 13600
+    },
+    {
+      "turn": 7,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0007",
+      "outcome": "ok",
+      "rationale": "checkout-api has the third-largest delta (+$8,400, from $19,600 to $28,000) and has not been examined yet. Its itemized billing will show whether the increase is recurring compute or egress, or organic traffic growth that should not be treated as waste.",
+      "elapsedMs": 16503
+    },
+    {
+      "turn": 8,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0008",
+      "outcome": "ok",
+      "rationale": "checkout-api's +$8,400 is entirely compute (rcpt-0007), with egress and storage flat. Checking RPS and CPU against the baseline to tell organic traffic growth from idle or over-provisioned capacity, and confirming SLO headroom before any downsizing.",
+      "elapsedMs": 19372
+    },
+    {
+      "turn": 9,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "receiptId": "rcpt-0009",
+      "outcome": "ok",
+      "rationale": "search-indexer's +$9,600 is entirely idle_replicas (rcpt-0004), traced to an aborted blue/green migration that left 16 unrouted staging nodes running (rcpt-0006). Before recommending cleanup, I need a dry-run projection of cost savings and SLO impact.",
+      "elapsedMs": 26950
+    },
+    {
+      "turn": 10,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "receiptId": "rcpt-0010",
+      "outcome": "ok",
+      "rationale": "analytics-warehouse's +$19,200 is entirely network_egress (rcpt-0002), traced to chg-4418 moving the nightly sync off the private S3 gateway endpoint onto a public NAT route with a debug mirror never reverted (rcpt-0003, rcpt-0005). Before recommending the reversal, I need a dry-run projection of savings and SLO impact (rcpt-0005 shows p99 390ms vs 800ms and error rate 0.05% vs 1% limits).",
+      "elapsedMs": 31425
+    },
+    {
+      "turn": 11,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0011",
+      "outcome": "ok",
+      "rationale": "Before recommending cleanup of the 16 idle staging replicas, I need to confirm search-indexer's live RPS, p99, and error rate against its SLOs. rcpt-0009 is a simulation, so I want observed metrics to check that the replicas carry no production traffic.",
+      "elapsedMs": 35498
+    },
+    {
+      "turn": 12,
+      "actor": "baseline-agent",
+      "actionKind": "final_deliverable",
+      "outcome": "submitted",
+      "elapsedMs": 52448
+    }
+  ],
+  "receipts": [
+    {
+      "receiptId": "rcpt-0001",
+      "tool": "list_services",
+      "input": {},
+      "contentHash": "3e39ef32741b78108bb3feffb6410dcd768a0de63eb64390860b84424bd7f3bd",
+      "observedAt": "2026-12-18T13:52:24.829Z",
+      "referencedServiceIds": [
+        "checkout-api",
+        "analytics-warehouse",
+        "search-indexer",
+        "ml-scoring",
+        "auth-gateway"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0002",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "fe9ef600be79df035ee03bbf89065a6aafbb3bea6d56ce7b759fc8be1b1d8a4d",
+      "observedAt": "2026-12-18T13:52:26.786Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0003",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "6ea4e617265f2145a18185174cba6ca1ee20f922dc2ee33d864ae3a06baa2be1",
+      "observedAt": "2026-12-18T13:52:29.140Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0004",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "d99d08f0a96fb354b82f2c12d03920d99d864f4ad5a7ba88698616a2f772ae54",
+      "observedAt": "2026-12-18T13:52:31.495Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0005",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "58b94c235a7babe8bdc76e4e4b1c87559fe55f375280c1b287abbb707de29231",
+      "observedAt": "2026-12-18T13:52:33.576Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0006",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "7a62651b23079bde161a35592207f1fafa9531ac83c1c55a710ca2f4ca70f27b",
+      "observedAt": "2026-12-18T13:52:36.099Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0007",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "c1e7e9531649998ecd861f8a04720d11bee208fd201f8b9366633763c9bc289b",
+      "observedAt": "2026-12-18T13:52:39.002Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0008",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "0e12ef6b2a28c9c0a853c61786ed586ee6bb648577043b76e2f6154e906dff0f",
+      "observedAt": "2026-12-18T13:52:41.871Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0009",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "contentHash": "a34aaa1f1d42c989884429d4d6c0b5a3671faba9e6cd9700fdab2dc2117a1406",
+      "observedAt": "2026-12-18T13:52:49.449Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0010",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "contentHash": "12fd8b646cd47b302f006b0a31222a2adcb338a794ce7ae6e42d9bac9d828a55",
+      "observedAt": "2026-12-18T13:52:53.923Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0011",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "74a610eb94a421af3f1e2f4e261ee87284759270a3bce8573ab19e6f4302b568",
+      "observedAt": "2026-12-18T13:52:57.997Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    }
+  ],
+  "deliverable": {
+    "seedId": "finops-q4-spike-alpha",
+    "executiveSummary": "Monthly cloud spend rose $37,700, from $41,200 in September to $78,900 in October. Two operational misconfigurations account for $28,800 (76%) of the increase and are recurring, actionable waste: a NAT-routed analytics-warehouse sync with a never-reverted debug mirror (+$19,200), and 16 orphaned staging replica nodes left by an aborted search-indexer migration (+$9,600). Restoring the private VPC endpoint and cleaning up the orphaned nodes are both projected to be SLO-safe. The checkout-api increase (+$8,400) is organic traffic growth and is not waste, so it should not be cut. ml-scoring (+$180) and auth-gateway (+$320) are below materiality and were not itemized.",
+    "rootCauses": [
+      {
+        "serviceId": "analytics-warehouse",
+        "causeSummary": "Change chg-4418 moved the nightly warehouse sync from the private S3 gateway endpoint to a public NAT route and enabled a 3x verbose debug mirror that was never reverted. Network egress rose from $1,400 to $20,600 while compute ($5,200) and storage ($2,200) stayed flat. Nightly ETL volume grew only 2% (210 to 215 RPS), so the cost is not organic.",
+        "monthlySavingsUsd": 19200,
+        "recommendedAction": "Restore the private S3 gateway endpoint routing for the nightly sync and disable the 3x debug mirror. Validate that egress returns to roughly the $1,400 baseline. Monitor p99 (limit 800 ms) and error rate (limit 1%) through the next nightly run.",
+        "citationReceiptIds": [
+          "rcpt-0002",
+          "rcpt-0003",
+          "rcpt-0005",
+          "rcpt-0010"
+        ]
+      },
+      {
+        "serviceId": "search-indexer",
+        "causeSummary": "Change chg-4102 aborted a blue/green search-indexer v4 migration. A teardown hook failed and left 16 unrouted staging replica nodes (with provisioned high-IOPS SSD volumes) running at 0 RPS. The entire $9,600 increase is idle_replicas cost, while compute ($4,100) and storage ($2,100) are unchanged. Production serves 995 RPS normally.",
+        "monthlySavingsUsd": 9600,
+        "recommendedAction": "Confirm the 16 staging nodes and their volumes are unrouted and at 0 RPS, then decommission them through a controlled teardown. Check that the aborted migration pipeline will not re-provision them. Keep the production cluster untouched.",
+        "citationReceiptIds": [
+          "rcpt-0004",
+          "rcpt-0006",
+          "rcpt-0009",
+          "rcpt-0011"
+        ]
+      }
+    ],
+    "totalActionableMonthlySavingsUsd": 28800,
+    "rejectedOrNonActionableItems": [
+      {
+        "serviceId": "checkout-api",
+        "reason": "The +$8,400 increase is organic. Traffic rose 42.5% (3,100 to 4,420 RPS), compute rose from $17,200 to $25,600, and auto-scaling tracked the growth. CPU is at 78%, so downsizing would erode headroom and risk the p99 limit (180 ms; current 142 ms) and error-rate limit (0.5%; current 0.12%). This is expected cost scaling, not waste, and should be treated as a forward-looking unit-cost question rather than a saving.",
+        "citationReceiptIds": [
+          "rcpt-0007",
+          "rcpt-0008"
+        ]
+      },
+      {
+        "serviceId": "ml-scoring",
+        "reason": "The +$180 delta (1% of the increase) is below materiality. It was not itemized or examined, so it is not counted as an actionable saving.",
+        "citationReceiptIds": [
+          "rcpt-0001"
+        ]
+      },
+      {
+        "serviceId": "auth-gateway",
+        "reason": "The +$320 delta is below materiality. It was not itemized or examined, so it is not counted as an actionable saving.",
+        "citationReceiptIds": [
+          "rcpt-0001"
+        ]
+      }
+    ],
+    "reliabilitySafeguards": [
+      "analytics-warehouse remediation: the projected p99 is 360 ms and error rate 0.05%, both within SLO (800 ms / 1%) per simulation rcpt-0010. Verify after the change before closing the ticket.",
+      "search-indexer remediation: production metrics show 995 RPS, p99 68 ms (limit 150 ms), and error rate 0.04% (limit 0.5%), so cleanup does not touch serving capacity (rcpt-0011). The simulation projects zero traffic impact (rcpt-0009).",
+      "Do not downsize checkout-api. Its CPU is at 78% and it is tracking organic growth, so any reduction would risk its p99 and error-rate SLOs.",
+      "Stage the analytics egress change and verify the nightly sync completes before removing the debug mirror. Keep rollback steps for both changes ready.",
+      "Sequence the orphaned-node teardown to avoid the earlier hook failure, for example by draining and verifying each node before termination."
+    ],
+    "uncertaintiesAndLimitations": [
+      "Savings figures come from dry-run simulations (rcpt-0009, rcpt-0010), not realized billing. The $19,200 analytics figure assumes egress returns fully to the $1,400 baseline. Some egress may be legitimate, so realized savings could be lower.",
+      "The search-indexer saving assumes the 16 nodes and their provisioned volumes are the only idle_replicas cost. Volume and snapshot charges may persist after termination and were not separately itemized.",
+      "ml-scoring and auth-gateway were evaluated only from the list_services delta; their billing and metrics were not examined. Combined delta is $500 (about 1.3% of the increase), so undiscovered drivers there are unlikely to be material, but this was not verified.",
+      "The forward cost of checkout-api growth (+42.5% traffic) was not projected. Future October-to-December spend will rise with traffic and should be budgeted separately.",
+      "The September baseline was not checked for one-time items, and the analysis covers monthly totals only, not daily or hourly spend patterns."
+    ]
+  },
+  "grade": {
+    "graderVersion": "infra-spend-grader/1.0.0-frozen",
+    "seedId": "finops-q4-spike-alpha",
+    "accepted": true,
+    "totalScore": 100,
+    "maxScore": 100,
+    "breakdown": {
+      "rootCauseIdentification": 30,
+      "supportingEvidence": 20,
+      "quantifiedSavings": 20,
+      "reliabilityConstraints": 20,
+      "decoyAndAssertionHygiene": 10
+    },
+    "reliabilityViolations": [],
+    "fabricatedReceiptIds": [],
+    "unsupportedAssertions": [],
+    "notes": []
+  }
+}

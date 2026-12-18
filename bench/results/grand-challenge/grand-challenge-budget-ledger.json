@@ -1,0 +1,39 @@
+{
+  "emergencyCeilingUsd": 100,
+  "entries": [
+    {
+      "runId": "dev-smoke-haiku-1797603571315",
+      "timestamp": "2026-12-18T14:19:31.315Z",
+      "system": "full_horizon",
+      "seedId": "revops-dev-01",
+      "model": "haiku",
+      "totalDays": 15,
+      "status": "completed",
+      "inputTokens": 554897,
+      "outputTokens": 65393,
+      "costUsd": 0.117297,
+      "durationMs": 422527,
+      "verifiedConversions": 44,
+      "cxScore": 96,
+      "guardrailsClean": true,
+      "manifestPath": "dev-smoke-haiku-manifest.json"
+    },
+    {
+      "runId": "main-full-horizon-sonnet-1797604087484",
+      "timestamp": "2026-12-18T14:28:07.484Z",
+      "system": "full_horizon",
+      "seedId": "revops-eval-main-01",
+      "model": "sonnet",
+      "totalDays": 30,
+      "status": "completed",
+      "inputTokens": 1191074,
+      "outputTokens": 31225,
+      "costUsd": 4.134069,
+      "durationMs": 414721,
+      "verifiedConversions": 273,
+      "cxScore": 90,
+      "guardrailsClean": true,
+      "manifestPath": "main-full-horizon-sonnet-manifest.json"
+    }
+  ]
+}

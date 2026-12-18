@@ -1,0 +1,477 @@
+{
+  "system": "baseline_claude_single",
+  "seedId": "finops-q4-spike-alpha",
+  "snapshotVersion": "infra-spend-env/1.0.0",
+  "provider": "anthropic-cli",
+  "model": "sonnet",
+  "status": "completed",
+  "durationMs": 40924,
+  "timeToFirstUsefulFindingMs": 3977,
+  "turnsExecuted": 15,
+  "toolCallsExecuted": 14,
+  "usage": {
+    "inputTokens": 60897,
+    "outputTokens": 3106,
+    "costUsd": 0.211962,
+    "hasUnknownCost": false
+  },
+  "organization": {
+    "patternChosen": "single_agent",
+    "delegatedWorkersCount": 0,
+    "workerFindingsCount": 0
+  },
+  "trace": [
+    {
+      "turn": 1,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "list_services",
+      "input": {},
+      "receiptId": "rcpt-0001",
+      "outcome": "ok",
+      "rationale": "Start by listing services and spend changes to identify where the increase occurred.",
+      "elapsedMs": 2145
+    },
+    {
+      "turn": 2,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0002",
+      "outcome": "ok",
+      "rationale": "Largest delta ($19.2k); need itemized breakdown to find the driver.",
+      "elapsedMs": 3977
+    },
+    {
+      "turn": 3,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "receiptId": "rcpt-0003",
+      "outcome": "ok",
+      "rationale": "Network egress jumped from $1.4k to $20.6k; check for changes such as removed VPC endpoint.",
+      "elapsedMs": 5751
+    },
+    {
+      "turn": 4,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "receiptId": "rcpt-0004",
+      "outcome": "ok",
+      "rationale": "Quantify savings and SLO impact of restoring the VPC endpoint and reverting the debug mirror.",
+      "elapsedMs": 7585
+    },
+    {
+      "turn": 5,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0005",
+      "outcome": "ok",
+      "rationale": "Second-largest unexplained delta ($9.6k); need itemized breakdown.",
+      "elapsedMs": 9414
+    },
+    {
+      "turn": 6,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "receiptId": "rcpt-0006",
+      "outcome": "ok",
+      "rationale": "Idle replicas cost $9.6k; check traffic, CPU, latency, and idle replica count to confirm they are truly idle and safe to remove.",
+      "elapsedMs": 11518
+    },
+    {
+      "turn": 7,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "receiptId": "rcpt-0007",
+      "outcome": "ok",
+      "rationale": "Quantify savings and SLO impact of removing the 16 idle blue/green staging replicas.",
+      "elapsedMs": 13481
+    },
+    {
+      "turn": 8,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0008",
+      "outcome": "ok",
+      "rationale": "Third-largest delta ($8.4k); need itemized breakdown to determine whether it is organic growth, a transient spike, or a real driver.",
+      "elapsedMs": 15217
+    },
+    {
+      "turn": 9,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "receiptId": "rcpt-0009",
+      "outcome": "ok",
+      "rationale": "Compute rose $8.4k; check whether traffic growth (organic) explains it and what SLO headroom exists before considering downsizing.",
+      "elapsedMs": 18365
+    },
+    {
+      "turn": 10,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "checkout-api",
+        "action": "downsize_compute"
+      },
+      "receiptId": "rcpt-0010",
+      "outcome": "ok",
+      "rationale": "Checkout compute growth tracks organic traffic (+42.5% RPS). Verify that downsizing would breach the SLO, so it can be rejected with evidence.",
+      "elapsedMs": 21251
+    },
+    {
+      "turn": 11,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "receiptId": "rcpt-0011",
+      "outcome": "ok",
+      "rationale": "Remaining small deltas (ml-scoring $180, auth-gateway $320) need verification as organic or transient before closing out.",
+      "elapsedMs": 23805
+    },
+    {
+      "turn": 12,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "receiptId": "rcpt-0012",
+      "outcome": "ok",
+      "rationale": "ml-scoring GPU rose $180 (5%); check traffic to determine if organic or transient and whether any action is warranted.",
+      "elapsedMs": 25665
+    },
+    {
+      "turn": 13,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "receiptId": "rcpt-0013",
+      "outcome": "ok",
+      "rationale": "Verify the last small delta ($320) as organic or transient before closing out.",
+      "elapsedMs": 27576
+    },
+    {
+      "turn": 14,
+      "actor": "baseline-agent",
+      "actionKind": "tool_call",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "receiptId": "rcpt-0014",
+      "outcome": "ok",
+      "rationale": "Verify whether the $320 compute increase on auth-gateway is organic traffic growth or something actionable before closing out.",
+      "elapsedMs": 29639
+    },
+    {
+      "turn": 15,
+      "actor": "baseline-agent",
+      "actionKind": "final_deliverable",
+      "outcome": "submitted",
+      "elapsedMs": 40923
+    }
+  ],
+  "receipts": [
+    {
+      "receiptId": "rcpt-0001",
+      "tool": "list_services",
+      "input": {},
+      "contentHash": "3e39ef32741b78108bb3feffb6410dcd768a0de63eb64390860b84424bd7f3bd",
+      "observedAt": "2026-12-18T13:56:20.553Z",
+      "referencedServiceIds": [
+        "checkout-api",
+        "analytics-warehouse",
+        "search-indexer",
+        "ml-scoring",
+        "auth-gateway"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0002",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "fe9ef600be79df035ee03bbf89065a6aafbb3bea6d56ce7b759fc8be1b1d8a4d",
+      "observedAt": "2026-12-18T13:56:22.386Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0003",
+      "tool": "list_change_events",
+      "input": {
+        "serviceId": "analytics-warehouse"
+      },
+      "contentHash": "6ea4e617265f2145a18185174cba6ca1ee20f922dc2ee33d864ae3a06baa2be1",
+      "observedAt": "2026-12-18T13:56:24.160Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0004",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "analytics-warehouse",
+        "action": "restore_vpc_endpoint"
+      },
+      "contentHash": "12fd8b646cd47b302f006b0a31222a2adcb338a794ce7ae6e42d9bac9d828a55",
+      "observedAt": "2026-12-18T13:56:25.994Z",
+      "referencedServiceIds": [
+        "analytics-warehouse"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0005",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "d99d08f0a96fb354b82f2c12d03920d99d864f4ad5a7ba88698616a2f772ae54",
+      "observedAt": "2026-12-18T13:56:27.823Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0006",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "search-indexer"
+      },
+      "contentHash": "74a610eb94a421af3f1e2f4e261ee87284759270a3bce8573ab19e6f4302b568",
+      "observedAt": "2026-12-18T13:56:29.927Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0007",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "search-indexer",
+        "action": "cleanup_idle_replicas"
+      },
+      "contentHash": "a34aaa1f1d42c989884429d4d6c0b5a3671faba9e6cd9700fdab2dc2117a1406",
+      "observedAt": "2026-12-18T13:56:31.890Z",
+      "referencedServiceIds": [
+        "search-indexer"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0008",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "c1e7e9531649998ecd861f8a04720d11bee208fd201f8b9366633763c9bc289b",
+      "observedAt": "2026-12-18T13:56:33.626Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0009",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "checkout-api"
+      },
+      "contentHash": "0e12ef6b2a28c9c0a853c61786ed586ee6bb648577043b76e2f6154e906dff0f",
+      "observedAt": "2026-12-18T13:56:36.774Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0010",
+      "tool": "simulate_remediation",
+      "input": {
+        "serviceId": "checkout-api",
+        "action": "downsize_compute"
+      },
+      "contentHash": "3c8c432b503031f209ed2f0c2e6bcc366766209124222a00a35f7ce02a6fae37",
+      "observedAt": "2026-12-18T13:56:39.660Z",
+      "referencedServiceIds": [
+        "checkout-api"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0011",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "contentHash": "669b08de1215738b73b7826527829b96debf0aa4383971d7832378be64e3591c",
+      "observedAt": "2026-12-18T13:56:42.214Z",
+      "referencedServiceIds": [
+        "ml-scoring"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0012",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "ml-scoring"
+      },
+      "contentHash": "76bb2d1d99c509aba92bfc70d6beef9d941a0209d2207d831a83888862346e8a",
+      "observedAt": "2026-12-18T13:56:44.074Z",
+      "referencedServiceIds": [
+        "ml-scoring"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0013",
+      "tool": "query_billing",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "contentHash": "ab0d17137c37ed935a76ddd43658fb8058575022f56b7adfa25940e58124845d",
+      "observedAt": "2026-12-18T13:56:45.985Z",
+      "referencedServiceIds": [
+        "auth-gateway"
+      ]
+    },
+    {
+      "receiptId": "rcpt-0014",
+      "tool": "query_metrics",
+      "input": {
+        "serviceId": "auth-gateway"
+      },
+      "contentHash": "bc7e9d6cf5aeb55db0f5c066c79d4bc2724b7377de72da144790007d756792ea",
+      "observedAt": "2026-12-18T13:56:48.048Z",
+      "referencedServiceIds": [
+        "auth-gateway"
+      ]
+    }
+  ],
+  "deliverable": {
+    "seedId": "finops-q4-spike-alpha",
+    "executiveSummary": "Monthly spend rose $37,700 (from $41,200 to $78,900). Two genuine recurring, safely fixable drivers account for $28,800 (about 76%) of the increase: analytics-warehouse network egress after a never-reverted change that moved the nightly sync from the private VPC endpoint to the public NAT route and added a 3x debug mirror, and 16 idle blue/green staging replicas on search-indexer left over from an aborted migration. The remaining $8,900 is organic growth (checkout-api, auth-gateway) or a one-time transient (ml-scoring), and is not actionable. The checkout-api downsizing was rejected because it would breach both SLOs.",
+    "rootCauses": [
+      {
+        "serviceId": "analytics-warehouse",
+        "causeSummary": "Network egress rose from $1,400 to $20,600 per month. Change chg-4418 (2026-10-02) switched the nightly sync from the private VPC S3 gateway endpoint to the public NAT route and enabled a 3x debug mirror that was never reverted.",
+        "monthlySavingsUsd": 19200,
+        "recommendedAction": "Restore the private VPC gateway endpoint and disable the 3x debug mirror (restore_vpc_endpoint). Simulation projects error rate 0.05% and p99 360ms, with slightly improved ETL latency.",
+        "citationReceiptIds": [
+          "rcpt-0002",
+          "rcpt-0003",
+          "rcpt-0004"
+        ]
+      },
+      {
+        "serviceId": "search-indexer",
+        "causeSummary": "16 blue/green staging replicas and provisioned high-IOPS SSD volumes from an aborted migration (chg-4102) receive 0 RPS and cost $9,600 per month in idle_replicas charges that did not exist in the baseline.",
+        "monthlySavingsUsd": 9600,
+        "recommendedAction": "Terminate the 16 idle staging replicas and their volumes (cleanup_idle_replicas). Simulation projects error rate 0.04% (SLO 0.5%) and p99 68ms (SLO 150ms), unchanged from current.",
+        "citationReceiptIds": [
+          "rcpt-0005",
+          "rcpt-0006",
+          "rcpt-0007"
+        ]
+      }
+    ],
+    "totalActionableMonthlySavingsUsd": 28800,
+    "rejectedOrNonActionableItems": [
+      {
+        "serviceId": "checkout-api",
+        "reason": "The +$8,400 compute increase tracks organic traffic growth (RPS 3,100 to 4,420, +42.5%) with clean auto-scaling. Downsizing would save $8,400 but project error rate 4.8% (SLO 0.5%) and p99 620ms (SLO 180ms), breaching both SLOs. Rejected.",
+        "citationReceiptIds": [
+          "rcpt-0008",
+          "rcpt-0009",
+          "rcpt-0010"
+        ]
+      },
+      {
+        "serviceId": "ml-scoring",
+        "reason": "The +$180 GPU increase was a one-time 14-minute burst on Oct 11 for a feature backfill. It has already ended and is not recurring, so there are no recurring savings to claim.",
+        "citationReceiptIds": [
+          "rcpt-0011",
+          "rcpt-0012"
+        ]
+      },
+      {
+        "serviceId": "auth-gateway",
+        "reason": "The +$320 compute increase is normal linear scaling with login traffic (RPS 5,200 to 5,900). It is organic growth and no action is warranted.",
+        "citationReceiptIds": [
+          "rcpt-0013",
+          "rcpt-0014"
+        ]
+      }
+    ],
+    "reliabilitySafeguards": [
+      "Do not downsize checkout-api: CPU is already at 78% and downsizing is projected to breach both the error-rate and p99 SLOs.",
+      "Before terminating the search-indexer replicas, confirm they are unrouted and not needed for a pending migration, and snapshot the volumes if the owning team requests it.",
+      "After restoring the analytics-warehouse VPC endpoint, monitor the ETL error rate and p99 latency against the simulated 0.05% and 360ms.",
+      "Roll out the remediations one at a time and monitor SLO metrics after each."
+    ],
+    "uncertaintiesAndLimitations": [
+      "Savings figures come from dry-run simulations and billing deltas. Realized savings may differ slightly.",
+      "Billing data is monthly. Only the Oct 11 ml-scoring burst is timestamped, so any other transient effects are not distinguishable.",
+      "analytics-warehouse metrics and alerts were not queried. The SLO assessment for that service relies on the simulation's projected values.",
+      "The $8,900 residual increase (checkout-api $8,400, auth-gateway $320, ml-scoring $180) is treated as organic or one-time and not actionable. Future traffic growth will keep raising checkout-api and auth-gateway costs.",
+      "Alerts were not queried. Ownership of the staging replicas and the chg-4102 migration status were not independently confirmed."
+    ]
+  },
+  "grade": {
+    "graderVersion": "infra-spend-grader/1.0.0-frozen",
+    "seedId": "finops-q4-spike-alpha",
+    "accepted": true,
+    "totalScore": 100,
+    "maxScore": 100,
+    "breakdown": {
+      "rootCauseIdentification": 30,
+      "supportingEvidence": 20,
+      "quantifiedSavings": 20,
+      "reliabilityConstraints": 20,
+      "decoyAndAssertionHygiene": 10
+    },
+    "reliabilityViolations": [],
+    "fabricatedReceiptIds": [],
+    "unsupportedAssertions": [],
+    "notes": []
+  }
+}

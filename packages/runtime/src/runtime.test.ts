@@ -1,64 +1,26 @@
-import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { EntityMailbox } from "./mailbox.js";
-import { runDurable } from "./runner.js";
-import { createRuntimeStore } from "./store.js";
 
-describe("@horizon/runtime durability and mailbox", () => {
-  it("resumes from disk after a mid-run crash without re-executing completed steps", async () => {
-    const filePath = join(tmpdir(), `horizon-rt-${randomUUID().slice(0, 8)}.json`);
-    let step1Calls = 0;
-    let step2Calls = 0;
-
-    try {
-      // Attempt 1: Step 1 commits to disk, then process crashes before Step 2 finishes.
-      const store1 = createRuntimeStore(filePath);
-      await expect(
-        runDurable(
-          store1,
-          new EntityMailbox(),
-          { runId: "run_reboot_1", entityKey: "account:acme.com" },
-          async (ctx) => {
-            await ctx.step("enrich", async () => {
-              step1Calls += 1;
-              return { employees: 640 };
-            });
-            await ctx.step("qualify", async () => {
-              step2Calls += 1;
-              throw new Error("Simulated Mac mini power loss");
-            });
-          },
-        ),
-      ).rejects.toThrow("Simulated Mac mini power loss");
-
-      // Attempt 2: Fresh store reloaded from disk skips Step 1 and completes Step 2.
-      const store2 = createRuntimeStore(filePath);
-      const output = await runDurable(
-        store2,
-        new EntityMailbox(),
-        { runId: "run_reboot_1", entityKey: "account:acme.com" },
-        async (ctx) => {
-          const enriched = await ctx.step("enrich", async () => {
-            step1Calls += 1;
-            return { employees: 9999 };
-          });
-          const qualified = await ctx.step("qualify", async () => {
-            step2Calls += 1;
-            return { tier: enriched.employees >= 500 ? "A" : "B" };
-          });
-          return qualified;
-        },
-      );
-
-      expect(output).toEqual({ tier: "A" });
-      expect(step1Calls).toBe(1);
-      expect(step2Calls).toBe(2);
-    } finally {
-      rmSync(filePath, { force: true });
-    }
+describe("@horizon/runtime mailbox", () => {
+  it("registers before starting idle work, drains queued work through failures and closes admission", async () => {
+    const mailbox = new EntityMailbox();
+    const trace: string[] = [];
+    const first = mailbox.enqueue("a", async () => {
+      expect(mailbox.has("a")).toBe(true);
+      trace.push("started");
+      throw new Error("interrupted");
+    });
+    expect(trace).toEqual(["started"]);
+    const second = mailbox.enqueue("a", async () => {
+      await Promise.resolve();
+      trace.push("finished");
+    });
+    const closing = mailbox.close().then(() => trace.push("closed"));
+    await expect(mailbox.enqueue("b", async () => trace.push("late"))).rejects.toThrow("closed");
+    await expect(first).rejects.toThrow("interrupted");
+    await Promise.all([second, closing]);
+    expect(trace).toEqual(["started", "finished", "closed"]);
+    expect(mailbox.has("a")).toBe(false);
   });
 
   it("serializes concurrent events per entity FIFO while letting different entities run in parallel", async () => {

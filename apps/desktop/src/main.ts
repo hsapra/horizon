@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { HorizonWorkbenchState } from "@horizon/core";
+import type { Goal } from "@horizon/core";
 import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage, shell } from "electron";
 import type { DaemonStatus, MenuBarSummary } from "./bridge";
 import { CHANNELS } from "./channels";
@@ -230,8 +230,8 @@ async function stopDaemon(): Promise<DaemonStatus> {
 }
 
 async function summary(): Promise<MenuBarSummary | null> {
-  const state = await api<HorizonWorkbenchState>("/api/state");
-  return state ? menuBarSummary(state) : null;
+  const goals = await api<readonly Goal[]>("/api/goals");
+  return goals ? menuBarSummary(goals) : null;
 }
 
 function showWindow() {
@@ -280,7 +280,7 @@ async function refreshTray() {
               enabled: false,
             },
             {
-              label: `${s.needsYou} need you · $${s.spentTodayUsd.toFixed(2)} spent today`,
+              label: `${s.drafts} drafts · $${s.spentUsd.toFixed(2)} spent`,
               enabled: false,
             },
           ]

@@ -23,7 +23,7 @@ interface SurfaceItem {
 const SLACK_SURFACE: SurfaceItem = {
   id: "slack",
   name: "Slack",
-  detail: "Workspace bot for approvals and updates",
+  detail: "Workspace directory",
   placeholder: "xoxb-…",
 };
 
@@ -32,7 +32,7 @@ const PERSONAL_SURFACES: readonly SurfaceItem[] = [
   {
     id: "teams",
     name: "Microsoft Teams",
-    detail: "Approvals in channels",
+    detail: "Channel connector",
     placeholder: "https://… webhook URL or bot token",
   },
 ];
@@ -172,17 +172,11 @@ const SURFACE_GUIDES: Partial<
   },
 };
 
-function slackAppManifest(controlPlaneUrl: string | undefined): string {
-  const base = (
-    controlPlaneUrl?.trim() ||
-    (typeof location !== "undefined" ? location.origin : "http://127.0.0.1:4310")
-  ).replace(/\/+$/, "");
-  const isPublicHttps = /^https:\/\/(?!localhost\b|127\.0\.0\.1\b)/i.test(base);
-  const webhook = `${base}/api/webhooks/slack`;
+function slackAppManifest(): string {
   return [
     "display_information:",
     "  name: Horizon",
-    "  description: Persistent crew approvals and updates",
+    "  description: Horizon workspace directory",
     "features:",
     "  bot_user:",
     "    display_name: Horizon",
@@ -190,29 +184,11 @@ function slackAppManifest(controlPlaneUrl: string | undefined): string {
     "oauth_config:",
     "  scopes:",
     "    bot:",
-    "      - app_mentions:read",
     "      - channels:read",
-    "      - channels:history",
     "      - groups:read",
-    "      - chat:write",
     "      - users:read",
     "      - users:read.email",
-    "      - im:write",
-    "      - im:history",
     "settings:",
-    ...(isPublicHttps
-      ? [
-          "  event_subscriptions:",
-          `    request_url: ${webhook}`,
-          "    bot_events:",
-          "      - app_mention",
-          "      - message.channels",
-          "      - message.im",
-          "  interactivity:",
-          "    is_enabled: true",
-          `    request_url: ${webhook}`,
-        ]
-      : []),
     "  org_deploy_enabled: false",
     "  socket_mode_enabled: false",
   ].join("\n");
@@ -230,18 +206,16 @@ export function ConnectorsAndMcpPanel({
   api,
   offline,
   doctor,
-  controlPlaneUrl,
   activeUserId,
-  activeUserRole = "admin",
+  activeUserRole,
   hideWorkspace = false,
   onConnectorChanged,
 }: {
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly doctor?: Doctor | null;
-  readonly controlPlaneUrl?: string;
   readonly activeUserId?: string;
-  readonly activeUserRole?: InviteRole;
+  readonly activeUserRole: InviteRole;
   readonly hideWorkspace?: boolean;
   readonly onConnectorChanged?: (id: ConnectorId, connected: boolean) => void;
 }) {
@@ -318,11 +292,16 @@ export function ConnectorsAndMcpPanel({
             <SurfaceRow
               key={s.id}
               surface={s}
+              ghCli={
+                s.id === "github" &&
+                isAdmin &&
+                activeUserId === "usr_admin" &&
+                doctor?.githubCli?.authenticated
+                  ? doctor.githubCli
+                  : undefined
+              }
               api={api}
               offline={offline}
-              doctor={doctor}
-              isAdmin={isAdmin}
-              controlPlaneUrl={controlPlaneUrl}
               entry={status[s.id]}
               onDisconnect={() => void handleDisconnect(s.id)}
               onConnected={(account) => handleConnected(s.id, account)}
@@ -344,9 +323,6 @@ export function ConnectorsAndMcpPanel({
               surface={s}
               api={api}
               offline={offline}
-              doctor={doctor}
-              isAdmin={isAdmin}
-              controlPlaneUrl={controlPlaneUrl}
               entry={status[s.id]}
               onDisconnect={() => void handleDisconnect(s.id)}
               onConnected={(account) => handleConnected(s.id, account)}
@@ -361,9 +337,6 @@ export function ConnectorsAndMcpPanel({
               surface={s}
               api={api}
               offline={offline}
-              doctor={doctor}
-              isAdmin={isAdmin}
-              controlPlaneUrl={controlPlaneUrl}
               entry={status[s.id]}
               onDisconnect={() => void handleDisconnect(s.id)}
               onConnected={(account) => handleConnected(s.id, account)}
@@ -392,9 +365,6 @@ export function ConnectorsAndMcpPanel({
               surface={SLACK_SURFACE}
               api={api}
               offline={workspaceOffline}
-              doctor={doctor}
-              isAdmin={isAdmin}
-              controlPlaneUrl={controlPlaneUrl}
               entry={status.slack}
               onDisconnect={() => void handleDisconnect("slack")}
               onConnected={(account) => handleConnected("slack", account)}
@@ -410,9 +380,7 @@ function SurfaceRow({
   surface,
   api,
   offline,
-  doctor,
-  isAdmin,
-  controlPlaneUrl,
+  ghCli,
   entry,
   onConnected,
   onDisconnect,
@@ -420,9 +388,7 @@ function SurfaceRow({
   readonly surface: SurfaceItem;
   readonly api: ControlPlane;
   readonly offline: boolean;
-  readonly doctor?: Doctor | null | undefined;
-  readonly isAdmin: boolean;
-  readonly controlPlaneUrl?: string | undefined;
+  readonly ghCli?: Doctor["githubCli"];
   readonly entry?: ConnectorStatusEntry | undefined;
   readonly onConnected: (account?: string) => void;
   readonly onDisconnect: () => void;
@@ -433,12 +399,8 @@ function SurfaceRow({
   const [check, runCheck] = useCheck(offline);
   const connected = Boolean(entry?.connected) || check.kind === "ok";
   const account = entry?.account;
-  const ghCli =
-    surface.id === "github" && isAdmin && doctor?.githubCli?.authenticated
-      ? doctor.githubCli
-      : null;
   const ghLogin = ghCli?.login ? `@${ghCli.login.replace(/^@/, "")}` : undefined;
-  const manifest = surface.id === "slack" ? slackAppManifest(controlPlaneUrl) : null;
+  const manifest = surface.id === "slack" ? slackAppManifest() : null;
 
   return (
     <div>

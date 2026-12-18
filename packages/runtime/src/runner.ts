@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import type { EntityMailbox } from "./mailbox.js";
-import type { RuntimeStore } from "./store.js";
 
 // A write's identity survives restarts and separate crew sessions.
 export function canonicalIdempotencyKey(parts: {
@@ -14,25 +12,6 @@ export function canonicalIdempotencyKey(parts: {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-export function runDurable<T>(
-  store: RuntimeStore,
-  mailbox: EntityMailbox,
-  spec: { readonly runId: string; readonly entityKey: string },
-  workflow: (ctx: { step<U>(key: string, fn: () => Promise<U>): Promise<U> }) => Promise<T>,
-): Promise<T> {
-  return mailbox.enqueue(spec.entityKey, () =>
-    workflow({
-      async step<U>(key: string, fn: () => Promise<U>) {
-        const cached = store.getStep(spec.runId, key);
-        if (cached.found) return cached.value as U;
-        const value = await fn();
-        store.saveStep(spec.runId, key, value);
-        return value;
-      },
-    }),
-  );
-}
-
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
@@ -44,4 +23,28 @@ function stableStringify(value: unknown): string {
     a.localeCompare(b),
   );
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+}
+
+export const toolProtocol =
+  "Tools run on the Horizon host. Return exactly ONE raw JSON object per turn. No XML, <invoke> tags, markdown fences or prose. Horizon executes a valid tool_call and returns the observation next turn.";
+
+// Model output describes a request only. The host assigns scope, effect and identity.
+export function parseToolCall(value: Record<string, unknown>) {
+  const { type, tool, args, reason } = value;
+  if (
+    type !== "tool_call" ||
+    typeof tool !== "string" ||
+    !tool.trim() ||
+    !args ||
+    typeof args !== "object" ||
+    Array.isArray(args) ||
+    Object.keys(value).some((key) => !["type", "tool", "args", "reason"].includes(key))
+  )
+    return;
+  return {
+    type: "tool_call" as const,
+    tool: tool.trim(),
+    args: args as Record<string, unknown>,
+    reason: typeof reason === "string" && reason.trim() ? reason.trim() : `Invoke ${tool.trim()}`,
+  };
 }

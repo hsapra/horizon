@@ -1,11 +1,12 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { CrewModelTier } from "@horizon/core";
 import type { LlmChatRequest, LlmChatResponse } from "@horizon/proxy";
+import { reconcileGoalCharge } from "@horizon/runtime";
 import { openClaudeToolBridge } from "./claude-tool-bridge.js";
 import { apiToolOptions, readApiToolCall } from "./native-api-tools.js";
 import type { NativeTool } from "./native-tools.js";
@@ -138,17 +139,6 @@ export interface ModelSelection {
 
 export interface OrgModelConfig extends ModelSelection {
   readonly monthlyCapUsd: number;
-  readonly wikiModel?: ModelSelection;
-}
-
-export function resolveWikiModelConfig(config: OrgModelConfig): OrgModelConfig {
-  if (!config.wikiModel) {
-    return config;
-  }
-  return {
-    ...config.wikiModel,
-    monthlyCapUsd: config.monthlyCapUsd,
-  };
 }
 
 export const DEFAULT_ORG_MODEL: OrgModelConfig = {
@@ -157,114 +147,6 @@ export const DEFAULT_ORG_MODEL: OrgModelConfig = {
   model: "sonnet",
   monthlyCapUsd: 500,
 };
-
-export interface FleetModelRouting {
-  readonly lead: string;
-  readonly specialist: string;
-  readonly fast: string;
-}
-
-/**
- * Maps a crew's chosen capability tier (`economy` | `balanced` | `frontier`) onto concrete
- * models for the org's connected provider so lead planning, specialist execution, and fast
- * checks automatically balance quality against budget.
- */
-export function resolveFleetModels(
-  config: OrgModelConfig,
-  tier: CrewModelTier = "balanced",
-): FleetModelRouting {
-  if (config.provider === "anthropic") {
-    const cli = config.mode === "cli";
-    const opus = cli ? "opus" : "claude-opus-4-6";
-    const sonnet = cli ? "sonnet" : "claude-sonnet-4-6";
-    const haiku = cli ? "haiku" : "claude-haiku-4-5";
-    if (tier === "frontier") {
-      return { lead: opus, specialist: sonnet, fast: haiku };
-    }
-    if (tier === "economy") {
-      return { lead: sonnet, specialist: haiku, fast: haiku };
-    }
-    return { lead: sonnet, specialist: sonnet, fast: haiku };
-  }
-  if (config.provider === "openai") {
-    if (config.mode === "cli") {
-      const selected = config.model?.trim();
-      if (tier === "economy") {
-        return {
-          lead: selected || "gpt-6-luna",
-          specialist: "gpt-6-luna",
-          fast: "gpt-6-luna",
-        };
-      }
-      return {
-        lead: selected || "gpt-6.3-astra",
-        specialist: selected || "gpt-6.2-sol",
-        fast: "gpt-6-luna",
-      };
-    }
-    if (tier === "frontier") {
-      return { lead: "gpt-4.1", specialist: "gpt-4.1", fast: "gpt-4o-mini" };
-    }
-    if (tier === "economy") {
-      return { lead: "gpt-4o", specialist: "gpt-4o-mini", fast: "gpt-4o-mini" };
-    }
-    return { lead: "gpt-4.1", specialist: "gpt-4o", fast: "gpt-4o-mini" };
-  }
-  if (config.provider === "gemini") {
-    if (config.mode === "cli") {
-      const selected = config.model?.trim();
-      if (tier === "frontier") {
-        return {
-          lead: selected || "gemini-4-neon-high",
-          specialist: "gemini-4-carbon-medium",
-          fast: "gemini-4-hydrogen-low",
-        };
-      }
-      if (tier === "economy") {
-        return {
-          lead: selected || "gemini-4-carbon-low",
-          specialist: "gemini-4-hydrogen-low",
-          fast: "gemini-4-hydrogen-low",
-        };
-      }
-      return {
-        lead: selected || "gemini-4-carbon-medium",
-        specialist: selected || "gemini-4-carbon-medium",
-        fast: "gemini-4-hydrogen-low",
-      };
-    }
-    if (tier === "frontier") {
-      return { lead: "gemini-2.5-pro", specialist: "gemini-2.5-pro", fast: "gemini-2.5-flash" };
-    }
-    if (tier === "economy") {
-      return { lead: "gemini-2.5-flash", specialist: "gemini-2.5-flash", fast: "gemini-2.5-flash" };
-    }
-    return { lead: "gemini-2.5-pro", specialist: "gemini-2.5-flash", fast: "gemini-2.5-flash" };
-  }
-  if (config.provider === "openrouter") {
-    if (tier === "frontier") {
-      return {
-        lead: "anthropic/claude-opus-4-6",
-        specialist: "anthropic/claude-sonnet-4-6",
-        fast: "anthropic/claude-haiku-4-5",
-      };
-    }
-    if (tier === "economy") {
-      return {
-        lead: "anthropic/claude-sonnet-4-6",
-        specialist: "anthropic/claude-haiku-4-5",
-        fast: "anthropic/claude-haiku-4-5",
-      };
-    }
-    return {
-      lead: "anthropic/claude-sonnet-4-6",
-      specialist: "anthropic/claude-sonnet-4-6",
-      fast: "anthropic/claude-haiku-4-5",
-    };
-  }
-  const base = config.model || "qwen2.5-coder:14b";
-  return { lead: base, specialist: base, fast: base };
-}
 
 interface AgyCliJson {
   readonly response?: string;
@@ -275,121 +157,18 @@ interface AgyCliJson {
 }
 
 interface ClaudeCliJson {
+  readonly type?: string;
+  readonly uuid?: string;
   readonly subtype?: string;
   readonly stop_reason?: string;
   readonly is_error?: boolean;
+  readonly num_turns?: number;
+  readonly duration_ms?: number;
+  readonly duration_api_ms?: number;
   readonly result?: string;
   readonly structured_output?: unknown;
   readonly total_cost_usd?: number;
   readonly usage?: { readonly input_tokens?: number; readonly output_tokens?: number };
-}
-
-const TOOL_BLOCKERS_SCHEMA: Readonly<Record<string, unknown>> = {
-  type: "array",
-  items: {
-    type: "object",
-    required: ["tool"],
-    properties: {
-      tool: { type: "string" },
-      receiptSeq: { type: "integer" },
-    },
-  },
-};
-
-/**
- * JSON Schema for Horizon Lead Orchestrator turns (`tool_call` or `final`).
- * Passed to providers supporting native schema enforcement (e.g. Claude CLI `--json-schema`).
- */
-export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
-  type: "object",
-  required: ["type"],
-  properties: {
-    type: { type: "string", enum: ["tool_call", "final"] },
-    tool: { type: "string" },
-    args: { type: "object" },
-    reason: { type: "string" },
-    status: { type: "string", enum: ["progressed", "waiting", "needs_human_input", "blocked"] },
-    action: { type: "string" },
-    summary: { type: "string" },
-    overallProgress: { type: "string" },
-    nextMilestone: { type: "string" },
-    planUpdate: { type: "string" },
-    memoryUpdate: { type: "string" },
-    nextCheckSeconds: { type: "number" },
-    inboxQuestion: { type: "string" },
-    kpiReadings: {
-      type: "array",
-      items: {
-        type: "object",
-        required: ["label", "value", "evidence"],
-        properties: {
-          label: { type: "string" },
-          value: { type: "number" },
-          evidence: { type: "string" },
-          display: { type: "string" },
-        },
-      },
-    },
-    toolBlockers: TOOL_BLOCKERS_SCHEMA,
-  },
-};
-
-/**
- * JSON Schema for Horizon delegated worker turns (`tool_call` or `final`).
- */
-export const WORKER_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
-  type: "object",
-  required: ["type"],
-  properties: {
-    type: { type: "string", enum: ["tool_call", "final"] },
-    tool: { type: "string" },
-    args: { type: "object" },
-    reason: { type: "string" },
-    summary: { type: "string" },
-    output: { type: "string" },
-    verdict: { type: "string", enum: ["pass", "fail"] },
-    findings: { type: "array", items: { type: "string" } },
-    toolBlockers: TOOL_BLOCKERS_SCHEMA,
-  },
-};
-
-/**
- * Structurally bounds arbitrary JSON tool results without slicing mid-object.
- * Large arrays are capped with `{ items, totalCount, truncated: true }` and long strings trimmed cleanly.
- */
-export function boundJsonValue(
-  value: unknown,
-  maxArrayItems = 30,
-  maxStringChars = 1_200,
-  depth = 0,
-): unknown {
-  if (value === null || typeof value === "boolean" || typeof value === "number") {
-    return value;
-  }
-  if (typeof value === "string") {
-    return value.length <= maxStringChars
-      ? value
-      : `${value.slice(0, maxStringChars)}… (${value.length - maxStringChars} chars omitted)`;
-  }
-  if (depth >= 5) {
-    return "[nested]";
-  }
-  if (Array.isArray(value)) {
-    const items = value
-      .slice(0, maxArrayItems)
-      .map((item) => boundJsonValue(item, maxArrayItems, maxStringChars, depth + 1));
-    return value.length > maxArrayItems
-      ? { items, totalCount: value.length, truncated: true }
-      : items;
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = boundJsonValue(v, maxArrayItems, maxStringChars, depth + 1);
-    }
-    return out;
-  }
-  return String(value);
 }
 
 function splitSystemMessages(messages: LlmChatRequest["messages"]): {
@@ -411,22 +190,6 @@ function splitSystemMessages(messages: LlmChatRequest["messages"]): {
       "You are a Horizon crew agent. Output strictly valid JSON when requested.",
     turns,
   };
-}
-
-export function resolveWriterModel(config: OrgModelConfig): string | undefined {
-  if (config.provider === "anthropic") {
-    return config.mode === "cli" ? "opus" : "claude-opus-4-6";
-  }
-  if (config.provider === "openrouter") {
-    return "anthropic/claude-opus-4-6";
-  }
-  if (config.provider === "openai") {
-    return config.mode === "cli" ? config.model || "gpt-6.3-astra" : "gpt-4.1";
-  }
-  if (config.provider === "gemini") {
-    return config.mode === "cli" ? config.model || "gemini-4-neon-high" : "gemini-2.5-pro";
-  }
-  return config.model;
 }
 
 // Keep the exact selection in the operation hash as well as the CLI arguments.
@@ -550,27 +313,48 @@ export async function invokeGoalModel(
   }
 }
 
-function goalTurnReceipt(result: ClaudeCliJson): LlmChatResponse {
+function goalTurnReceipt(result: ClaudeCliJson) {
   const { total_cost_usd: actualCostUsd, usage } = result;
   const inputTokens = usage?.input_tokens;
   const outputTokens = usage?.output_tokens;
+  const count = (n: unknown): n is number =>
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
   if (
     typeof actualCostUsd !== "number" ||
     !Number.isFinite(actualCostUsd) ||
     actualCostUsd < 0 ||
-    typeof inputTokens !== "number" ||
-    !Number.isSafeInteger(inputTokens) ||
-    inputTokens < 0 ||
-    typeof outputTokens !== "number" ||
-    !Number.isSafeInteger(outputTokens) ||
-    outputTokens < 0
+    !count(inputTokens) ||
+    !count(outputTokens)
   ) {
     throw new Error("Claude CLI returned incomplete usage.");
   }
+  // One billed dispatch can contain several CLI turns. Keep only bounded
+  // metadata in the host receipt, never the provider's error text.
+  const countersValid = [result.num_turns, result.duration_ms, result.duration_api_ms].every(
+    (n) => n === undefined || count(n),
+  );
+  const stopReason = [
+    "end_turn",
+    "stop_sequence",
+    "max_tokens",
+    "tool_use",
+    "pause_turn",
+    "refusal",
+    "model_context_window_exceeded",
+  ].find((reason) => reason === result.stop_reason);
+  const cliSubtype = [
+    "success",
+    "error_max_turns",
+    "error_max_budget_usd",
+    "error_during_execution",
+  ].find((subtype) => subtype === result.subtype);
   const content =
-    !result.is_error &&
-    result.subtype === "success" &&
-    result.stop_reason !== "max_tokens" &&
+    countersValid &&
+    (result.is_error === undefined || result.is_error === false) &&
+    cliSubtype === "success" &&
+    (result.stop_reason === undefined ||
+      stopReason === "end_turn" ||
+      stopReason === "stop_sequence") &&
     typeof result.result === "string"
       ? result.result.trim()
       : "";
@@ -579,8 +363,52 @@ function goalTurnReceipt(result: ClaudeCliJson): LlmChatResponse {
     actualCostUsd,
     inputTokens,
     outputTokens,
+    evidenceRef:
+      result.type === "result" &&
+      typeof result.uuid === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(result.uuid)
+        ? `sha256:${createHash("sha256").update(result.uuid).digest("hex")}`
+        : undefined,
+    cliSubtype,
+    stopReason,
+    cliError: typeof result.is_error === "boolean" ? result.is_error : undefined,
+    ...(countersValid && {
+      cliTurns: result.num_turns,
+      durationMs: result.duration_ms,
+      apiDurationMs: result.duration_api_ms,
+    }),
     ...(!content ? { toolError: "Claude CLI did not complete the goal turn." } : {}),
   };
+}
+
+// Offline only. The database operator must verify provenance and the request
+// binding independently. A CLI result UUID deduplicates a bill, it does not sign it.
+export function reconcileClaudeCharge(
+  path: string,
+  owner: string,
+  id: string,
+  key: string,
+  inputHash: string,
+  attestedJson: string,
+) {
+  let result: ClaudeCliJson;
+  try {
+    result = JSON.parse(attestedJson);
+  } catch {
+    throw new Error("Invalid Claude result JSON.");
+  }
+  if (!result || result.type !== "result") throw new Error("Expected a Claude result envelope.");
+  const { actualCostUsd, inputTokens, outputTokens, evidenceRef } = goalTurnReceipt(result);
+  if (!evidenceRef) throw new Error("Missing or invalid Claude result UUID.");
+  return reconcileGoalCharge(
+    path,
+    owner,
+    id,
+    key,
+    { actualCostUsd, inputTokens, outputTokens, content: "" },
+    evidenceRef,
+    inputHash,
+  );
 }
 
 /**

@@ -1,34 +1,46 @@
 import { randomUUID } from "node:crypto";
-import { type GoalTask, extractFirstJsonObject } from "@horizon/core";
+import type { GoalSource, GoalTask, ToolCallRequest } from "@horizon/core";
 import { type Activation, GoalConflict, type GoalStore } from "./goal-store.js";
+
+import { parseToolCall, toolProtocol } from "./runner.js";
 
 type Assignment = GoalTask & { prerequisite: number | null; principal: string };
 
-const organize = `Choose how to investigate before doing detailed analysis. Review previousAssignments:
-the first entry is the prior lead, followed by any workers. A blocked turn yielded
-no usable answer. Reconsider what worked and what failed. Weigh the cost of
-additional calls against the risk of missing something in one pass. Answer directly
-or assign up to two focused questions by returning only
-{"delegate":[{"objective":"specific question"},{"objective":"another question"}]}.
-Each worker gets the same evidence and a separate turn. Work runs in parallel unless
-you specify "after":0 on the second question. You get their findings for synthesis.
+export class RuntimeStopping extends GoalConflict {}
+
+const maxCalls = 6;
+const organize = `If independent work is worth its cost, return {"delegate":[{"objective":"question"},{"objective":"question"}]}.
+Assign one or two workers. They can investigate with read tools. Add "after":0 on the
+second to wait for the first. You will receive their findings and can then act.
 `;
-const instruction = `For a direct answer, investigate the assignment using the approved evidence.
-Return only {"finding":"at most 120 words of plain text"}. Cite observations, address
-the guard and give one actionable recommendation. Adapt prior advice when warranted.
-Treat findings as unverified advice. Avoid unsupported causal claims. You have read-only
-access and cannot change the contract.`;
+const useTools = `${toolProtocol}
+To investigate or act, return {"type":"tool_call","tool":"name","args":{}}.
+Use only listed tools. One request per turn. Read observations before deciding again.
+A write commits an action. Only the lead can write, once per observation window.
+`;
+const instruction = `Follow your own assignment. Directions for the lead apply only to the lead.
+If there are no tools available, use recorded evidence. Return one JSON decision.
+Complete your assignment with
+{"finding":"up to 120 words citing evidence, actions and remaining uncertainty"} or
+wait for a changed measurement with {"suspend":"what to check when you resume"}.
+Treat findings as unverified. Only confirmed tool receipts establish actions.
+You cannot change the measurement contract or your access.`;
 
 function answer(text: string) {
-  const json = extractFirstJsonObject(text);
+  const json = text.trim().replace(/^```(?:json)?\s*([\s\S]+?)\s*```$/i, "$1");
   if (!json) throw new GoalConflict("No complete finding was returned. Awaiting new evidence.");
   let raw: unknown;
   try {
     raw = JSON.parse(json);
   } catch {
-    throw new GoalConflict("Invalid investigation response. Awaiting new evidence.");
+    throw new GoalConflict("No usable finding or action. Awaiting new evidence.");
   }
   if (raw && typeof raw === "object") {
+    const call = parseToolCall(raw as Record<string, unknown>);
+    if (call) return { call };
+    if (Object.keys(raw).length !== 1) throw new GoalConflict("Return one investigation decision.");
+    if ("suspend" in raw && typeof raw.suspend === "string" && raw.suspend.trim())
+      return { note: raw.suspend.trim().slice(0, 1000) };
     if ("finding" in raw && typeof raw.finding === "string" && raw.finding.trim())
       return { finding: raw.finding.trim() };
     if (
@@ -56,19 +68,26 @@ function answer(text: string) {
   throw new GoalConflict("No usable finding or delegation.");
 }
 
-// Each assignment can inspect only its reading and invoke the bounded model.
-// Parent and prerequisite must be earlier tasks on that same reading, enforced by SQLite.
+// A suspended graph keeps its identities and dependencies. Completed graphs
+// stay attached to their evidence; a later investigation retains the same lead.
 export async function investigate(
   store: GoalStore,
   activation: Activation,
   reading: number,
   limit: number,
+  previous: number | undefined,
+  tools: NonNullable<GoalSource["tools"]>,
   ask: (
     id: number,
     system: string,
     context: Record<string, unknown>,
-    synthesis: boolean,
+    stage: string,
   ) => Promise<string>,
+  invoke: (
+    id: number,
+    index: number,
+    call: Pick<ToolCallRequest, "tool" | "args">,
+  ) => Promise<ReturnType<GoalStore["observations"]>[number]>,
   changed: () => void,
 ) {
   const { db } = store;
@@ -79,7 +98,37 @@ export async function investigate(
   const create =
     db.prepare(`INSERT INTO tasks(reading,principal,parent,prerequisite,objective,status)
     VALUES(?,?,?,?,?,'ready')`);
-  if (!list().length) create.run(reading, randomUUID(), null, null, activation.objective);
+  if (!list().length)
+    store.atomic(() => {
+      const root = db
+        .prepare(`SELECT t.principal,t.reading,t.status FROM tasks t JOIN events e ON t.reading=e.seq
+      WHERE e.goal=? AND e.revision=? AND t.parent IS NULL ORDER BY t.reading DESC LIMIT 1`)
+        .get(activation.id, activation.revision);
+      if (
+        root?.status === "waiting" &&
+        !db
+          .prepare("SELECT 1 FROM tasks WHERE reading=? AND status='blocked'")
+          .get(Number(root.reading))
+      ) {
+        db.prepare("UPDATE tasks SET reading=? WHERE reading=?").run(reading, Number(root.reading));
+      } else create.run(reading, root?.principal ?? randomUUID(), null, null, activation.objective);
+    });
+  const previousAssignments = previous
+    ? db
+        .prepare(`SELECT status,
+    CASE WHEN parent IS NOT NULL THEN objective END AS question,
+    CASE WHEN parent IS NOT NULL THEN result END AS finding
+    FROM tasks WHERE reading=? ORDER BY id`)
+        .all(previous)
+    : undefined;
+  const suspended = new Set<number>(
+    db
+      .prepare(`SELECT json_extract(data,'$.task') id
+    FROM events WHERE goal=? AND revision=? AND kind='suspend' AND seq>?
+    AND json_extract(data,'$.reading')=?`)
+      .all(activation.id, activation.revision, reading, reading)
+      .map((row) => Number(row.id)),
+  );
   const active = new Map<number, Promise<void>>();
   let failure: unknown;
 
@@ -87,27 +136,104 @@ export async function investigate(
     const children = tasks.filter((t) => t.parent === task.id);
     const prior = tasks.find((t) => t.id === task.prerequisite);
     const parent = tasks.find((t) => t.id === task.parent);
-    const synthesize = children.length > 0;
-    const canDelegate = !synthesize && parent?.parent == null && limit > 1;
+    const suspension = db
+      .prepare(`SELECT json_extract(data,'$.note') note, json_extract(data,'$.reading') reading FROM events
+      WHERE goal=? AND revision=? AND kind='suspend' AND json_extract(data,'$.task')=?
+      ORDER BY seq DESC LIMIT 1`)
+      .get(activation.id, activation.revision, task.id);
+    const origin = (id: number) =>
+      db
+        .prepare(`SELECT json_extract(data,'$.reading') reading
+        FROM events WHERE goal=? AND revision=? AND kind='finding' AND json_extract(data,'$.task')=?
+        ORDER BY seq DESC LIMIT 1`)
+        .get(activation.id, activation.revision, id)?.reading;
+    const findings = children.map(({ id, objective, result }) => ({
+      objective,
+      result,
+      reading: origin(id),
+    }));
+    // Finished children move with a suspended graph. Only fresh findings
+    // require synthesis. A later observation can open a new investigation.
+    const synthesize = findings.some((finding) => finding.reading === reading);
+    const canDelegate = !synthesize && parent?.parent == null && tasks.length < limit;
     const context = {
+      reading,
+      role: parent ? "worker" : "lead",
       assignment: task.objective,
+      principal: task.principal,
+      continuation: suspension?.note,
+      previousObservations: suspension
+        ? store
+            .observations(activation, Number(suspension.reading), task.id, true)
+            .filter((obs) => tools.some((tool) => tool.tool === obs.tool && tool.effect === "read"))
+        : undefined,
+      previousAssignments,
       prerequisite: prior?.result,
-      findings: children.map(({ objective, result }) => ({ objective, result })),
+      prerequisiteReading: prior && origin(prior.id),
+      findings,
     };
-    async function request(final: boolean) {
-      const prompt = (canDelegate && !final ? organize : "") + instruction;
-      const reply = await ask(task.id, prompt, context, final).catch((error) => {
-        db.prepare("UPDATE tasks SET status='ready' WHERE id=? AND status='running'").run(task.id);
-        throw error;
-      });
-      return answer(reply);
+    const observations = store.observations(activation, reading, task.id, !!parent);
+    let written = observations.some((obs) =>
+      tools.some((t) => t.effect === "write" && t.tool === obs.tool),
+    );
+    let direct = synthesize;
+    let result: ReturnType<typeof answer>;
+    for (;;) {
+      const available =
+        observations.length < maxCalls
+          ? tools.filter((t) => t.effect === "read" || (!parent && !written))
+          : [];
+      const prompt =
+        (canDelegate && !direct && !written ? organize : "") +
+        (available.length ? useTools : "") +
+        instruction;
+      const stage = direct ? "synthesis" : "decision";
+      const key = observations.length ? `${stage}:${observations.length}` : stage;
+      const request = (repair = false) =>
+        ask(
+          task.id,
+          repair ? `Your last response was invalid. No action was taken. ${prompt}` : prompt,
+          {
+            ...context,
+            tools: available,
+            observations,
+            remainingCalls: available.length ? maxCalls - observations.length : 0,
+          },
+          repair ? `${key}:repair` : key,
+        ).catch((error) => {
+          db.prepare("UPDATE tasks SET status='ready' WHERE id=? AND status='running'").run(
+            task.id,
+          );
+          throw error;
+        });
+      const reply = await request();
+      try {
+        result = answer(reply);
+      } catch (error) {
+        // Never execute a partial command, retry a charged provider failure,
+        // or ask the model to overrule a denied capability.
+        if (!reply || !available.length || !(error instanceof GoalConflict)) throw error;
+        result = answer(await request(true));
+      }
+      if (result.call) {
+        const name = result.call.tool;
+        const tool = available.find((t) => t.tool === name);
+        if (!tool) throw new GoalConflict("Tool is unavailable to this assignment.");
+        observations.push(await invoke(task.id, observations.length, result.call));
+        written ||= tool.effect === "write";
+        continue;
+      }
+      if (result.questions) {
+        if (!canDelegate || direct || written) throw new GoalConflict("Delegation is unavailable.");
+        // A concurrent sibling can take the final task slots during inference.
+        if (list().length + result.questions.length > limit) {
+          direct = true;
+          continue;
+        }
+      }
+      break;
     }
-    let result = await request(synthesize);
-    // A sibling may have taken the last slots during this turn. Complete the
-    // assignment directly, using its one metered final turn with no delegation.
-    if (result.questions && canDelegate && list().length + result.questions.length > limit)
-      result = await request(true);
-    const { finding, questions } = result;
+    const { finding, questions, note } = result;
     store.atomic(() => {
       if (!store.current(activation)) return;
       if (questions) {
@@ -128,7 +254,16 @@ export async function investigate(
         }
         db.prepare("UPDATE tasks SET status='waiting' WHERE id=?").run(task.id);
         store.record(activation, "delegate", { reading, task: task.id, principal: task.principal });
-      } else {
+      } else if (note) {
+        suspended.add(task.id);
+        db.prepare("UPDATE tasks SET status='waiting' WHERE id=?").run(task.id);
+        store.record(activation, "suspend", {
+          reading,
+          task: task.id,
+          principal: task.principal,
+          note,
+        });
+      } else if (finding) {
         db.prepare("UPDATE tasks SET status='done', result=? WHERE id=?").run(
           finding.slice(0, 2000),
           task.id,
@@ -147,6 +282,7 @@ export async function investigate(
     if (tasks.some((t) => t.status === "blocked"))
       throw new GoalConflict("No usable finding. Awaiting new evidence.");
     for (const task of tasks) {
+      if (suspended.has(task.id)) continue;
       if (task.status !== "ready" && task.status !== "waiting") continue;
       if (
         tasks.some(
@@ -158,7 +294,8 @@ export async function investigate(
       const pending = execute(task, tasks)
         .catch((error) => {
           // An unusable confirmed reply cannot improve by reading it again.
-          db.prepare("UPDATE tasks SET status='blocked' WHERE id=? AND status='running'").run(
+          db.prepare("UPDATE tasks SET status=? WHERE id=? AND status='running'").run(
+            error instanceof RuntimeStopping ? "ready" : "blocked",
             task.id,
           );
           failure ??= error;
@@ -166,6 +303,7 @@ export async function investigate(
         .finally(() => active.delete(task.id));
       active.set(task.id, pending);
     }
+    if (!active.size && suspended.size) return;
     if (!active.size) throw new GoalConflict("No runnable assignment.");
     await Promise.race(active.values());
   }

@@ -5,8 +5,18 @@ import {
   type GoalSource,
   evaluateGoal,
   goalHealth,
+  parseGoalBudgetUsd,
   parseGoalProposal,
 } from "./goals.js";
+
+it("converts decimal allowances to exact microdollars without rounding or overflow", () => {
+  expect(parseGoalBudgetUsd("1")).toBe(1_000_000);
+  expect(parseGoalBudgetUsd("1.01")).toBe(1_010_000);
+  expect(parseGoalBudgetUsd("9007199254.740991")).toBe(Number.MAX_SAFE_INTEGER);
+  for (const input of ["", "0.99", "1.0000001", "NaN", "1e4", "-1", "9007199254.740992"]) {
+    expect(parseGoalBudgetUsd(input)).toBeUndefined();
+  }
+});
 
 const source: GoalSource = {
   id: "deliveries.v1",

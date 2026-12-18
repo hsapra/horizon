@@ -13,7 +13,6 @@ line, or 23.4+). Run these commands from the repository root.
 ```sh
 make setup
 make build
-export HORIZON_REQUIRE_SIGNED_WEBHOOKS=true
 node packages/cli/dist/cli.js start
 ```
 
@@ -24,9 +23,11 @@ link. Treat it as a password. Use `HORIZON_DATA_DIR` to change the default
 
 For [measured goals](../README.md), sign in to an unmanaged Claude CLI
 with a Pro or Max subscription as that user. Select Claude CLI in the model
-settings. Existing crews can supply service session metrics. To read Actions
+settings. To read Actions
 metadata, connect your personal GitHub account with Actions read access.
-Horizon sends the objective and scoped evidence metadata to Claude. The host computes the measurement. Other configured integrations
+Additional issue and pull request reads require the corresponding repository
+permissions and owner approval. Horizon sends the objective, scoped metadata
+and tool results to Claude. The host computes the measurement. Other configured integrations
 can contact their own services. This path needs network access and has no
 dependency on a Horizon telemetry or control service.
 
@@ -74,15 +75,10 @@ edge. Bootstrap, doctor, and health routes include public information.
 | --- | --- |
 | `HORIZON_PORT` | Local HTTP port or host port for Compose. Defaults to 4310. |
 | `HORIZON_ADMIN_TOKEN` | Required by Compose. Local startup can generate and store a token in the host vault. |
-| `HORIZON_PUBLIC_URL` | External HTTPS origin for webhook and invite links. |
+| `HORIZON_PUBLIC_URL` | External HTTPS origin for OAuth redirects and invite links. |
 | `HORIZON_ALLOWED_ORIGINS` | Comma-separated CORS allowlist. Set the exact browser origin. |
-| `HORIZON_REQUIRE_SIGNED_WEBHOOKS` | Defaults on in the image. Check the saved setting in Workbench after an upgrade. |
-| `HORIZON_GITHUB_WEBHOOK_SECRET`, `HORIZON_SLACK_WEBHOOK_SECRET`, `HORIZON_WEBHOOK_SECRET` | Seed missing secrets. Rotate existing keys in settings. |
 
-Optional webhook endpoints are `POST /api/webhooks/github` (GitHub HMAC),
-`/api/webhooks/slack` (Slack signing protocol) and `/api/webhooks/event`
-(`X-Horizon-Signature-256`). Expose only the endpoints you use. Configure
-[sandboxes](SANDBOX_PLUGINS.md) separately. A successful health check
+A successful health check
 means HTTP is responsive. Check the goal's latest evidence, held usage
 and next scheduled check to verify useful work.
 
@@ -119,8 +115,8 @@ docker compose exec -T horizon node packages/cli/dist/cli.js goals
 
 Check the organization, existing login, approved revisions, history and
 outstanding operations. Reconcile uncertain effects against provider records
-before restoring connectivity. An unknown charge remains reserved. There is
-no operator command yet to settle it. Never delete receipts to force a retry.
+before restoring connectivity. Unknown charges stay reserved. Never delete
+receipts to force a retry.
 
 For an upgrade, take a stopped backup, retain the prior image and deploy the
 new build with the same project and volume. If startup reports a locked
@@ -129,3 +125,32 @@ or integrity error, keep the failed volume intact and restore a known-good
 snapshot. For rollback pair the previous build with its matching backup.
 Older releases do not resume measured goals. Avoid `docker compose down -v`
 on a data-bearing installation.
+
+## Reconcile a missing inference charge
+
+Stop the service. As the account that owns the data directory, inspect the
+unresolved operations in `goals-v2.sqlite` using a read-only SQLite client.
+
+```sql
+SELECT g.owner, o.goal, o.key, o.inputHash
+FROM operations o JOIN goals g ON g.id = o.goal
+WHERE o.status = 'unknown' AND o.capability = 'model.inference.v1';
+```
+
+Independently match the original Claude CLI result, its usage and charge
+to that exact request. The command below is an operator attestation. A result
+UUID deduplicates a bill but does not authenticate it. If attribution is
+uncertain, leave the reservation held. Use operator-owned regular files
+without group or public write access.
+
+```sh
+node packages/cli/dist/cli.js goal "$GOAL_ID" reconcile \
+  --owner "$OWNER" --key "$KEY" --input-hash "$INPUT_HASH" \
+  --attest-claude-receipt "$RECEIPT" --data-dir "$HORIZON_DATA_DIR"
+```
+
+Check the returned spend, held amount and state before restarting. This
+records the full cost, even on overrun. It never supplies an answer, repeats
+the operation or schedules work. The last resolved liability can finish
+cancellation. For an active goal, review the blocker and request a fresh
+check when appropriate. This command cannot resolve an unknown write.

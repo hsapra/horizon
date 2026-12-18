@@ -12,8 +12,8 @@ import {
 } from "@horizon/core";
 import type { LlmChatRequest } from "@horizon/proxy";
 import { afterEach, expect, it, vi } from "vitest";
-import { GoalStore } from "./goal-store.js";
-import { openGoalRuntime } from "./goals.js";
+import { GoalStore, digest } from "./goal-store.js";
+import { type GoalTool, openGoalRuntime } from "./goals.js";
 
 const DAY = 86_400_000;
 const source: GoalSource = {
@@ -57,7 +57,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function fixture() {
+function fixture(tools?: () => readonly GoalTool[]) {
   const dir = mkdtempSync(join(tmpdir(), "measure-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "goal.sqlite");
@@ -70,6 +70,7 @@ function fixture() {
       : charge(JSON.stringify(proposal));
   });
   const options = {
+    tools,
     path,
     now: () => clock.day * DAY,
     read,
@@ -750,3 +751,212 @@ it("cannot display or reuse an altered historical reading after a newer check", 
   await resumed.runDue();
   expect(infer).toHaveBeenCalledTimes(4);
 });
+
+it("caps the next inference at remaining approved usage and detects budget edits", async () => {
+  const { open, infer, path, clock } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  await expect(runtime.command("owner", id, "approve", 1, "", 999_999)).rejects.toThrow("budget");
+  infer.mockResolvedValueOnce(
+    charge(JSON.stringify({ finding: "Check the next shipment" }), 0.999),
+  );
+  const result = await runtime.command("owner", id, "approve", 1, "", 1_000_000);
+  expect(infer.mock.calls[1]?.[0].estimatedMaxCostUsd).toBe(0.999);
+  expect(result.spentMicroUsd).toBe(result.budgetMicroUsd);
+  await runtime.close();
+  runtime = open();
+  clock.day++;
+  const next = await runtime.command("owner", id, "check", 1);
+  expect(next.budgetMicroUsd).toBe(1_000_000);
+  expect(next.readings.at(-1)?.value).toBe(0);
+  expect(next.blocker).toContain("budget exhausted");
+  expect(infer).toHaveBeenCalledTimes(2);
+  await runtime.close();
+  const db = new DatabaseSync(path);
+  db.exec("UPDATE events SET data=json_set(data,'$.budgetMicroUsd',50000000) WHERE kind='approve'");
+  db.close();
+  expect(open().list("owner")[0]).toMatchObject({ health: "unknown", proposal: null });
+});
+
+it("preserves the same suspended worker and pending parent through restart, pause and unchanged evidence", async () => {
+  const { open, clock, infer } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  infer
+    .mockResolvedValueOnce(
+      charge(JSON.stringify({ delegate: [{ objective: "Compare tomorrow" }] })),
+    )
+    .mockResolvedValueOnce(charge(JSON.stringify({ suspend: "Check whether delay increased." })));
+  const initial = await runtime.command("owner", id, "approve", 1);
+  expect(initial.tasks?.map((t) => t.status)).toEqual(["waiting", "waiting"]);
+  await runtime.close();
+  runtime = open();
+  await runtime.command("owner", id, "pause", 1);
+  await runtime.command("owner", id, "resume", 1);
+  expect(infer).toHaveBeenCalledTimes(3);
+  clock.day++;
+  await runtime.runDue();
+  const latest = runtime.list("owner")[0];
+  expect(latest?.tasks?.map((t) => t.id)).toEqual(initial.tasks?.map((t) => t.id));
+  expect(latest?.tasks?.map((t) => t.status)).toEqual(["done", "done"]);
+  const contexts = infer.mock.calls.map(([r]) => JSON.parse(r.messages[1]?.content ?? "{}"));
+  expect(contexts[3]).toMatchObject({
+    principal: contexts[2].principal,
+    continuation: "Check whether delay increased.",
+  });
+  expect(contexts[4].principal).toBe(contexts[1].principal);
+  expect(infer).toHaveBeenCalledTimes(5);
+});
+
+it("retains exact requests and verified receipts without trusting claims of action or success", async () => {
+  const execute = vi.fn(async () => ({ ticket: 42 }));
+  const tool: GoalTool = {
+    name: "inspect",
+    scope: "personal",
+    effect: "read",
+    validate: (args) => args.id === 4,
+    execute,
+    costMicroUsd: 7,
+  };
+  const { open, path, infer } = fixture(() => [tool]);
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  const request = JSON.stringify({ type: "tool_call", tool: "inspect", args: { id: 4 } });
+  infer
+    .mockResolvedValueOnce(charge(`<invoke/>${request}`))
+    .mockResolvedValueOnce(charge(request))
+    .mockResolvedValueOnce(finding("I fixed everything."));
+  const result = await runtime.command("owner", id, "approve", 1);
+  expect(result).toMatchObject({ health: "at_risk", spentMicroUsd: 4007 });
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(
+    JSON.parse(infer.mock.calls[3]?.[0].messages[1]?.content ?? "{}").observations[0],
+  ).toMatchObject({
+    tool: "inspect",
+    args: { id: 4 },
+    result: { ticket: 42 },
+  });
+  await runtime.close();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const rows = db
+      .prepare(`SELECT o.capability,o.inputHash,o.receipt,i.data AS request,r.data AS result
+      FROM operations o JOIN events i ON i.goal=o.goal AND i.kind='intent' AND json_extract(i.data,'$.key')=o.key
+      JOIN events r ON r.goal=o.goal AND r.kind='receipt' AND json_extract(r.data,'$.key')=o.key ORDER BY i.seq`)
+      .all();
+    expect(rows).toHaveLength(7);
+    const inputs = [];
+    for (const row of rows) {
+      const { input } = JSON.parse(String(row.request));
+      expect(digest(input)).toEqual(row.inputHash);
+      expect(digest(JSON.parse(String(row.receipt)))).toEqual(
+        JSON.parse(String(row.result)).receiptHash,
+      );
+      if (row.capability === "model.inference.v1") inputs.push(input);
+    }
+    expect(inputs).toEqual(infer.mock.calls.map(([req]) => req));
+  } finally {
+    db.close();
+  }
+});
+
+it("fences a capability changed between model selection and acceptance", async () => {
+  const execute = vi.fn(async () => true);
+  const tool: GoalTool = {
+    name: "inspect",
+    scope: "personal",
+    effect: "read",
+    validate: () => true,
+    execute,
+  };
+  let changed = false;
+  const { open, infer } = fixture(() => [changed ? { ...tool, effect: "write" } : tool]);
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  infer.mockImplementationOnce(async () => {
+    changed = true;
+    return charge(JSON.stringify({ type: "tool_call", tool: "inspect", args: {} }));
+  });
+  const goal = await runtime.command("owner", id, "approve", 1);
+  expect(goal.blocker).toContain("approved scope");
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it("holds even a free action with an unknown outcome across restart and cancellation", async () => {
+  const execute = vi.fn(async () => {
+    throw new Error("ambiguous transport");
+  });
+  const { open, infer, clock } = fixture(() => [
+    { name: "act", scope: "personal", effect: "write", validate: () => true, execute },
+  ]);
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  infer.mockResolvedValueOnce(charge(JSON.stringify({ type: "tool_call", tool: "act", args: {} })));
+  const goal = await runtime.command("owner", id, "approve", 1);
+  expect(goal.blocker).toContain("outcome unknown");
+  expect(goal.nextCheckAt).toBeUndefined();
+  await runtime.close();
+  runtime = open();
+  clock.day++;
+  await runtime.command("owner", id, "check", 1);
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect((await runtime.command("owner", id, "cancel", 1)).state).toBe("cancelling");
+});
+
+it("keeps a goal in draft without spending when no source can measure it", async () => {
+  const { options, infer, read, open } = fixture();
+  options.sources = () => [];
+  const goal = await open().create("owner", "Improve delivery");
+  expect(goal).toMatchObject({
+    state: "draft",
+    spentMicroUsd: 0,
+    blocker: expect.stringContaining("source"),
+  });
+  expect(read).not.toHaveBeenCalled();
+  expect(infer).not.toHaveBeenCalled();
+});
+
+it.each([true, false])(
+  "rechecks read access before restoring worker evidence (access %s)",
+  async (authorized) => {
+    const read: GoalTool = {
+      name: "inspect",
+      scope: "personal",
+      effect: "read",
+      validate: () => true,
+      execute: async () => ({ detail: "original label" }),
+    };
+    let available = true;
+    const { open, infer, clock } = fixture(() => (available ? [read] : []));
+    let runtime = open();
+    const { id } = await runtime.create("owner", "Reduce damage");
+    infer
+      .mockResolvedValueOnce(
+        charge(JSON.stringify({ delegate: [{ objective: "Inspect shipping labels" }] })),
+      )
+      .mockResolvedValueOnce(
+        charge(JSON.stringify({ type: "tool_call", tool: "inspect", args: {} })),
+      )
+      .mockResolvedValueOnce(charge(JSON.stringify({ suspend: "Recheck with tomorrow's sample" })));
+    await runtime.command("owner", id, "approve", 1);
+    await runtime.close();
+    available = authorized;
+    runtime = open();
+    clock.day++;
+    await runtime.runDue();
+    const context = JSON.parse(infer.mock.calls[4]?.[0].messages[1]?.content ?? "{}");
+    expect(context).toMatchObject({
+      state: "active",
+      role: "worker",
+      continuation: "Recheck with tomorrow's sample",
+    });
+    if (authorized)
+      expect(context.previousObservations).toMatchObject([
+        { tool: "inspect", result: { detail: "original label" } },
+      ]);
+    else {
+      expect(context.previousObservations).toEqual([]);
+      expect(JSON.stringify(context)).not.toContain("original label");
+    }
+  },
+);

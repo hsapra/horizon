@@ -9,9 +9,12 @@ import {
   type GoalSource,
   type GoalTask,
   TURN_BUDGET_MICRO_USD,
+  type ToolCallRequest,
   evaluateGoal,
   goalHealth,
+  isGoalBudget,
 } from "@horizon/core";
+import type { LlmChatResponse } from "@horizon/proxy";
 
 export type Activation = Pick<Goal, "id" | "objective" | "state" | "revision"> & {
   owner: string;
@@ -28,9 +31,23 @@ export function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-export function contractHash(task: Activation, source: GoalSource, proposal: Goal["proposal"]) {
+export function contractHash(
+  task: Activation,
+  source: GoalSource,
+  proposal: Goal["proposal"],
+  budgetMicroUsd?: number,
+) {
   const { id, revision, objective, owner } = task;
-  return digest({ id, revision, objective, owner, source, proposal, evaluator: "window.v1" });
+  return digest({
+    id,
+    revision,
+    objective,
+    owner,
+    source,
+    proposal,
+    evaluator: "window.v1",
+    budgetMicroUsd,
+  });
 }
 
 type EventKind =
@@ -39,9 +56,11 @@ type EventKind =
   | "create"
   | "intent"
   | "receipt"
+  | "reconciled"
   | "proposal"
   | "reading"
   | "delegate"
+  | "suspend"
   | "finding"
   | "blocked"
   | "closed";
@@ -179,12 +198,33 @@ export class GoalStore {
     return { seq: Number(row.seq), samples: samples.slice(0, sampleSize) };
   }
 
+  private budget(task: Activation) {
+    const approval = this.latest(task, "approve") as { budgetMicroUsd?: number } | null;
+    return approval?.budgetMicroUsd ?? GOAL_BUDGET_MICRO_USD;
+  }
+
+  inferenceReserve(task: Activation, key: string) {
+    const prior = this.db
+      .prepare("SELECT reserved FROM operations WHERE goal=? AND key=?")
+      .get(task.id, key);
+    if (prior) return Number(prior.reserved);
+    const { spentMicroUsd, heldMicroUsd } = this.balance(task.id);
+    return Math.min(TURN_BUDGET_MICRO_USD, this.budget(task) - spentMicroUsd - heldMicroUsd);
+  }
+
   private approved(task: Activation, source: GoalSource | null, proposal: Goal["proposal"]) {
     const approval = this.latest(task, "approve") as {
+      budgetMicroUsd?: number;
       contractHash: string;
       baselineHash: string;
     } | null;
-    if (!source || !proposal || approval?.contractHash !== contractHash(task, source, proposal))
+    if (
+      !source ||
+      !proposal ||
+      !approval ||
+      (approval.budgetMicroUsd !== undefined && !isGoalBudget(approval.budgetMicroUsd)) ||
+      approval.contractHash !== contractHash(task, source, proposal, approval.budgetMicroUsd)
+    )
       return false;
     const baseline = this.evidence(task, source, proposal.sampleSize, "baseline");
     return (
@@ -192,6 +232,36 @@ export class GoalStore {
       approval.baselineHash ===
         digest({ ...evaluateGoal(source, proposal, baseline.samples), seq: baseline.seq })
     );
+  }
+
+  // Read the exact artifacts already delivered for this task, in dispatch order.
+  // A confirmed write can change the world so its preconditions may no longer hold.
+  observations(task: Activation, reading: number, assignment?: number, child = false) {
+    const rows = this.db
+      .prepare(`SELECT o.receipt, json_extract(e.data,'$.receiptHash') hash
+      FROM events e JOIN operations o ON o.goal=e.goal AND o.key=json_extract(e.data,'$.key')
+      WHERE e.goal=? AND e.revision=? AND e.kind='receipt' AND e.seq>?
+      AND json_extract(e.data,'$.status')='confirmed' AND o.status='confirmed'
+      AND e.seq < COALESCE((SELECT MIN(seq) FROM events WHERE goal=e.goal AND revision=e.revision
+        AND kind='reading' AND seq>?),9223372036854775807)
+      AND (o.key LIKE ? OR (?=1 AND o.capability='tool.write.v1')) ORDER BY e.seq`)
+      .all(
+        task.id,
+        task.revision,
+        reading,
+        reading,
+        assignment ? `tool:${reading}:${assignment}:%` : "",
+        Number(!child),
+      );
+    return rows.map((row) => {
+      const observation = JSON.parse(String(row.receipt)) as Pick<
+        ToolCallRequest,
+        "tool" | "args"
+      > & { operationId: string; result: unknown };
+      if (digest(observation) !== row.hash)
+        throw new GoalConflict("Tool receipt does not match its recorded artifact.");
+      return observation;
+    });
   }
 
   committedSince(since: number) {
@@ -207,13 +277,15 @@ export class GoalStore {
     const row = this.db
       .prepare(`SELECT COALESCE(SUM(cost),0) spent,
       COALESCE(SUM(CASE WHEN cost IS NULL THEN reserved ELSE 0 END),0) held,
-      MAX(status='unknown' AND reserved>0) unresolved, MAX(cost > reserved) overrun FROM operations WHERE goal=?`)
+      MAX(status='unknown' AND (reserved>0 OR capability='tool.write.v1')) unresolved,
+      MAX(cost IS NULL AND (reserved>0 OR capability='tool.write.v1')) pending, MAX(cost > reserved) overrun FROM operations WHERE goal=?`)
       .get(id);
     return {
       spentMicroUsd: Number(row?.spent),
       heldMicroUsd: Number(row?.held),
       overrun: Boolean(row?.overrun),
       unresolved: Boolean(row?.unresolved),
+      pending: Boolean(row?.pending),
     };
   }
 
@@ -272,6 +344,7 @@ export class GoalStore {
               .all(last.seq) as unknown as GoalTask[],
           }
         : {}),
+      budgetMicroUsd: this.budget(task),
       spentMicroUsd,
       heldMicroUsd,
       health:
@@ -291,15 +364,21 @@ export class GoalStore {
   async invoke<T>(
     task: Activation,
     key: string,
-    capability: "evidence.read.v1" | "model.inference.v1",
+    capability: "evidence.read.v1" | "tool.read.v1" | "tool.write.v1" | "model.inference.v1",
     input: unknown,
     dispatch: () => Promise<T>,
     usage?: (receipt: T) => number,
     assignment?: number,
+    toolCost = 0,
   ): Promise<T> {
     const hash = digest(input);
     const model = capability === "model.inference.v1";
-    const reserve = model ? TURN_BUDGET_MICRO_USD : 0;
+    const write = capability === "tool.write.v1";
+    const tool = write || capability === "tool.read.v1";
+    const reserve = model ? this.inferenceReserve(task, key) : toolCost;
+    if (model && reserve <= 0) throw new GoalConflict("Goal budget exhausted.");
+    if (!Number.isSafeInteger(reserve) || reserve < 0)
+      throw new GoalConflict("Invalid operation cost.");
     const cached = this.atomic(() => {
       if (!this.current(task) || !["draft", "active"].includes(task.state) || task.pending === null)
         throw new GoalConflict("Goal work was superseded");
@@ -308,16 +387,18 @@ export class GoalStore {
         !this.approved(task, this.source(task), this.latest(task, "proposal") as Goal["proposal"])
       )
         throw new GoalConflict("No matching owner approval.");
-      if (task.state === "active" && model && assignment === undefined)
-        throw new GoalConflict("Active inference requires a running assignment.");
+      if (((task.state === "active" && model) || tool) && assignment === undefined)
+        throw new GoalConflict("Active investigation requires a running assignment.");
       if (
         assignment !== undefined &&
-        (!model ||
+        (task.state !== "active" ||
+          capability === "evidence.read.v1" ||
           !this.db
             .prepare(`
         SELECT 1 FROM tasks t JOIN events e ON t.reading=e.seq WHERE t.id=? AND t.status='running'
-        AND e.goal=? AND e.revision=? AND e.kind='reading'`)
-            .get(assignment, task.id, task.revision))
+        AND e.goal=? AND e.revision=? AND e.kind='reading' AND (?=0 OR t.parent IS NULL)
+        AND t.reading=(SELECT max(seq) FROM events WHERE goal=e.goal AND revision=e.revision AND kind='reading')`)
+            .get(assignment, task.id, task.revision, Number(write)))
       )
         throw new GoalConflict("Assignment has no active authority.");
       const prior = this.db
@@ -336,13 +417,18 @@ export class GoalStore {
           return String(prior.receipt);
         }
       }
-      if (model && this.availableMicroUsd && !(this.availableMicroUsd() >= reserve))
+      if (write) {
+        const goal = this.view(this.task(task.id));
+        if (goal.health === "unknown")
+          throw new GoalConflict("A write requires fresh, verified evidence.");
+      }
+      if (reserve && this.availableMicroUsd && !(this.availableMicroUsd() >= reserve))
         throw new GoalConflict("Organization monthly usage limit reached");
       const balance = this.balance(task.id);
       if (
         balance.overrun ||
         balance.unresolved ||
-        balance.spentMicroUsd + balance.heldMicroUsd + reserve > GOAL_BUDGET_MICRO_USD
+        balance.spentMicroUsd + balance.heldMicroUsd + reserve > this.budget(task)
       )
         throw new GoalConflict("Usage limit exceeded or an earlier charge is unresolved");
       this.db
@@ -365,6 +451,7 @@ export class GoalStore {
       this.record(task, "intent", {
         key,
         assignment,
+        input,
         capability,
         hash,
         reserve,
@@ -379,27 +466,103 @@ export class GoalStore {
 
     let receipt: T;
     let cost: number;
+    let serialized: string;
     try {
       receipt = await dispatch();
-      cost = model ? Math.ceil((usage?.(receipt) ?? Number.NaN) * 1_000_000) : 0;
+      serialized = JSON.stringify(receipt);
+      if (!serialized || (tool && serialized.length > 32000))
+        throw new Error("Invalid tool receipt");
+      cost = model ? Math.ceil((usage?.(receipt) ?? Number.NaN) * 1_000_000) : toolCost;
       if (!Number.isSafeInteger(cost) || cost < 0) throw new Error("Invalid cost");
     } catch (error) {
-      if (error instanceof GoalConflict) {
+      if (error instanceof GoalConflict && !tool) {
         this.settle(task, key, "failed", 0, null);
         throw error;
       }
-      this.settle(task, key, model ? "unknown" : "failed", model ? null : 0, null);
+      const uncertain = model || write || reserve > 0;
+      this.settle(task, key, uncertain ? "unknown" : "failed", uncertain ? null : 0, null);
+      if (!model && uncertain)
+        throw new GoalConflict("Operation outcome unknown. Further work is blocked.");
       throw new GoalConflict(
         model
           ? "Claude usage is unknown. Reserved usage is held for reconciliation."
           : "Could not verify the evidence. Check the connection and your access.",
       );
     }
-    this.settle(task, key, "confirmed", cost, JSON.stringify(receipt));
+    this.settle(task, key, "confirmed", cost, serialized);
     if (cost > reserve)
       throw new GoalConflict("Model exceeded the reserved usage. New work is blocked.");
     if (!this.current(task)) throw new GoalConflict("Goal work was superseded");
     return receipt;
+  }
+
+  // The host operator attests the provider charge and the original intent.
+  // Recovering a bill confers no authority to supply a missing model answer.
+  reconcile(
+    owner: string,
+    id: string,
+    key: string,
+    receipt: LlmChatResponse,
+    evidenceRef: string,
+    inputHash: string,
+  ): Goal {
+    const { actualCostUsd, inputTokens, outputTokens } = receipt;
+    const cost = Math.ceil(actualCostUsd * 1_000_000);
+    if (
+      receipt.content !== "" ||
+      receipt.toolError !== undefined ||
+      !Number.isFinite(actualCostUsd) ||
+      actualCostUsd < 0 ||
+      ![cost, inputTokens, outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+      typeof evidenceRef !== "string" ||
+      !/^sha256:[a-f0-9]{64}$/.test(evidenceRef) ||
+      typeof inputHash !== "string" ||
+      !/^[a-f0-9]{64}$/.test(inputHash)
+    )
+      throw new GoalConflict("Invalid provider usage receipt");
+
+    const usage = JSON.stringify({
+      actualCostUsd,
+      inputTokens,
+      outputTokens,
+      evidenceRef,
+      content: "",
+      toolError: "Only the model charge was recovered.",
+    });
+    return this.atomic(() => {
+      const task = this.task(id);
+      if (task.owner !== owner) throw new GoalConflict("Goal not found");
+      const prior = this.db
+        .prepare(`SELECT goal,key,inputHash,status,cost,receipt FROM operations
+        WHERE capability='model.inference.v1' AND json_extract(receipt,'$.evidenceRef')=?`)
+        .get(evidenceRef);
+      if (prior) {
+        if (
+          prior.goal === id &&
+          prior.key === key &&
+          prior.inputHash === inputHash &&
+          prior.status === "confirmed" &&
+          prior.cost === cost &&
+          prior.receipt === usage
+        )
+          return this.view(task);
+        throw new GoalConflict("Provider charge already recorded");
+      }
+      const op = this.db
+        .prepare(`UPDATE operations SET status='confirmed',cost=?,finished=?,receipt=?
+        WHERE goal=? AND key=? AND inputHash=? AND capability='model.inference.v1'
+        AND status='unknown' AND reserved>0 AND cost IS NULL AND receipt IS NULL
+        RETURNING revision,generation`)
+        .get(cost, this.now(), usage, id, key, inputHash);
+      if (!op) throw new GoalConflict("No matching unresolved model charge");
+      this.record(
+        { ...task, revision: Number(op.revision), generation: Number(op.generation) },
+        "reconciled",
+        { key, cost, evidenceRef },
+      );
+      this.finishCancellation(task);
+      return this.view(this.task(id));
+    });
   }
 
   private settle(
@@ -415,14 +578,29 @@ export class GoalStore {
         WHERE goal=? AND key=? AND status='dispatching' AND epoch=?`)
         .run(status, cost, this.now(), receipt, task.id, key, this.epoch);
       if (updated.changes !== 1) throw new GoalConflict("Stale dispatch");
-      this.record(task, "receipt", { key, status, cost });
-      // Only the last accepted worker can finish cancellation. Late receipts
-      // cannot authorize the superseded continuation.
-      const current = this.task(task.id);
-      if (current.state === "cancelling" && cost !== null && !this.balance(task.id).heldMicroUsd) {
-        this.db.prepare("UPDATE goals SET state='closed' WHERE id=?").run(task.id);
-        this.record(current, "closed", { outcome: "cancelled" });
-      }
+      this.record(task, "receipt", {
+        key,
+        status,
+        cost,
+        receiptHash: receipt ? digest(JSON.parse(receipt)) : undefined,
+      });
+      if (cost !== null) this.finishCancellation(this.task(task.id));
     });
+  }
+
+  private finishCancellation(task: Activation) {
+    if (task.state === "cancelling" && !this.balance(task.id).pending) {
+      this.db.prepare("UPDATE goals SET state='closed' WHERE id=?").run(task.id);
+      this.record(task, "closed", { outcome: "cancelled" });
+    }
+  }
+}
+
+export function reconcileGoalCharge(path: string, ...args: Parameters<GoalStore["reconcile"]>) {
+  const store = new GoalStore(path, Date.now);
+  try {
+    return store.reconcile(...args);
+  } finally {
+    store.db.close();
   }
 }

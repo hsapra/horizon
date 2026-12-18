@@ -25,7 +25,7 @@ function fakeReq(body: string | Buffer): IncomingMessage {
 
 async function bootServer() {
   const dir = mkdtempSync(join(tmpdir(), "horizon-json-"));
-  const cp = createHorizonControlPlane({ dataDir: dir });
+  const cp = createHorizonControlPlane({ dataDir: dir, skipCliProbes: true });
   const baseUrl = await cp.listen(0);
   cleanups.push(async () => {
     await cp.close();
@@ -63,12 +63,9 @@ describe("readJson", () => {
 });
 
 describe("server malformed JSON handling", () => {
-  const nudgeUrl = (baseUrl: string) =>
-    `${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/nudge`;
-
   it("returns 400 invalid_json without echoing the parser message", async () => {
     const { baseUrl, adminToken } = await bootServer();
-    const res = await fetch(nudgeUrl(baseUrl), {
+    const res = await fetch(`${baseUrl}/api/goals`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -80,20 +77,19 @@ describe("server malformed JSON handling", () => {
     expect(await res.json()).toEqual({ error: "invalid_json" });
   });
 
-  it("does not return 400 invalid_json for an empty body", async () => {
+  it("passes an empty request through to goal validation", async () => {
     const { baseUrl, adminToken } = await bootServer();
-    const res = await fetch(nudgeUrl(baseUrl), {
+    const res = await fetch(`${baseUrl}/api/goals`, {
       method: "POST",
       headers: { authorization: `Bearer ${adminToken}` },
     });
-    expect(res.status).not.toBe(500);
-    const json = (await res.json()) as { error?: string };
-    expect(json.error).not.toBe("invalid_json");
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "invalid_goal" });
   });
 
   it("still returns 413 for oversized bodies", async () => {
     const { baseUrl, adminToken } = await bootServer();
-    const res = await fetch(nudgeUrl(baseUrl), {
+    const res = await fetch(`${baseUrl}/api/goals`, {
       method: "POST",
       headers: {
         "content-type": "application/json",

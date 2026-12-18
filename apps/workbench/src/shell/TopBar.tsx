@@ -1,5 +1,4 @@
-import type { OrgMember } from "@horizon/core";
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDismiss } from "../components/useDismiss";
 
@@ -17,10 +16,8 @@ export interface Crumb {
 
 interface TopBarProps {
   readonly crumbs: readonly Crumb[];
-  readonly members: readonly OrgMember[];
-  readonly userId: string;
+  readonly userName?: string;
   readonly searchIndex: readonly SearchEntry[];
-  readonly onSelectUser: (userId: string) => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -58,7 +55,14 @@ export function TopBar(props: TopBarProps) {
       </nav>
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
         <SearchBox entries={props.searchIndex} />
-        <UserMenu members={props.members} userId={props.userId} onSelect={props.onSelectUser} />
+        {props.userName && (
+          <span
+            className="hidden max-w-32 truncate text-[13px] text-[var(--ink-secondary)] sm:inline"
+            title={props.userName}
+          >
+            {props.userName}
+          </span>
+        )}
       </div>
     </header>
   );
@@ -152,76 +156,6 @@ function SearchBox({ entries }: { readonly entries: readonly SearchEntry[] }) {
               <span className="shrink-0 text-[11.5px] text-[var(--muted)]">{entry.group}</span>
             </button>
           ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function UserMenu({
-  members,
-  userId,
-  onSelect,
-}: {
-  readonly members: readonly OrgMember[];
-  readonly userId: string;
-  readonly onSelect: (userId: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const close = useCallback(() => setOpen(false), []);
-  useDismiss(ref, open, close);
-  const current = members.find((m) => m.id === userId);
-
-  return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        aria-haspopup="true"
-        aria-expanded={open}
-        aria-label={`Signed in as ${current?.name ?? "unknown"}. Switch sub-session`}
-        onClick={() => setOpen((v) => !v)}
-        className="pressable flex h-7 max-w-[116px] items-center gap-1 rounded-[7px] px-1.5 hover:bg-[var(--surface-hover)] sm:max-w-none sm:gap-1.5 sm:px-2"
-      >
-        <span className="truncate text-[13px] whitespace-nowrap text-[var(--ink-secondary)]">
-          {current?.name}
-        </span>
-        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
-      </button>
-      {open ? (
-        <div
-          aria-label="Sub-session"
-          className="fade-in absolute top-9 right-0 z-[var(--z-dropdown)] w-[min(320px,calc(100vw-72px))] rounded-[10px] border border-[var(--border)] bg-[var(--bg)] p-1 shadow-[var(--shadow-pop)]"
-        >
-          <div className="px-2.5 pt-1.5 pb-1 text-[11.5px] text-[var(--muted)]">
-            Active sub-session and personal connectors
-          </div>
-          {members.map((member) => {
-            const selected = member.id === userId;
-            return (
-              <button
-                key={member.id}
-                type="button"
-                aria-pressed={selected}
-                onClick={() => {
-                  onSelect(member.id);
-                  setOpen(false);
-                }}
-                className="flex w-full items-start gap-2.5 rounded-[7px] px-2.5 py-2 text-left hover:bg-[var(--surface-hover)]"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-[var(--ink)]">{member.name}</div>
-                  <div className="truncate text-[12px] text-[var(--muted)]">
-                    {member.role}
-                    {member.personalConnectors.length > 0
-                      ? ` · ${member.personalConnectors.join(", ")}`
-                      : " · no personal connectors"}
-                  </div>
-                </div>
-                {selected ? <Check className="mt-0.5 h-4 w-4 text-[var(--ink)]" /> : null}
-              </button>
-            );
-          })}
         </div>
       ) : null}
     </div>

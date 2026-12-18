@@ -1,9 +1,9 @@
 import {
-  GOAL_BUDGET_MICRO_USD,
   type Goal,
   type GoalAction,
   type GoalSource,
   TURN_BUDGET_MICRO_USD,
+  parseGoalBudgetUsd,
 } from "@horizon/core";
 import { useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
@@ -32,7 +32,11 @@ const dateOptions = {
 } as const;
 const date = new Intl.DateTimeFormat(undefined, dateOptions);
 const observationTime = new Intl.DateTimeFormat(undefined, { ...dateOptions, second: "2-digit" });
-const usd = (amount: number) => `$${amount / 1_000_000}`;
+function usd(amount: number) {
+  const digits = String(amount).padStart(7, "0");
+  const fraction = digits.slice(-6).replace(/0+$/, "");
+  return `$${digits.slice(0, -6)}${fraction ? `.${fraction}` : ""}`;
+}
 type Metric = GoalSource["metrics"][string];
 const unitSuffix = ({ unit }: Metric) => (unit && unit !== "%" ? ` ${unit}` : unit);
 
@@ -55,6 +59,10 @@ export function GoalCard({
   readonly onRefresh: () => void;
 }) {
   const [feedback, setFeedback] = useState("");
+  const [budget, setBudget] = useState(() => usd(goal.budgetMicroUsd).slice(1));
+  const budgetMicroUsd = parseGoalBudgetUsd(budget);
+  const minimumBudget = Math.max(TURN_BUDGET_MICRO_USD, goal.spentMicroUsd + goal.heldMicroUsd);
+  const invalidBudget = budgetMicroUsd === undefined || budgetMicroUsd < minimumBudget;
   const [pending, setPending] = useState<GoalAction | null>(null);
   const [error, setError] = useState("");
   const { state, source, proposal, readings, tasks = [] } = goal;
@@ -63,7 +71,12 @@ export function GoalCard({
   const latest = readings.at(-1);
   const historical = state !== "draft" && (goal.health === "unknown" || state !== "active");
   const canApprove =
-    metric && guard && latest?.value != null && latest.guardValue !== null && !goal.blocker;
+    metric &&
+    guard &&
+    latest?.value != null &&
+    latest.guardValue !== null &&
+    !goal.blocker &&
+    !invalidBudget;
 
   async function act(action: GoalAction) {
     if (
@@ -77,6 +90,7 @@ export function GoalCard({
       goal,
       action,
       action === "revise" ? feedback.trim() || undefined : undefined,
+      action === "approve" ? budgetMicroUsd : undefined,
     );
     setPending((current) => (current === action ? null : current));
     if (result.ok) {
@@ -154,6 +168,21 @@ export function GoalCard({
           </ul>
         </details>
       )}
+      {!!source?.tools?.length && (
+        <div>
+          <p className="font-medium">Tool access</p>
+          <ul className="space-y-1">
+            {source.tools.map(({ tool, effect, scope, description, costMicroUsd }) => (
+              <li key={tool}>
+                {effect === "write" ? "Write" : "Read"} ·{" "}
+                {scope === "personal" ? "Personal account" : "Service account"} ·{" "}
+                {description || tool}
+                {!!costMicroUsd && ` · ${usd(costMicroUsd)} per call`}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="tabular-nums text-[12px] text-[var(--muted)]">
         <div className="flex flex-wrap gap-x-3">
           {!historical && goal.checkedAt !== undefined && (
@@ -164,8 +193,8 @@ export function GoalCard({
           )}
         </div>
         <p>
-          Subscription usage {usd(goal.spentMicroUsd)} of {usd(GOAL_BUDGET_MICRO_USD)} ·{" "}
-          {usd(TURN_BUDGET_MICRO_USD)} per call limit
+          {state === "draft" ? "Discovery" : "Goal"} usage {usd(goal.spentMicroUsd)} of{" "}
+          {usd(goal.budgetMicroUsd)} · {usd(TURN_BUDGET_MICRO_USD)} per model call limit
           {goal.heldMicroUsd > 0 && ` · ${usd(goal.heldMicroUsd)} held`}
         </p>
       </div>
@@ -204,13 +233,31 @@ export function GoalCard({
                 </Button>
               </form>
               {proposal && (
-                <Button
-                  variant="primary"
-                  disabled={!!pending || !!feedback.trim() || !canApprove}
-                  onClick={() => act("approve")}
-                >
-                  Approve & monitor
-                </Button>
+                <>
+                  <label className="flex w-full flex-wrap items-center gap-2">
+                    Total budget including discovery (USD)
+                    <input
+                      inputMode="decimal"
+                      className={`${INPUT} w-40 tabular-nums`}
+                      disabled={!!pending}
+                      aria-invalid={invalidBudget}
+                      value={budget}
+                      onChange={(e) => setBudget(e.target.value)}
+                    />
+                  </label>
+                  {invalidBudget && (
+                    <p role="alert" className="w-full text-[var(--danger)]">
+                      Enter at least {usd(minimumBudget)} with up to 6 decimal places.
+                    </p>
+                  )}
+                  <Button
+                    variant="primary"
+                    disabled={!!pending || !!feedback.trim() || !canApprove}
+                    onClick={() => act("approve")}
+                  >
+                    Approve & monitor
+                  </Button>
+                </>
               )}
             </>
           )}

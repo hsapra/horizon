@@ -54,6 +54,8 @@ describe("Horizon Engineering Contract — Static Anti-Hardcoding Guards", () =>
       "runtime/src/goal-store",
       "runtime/src/goals",
       "runtime/src/crew",
+      "runtime/src/goal-tools",
+      "runtime/src/runner",
     ];
     const sources = files.map((name) =>
       readFileSync(join(REPO_ROOT, "packages", `${name}.ts`), "utf8"),
@@ -67,7 +69,11 @@ describe("Horizon Engineering Contract — Static Anti-Hardcoding Guards", () =>
     const kernel = ts.createSourceFile("goals.ts", sources[0] ?? "", ts.ScriptTarget.Latest);
     function check(node: ts.Node) {
       if (
-        ts.isImportDeclaration(node) ||
+        (ts.isImportDeclaration(node) &&
+          !(
+            node.importClause?.isTypeOnly &&
+            node.moduleSpecifier.getText(kernel) === '"./replay.js"'
+          )) ||
         node.kind === ts.SyntaxKind.ImportKeyword ||
         (ts.isIdentifier(node) &&
           ["fetch", "require", "process", "Date", "random", "globalThis"].includes(node.text))

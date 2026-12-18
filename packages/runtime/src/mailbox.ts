@@ -5,27 +5,40 @@
  */
 export class EntityMailbox {
   private readonly queues = new Map<string, Promise<void>>();
+  private closing = false;
 
-  enqueue<T>(entityKey: string, task: () => Promise<T>): Promise<T> {
-    const previous = this.queues.get(entityKey) ?? Promise.resolve();
-    const result = previous.then(task, task);
-
-    const tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.queues.set(entityKey, tail);
-
-    void tail.finally(() => {
-      if (this.queues.get(entityKey) === tail) {
-        this.queues.delete(entityKey);
-      }
-    });
-
-    return result;
+  get closed() {
+    return this.closing;
   }
 
-  activeKeys(): number {
+  has(entityKey: string) {
+    return this.queues.has(entityKey);
+  }
+
+  activeKeys() {
     return this.queues.size;
+  }
+
+  async enqueue<T>(entityKey: string, task: () => Promise<T>): Promise<T> {
+    if (this.closing) throw new Error("Activation mailbox is closed");
+    const previous = this.queues.get(entityKey);
+    // Publish the slot before starting work, including synchronous re-entry.
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.queues.set(entityKey, tail);
+    try {
+      if (previous) await previous;
+      return await task();
+    } finally {
+      if (this.queues.get(entityKey) === tail) this.queues.delete(entityKey);
+      release();
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    await Promise.all(this.queues.values());
   }
 }

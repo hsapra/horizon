@@ -1,4 +1,4 @@
-import { BookOpen, FileText, Folder, Plus, RefreshCw, Search, Sparkles } from "lucide-react";
+import { BookOpen, FileText, Folder, RefreshCw, Search } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ControlPlane,
@@ -310,9 +310,6 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState("");
   const [editBody, setEditBody] = useState("");
-  const [ingesting, setIngesting] = useState(false);
-  const [ingestTitle, setIngestTitle] = useState("");
-  const [ingestContent, setIngestContent] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
 
   const loadList = useCallback(async () => {
@@ -386,21 +383,6 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
     return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   }, [visiblePages]);
 
-  async function handleBootstrap() {
-    setBusy("bootstrap");
-    const res = await api.bootstrapWiki();
-    setBusy(null);
-    if (res.ok) {
-      onNotify(res.data.detail);
-      await loadList();
-      if (res.data.writtenPages[0]) {
-        setSelectedPath(res.data.writtenPages[0]);
-      }
-    } else {
-      onNotify("Could not re-sync wiki from connectors.");
-    }
-  }
-
   async function handleLint() {
     setBusy("lint");
     const res = await api.lintWiki();
@@ -435,40 +417,13 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
     }
   }
 
-  async function handleIngestSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!ingestTitle.trim() || !ingestContent.trim()) {
-      return;
-    }
-    setBusy("ingest");
-    const res = await api.ingestWiki({ title: ingestTitle, content: ingestContent });
-    setBusy(null);
-    if (res.ok) {
-      setIngesting(false);
-      setIngestTitle("");
-      setIngestContent("");
-      onNotify(res.data.reason);
-      await loadList();
-      if (res.data.updatedPages[0]) {
-        setSelectedPath(res.data.updatedPages[0]);
-      }
-    }
-  }
-
   return (
     <div className="mx-auto w-full max-w-[1160px] px-8 pt-7 pb-16">
       <header className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-subtle)] pb-5">
         <div>
           <h1 className="text-[19px] font-semibold tracking-[-0.01em]">Company Knowledge</h1>
-          <p className="mt-1 text-[13px] text-[var(--muted)]">
-            Shared LLM wiki synced automatically from connected tools, crews, and the event bus.
-            Every crew reads relevant pages at run start.
-          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" onClick={() => setIngesting((v) => !v)} disabled={offline}>
-            <Plus className="h-3.5 w-3.5" /> Ingest note
-          </Button>
           <Button
             variant="secondary"
             onClick={() => void handleLint()}
@@ -476,14 +431,6 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
           >
             <RefreshCw className="h-3.5 w-3.5" />
             {busy === "lint" ? "Linting…" : "Run lint"}
-          </Button>
-          <Button
-            variant="primary"
-            onClick={() => void handleBootstrap()}
-            disabled={offline || busy !== null}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {busy === "bootstrap" ? "Syncing…" : "Re-sync connectors"}
           </Button>
         </div>
       </header>
@@ -505,43 +452,6 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
           </div>
         ) : null}
 
-        {ingesting ? (
-          <form
-            onSubmit={(e) => void handleIngestSubmit(e)}
-            className="mt-5 space-y-3 rounded-[10px] border border-[var(--border)] p-4"
-          >
-            <div className="text-[13px] font-medium">
-              Ingest source into wiki (archived in <code className="font-mono-code">raw/</code> and
-              merged into the right namespace)
-            </div>
-            <input
-              value={ingestTitle}
-              onChange={(e) => setIngestTitle(e.target.value)}
-              placeholder="Title (e.g. Q4 pricing rules or Checkout service architecture)"
-              className="h-8 w-full rounded-[7px] border border-[var(--border-strong)] bg-transparent px-2.5 text-[13px] outline-none focus:border-[var(--accent)]"
-            />
-            <textarea
-              rows={5}
-              value={ingestContent}
-              onChange={(e) => setIngestContent(e.target.value)}
-              placeholder="Paste raw notes, decisions, architecture specs, or meeting takeaways…"
-              className="w-full rounded-[7px] border border-[var(--border-strong)] bg-transparent p-2.5 text-[13px] outline-none focus:border-[var(--accent)]"
-            />
-            <div className="flex items-center justify-end gap-2">
-              <Button variant="secondary" type="button" onClick={() => setIngesting(false)}>
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                type="submit"
-                disabled={!ingestTitle.trim() || !ingestContent.trim() || busy === "ingest"}
-              >
-                {busy === "ingest" ? "Filing…" : "Archive & file"}
-              </Button>
-            </div>
-          </form>
-        ) : null}
-
         <div className="mt-6 grid grid-cols-1 gap-8 lg:grid-cols-[260px_minmax(0,1fr)]">
           <aside aria-label="Wiki namespaces" className="min-w-0 space-y-4">
             <div className="relative">
@@ -560,10 +470,7 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
             </div>
 
             {grouped.length === 0 ? (
-              <p className="text-[12.5px] text-[var(--muted)]">
-                No wiki pages yet. Click “Bootstrap from connectors” or “Ingest note” to populate
-                your company knowledge layer.
-              </p>
+              <p className="text-[12.5px] text-[var(--muted)]">No matching pages.</p>
             ) : (
               <nav className="space-y-3">
                 {grouped.map(([ns, items]) => (
@@ -629,7 +536,7 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
                       </h2>
                     )}
                     <div className="tabular-nums mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
-                      <span>Owner: {detail.ownerCrew ?? "Wiki Librarian"}</span>
+                      {detail.ownerCrew && <span>Owner · {detail.ownerCrew}</span>}
                       <span>Scope: {detail.visibility}</span>
                       {detail.updatedAt ? (
                         <span>Updated {detail.updatedAt.slice(0, 16).replace("T", " ")}</span>
@@ -708,11 +615,7 @@ export function KnowledgeView({ api, offline, onNotify, wikiRevision = 0 }: Know
               <div className="flex flex-col items-center justify-center rounded-[10px] border border-[var(--border)] px-6 py-16 text-center">
                 <BookOpen aria-hidden="true" className="h-6 w-6 text-[var(--muted)]" />
                 <p className="mt-3 text-[13.5px] font-medium text-[var(--ink)]">
-                  Your company knowledge layer starts here
-                </p>
-                <p className="mt-1 max-w-[46ch] text-[12.5px] text-[var(--muted)]">
-                  Bootstrap dense Markdown pages from your connected GitHub, Slack, Notion, Sentry,
-                  PostHog, or CRM tools — crews automatically read and compound on them every cycle.
+                  Select a page to read it
                 </p>
               </div>
             )}

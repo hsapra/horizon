@@ -25,7 +25,7 @@ const FALLBACK_PRESETS: readonly McpPreset[] = [
 }));
 
 const PERMISSION_LABEL: Record<McpToolPermission, string> = {
-  ask_inbox: "Ask Inbox",
+  ask_inbox: "Require approval",
   allow: "Always allow",
   disabled: "Off",
 };
@@ -63,7 +63,7 @@ const MCP_GUIDES: Readonly<
     linkUrl: "https://dashboard.stripe.com/apikeys",
     steps: [
       "Create a Restricted key with only the read/write scopes you want crews to use.",
-      "Paste the rk_… key below (write tools default to Ask Inbox).",
+      "Paste the rk_… key below.",
     ],
   },
   sentry: {
@@ -79,13 +79,13 @@ const MCP_GUIDES: Readonly<
     linkUrl: "https://app.hubspot.com/private-apps",
     steps: [
       "Create a Private App with CRM object scopes and copy its access token.",
-      "Paste the token below (write tools default to Ask Inbox).",
+      "Paste the token below.",
     ],
   },
   custom: {
     steps: [
       "Enter any Streamable HTTP MCP server endpoint (e.g. https://mcp.yourcompany.com/mcp).",
-      "Add a Bearer token if the server requires authentication. Horizon auto-discovers its tools and defaults writes to Ask Inbox.",
+      "Add a Bearer token if the server requires authentication. Horizon auto-discovers its tools.",
     ],
   },
 };
@@ -120,8 +120,7 @@ export function McpPanel({
   return (
     <Band title="MCP tools">
       <p className="pt-2 text-[12px] text-[var(--muted)]">
-        Pick a service to connect its tools. Every write tool defaults to Ask Inbox until you allow
-        it.
+        Connecting a service does not grant access to a goal.
       </p>
       {servers.map((server) => (
         <ServerRow key={server.id} server={server} api={api} offline={offline} />

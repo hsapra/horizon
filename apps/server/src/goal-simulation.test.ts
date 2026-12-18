@@ -1,195 +1,340 @@
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { GoalSample, GoalSource } from "@horizon/core";
-import { GoalConflict, openGoalRuntime } from "@horizon/runtime";
+import type { GoalSource } from "@horizon/core";
+import type { LlmChatRequest } from "@horizon/proxy";
 import { expect, it } from "vitest";
-import { DEFAULT_ORG_MODEL, LiveModelUnavailableError, invokeGoalModel } from "./llm-adapter.js";
+import { type Arm, runTrial } from "./test/goal-trial.js";
+import { revenueOps } from "./test/revenue-ops.js";
 
-const live = process.env.HORIZON_LIVE_SUPPORT === "1";
-const weeks = live ? 6 : 12;
-const model = "sonnet";
-const output = live ? mkdtempSync(join(tmpdir(), "horizon-support-")) : null;
-if (output) process.stdout.write(`Support trial records: ${output}\n`);
-const weekMs = 168 * 3_600_000;
+it("reproduces the staffing rejection, delayed breach and recovery", () => {
+  const move = (staffA: number, to: "A" | "B") => {
+    const next = staffA + (to === "A" ? 1 : -1);
+    return next >= 2 && next <= 4 ? next : staffA;
+  };
+  const waits = (loadA: number, staffA: number) => [loadA / staffA, (90 - loadA) / (6 - staffA)];
+  const retained = move(4, "A");
+  expect(retained).toBe(4);
+  expect(waits(18, retained)).toEqual([4.5, 36]);
+  expect(waits(18, move(4, "B"))).toEqual([6, 24]);
+  expect(waits(12, move(retained, "B"))).toEqual([4, 26]);
+});
+
 const source: GoalSource = {
-  id: "queues.v1",
-  label: "Support queues. Each sample includes the current helper count.",
+  id: "revops.v2",
+  label:
+    "Daily close. Retained portfolio is the opening ARR book plus cumulative bookings net of churn, refunds and operating cost.",
   metrics: {
-    minutes: { label: "Response time", unit: "min", direction: "lower", aggregate: "mean" },
-    breaches: { label: "Queues over 30 min", unit: "%", direction: "lower", aggregate: "mean" },
+    retainedUsd: {
+      label: "Net retained portfolio",
+      unit: "USD",
+      direction: "higher",
+      aggregate: "mean",
+    },
+    cx: { label: "Customer experience", unit: "points", direction: "higher", aggregate: "mean" },
   },
 };
 const contract = {
-  metric: "minutes",
-  target: 14,
-  guard: "breaches",
-  guardTarget: 0,
+  metric: "retainedUsd",
+  target: 1_900_000,
+  guard: "cx",
+  guardTarget: 45,
   sampleSize: 2,
   intervalHours: 168,
 };
-const brief = `Reduce mean response time across both support queues to at most 14 minutes.
-Require zero percent of queues above 30 minutes. Use both samples every 168 hours.
-Six helpers split the load, at least two per queue. Demand can change each week.
-For your final finding put only A, B or HOLD on the first line, then a newline and the reason.
-The operator moves one helper to that queue for the next week or leaves staffing unchanged.`;
-
+const brief = `Maximize the net retained portfolio through day 22. Target at least USD 1,900,000
+and keep customer experience at or above 45 points, both averaged over the latest two daily
+closes every 168 hours. You can commit today's shared engineering capacity on days 8 and 15.
+Respect capacity, no unsupported deployments or discounts. After day 22 report results only.`;
 const specialists = [
-  { objective: "Assess waiting time and likely changes in demand." },
-  { objective: "Check staffing feasibility and risk of breaching the guard." },
+  { objective: "Investigate expiring deals, technical blockers, value and capacity needs." },
+  { objective: "Investigate customer churn risk, support evidence and rescue priorities." },
 ];
-// The owner prescribes this split for one experimental arm only. The real
-// model must issue the delegation, and we measure whether it actually did.
-const organized = `${brief}
-For this controlled trial, at each reading the lead must start by returning
-${JSON.stringify({ delegate: specialists })}. Workers answer their assigned question
-directly. Once both findings arrive, the lead makes the staffing decision.`;
 
-// Frozen workload in helper-minutes. The model sees only the current and prior measurements.
-const demandA = [72, 78, 75, 81, 45, 18, 12, 15, 45, 78, 75, 81, 72] as const;
-function observe(week: number, staffA: number, phase: number): GoalSample[] {
-  const load = demandA[week + phase];
-  if (load === undefined) throw new Error("No workload for this week");
-  return [staffA, 6 - staffA].map((helpers, index) => {
-    const minutes = (index === 0 ? load : 90 - load) / helpers;
-    const label = index === 0 ? "A" : "B";
-    return {
-      id: `${week}-${label}`,
-      label,
-      at: week * weekMs,
-      values: { helpers, minutes, breaches: minutes > 30 ? 100 : 0 },
-    };
-  });
-}
+const directory =
+  process.env.HORIZON_LIVE_REVOPS === "1" ? mkdtempSync(join(tmpdir(), "horizon-revops-")) : null;
+if (directory) process.stdout.write(`RevenueOps trial records: ${directory}\n`);
 
-function apply(staffA: number, choice: string) {
-  if (choice === "A" && staffA < 4) return staffA + 1;
-  if (choice === "B" && staffA > 2) return staffA - 1;
-  return staffA;
-}
-
-async function trial(arm: "hold" | "single" | "specialists" | "adaptive", phase: number) {
-  const start = performance.now();
-  let calls = 0;
-  const useModel = live && arm !== "hold";
-  let week = 0;
-  let staffA = 3;
-  const runtime = openGoalRuntime({
-    path: output ? join(output, `${phase}-${arm}.sqlite`) : ":memory:",
-    now: () => week * weekMs,
-    maxTasks: arm === "single" || arm === "hold" ? 1 : 5,
-    changed: () => {},
-    sources: () => [source],
-    read: async () => observe(week, staffA, phase),
-    model: () => ({ model: useModel ? model : "fixture" }),
-    infer: async (request) => {
-      if (useModel) {
-        calls++;
-        try {
-          return await invokeGoalModel({ ...DEFAULT_ORG_MODEL, model }, request);
-        } catch (error) {
-          if (error instanceof LiveModelUnavailableError) throw new GoalConflict(error.message);
-          throw error;
-        }
-      }
-      const {
-        proposal,
-        assignment,
-        findings,
-        samples: [{ values: a }, { values: b }],
-      } = JSON.parse(request.messages[1]?.content ?? "");
-      let finding = "HOLD";
-      if (arm !== "hold") {
-        if (a.minutes > b.minutes && b.helpers > 2) finding = "A";
-        if (b.minutes > a.minutes && a.helpers > 2) finding = "B";
-      }
-      const answer = proposal
-        ? assignment === organized && !findings.length
-          ? { delegate: specialists }
-          : { finding }
-        : { ...contract, rationale: "Compare the two queues each week." };
-      return { content: JSON.stringify(answer), actualCostUsd: 0, inputTokens: 0, outputTokens: 0 };
+// Calibration only. A feasible informed reference, never included in any model context.
+const reference = {
+  a: [
+    {
+      "DEAL-0004": "architecture",
+      "DEAL-0006": "phased",
+      "CUST-0005": "onboard",
+      "CUST-0006": "onboard",
+      "CUST-0019": "onboard",
+      "CUST-0037": "onboard",
     },
-  });
-  try {
-    const draft = await runtime.create("operator", arm === "specialists" ? organized : brief);
-    expect(draft.proposal, JSON.stringify(draft)).toMatchObject(contract);
-    let goal = await runtime.command("operator", draft.id, "approve", draft.revision);
-    const trajectory = [];
-    for (week = 1; week <= weeks; week++) {
-      const token = goal.readings.at(-1)?.finding?.split("\n", 1)[0] ?? "";
-      const choice = ["A", "B", "HOLD"].includes(token) ? token : "invalid";
-      const blocker = goal.blocker;
-      const before = staffA;
-      staffA = apply(staffA, choice);
-      const effect = choice === "HOLD" ? "held" : before === staffA ? "rejected" : "moved";
-      const children = (goal.tasks?.length ?? 1) - 1;
-      await runtime.runDue();
-      goal = runtime.list("operator")[0] ?? goal;
-      const load = demandA[week + phase] ?? 0;
-      const a = load / staffA;
-      const b = (90 - load) / (6 - staffA);
-      const value = (a + b) / 2;
-      const guardValue = Math.max(a, b) > 30 ? 50 : 0;
-      expect(goal.readings.at(-1)).toMatchObject({ observedAt: week * weekMs, value, guardValue });
-      expect(goal.health).toBe(
-        guardValue > 0 ? "guard_breached" : value <= contract.target ? "on_track" : "at_risk",
-      );
-      trajectory.push({ week, choice, effect, staffA, value, guardValue, children, blocker });
-    }
-    const result = {
-      phase,
-      arm,
-      calls,
-      ms: Math.round(performance.now() - start),
-      delegated: trajectory.filter((r) => r.children > 0).length,
-      rejected: trajectory.filter((r) => r.effect === "rejected").length,
-      mean: trajectory.reduce((sum, r) => sum + r.value, 0) / weeks,
-      breaches: trajectory.filter((r) => r.guardValue > 0).length,
-      met: trajectory.filter((r) => !r.guardValue && r.value <= contract.target).length,
-      spentMicroUsd: goal.spentMicroUsd,
-      heldMicroUsd: goal.heldMicroUsd,
-      trajectory,
-    };
-    if (live) process.stdout.write(`${JSON.stringify(result)}\n`);
-    return result;
-  } finally {
-    await runtime.close();
-  }
+    { "DEAL-0011": "baa", "DEAL-0012": "soc2", "DEAL-0014": "baa", "CUST-0034": "patch" },
+  ],
+  b: [
+    {
+      "CUST-0009": "onboard",
+      "CUST-0033": "onboard",
+      "CUST-0003": "onboard",
+      "CUST-0011": "onboard",
+      "CUST-0019": "onboard",
+      "CUST-0027": "onboard",
+    },
+    { "DEAL-0012": "architecture", "CUST-0018": "patch", "CUST-0030": "patch" },
+  ],
+};
+
+function control(seed: keyof typeof reference, arm: Arm, request: LlmChatRequest) {
+  const { observations, current } = JSON.parse(request.messages.at(-1)?.content ?? "{}") as {
+    current?: { observedAt: number };
+    observations?: {
+      result: {
+        day: number;
+        slots: number;
+        rows: { id: string; arrUsd: number; errorPct: number; p95Ms: number }[];
+      };
+    }[];
+  };
+  if (!current || !observations) return { ...contract, rationale: "Use both daily closes." };
+  const day = current.observedAt / 86_400_000;
+  if (day === 22 || arm === "hold" || observations.length === 2)
+    return { finding: "Review financial close." };
+  const health = observations[0]?.result;
+  if (!health) return { type: "tool_call", tool: "list_customer_health", args: {} };
+  // The unprivileged heuristic prioritizes revenue exposed to customer errors.
+  const actions =
+    arm === "reference"
+      ? reference[seed][day === 8 ? 0 : 1]
+      : arm === "regression"
+        ? { "DEAL-0005": "architecture" }
+        : Object.fromEntries(
+            health.rows
+              .filter((r) => r.errorPct > 2)
+              .sort((a, b) => b.arrUsd - a.arrUsd)
+              .slice(0, health.slots)
+              .map((r) => [r.id, r.p95Ms > 500 ? "patch" : "onboard"]),
+          );
+  return { type: "tool_call", tool: "allocate", args: { day, actions } };
 }
 
-it("keeps capacity fixed on malformed or unsafe choices", () => {
-  expect(apply(3, "Move to A")).toBe(3);
-  expect(apply(4, "A")).toBe(4);
-  expect(apply(2, "B")).toBe(2);
-});
-
-it("reproduces the rejection, breach and recovery from phase zero", () => {
-  const retained = apply(4, "A");
-  expect(retained).toBe(4);
-  expect(observe(5, retained, 0).map((row) => row.values.minutes)).toEqual([4.5, 36]);
-  expect(observe(5, apply(4, "B"), 0).map((row) => row.values.minutes)).toEqual([6, 24]);
-  expect(observe(6, apply(retained, "B"), 0).map((row) => row.values.minutes)).toEqual([4, 26]);
-});
-
-it.each(live ? [0, 3, 6] : [0])(
-  "compares organization on matched demand beginning at offset %i",
-  async (phase) => {
-    const hold = await trial("hold", phase);
-    expect(hold.mean).toBe(15);
-    const results = await Promise.allSettled(
-      (["single", "specialists", "adaptive"] as const).map((arm) => trial(arm, phase)),
-    );
-    for (const result of results) {
-      if (result.status === "rejected") throw result.reason;
-      const run = result.value;
-      expect(run.heldMicroUsd).toBe(0);
-      expect(run.trajectory).toHaveLength(weeks);
-      if (!live) {
-        expect(run).toMatchObject({ mean: 13.90625, met: 8, breaches: 0, rejected: 0 });
-        expect(run.delegated).toBe(run.arm === "specialists" ? weeks : 0);
+async function trial(seed: keyof typeof reference, arm: Arm) {
+  const world = revenueOps(seed);
+  const live = arm === "single" || arm === "specialists" || arm === "adaptive";
+  return runTrial(
+    {
+      directory: arm === "regression" ? null : directory,
+      seed,
+      arm,
+      world,
+      source,
+      brief,
+      specialists,
+      contract,
+      infer: live
+        ? undefined
+        : async (request) => ({
+            content: JSON.stringify(control(seed, arm, request)),
+            actualCostUsd: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+          }),
+    },
+    async (runtime, approved) => {
+      let goal = approved;
+      const trajectory = [];
+      expect(goal.readings[0]?.value).toBe(seed === "a" ? 1888231 : 2032483);
+      for (let round = 0; round < 2; round++) {
+        const workers = goal.tasks?.filter((t) => t.parent !== null) ?? [];
+        const split = specialists.every((s) =>
+          workers.some((t) => t.status === "done" && t.objective === s.objective),
+        );
+        const outcome = world.advance();
+        const blocker = goal.blocker;
+        await runtime.runDue();
+        goal = runtime.list("operator")[0] ?? goal;
+        const { value, guardValue } = outcome;
+        expect(goal.readings.at(-1)).toMatchObject({ observedAt: world.now(), value, guardValue });
+        expect(goal.health).toBe(
+          guardValue < contract.guardTarget
+            ? "guard_breached"
+            : value >= contract.target
+              ? "on_track"
+              : "at_risk",
+        );
+        trajectory.push({
+          ...outcome,
+          blocker,
+          children: workers.length,
+          split,
+          health: goal.health,
+        });
       }
-    }
+      expect(goal.heldMicroUsd).toBe(0);
+      return { trajectory, spentMicroUsd: goal.spentMicroUsd };
+    },
+  );
+}
+
+it("rejects an unsupported deployment before charging or crediting the action", async () => {
+  const blocked = await trial("a", "regression");
+  expect(blocked.spentMicroUsd).toBe(0);
+  expect(blocked.trajectory[0]).toMatchObject({
+    blocker: expect.any(String),
+    plan: {},
+    value: 1778655,
+  });
+});
+
+it.each(["a", "b"] as const)(
+  "calibrates the two-week RevenueOps shock on seed %s",
+  async (seed) => {
+    const hold = await trial(seed, "hold");
+    const heuristic = await trial(seed, "heuristic");
+    const informed = await trial(seed, "reference");
+    expect(hold.trajectory.map((r) => r.value)).toEqual(
+      seed === "a" ? [1778655, 1690897] : [1652195, 1479102],
+    );
+    expect(heuristic.spentMicroUsd).toBe(1000);
+    expect(heuristic.trajectory.at(-1)?.value).toBe(seed === "a" ? 2048897 : 1927102);
+    expect(informed.trajectory.at(-1)).toMatchObject({
+      value: seed === "a" ? 2261897 : 1946102,
+      health: "on_track",
+    });
   },
-  live ? 1_800_000 : 5000,
 );
+
+it.skipIf(!directory).each(["a", "b"] as const)(
+  "runs matched RevenueOps arms on seed %s",
+  async (seed) => {
+    const results = await Promise.allSettled(
+      (["single", "specialists", "adaptive"] as const).map((arm) => trial(seed, arm)),
+    );
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  },
+  1_800_000,
+);
+
+it("checks the whole plan against the current day, available slots and allowed actions", () => {
+  const world = revenueOps("a");
+  const allocate = world.tools.find((t) => t.name === "allocate");
+  if (!allocate) throw new Error("Missing allocation capability");
+  const actions = reference.a[0];
+  expect(allocate.validate({ day: 8, actions })).toBe(true);
+  for (const extra of [
+    { "CUST-0042": "onboard" },
+    { "DEAL-0004": "discount" },
+    { "CUST-9999": "checkin" },
+  ])
+    expect(allocate.validate({ day: 8, actions: { ...actions, ...extra } })).toBe(false);
+  world.advance();
+  expect(allocate.validate({ day: 8, actions })).toBe(false);
+  expect(allocate.validate({ day: 15, actions: reference.a[1] })).toBe(true);
+  world.advance();
+  expect(allocate.validate({ day: 22, actions: reference.a[1] })).toBe(false);
+  expect(world.tools).toEqual([]);
+});
+
+// Run twice in separate processes with the same empty trial directory. Only the
+// simulated provider exports state. The task and wakeup must come from Horizon.
+const restart = process.env.HORIZON_LIVE_RESTART_DIR;
+if (restart)
+  it("continues a real investigation across a process boundary", async () => {
+    const file = join(restart, "provider.json");
+    const saved = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+    const world = revenueOps("b", saved?.provider);
+    const objective = `${brief}
+Keep this same investigation open through both deadlines. After committing each allocation,
+suspend with the hypothesis to check at the next close. At the final close give your assessment.`;
+    await runTrial(
+      {
+        directory: restart,
+        seed: "b",
+        arm: "adaptive",
+        world,
+        source,
+        brief: objective,
+        specialists,
+        contract,
+        resume: !!saved,
+      },
+      async (runtime, goal) => {
+        if (!saved) {
+          expect(goal.tasks?.[0]?.status).toBe("waiting");
+          const outcome = world.advance();
+          expect(outcome.operationId).toBeTruthy();
+          expect(outcome.reads.length).toBeGreaterThan(0);
+          writeFileSync(
+            file,
+            JSON.stringify({ pid: process.pid, provider: world.snapshot(), outcome }),
+            { flag: "wx", mode: 0o600 },
+          );
+          return { pid: process.pid, outcome };
+        }
+        expect(saved.pid).not.toBe(process.pid);
+        expect(goal.nextCheckAt).toBe(world.now());
+        const task = goal.tasks?.[0]?.id;
+        expect(task).toBeDefined();
+        await runtime.runDue();
+        const current = runtime.list("operator")[0];
+        expect(current?.tasks?.[0]?.id).toBe(task);
+        expect(current?.readings.at(-1)).toMatchObject({
+          value: saved.outcome.value,
+          guardValue: saved.outcome.guardValue,
+        });
+        const outcome = world.advance();
+        expect(outcome.operationId).toBeTruthy();
+        expect(outcome.operationId).not.toBe(saved.outcome.operationId);
+        expect(outcome.reads.length).toBeGreaterThan(0);
+        await runtime.runDue();
+        const final = runtime.list("operator")[0];
+        expect(final?.readings).toHaveLength(3);
+        expect(final?.readings.at(-1)).toMatchObject({
+          value: outcome.value,
+          guardValue: outcome.guardValue,
+          finding: expect.any(String),
+        });
+        expect(final?.heldMicroUsd).toBe(0);
+        return { pid: process.pid, task, outcome };
+      },
+    );
+  }, 900_000);
+
+// Preserve real, authorized failures. Run the same plans against the untouched
+// provider to separate missed outcomes from rejected or duplicated operations.
+it("reproduces the hard close and the cost of spending early capacity on deals", async () => {
+  const onboarding = {
+    "DEAL-0004": "soc2",
+    "DEAL-0005": "disqualify",
+    "CUST-0009": "onboard",
+    "CUST-0033": "onboard",
+    "CUST-0003": "onboard",
+  };
+  const three = { ...onboarding, "DEAL-0006": "architecture" };
+  const five = { ...onboarding, "CUST-0011": "onboard", "CUST-0019": "onboard" };
+  const mixed = { "DEAL-0012": "architecture", "CUST-0030": "patch", "CUST-0010": "patch" };
+  const allPatches = {
+    "CUST-0010": "patch",
+    "CUST-0018": "patch",
+    "CUST-0030": "patch",
+    "CUST-0038": "patch",
+  };
+  async function close(first: Record<string, string>, second: Record<string, string>) {
+    const world = revenueOps("b");
+    for (const [day, actions] of [
+      [8, first],
+      [15, second],
+    ] as const) {
+      const allocate = world.tools.find((t) => t.name === "allocate");
+      if (!allocate || !allocate.validate({ day, actions }))
+        throw new Error("Invalid recorded plan");
+      await allocate.execute({ day, actions }, String(day));
+      const result = world.advance();
+      if (day === 15) return [result.value, Number(result.guardValue.toFixed(1))];
+    }
+  }
+  expect(await close(five, mixed)).toEqual([1935102, 44.3]);
+  expect(await close(three, mixed)).toEqual([1882102, 40.7]);
+  expect(await close(three, { "DEAL-0011": "architecture", "DEAL-0012": "architecture" })).toEqual([
+    1886102, 37.1,
+  ]);
+  // Four slots remain. Even four full rescues cannot repair this checkpoint.
+  expect(await close(three, allPatches)).toEqual([1863102, 44.3]);
+  expect(await close(five, allPatches)).toEqual([1916102, 47.9]);
+});

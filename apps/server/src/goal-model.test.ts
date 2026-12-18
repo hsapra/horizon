@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,7 @@ afterEach(() => {
 
 it("isolates both subscription checks and the only inference, and keeps evidence off argv", async () => {
   expect(await invokeGoalModel(DEFAULT_ORG_MODEL, request)).toEqual({
+    cliSubtype: "success",
     content: "finding",
     actualCostUsd: 0.12,
     inputTokens: 11,
@@ -115,6 +117,7 @@ it("honors the selected effort and withholds even balanced JSON after an output 
     expect(response).toMatchObject({
       content: "",
       actualCostUsd: 0.12,
+      stopReason: "max_tokens",
       toolError: expect.any(String),
     });
     const { args } = JSON.parse(readFileSync(join(home, "receipt-call"), "utf8"));
@@ -162,12 +165,67 @@ it("preserves the full overrun on a failed turn and withholds its output", async
     JSON.stringify({ ...receipt, total_cost_usd: 9.999999, result: "secret" }),
   );
   expect(await invokeGoalModel(DEFAULT_ORG_MODEL, request)).toEqual({
+    cliSubtype: "success",
+    cliError: true,
     content: "",
     actualCostUsd: 9.999999,
     inputTokens: 11,
     outputTokens: 8,
     toolError: expect.stringContaining("did not complete"),
   });
+});
+it("records internal CLI turns on a billed error even when the subtype says success", async () => {
+  const uuid = "12345678-90ab-4cde-8123-456789abcdef";
+  writeFileSync(
+    join(home, "receipt"),
+    JSON.stringify({
+      ...receipt,
+      type: "result",
+      uuid,
+      result: "private diagnostic",
+      errors: ["private detail"],
+      is_error: true,
+      stop_reason: "stop_sequence",
+      num_turns: 4,
+      duration_ms: 55239,
+      duration_api_ms: 55204,
+      total_cost_usd: 0.0914124,
+      usage: { input_tokens: 8, output_tokens: 8192 },
+    }),
+  );
+  const response = await invokeGoalModel(DEFAULT_ORG_MODEL, request);
+  expect(response).toEqual({
+    evidenceRef: `sha256:${createHash("sha256").update(uuid).digest("hex")}`,
+    cliSubtype: "success",
+    cliError: true,
+    stopReason: "stop_sequence",
+    cliTurns: 4,
+    durationMs: 55239,
+    apiDurationMs: 55204,
+    actualCostUsd: 0.0914124,
+    inputTokens: 8,
+    outputTokens: 8192,
+    content: "",
+    toolError: expect.stringContaining("did not complete"),
+  });
+  expect(JSON.stringify(response)).not.toContain("private");
+});
+it.each([
+  { stop_reason: "private" },
+  { subtype: "private" },
+  { is_error: 0 },
+  { num_turns: -1 },
+  { duration_ms: Number.MAX_SAFE_INTEGER + 1 },
+  { duration_api_ms: "private" },
+])("withholds malformed decisions but keeps verified spending %j", async (fields) => {
+  writeFileSync(join(home, "receipt"), JSON.stringify({ ...receipt, ...fields }));
+  const response = await invokeGoalModel(DEFAULT_ORG_MODEL, request);
+  expect(response).toMatchObject({
+    content: "",
+    actualCostUsd: 0.12,
+    toolError: expect.any(String),
+  });
+  expect(JSON.stringify(response)).not.toMatch(/private|durationMs|apiDurationMs|cliTurns/);
 });
 it.each([
   { total_cost_usd: undefined },

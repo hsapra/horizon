@@ -1,24 +1,19 @@
-import { createInitialWorkbenchState } from "@horizon/core";
 import { describe, expect, it } from "vitest";
 import {
   FALLBACK_PROVIDERS,
   SETUP_STEPS,
-  applyOrgSetup,
   canAdvance,
-  crewsInPool,
   decodeInvite,
   hostChecks,
   inviteReducer,
   joinErrorCopy,
-  joinMember,
   missingConfigFields,
   modelRows,
   parseTeams,
-  reconcileUserId,
   validateOrg,
 } from "./setupFlow";
 
-const org = { orgName: "Acme Corp", adminName: "Ada", teams: ["Sales"], loadSamples: false };
+const org = { orgName: "Acme Corp", adminName: "Ada", teams: ["Sales"] };
 
 function token(payload: object): string {
   const b64 = btoa(JSON.stringify(payload))
@@ -125,18 +120,6 @@ describe("setup flow", () => {
     expect(canAdvance("access", org, "live", true)).toBe(true);
   });
 
-  it("applies org setup, starting clean unless samples are requested", () => {
-    const state = createInitialWorkbenchState();
-    const clean = applyOrgSetup(state, org);
-    expect(clean.orgName).toBe("Acme Corp");
-    expect(clean.crews).toEqual([]);
-    expect(clean.inbox).toEqual([]);
-    expect(clean.orgMembers.map((m) => m.name)).toEqual(["Ada"]);
-    const samples = applyOrgSetup(state, { ...org, loadSamples: true });
-    expect(samples.crews.length).toBe(state.crews.length);
-    expect(samples.orgMembers[0]?.name).toBe("Ada");
-  });
-
   it("derives host checks from the doctor report", () => {
     expect(hostChecks(null, "probing").every((c) => c.state === "running")).toBe(true);
     const doctor = {
@@ -186,47 +169,22 @@ describe("setup flow", () => {
     expect(joinErrorCopy("invalid_invite")).toMatch(/isn't valid/);
     expect(joinErrorCopy("offline")).toMatch(/reach/);
   });
-
-  it("adds the joined teammate with private personal tools", () => {
-    const state = createInitialWorkbenchState();
-    const next = joinMember(
-      state,
-      { userId: "usr_9", name: "Ada", role: "builder", team: "Revenue" },
-      ["Gmail"],
-    );
-    const ada = next.orgMembers.at(-1);
-    expect(ada?.id).toBe("usr_9");
-    expect(ada?.role).toBe("Crew Builder");
-    expect(ada?.personalConnectors).toEqual(["Gmail"]);
-    expect(
-      joinMember(next, { userId: "usr_9", name: "Ada", role: "builder", team: "Revenue" }, []),
-    ).toBe(next);
-  });
 });
-
 describe("onboarding routes", () => {
   it("round-trips #setup and #join/<token> hashes", async () => {
     const { hashForRoute, routeFromHash } = await import("../../shell/route");
     expect(routeFromHash("#setup")).toEqual({ kind: "setup" });
     expect(routeFromHash("#join/abc.def")).toEqual({ kind: "join", token: "abc.def" });
     expect(routeFromHash("#nothing")).toBeNull();
+    expect(routeFromHash("#join/%")).toBeNull();
     expect(hashForRoute({ kind: "join", token: "a.b" })).toBe("#join/a.b");
     expect(hashForRoute({ kind: "home" })).toBe("");
   });
 
-  it("keeps the active user only while they are still an org member", () => {
-    const state = createInitialWorkbenchState();
-    const first = state.orgMembers[0]?.id;
-    expect(reconcileUserId(state.orgMembers, first ?? "")).toBe(first);
-    expect(reconcileUserId(state.orgMembers, "usr-gone")).toBe(first);
-    expect(reconcileUserId([], "usr-gone")).toBe("usr-gone");
-  });
-
-  it("counts pool slots from the crews actually assigned to it", () => {
-    const state = createInitialWorkbenchState();
-    const pool = state.sandboxPools[0];
-    const assigned = state.crews.filter((c) => c.sandboxPoolId === pool?.id).length;
-    expect(pool && crewsInPool(state.crews, pool.id).length).toBe(assigned);
-    expect(pool && crewsInPool([], pool.id).length).toBe(0);
+  it("uses a single creation route and rejects retired execution routes", async () => {
+    const { routeFromHash } = await import("../../shell/route");
+    expect(routeFromHash("#new-crew")).toEqual({ kind: "new-crew" });
+    for (const hash of ["#crew/old/live", "#chat", "#inbox", "#thread/id"])
+      expect(routeFromHash(hash)).toBeNull();
   });
 });

@@ -1,14 +1,17 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Goal, SessionRecord, TraceEvent } from "@horizon/core";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import type { Goal } from "@horizon/core";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { checkGoalSource, goalSources, readGoalEvidence } from "./goal-sources.js";
+import { checkGoalSource, goalSources, goalTools, readGoalEvidence } from "./goal-sources.js";
 import * as models from "./llm-adapter.js";
 import { savePersistedData } from "./persistence.js";
 import { createHorizonControlPlane } from "./server.js";
 
-const owner = "usr-1";
+const owner = "usr_admin";
 const url = "https://github.com/Acme/App";
 
 function fixture() {
@@ -22,119 +25,8 @@ function fixture() {
   const state = { ...cp.getState() };
   state.crews = [];
   const ctx = { ...cp, fetchImpl, getState: () => state };
-  const addCrew = (id: string, ownerId: string, records: SessionRecord[]) => {
-    const base = cp.getState().crews[0];
-    if (!base) throw new Error("Missing sample crew");
-    state.crews = [...state.crews, { ...base, id, name: id, ownerId }];
-    mkdirSync(join(dataDir, "sessions"), { recursive: true });
-    writeFileSync(
-      join(dataDir, "sessions", `${id}.jsonl`),
-      records.map((r) => JSON.stringify(r)).join("\n"),
-    );
-  };
-  return { ctx, state, addCrew, dataDir };
+  return { ctx, state, dataDir };
 }
-
-const turn: TraceEvent = {
-  kind: "llm_turn",
-  seq: 1,
-  atMs: 0,
-  model: "test",
-  durationMs: 200,
-  inputTokens: 1,
-  outputTokens: 1,
-  costUsd: 0.1,
-  promptPreview: "private",
-  responsePreview: "secret",
-};
-function session(crewId: string, n: number, events: TraceEvent[] = [turn]): SessionRecord {
-  return {
-    crewId,
-    sessionId: `s${n}`,
-    mode: "live",
-    scope: "service",
-    configVersion: "v1",
-    startedAtMs: n,
-    events: [
-      ...events,
-      {
-        kind: "decision",
-        seq: events.length + 1,
-        atMs: n + 60000,
-        plane: events.length ? "agent" : "script",
-        summary: "private",
-      },
-    ],
-    outcome: { passed: true, primaryScore: 900, counterMetric: 42, summary: "private" },
-  };
-}
-
-it("uses only completed, owned service telemetry and never model claims, private events or replay", async () => {
-  const { ctx, state, addCrew } = fixture();
-  addCrew("one", owner, [
-    session("one", 1, [turn, turn]),
-    session("another", 2),
-    { ...session("one", 3), scope: "personal" },
-    { ...session("one", 4), mode: "replay" },
-    { ...session("one", 5), events: [turn] },
-    session("one", 6, [
-      {
-        kind: "tool_call",
-        seq: 1,
-        atMs: 6,
-        scope: "personal",
-        effect: "read",
-        tool: "private",
-        args: {},
-        result: "private",
-        provenance: [],
-      },
-    ]),
-  ]);
-  addCrew("two", owner, [session("two", 7, [])]);
-  addCrew("other", "other", [session("other", 8)]);
-  const [source] = goalSources(ctx, owner, "Reduce inference usage without increasing duration");
-  if (!source) throw new Error("No source");
-  expect(source.id).toMatch(/^horizon\.sessions\.v1:/);
-  expect(await readGoalEvidence(ctx, owner, source)).toEqual([
-    {
-      id: "two:s7",
-      label: "two · s7",
-      at: 60007,
-      values: { meanTurns: 0, meanCostUsd: 0, medianMinutes: 1 },
-    },
-    {
-      id: "one:s1",
-      label: "one · s1",
-      at: 60001,
-      values: { meanTurns: 2, meanCostUsd: 0.2, medianMinutes: 1 },
-    },
-  ]);
-  state.crews = state.crews.filter((c) => c.id !== "two");
-  await expect(readGoalEvidence(ctx, owner, source)).rejects.toThrow("ownership");
-  expect(() => checkGoalSource(ctx, owner, source)).toThrow("ownership");
-  expect(ctx.fetchImpl).not.toHaveBeenCalled();
-});
-
-it("bounds the window across crews and blocks invalid spend", async () => {
-  const { ctx, addCrew } = fixture();
-  addCrew(
-    "one",
-    owner,
-    Array.from({ length: 52 }, (_, i) => session("one", i)),
-  );
-  const [source] = goalSources(ctx, owner, "");
-  if (!source) throw new Error("No source");
-  const points = await readGoalEvidence(ctx, owner, source);
-  expect(points).toHaveLength(50);
-  expect(points[0]?.id).toBe("one:s51");
-  expect(points.at(-1)?.id).toBe("one:s2");
-  addCrew("invalid", owner, [session("invalid", 53, [{ ...turn, costUsd: -1 }])]);
-  await expect(readGoalEvidence(ctx, owner, source)).rejects.toThrow("ownership");
-  const [expanded] = goalSources(ctx, owner, "");
-  if (!expanded) throw new Error("No source");
-  await expect(readGoalEvidence(ctx, owner, expanded)).rejects.toThrow("usage");
-});
 
 it("only offers explicit HTTPS repository links and rechecks membership and personal access", async () => {
   const { ctx, state } = fixture();
@@ -193,38 +85,64 @@ it("only offers explicit HTTPS repository links and rechecks membership and pers
   expect(ctx.fetchImpl).toHaveBeenCalledTimes(1);
 });
 
-it("measures an ordinary goal through HTTP before and after restart without a connector", async () => {
-  const { ctx, state, addCrew, dataDir } = fixture();
-  addCrew("ops", owner, [session("ops", 1, [turn, turn]), session("ops", 2, [turn, turn])]);
-  addCrew("other", "someone", [session("other", 9, [])]);
+it("runs horizon create through approval and resumes overdue work after a restart", async () => {
+  const { ctx, state, dataDir } = fixture();
+  const day = 86_400_000;
+  let now = Date.parse("2026-12-01T12:00:00Z");
+  const start = now;
+  ctx.secretVault.setNamed(`personal:${owner}:github`, "owner-secret");
+  ctx.fetchImpl.mockImplementation(async (target) => {
+    if (String(target).includes("/issues?"))
+      return Response.json([{ number: 12, title: "Failed tests", state: "open" }]);
+    return Response.json({
+      workflow_runs: [0, 1].map((n) => ({
+        id: (now === start ? 2 : 4) - n,
+        run_attempt: 1,
+        name: "Tests",
+        status: "completed",
+        repository: { full_name: "acme/app" },
+        conclusion: now === start && n === 1 ? "failure" : "success",
+        run_started_at: new Date(now - 60_000 - n).toISOString(),
+        updated_at: new Date(now - n).toISOString(),
+      })),
+    });
+  });
   await ctx.close();
   savePersistedData(dataDir, {
     org: { initialized: true, orgName: "Local", teams: ["Engineering"] },
     state,
   });
   const proposal = {
-    metric: "meanTurns",
-    target: 1,
+    metric: "failureRate",
+    target: 0,
     guard: "medianMinutes",
     guardTarget: 1,
     sampleSize: 2,
     intervalHours: 24,
-    rationale: "Both sessions used two model turns.",
+    rationale: "One run failed.",
   };
   const usage = { actualCostUsd: 0.01, inputTokens: 30, outputTokens: 10 };
   const model = vi
     .spyOn(models, "invokeGoalModel")
     .mockResolvedValueOnce({ ...usage, content: JSON.stringify(proposal) })
+    .mockResolvedValueOnce({
+      ...usage,
+      content: JSON.stringify({
+        type: "tool_call",
+        tool: "github.listIssues",
+        args: { state: "open" },
+      }),
+    })
     .mockResolvedValue({
       ...usage,
-      content: JSON.stringify({ finding: "Inspect steps that repeated model calls." }),
+      content: JSON.stringify({ finding: "Investigate failing tests." }),
     });
   const boot = () =>
     createHorizonControlPlane({
       dataDir,
       allowLiveCli: true,
       skipCliProbes: true,
-      nowMs: () => 70_000,
+      nowMs: () => now,
       fetchImpl: ctx.fetchImpl,
     });
   let cp = boot();
@@ -233,47 +151,102 @@ it("measures an ordinary goal through HTTP before and after restart without a co
     await cp.close();
   });
   let base = await cp.listen(0);
-  async function post(path: string, body: unknown) {
-    const res = await fetch(`${base}/api/goals${path}`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${cp.adminToken}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
+  const bin = fileURLToPath(new URL("../../../packages/cli/dist/cli.js", import.meta.url));
+  async function cli<T>(token: string, ...args: string[]) {
+    const { stdout } = await promisify(execFile)(process.execPath, [bin, ...args], {
+      cwd: dataDir,
+      env: { HORIZON_TOKEN: token, HORIZON_URL: base },
+      timeout: 5000,
     });
-    expect(res.ok).toBe(true);
-    return (await res.json()) as Goal;
+    return JSON.parse(stdout) as T;
   }
-
-  const draft = await post("", {
-    objective: "Reduce model turns per session without increasing duration.",
+  const other = cp.sessionStore.issue({
+    userId: "usr-2",
+    role: "builder",
+    name: "Other builder",
+    teams: [],
   });
+  const draft = await cli<Goal>(
+    cp.adminToken,
+    "create",
+    `Reduce failures in ${url} without increasing duration.`,
+  );
   expect(draft).toMatchObject({
     state: "draft",
     proposal,
-    readings: [{ value: 2, guardValue: 1 }],
+    readings: [{ value: 50, guardValue: 1 }],
   });
-  const revision = draft.revision;
-  expect(await post(`/${draft.id}/approve`, { revision })).toMatchObject({
+  const approve = ["goal", draft.id, "approve", "--revision", String(draft.revision)];
+  await expect(cli(other, ...approve)).rejects.toThrow("HTTP 409");
+  expect(model).toHaveBeenCalledTimes(1);
+  const approved = await cli<Goal>(cp.adminToken, ...approve);
+  expect(approved).toMatchObject({
     state: "active",
     health: "at_risk",
+    nextCheckAt: now + day,
+    spentMicroUsd: 30_000,
+  });
+  const nextTurn = JSON.parse(model.mock.calls[2]?.[1].messages[1]?.content ?? "{}");
+  expect(nextTurn.observations[0]).toMatchObject({
+    tool: "github.listIssues",
+    args: { state: "open" },
+    result: { repo: "acme/app", issues: [{ number: 12 }] },
   });
   await cp.close();
-  for (const n of [3, 4])
-    appendFileSync(
-      join(dataDir, "sessions", "ops.jsonl"),
-      `\n${JSON.stringify(session("ops", n))}`,
-    );
+  now += day;
   cp = boot();
   base = await cp.listen(0);
-  const next = await post(`/${draft.id}/check`, { revision });
+  // No manual check. The overdue approved reading wakes the investigation.
+  await vi.waitFor(() => expect(model).toHaveBeenCalledTimes(4));
+  expect(await cli(other, "goals")).toEqual([]);
+  const [next] = await cli<Goal[]>(cp.adminToken, "goals");
   expect(next).toMatchObject({
+    id: draft.id,
     state: "active",
     health: "on_track",
+    spentMicroUsd: 40_000,
+    nextCheckAt: now + day,
     proposal,
     readings: [
-      { value: 2, guardValue: 1 },
-      { value: 1, guardValue: 1, evidence: [{ id: "ops:s4" }, { id: "ops:s3" }] },
+      { value: 50, guardValue: 1 },
+      { value: 0, guardValue: 1, evidence: [{ id: "4:1" }, { id: "3:1" }] },
     ],
   });
-  expect(ctx.fetchImpl).not.toHaveBeenCalled();
-  expect(JSON.stringify(model.mock.calls)).not.toMatch(/private|secret|other:s9/);
+  expect(next?.readings[0]).toEqual(approved.readings[0]);
+  expect(existsSync(join(dataDir, ".horizon"))).toBe(false);
+  expect(ctx.fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+    "/repos/acme/app/actions/runs",
+    "/repos/acme/app/actions/runs",
+    "/repos/acme/app/issues",
+    "/repos/acme/app/actions/runs",
+  ]);
+  expect(JSON.stringify(model.mock.calls)).not.toContain("owner-secret");
+}, 15_000);
+
+it("pins connector reads to the approved repository and rechecks the owner's credential", async () => {
+  const { ctx } = fixture();
+  const slot = `personal:${owner}:github`;
+  ctx.secretVault.setNamed(slot, "scoped-secret");
+  const [source] = goalSources(ctx, owner, url);
+  if (!source) throw new Error("Missing source");
+  const tools = goalTools(ctx, owner, source);
+  expect(tools.map((t) => t.effect)).toEqual(["read", "read"]);
+  const tool = tools.find((t) => t.name === "github.listIssues");
+  expect(tool?.validate({ state: "open", repo: "someone/else" })).toBe(false);
+  ctx.fetchImpl.mockResolvedValueOnce(
+    Response.json([{ number: 12, title: "Problem", state: "open" }]),
+  );
+  expect(await tool?.execute({ state: "open" }, "op")).toMatchObject({
+    repo: "acme/app",
+    issues: [{ number: 12 }],
+  });
+  const [target, options] = ctx.fetchImpl.mock.calls[0] ?? [];
+  expect(String(target)).toBe(
+    "https://api.github.com/repos/acme/app/issues?state=open&per_page=10",
+  );
+  expect(new Headers(options?.headers).get("authorization")).toBe("Bearer scoped-secret");
+  expect(options?.redirect).toBe("error");
+  ctx.secretVault.deleteNamed(slot);
+  await expect(tool?.execute({ state: "open" }, "op")).rejects.toThrow("Connect");
+  expect(ctx.fetchImpl).toHaveBeenCalledTimes(1);
 });

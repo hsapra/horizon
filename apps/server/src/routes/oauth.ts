@@ -171,7 +171,6 @@ export async function handlePublicOAuthRoutes(
     }
     sendJson(res, 200, {
       providers: ctx.oauthManager.listProviders("personal", userId),
-      gmailPoller: ctx.gmailPoller.status(),
     });
     return true;
   }
@@ -333,15 +332,6 @@ export async function handleMutatingOAuthRoutes(
       removed,
       provider: prov,
     });
-    return true;
-  }
-
-  if (method === "POST" && path === "/api/oauth/gmail/poll") {
-    if (!requireRole(ctx, req, res, ["admin", "builder", "member"])) {
-      return true;
-    }
-    const result = await ctx.gmailPoller.pollOnce();
-    sendJson(res, 200, { ok: true, ...result, poller: ctx.gmailPoller.status() });
     return true;
   }
 

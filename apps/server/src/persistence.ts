@@ -29,12 +29,10 @@ export interface PersistedControlPlaneData {
   readonly mcpServers?: Record<string, readonly ConnectedMcpServer[]>;
   readonly orgModel?: OrgModelConfig;
   readonly connectorAccounts?: Partial<Record<OrgConnectorId, string>>;
-  readonly teamConnectorAccounts?: Record<string, Partial<Record<OrgConnectorId, string>>>;
   readonly personalConnectorAccounts?: Record<string, Partial<Record<OrgConnectorId, string>>>;
   /** Non-secret configuration per sandbox pool (image, gpu, region, baseUrl, appName, etc.). Secrets stay strictly in EncryptedHostVault. */
   readonly sandboxPoolConfigs?: Record<string, Record<string, string>>;
   readonly publicUrl?: string;
-  readonly requireSignedWebhooks?: boolean;
 }
 
 const MIME_TYPES: Record<string, string> = {

@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { LEAD_STEP_JSON_SCHEMA, LiveModelUnavailableError, invokeOrgModel } from "./llm-adapter.js";
+import { LiveModelUnavailableError, invokeOrgModel } from "./llm-adapter.js";
 import { readApiToolCall } from "./native-api-tools.js";
 import { buildNativeTools, encodeNativeStep } from "./native-tools.js";
 
+const finishSchema = { properties: { status: { type: "string" }, summary: { type: "string" } } };
 const tools = buildNativeTools(
   [{ name: "sandbox.exec", description: "Run a sandbox command | args: { command: string }" }],
-  LEAD_STEP_JSON_SCHEMA,
+  finishSchema,
 );
 const action = tools.find((tool) => tool.name !== "finish");
 if (!action) {
@@ -24,6 +25,61 @@ const chatRequest = {
 };
 
 describe("native HTTP tool transport", () => {
+  it("enables provider-native structured JSON output modes for OpenAI, Gemini, and Ollama", async () => {
+    const capturedBodies: Record<string, unknown>[] = [];
+    const spyFetch: typeof fetch = async (url, init) => {
+      const urlStr = String(url);
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      capturedBodies.push(parsed);
+      if (urlStr.includes("generativelanguage.googleapis.com")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"type":"final"}' }] } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (urlStr.includes("127.0.0.1:11434")) {
+        return new Response(JSON.stringify({ message: { content: '{"type":"final"}' } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return Response.json({ choices: [{ message: { content: '{"type":"final"}' } }] });
+    };
+
+    const req = {
+      model: "default",
+      estimatedMaxCostUsd: 0.01,
+      messages: [
+        { role: "system" as const, content: "Return JSON." },
+        { role: "user" as const, content: "Go." },
+      ],
+    };
+
+    await invokeOrgModel(
+      { provider: "openai", mode: "api_key", model: "gpt-4.1", monthlyCapUsd: 100 },
+      req,
+      { fetchImpl: spyFetch, apiKey: "sk-test", expectJson: true },
+    );
+    await invokeOrgModel(
+      { provider: "gemini", mode: "api_key", model: "gemini-2.5-flash", monthlyCapUsd: 100 },
+      req,
+      { fetchImpl: spyFetch, apiKey: "gm-test", expectJson: true },
+    );
+    await invokeOrgModel(
+      { provider: "ollama", mode: "local", model: "qwen2.5-coder:14b", monthlyCapUsd: 100 },
+      req,
+      { fetchImpl: spyFetch, expectJson: true },
+    );
+
+    expect(capturedBodies[0]?.response_format).toEqual({ type: "json_object" });
+    expect(capturedBodies[1]?.generationConfig).toEqual({
+      responseMimeType: "application/json",
+    });
+    expect(capturedBodies[2]?.format).toBe("json");
+  });
+
   it.each([
     {
       provider: "anthropic",
@@ -118,7 +174,7 @@ describe("native HTTP tool transport", () => {
     const names = ["repo.get", "repo__get", longName, `${longName}b`, "finish"];
     const catalog = buildNativeTools(
       names.map((name) => ({ name, description: "Read" })),
-      LEAD_STEP_JSON_SCHEMA,
+      finishSchema,
     );
     const dispatched = catalog
       .filter((tool) => tool.name !== "finish")

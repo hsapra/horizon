@@ -89,9 +89,12 @@ it("keeps approved measurements and GitHub authority with their owner across res
     };
     await api("invalid", goals, undefined, 401);
     await api(member, goals, create, 403);
+    await api(owner, goals, { ...create, budgetMicroUsd: 20_000_000 }, 400);
     const draft = await api<Goal>(owner, goals, create, 201);
     expect(draft).toMatchObject({
       state: "draft",
+      budgetMicroUsd: 5_000_000,
+      spentMicroUsd: 20_000,
       proposal,
       readings: [
         {
@@ -104,8 +107,12 @@ it("keeps approved measurements and GitHub authority with their owner across res
     const path = `${goals}/${draft.id}`;
     const revision = draft.revision;
     expect(await api(admin, goals)).toEqual([]);
-    await api(admin, `${path}/approve`, { revision, owner: session.userId }, 409);
+    const budgetMicroUsd = 8_500_001;
+    await api(admin, `${path}/approve`, { revision, owner: session.userId, budgetMicroUsd }, 409);
     await api(member, `${path}/approve`, { revision }, 403);
+    for (const invalid of [null, "1000000", 999_999, 1_000_000.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await api(owner, `${path}/approve`, { revision, budgetMicroUsd: invalid }, 400);
+    }
     await api(owner, `${path}/approve`, { revision: revision + 1 }, 409);
     cp.secretVault.deleteNamed(key);
     await api(owner, `${path}/approve`, { revision }, 409);
@@ -113,16 +120,21 @@ it("keeps approved measurements and GitHub authority with their owner across res
     cp.secretVault.setNamed(key, "ghp_owner");
     const approved = await api<Goal>(owner, `${path}/approve`, {
       revision,
+      budgetMicroUsd,
       proposal: { ...proposal, target: 100 },
       readings: [{ value: 0 }],
       health: "on_track",
     });
     expect(approved).toMatchObject({
       state: "active",
+      budgetMicroUsd,
+      spentMicroUsd: 40_000,
       proposal,
       health: "at_risk",
       readings: draft.readings,
     });
+    await api(owner, `${path}/check`, { revision, budgetMicroUsd: 20_000_000 }, 400);
+    await api(owner, `${path}/approve`, { revision, budgetMicroUsd: 20_000_000 }, 409);
     infer.mockResolvedValueOnce({
       ...usage,
       content: JSON.stringify({
@@ -134,6 +146,7 @@ it("keeps approved measurements and GitHub authority with their owner across res
     expect(progress).toMatchObject({
       state: "active",
       health: "on_track",
+      budgetMicroUsd,
       spentMicroUsd: 120_000,
       tasks: [
         { parent: null, status: "done" },
@@ -157,7 +170,6 @@ it("keeps approved measurements and GitHub authority with their owner across res
     expect(await api(owner, goals)).toEqual([progress]);
     expect(await api(admin, goals)).toEqual([]);
     expect(cp.getState().crews).toEqual([]);
-    expect(cp.store.spentTotalSince(0)).toBeCloseTo(0.12);
 
     // Revocation during the host read must fence the next model call as well.
     latest = 4;

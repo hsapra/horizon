@@ -6,17 +6,18 @@
   login as secrets. Use one dedicated host account. Vault encryption does not
   protect credentials against an attacker with the adjacent vault key.
 - Complete first setup privately on loopback. Use TLS and a strict origin
-  allowlist for team access. Verify webhook signatures and avoid logging query
+  allowlist for team access. Avoid logging query
   strings, which can carry session credentials. See [deployment](docs/DEPLOYMENT.md).
 - Measured goals use the host's Claude subscription. The provider sees objectives,
-  feedback, prior findings and scoped session or workflow metadata. Repository
-  reads require the creator's personal GitHub credential. The gateway offers no writes or model tools.
-  Usage is an estimate. A missing receipt holds the reservation. Never delete
-  the database to retry an uncertain action.
-- Existing general crews have broader capabilities. Review connector scopes,
-  [sandbox isolation](docs/SANDBOX_PLUGINS.md) and human approval policies
-  before enabling them. Legacy providers have different metering and isolation
-  behavior. Keep untrusted code away from host credentials and network access.
+  feedback, prior findings and results of approved reads. Repository reads use
+  the creator's personal credential. Live grants cover the selected repository's runs, issues and pull requests. The CLI has no
+  ambient tools. Only simulated environments register measured write tools.
+  Treat the local journal as sensitive. It includes complete model requests,
+  tool arguments and results. A missing bill requires [operator reconciliation](docs/DEPLOYMENT.md#reconcile-a-missing-inference-charge).
+  Never delete the database to retry an uncertain action.
+- The goal scheduler has no native shell or sandbox capability. Keep the
+  [sandbox providers](docs/SANDBOX_PLUGINS.md) and credentials isolated.
+  Only the original administrator may import the host's GitHub CLI credential.
 
 ## Reporting a Vulnerability
 

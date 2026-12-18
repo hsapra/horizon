@@ -252,7 +252,7 @@ const INGRESS = [
   {
     id: "cloudflare",
     name: "Cloudflare Tunnel",
-    detail: "Quick public HTTPS URL for webhooks or external teammates",
+    detail: "Quick public HTTPS URL for external teammates",
     command: "cloudflared tunnel --url http://127.0.0.1:4310",
     steps: [
       "Install cloudflared (brew install cloudflared) if you don't have it yet.",
@@ -306,7 +306,7 @@ export function OrgAccessRows({
         return;
       }
       onOrgUrlChange?.(res.data.url);
-      setSaveNote({ ok: true, text: "Saved. Invite links and Slack webhooks now use this URL." });
+      setSaveNote({ ok: true, text: "Saved. Invite links now use this URL." });
       return;
     }
     setSaving(false);
@@ -350,7 +350,7 @@ export function OrgAccessRows({
           detail={
             localOnly
               ? "Local only — paste a Tailscale or Cloudflare HTTPS URL to share with teammates"
-              : "Shared HTTPS URL used for teammate invites and webhooks"
+              : "Shared HTTPS URL used for teammate invites"
           }
           trailing={!localOnly ? <Ready /> : undefined}
         />

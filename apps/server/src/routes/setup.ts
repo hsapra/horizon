@@ -1,11 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname } from "node:os";
-import {
-  type HorizonWorkbenchState,
-  type SandboxPool,
-  createInitialWorkbenchState,
-} from "@horizon/core";
+import type { HorizonWorkbenchState, SandboxPool } from "@horizon/core";
 import {
   type ConnectedMcpServer,
   DEFAULT_CONNECTOR_REGISTRY,
@@ -24,6 +20,9 @@ import {
 import type { OrgConnectorId } from "../persistence.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
 import { type RouteContext, readJson, requireRole, sendJson, toStringMap } from "./context.js";
+import { roleFromLabel } from "./org.js";
+
+export const SETUP_ADMIN_ID = "usr_admin";
 
 function connectorVaultKey(connector: OrgConnectorId, userId: string): string {
   return connector === "slack" ? "slack" : `personal:${userId}:${connector}`;
@@ -66,7 +65,7 @@ function syncPersonalMemberConnector(
   }
 }
 
-function buildCleanState(
+export function buildCleanState(
   orgName: string,
   adminName: string,
   teams: readonly string[],
@@ -118,7 +117,7 @@ function buildCleanState(
     modelRoutes: [],
     orgMembers: [
       {
-        id: "usr_admin",
+        id: SETUP_ADMIN_ID,
         name: adminName,
         role: "Org Admin",
         team: teams[0] ?? "Engineering",
@@ -173,29 +172,18 @@ export async function handlePublicSetupRoutes(
       : [];
     const teams =
       rawTeams.length > 0 ? rawTeams : ["Engineering", "Product", "Sales", "Operations"];
-    const loadSamples = Boolean(body.loadSamples);
-
     ctx.setOrgMeta({ initialized: true, orgName, teams, adminName });
     const driver = ctx.skipCliProbes ? null : await detectLocalSandboxDriver();
     const localIsolation = driver
       ? `${driver.binary === "docker" ? "Docker OCI" : driver.kind} + Read-Only Rootfs`
       : "Local Host Sandbox";
     const cpUrl = ctx.getControlPlaneUrl();
-    const nextState = loadSamples
-      ? {
-          ...createInitialWorkbenchState(),
-          orgName,
-          hostAppliance: {
-            ...createInitialWorkbenchState().hostAppliance,
-            tailscaleUrl: cpUrl,
-          },
-        }
-      : buildCleanState(orgName, adminName, teams, cpUrl, localIsolation);
+    const nextState = buildCleanState(orgName, adminName, teams, cpUrl, localIsolation);
     ctx.setState(nextState);
     ctx.persist();
 
     const sessionToken = ctx.sessionStore.issue({
-      userId: nextState.orgMembers[0]?.id ?? "usr_admin",
+      userId: SETUP_ADMIN_ID,
       name: adminName,
       role: "admin",
       teams,
@@ -204,12 +192,9 @@ export async function handlePublicSetupRoutes(
       topic: "org.initialized",
       sourcePrincipal: "user/admin",
       targetScope: "org",
-      payload: { orgName, teams, loadSamples },
+      payload: { orgName, teams },
     });
     ctx.wiki.ensureSchema(orgName);
-    if (!loadSamples) {
-      void ctx.wikiLibrarian.bootstrap();
-    }
     sendJson(res, 200, { ok: true, orgName, sessionToken });
     return true;
   }
@@ -646,25 +631,9 @@ export async function handleMutatingSetupRoutes(
       typeof body.monthlyCapUsd === "number" && body.monthlyCapUsd >= 0
         ? body.monthlyCapUsd
         : current.monthlyCapUsd;
-    let wikiModel: ModelSelection | undefined = current.wikiModel;
-    if ("wikiModel" in body) {
-      if (body.wikiModel === null) {
-        wikiModel = undefined;
-      } else if (
-        body.wikiModel &&
-        typeof body.wikiModel === "object" &&
-        !Array.isArray(body.wikiModel)
-      ) {
-        wikiModel = parseSelection(
-          body.wikiModel as Record<string, unknown>,
-          current.wikiModel ?? primary,
-        );
-      }
-    }
     const nextModel: OrgModelConfig = {
       ...primary,
       monthlyCapUsd,
-      ...(wikiModel ? { wikiModel } : {}),
     };
     ctx.setOrgModel(nextModel);
     ctx.persist();
@@ -691,13 +660,23 @@ export async function handleMutatingSetupRoutes(
     if (connector === "slack" && !requireRole(ctx, req, res, ["admin"])) {
       return true;
     }
-    const mode = body.mode === "cli" ? "cli" : "token";
-    let token = typeof body.token === "string" ? body.token.trim() : "";
-    if (connector === "github" && mode === "cli") {
-      // The host's gh login belongs to the admin who runs this machine, never to a teammate.
-      if (!requireRole(ctx, req, res, ["admin"])) {
+    const hostLogin = connector === "github" && body.mode === "cli";
+    const requireHostOwner = () => {
+      const session = ctx.resolveCaller(req);
+      const owner = ctx.getState().orgMembers.find((member) => member.id === SETUP_ADMIN_ID);
+      if (
+        session?.userId === SETUP_ADMIN_ID &&
+        session.role === "admin" &&
+        owner &&
+        roleFromLabel(owner.role) === "admin"
+      )
         return true;
-      }
+      sendJson(res, 403, { error: "host_owner_required" });
+      return false;
+    };
+    let token = typeof body.token === "string" ? body.token.trim() : "";
+    if (hostLogin) {
+      if (!requireHostOwner()) return true;
       const cliToken = await ctx.readGitHubCliToken();
       if (!cliToken) {
         sendJson(res, 200, {
@@ -710,6 +689,8 @@ export async function handleMutatingSetupRoutes(
     }
     const result = await testOrgConnector(connector, token, ctx.fetchImpl);
     if (result.healthy) {
+      // The owner may have been removed or signed out during the provider check.
+      if (hostLogin && !requireHostOwner()) return true;
       const vaultKey = connectorVaultKey(connector, caller.userId);
       ctx.secretVault.setNamed(vaultKey, token);
       if (connector === "slack") {
@@ -752,9 +733,6 @@ export async function handleMutatingSetupRoutes(
             ...(result.account ? { account: result.account } : {}),
           },
         });
-        if (ctx.getOrgMeta().initialized) {
-          ctx.wikiLibrarian.enqueueConnectorSync("slack");
-        }
       } else {
         ctx.setPersonalConnectorAccount(caller.userId, connector, result.account);
         syncPersonalMemberConnector(ctx, caller.userId, connector, true);

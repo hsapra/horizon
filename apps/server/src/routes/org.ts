@@ -1,22 +1,16 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { join } from "node:path";
-import { type OrgMember, memberTeams, promoteMetaPatch, resolveInboxItem } from "@horizon/core";
+import { type OrgMember, memberTeams } from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
-import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
-import { type ExecutedWriteOutcome, executeApprovedWrite } from "../crew-runner.js";
-import { crewSlug, materializePromotedHarnessPatch } from "../daemon-helpers.js";
 import { type SessionRole, teamSlug } from "../sessions.js";
-import { fetchSlackDirectory, updateSlackInboxMessage } from "../slack-bridge.js";
+import { fetchSlackDirectory } from "../slack-bridge.js";
 import {
   type InvitePayload,
   type RouteContext,
-  canMutateCrew,
   readJson,
   requireRole,
   sendJson,
 } from "./context.js";
-import { STEERING_SUGGESTION_ID_PREFIX, applyLiveSteeringNudge } from "./crews.js";
 
 function roleLabelFor(role: SessionRole): string {
   return role === "admin" ? "Org Admin" : role === "builder" ? "Crew Builder" : "Team Member";
@@ -70,295 +64,6 @@ function resolveWikiCaller(ctx: RouteContext, req: IncomingMessage): WikiCaller 
     return { userId: caller.userId, teamIds: [...caller.teams] };
   }
   return { teamIds: [] };
-}
-
-function formatExternalResult(result: unknown): string {
-  if (result && typeof result === "object") {
-    const rec = result as Record<string, unknown>;
-    if (typeof rec.url === "string" && rec.url) {
-      return rec.url;
-    }
-    if (typeof rec.ts === "string" && rec.ts) {
-      return `Slack ts ${rec.ts}`;
-    }
-  }
-  return JSON.stringify(result).slice(0, 140);
-}
-
-export interface ServerInboxResolveInput {
-  readonly itemId: string;
-  readonly decision?: "approve" | "reject";
-  readonly resolutionNote?: string;
-  readonly crystallizeToMemory?: boolean;
-  readonly addToEvalSuite?: boolean;
-  readonly actorUserId: string;
-  readonly actorName: string;
-  readonly source?: "workbench" | "slack";
-}
-
-export type ServerInboxResolveResult =
-  | {
-      readonly ok: true;
-      readonly executedWrite?: ExecutedWriteOutcome;
-      readonly executedSummary?: string;
-      readonly crewId?: string;
-      readonly finalResolutionNote: string;
-    }
-  | {
-      readonly ok: false;
-      readonly status: number;
-      readonly error: string;
-      readonly message?: string;
-    };
-
-export async function resolveInboxItemServerSide(
-  ctx: RouteContext,
-  input: ServerInboxResolveInput,
-): Promise<ServerInboxResolveResult> {
-  const decision = input.decision;
-  const sourceLabel = input.source === "slack" ? "Slack" : "Inbox";
-  const rawNote = input.resolutionNote?.trim() ?? "";
-  const resolutionNote =
-    rawNote ||
-    (decision === "approve"
-      ? `Approved in ${sourceLabel}`
-      : decision === "reject"
-        ? `Rejected in ${sourceLabel}`
-        : "");
-  const crystallizeToMemory = Boolean(input.crystallizeToMemory);
-  const addToEvalSuite = Boolean(input.addToEvalSuite);
-
-  let state = ctx.getState();
-  const item = state.inbox.find((i) => i.id === input.itemId);
-  const crew = item ? state.crews.find((c) => c.id === item.crewId) : undefined;
-  if (crew && !canMutateCrew(crew, { userId: input.actorUserId, role: "member" }, "steer")) {
-    return {
-      ok: false,
-      status: 403,
-      error: "not_crew_owner",
-      message: "Only the crew owner can approve or resolve Inbox items for this crew.",
-    };
-  }
-  const isSteeringSuggestion = Boolean(item?.id.startsWith(STEERING_SUGGESTION_ID_PREFIX));
-  const wasOpen = item?.status === "open";
-
-  let executedWrite: ExecutedWriteOutcome | null = null;
-  const pending = ctx.pendingWrites.get(input.itemId);
-  if (pending || input.itemId.startsWith("inb_write_")) {
-    if (!crew || !wasOpen || item?.category !== "approval" || !decision) {
-      return { ok: false, status: 409, error: "invalid_write_approval" };
-    }
-    const status = pending && ctx.store.getOutbox(pending.idempotencyKey)?.status;
-    if (
-      pending &&
-      status !== "awaiting_approval" &&
-      !(status === "sent" && decision === "approve")
-    ) {
-      return { ok: false, status: 409, error: "write_in_progress_or_uncertain" };
-    }
-    if (decision === "approve") {
-      if (!pending || item.sourceSessionId !== pending.runId) {
-        return { ok: false, status: 409, error: "write_proposal_unavailable" };
-      }
-      try {
-        executedWrite = await executeApprovedWrite({
-          pending,
-          crew,
-          store: ctx.store,
-          secretVault: ctx.secretVault,
-          mcpServers: ctx.getMcpServers(crew.ownerId),
-          fetchImpl: ctx.fetchImpl,
-          nowMs: ctx.nowMs,
-        });
-      } catch (err) {
-        return {
-          ok: false,
-          status: 422,
-          error: "write_failed",
-          message: err instanceof Error ? err.message : String(err),
-        };
-      }
-      state = ctx.getState();
-      if (ctx.pendingWrites.get(input.itemId) !== pending) {
-        return { ok: false, status: 409, error: "write_proposal_changed" };
-      }
-    }
-    ctx.pendingWrites.delete(input.itemId);
-  }
-
-  if (decision === "approve" && item?.category === "meta_proposal" && item.proposalId) {
-    state = promoteMetaPatch(state, item.proposalId);
-    const promotedProposal = state.metaProposals.find((p) => p.id === item.proposalId);
-    if (promotedProposal) {
-      const materialized = await materializePromotedHarnessPatch({
-        state,
-        proposal: promotedProposal,
-        dataDir: ctx.dataDir,
-        orgModel: ctx.getOrgModel(),
-        allowSandboxExec: ctx.allowLiveCli,
-      });
-      state = materialized.nextState;
-      if (materialized.artifact) {
-        const slug = crewSlug(promotedProposal.crewId);
-        ctx.wiki.writePage(`playbooks/meta-${slug}-${promotedProposal.id}`, {
-          title: `Approved ${promotedProposal.candidateVersion ?? ""} (${item.crewName}) — ${promotedProposal.metaAgentName}`,
-          visibility: "org-shared",
-          ownerCrew: promotedProposal.crewId,
-          body: `${promotedProposal.title}\n\n${promotedProposal.rationale}\n\nApproved via ${sourceLabel}: ${resolutionNote}`,
-          reason: `Approved meta-proposal in ${sourceLabel}`,
-        });
-      }
-    }
-  } else if (decision === "reject" && item?.category === "meta_proposal" && item.proposalId) {
-    state = {
-      ...state,
-      metaProposals: state.metaProposals.map((p) =>
-        p.id === item.proposalId && p.status !== "promoted"
-          ? { ...p, status: "dismissed" as const }
-          : p,
-      ),
-    };
-  }
-
-  const executedSummary = executedWrite ? formatExternalResult(executedWrite.result) : undefined;
-  const finalResolutionNote =
-    executedSummary && !resolutionNote.includes(executedSummary)
-      ? `${resolutionNote} — ${executedSummary}`
-      : resolutionNote;
-
-  state = resolveInboxItem(state, {
-    itemId: input.itemId,
-    resolutionNote: finalResolutionNote,
-    crystallizeToMemory,
-    addToEvalSuite,
-  });
-
-  if (executedWrite && state.decisionLedger[0]) {
-    const top = state.decisionLedger[0];
-    const extLabel = executedSummary ?? formatExternalResult(executedWrite.result);
-    state = {
-      ...state,
-      decisionLedger: [
-        {
-          ...top,
-          rationale: `Approved ${executedWrite.tool} via ${sourceLabel}`,
-          outcome: `Executed ${executedWrite.tool}: ${extLabel}`,
-        },
-        ...state.decisionLedger.slice(1),
-      ],
-    };
-  }
-
-  ctx.setState(state);
-  ctx.persist();
-
-  if (item && isSteeringSuggestion && wasOpen && decision !== "reject") {
-    await applyLiveSteeringNudge(
-      ctx,
-      item.crewId,
-      item.proposedAction,
-      `Approved suggestion in ${sourceLabel}`,
-      {
-        actorUserId: input.actorUserId,
-        actorName: input.actorName,
-        source: input.source ?? "workbench",
-      },
-    );
-  }
-
-  if (item) {
-    const crewDir = join(ctx.dataDir, "crews", crewSlug(item.crewId));
-    const targetCrew = state.crews.find((c) => c.id === item.crewId);
-    const sourceSession = item.sourceSessionId
-      ? ctx.daemon.listSessions(item.crewId).find((s) => s.sessionId === item.sourceSessionId)
-      : undefined;
-    const outcomeKind =
-      decision === "reject"
-        ? "inbox_rejected"
-        : rawNote.length > 0
-          ? "inbox_edited"
-          : "inbox_approved";
-    recordOutcomeEntry(crewDir, {
-      atMs: ctx.nowMs(),
-      kind: outcomeKind,
-      summary: `[${item.category}] ${item.title}: ${finalResolutionNote}`,
-      actor: input.actorName,
-      refId: item.id,
-      ...(sourceSession?.configVersion || targetCrew?.harnessVersion
-        ? { harnessVersion: sourceSession?.configVersion ?? targetCrew?.harnessVersion }
-        : {}),
-      ...(sourceSession?.activeAgentId ? { agentId: sourceSession.activeAgentId } : {}),
-      ...(item.contextEntity ? { entityKey: item.contextEntity } : {}),
-    });
-    attachFeedbackToMatchingBacklogItem(
-      crewDir,
-      `${item.title} ${item.contextEntity} ${item.summary}`,
-      `[${outcomeKind}] ${finalResolutionNote}`,
-      ctx.nowMs(),
-    );
-  }
-
-  if (crystallizeToMemory && resolutionNote) {
-    ctx.wiki.writePage(`playbooks/inbox-${input.itemId}`, {
-      title: `Rule from Inbox ${input.itemId}`,
-      visibility: "org-shared",
-      ownerCrew: item?.crewId ?? "org/inbox",
-      body: resolutionNote,
-      reason: `Crystallized from Inbox ${input.itemId}`,
-    });
-    ctx.wikiLibrarian.enqueueIngest({
-      title: item?.title ?? `Inbox ruling ${input.itemId}`,
-      source: `inbox:${input.itemId}`,
-      ownerCrew: item?.crewName ?? "Human Inbox",
-      namespaceHint: "decisions",
-      content: `Decision: ${decision ?? "approved"}\nRule: ${resolutionNote}\nContext: ${item?.summary ?? ""}`,
-    });
-  }
-
-  const slackToken = ctx.secretVault.getNamed("slack");
-  if (slackToken && item?.slackChannelId && item.slackMessageTs) {
-    await updateSlackInboxMessage({
-      botToken: slackToken,
-      channelId: item.slackChannelId,
-      messageTs: item.slackMessageTs,
-      item,
-      resolvedBy: input.actorName,
-      decision: decision ?? "approve",
-      ...(finalResolutionNote ? { outcomeText: finalResolutionNote } : {}),
-      fetchImpl: ctx.fetchImpl,
-    }).catch(() => false);
-  }
-
-  await ctx.bus.publish({
-    topic: "inbox.item.resolved",
-    sourcePrincipal: `user/${input.actorUserId}`,
-    targetScope: input.itemId,
-    payload: {
-      crystallizeToMemory,
-      source: input.source ?? "workbench",
-      ...(decision ? { decision } : {}),
-      ...(executedWrite
-        ? {
-            executedWrite: {
-              tool: executedWrite.tool,
-              result: executedWrite.result,
-              alreadyExecuted: executedWrite.alreadyExecuted,
-            },
-          }
-        : {}),
-    },
-  });
-  if (item && !isSteeringSuggestion) {
-    ctx.daemon.wake(item.crewId);
-  }
-
-  return {
-    ok: true,
-    ...(executedWrite ? { executedWrite } : {}),
-    ...(executedSummary ? { executedSummary } : {}),
-    ...(item ? { crewId: item.crewId } : {}),
-    finalResolutionNote,
-  };
 }
 
 export async function handlePublicOrgRoutes(
@@ -466,25 +171,25 @@ export async function handlePublicOrgRoutes(
     const existing = payload.memberId
       ? state.orgMembers.find((m) => m.id === payload.memberId)
       : undefined;
+    if (
+      payload.memberId &&
+      (!existing || roleFromLabel(existing.role) !== payload.role || existing.team !== payload.team)
+    ) {
+      sendJson(res, 410, { error: "invite_revoked" });
+      return true;
+    }
     const userId = existing?.id ?? `usr_${randomBytes(6).toString("hex")}`;
     const cleanName = name || existing?.name || payload.name || "Team Member";
-    const finalTeams = deduplicateTeams([payload.team, ...(existing ? memberTeams(existing) : [])]);
-    const primaryTeam = finalTeams[0] ?? payload.team ?? "general";
+    const finalTeams = existing ? memberTeams(existing) : [payload.team];
+    const primaryTeam = payload.team;
     ensureOrgTeams(ctx, finalTeams);
 
-    const roleLabel = roleLabelFor(payload.role);
     const nextMember: OrgMember = existing
-      ? {
-          ...existing,
-          name: cleanName,
-          role: roleLabel,
-          team: primaryTeam,
-          ...(finalTeams.length > 1 ? { teams: finalTeams } : { teams: finalTeams }),
-        }
+      ? { ...existing, name: cleanName }
       : {
           id: userId,
           name: cleanName,
-          role: roleLabel,
+          role: roleLabelFor(payload.role),
           team: primaryTeam,
           teams: finalTeams,
           personalConnectors: [],
@@ -530,42 +235,6 @@ export async function handleMutatingOrgRoutes(
   method: string,
   path: string,
 ): Promise<boolean> {
-  const inboxMatch = /^\/api\/inbox\/([^/]+)\/resolve$/.exec(path);
-  if (method === "POST" && inboxMatch?.[1]) {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
-      return true;
-    }
-    const itemId = decodeURIComponent(inboxMatch[1]);
-    const body = await readJson(req);
-    const decision =
-      body.decision === "approve" || body.decision === "reject" ? body.decision : undefined;
-    const rawNote = typeof body.resolutionNote === "string" ? body.resolutionNote.trim() : "";
-    const resolved = await resolveInboxItemServerSide(ctx, {
-      itemId,
-      ...(decision ? { decision } : {}),
-      ...(rawNote ? { resolutionNote: rawNote } : {}),
-      crystallizeToMemory: Boolean(body.crystallizeToMemory),
-      addToEvalSuite: Boolean(body.addToEvalSuite),
-      actorUserId: caller.userId,
-      actorName: caller.name,
-      source: "workbench",
-    });
-    if (!resolved.ok) {
-      sendJson(res, resolved.status, {
-        error: resolved.error,
-        ...(resolved.message ? { message: resolved.message } : {}),
-      });
-      return true;
-    }
-    sendJson(res, 200, {
-      ok: true,
-      ...(resolved.executedWrite ? { executedWrite: resolved.executedWrite } : {}),
-      ...(resolved.executedSummary ? { executedSummary: resolved.executedSummary } : {}),
-    });
-    return true;
-  }
-
   if (method === "PUT" && path === "/api/wiki/page") {
     const body = await readJson(req);
     const rawVis = typeof body.visibility === "string" ? body.visibility.trim() : "org-shared";
@@ -633,47 +302,12 @@ export async function handleMutatingOrgRoutes(
     return true;
   }
 
-  if (method === "POST" && path === "/api/wiki/bootstrap") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
-    if (!caller) {
-      return true;
-    }
-    const result = await ctx.wikiLibrarian.bootstrap(caller.userId);
-    sendJson(res, 200, { ok: true, ...result });
-    return true;
-  }
-
-  if (method === "POST" && path === "/api/wiki/ingest") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
-    if (!caller) {
-      return true;
-    }
-    const body = await readJson(req);
-    const title = typeof body.title === "string" ? body.title.trim() : "";
-    const content = typeof body.content === "string" ? body.content.trim() : "";
-    if (!title || !content) {
-      sendJson(res, 400, { error: "title_and_content_required" });
-      return true;
-    }
-    const result = await ctx.wikiLibrarian.ingest({
-      title,
-      source: typeof body.source === "string" && body.source.trim() ? body.source.trim() : "manual",
-      ownerCrew: caller.name,
-      content,
-      ...(typeof body.namespaceHint === "string" && body.namespaceHint.trim()
-        ? { namespaceHint: body.namespaceHint.trim() }
-        : {}),
-    });
-    sendJson(res, 200, { ok: true, ...result });
-    return true;
-  }
-
   if (method === "POST" && path === "/api/wiki/lint") {
     if (!requireRole(ctx, req, res, ["admin", "builder"])) {
       return true;
     }
-    const result = await ctx.wikiLibrarian.lint();
-    sendJson(res, 200, { ok: true, ...result });
+    const report = ctx.wiki.lint(resolveWikiCaller(ctx, req));
+    sendJson(res, 200, { ok: true, report, updatedPages: [] });
     return true;
   }
 

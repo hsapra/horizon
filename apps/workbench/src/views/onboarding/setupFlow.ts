@@ -1,10 +1,8 @@
-import type { Crew, HorizonWorkbenchState, OrgMember } from "@horizon/core";
 import type {
   ApiError,
   Doctor,
   Invite,
   InviteRole,
-  JoinSession,
   ModelProvider,
   SandboxProviderManifest,
 } from "../../api/controlPlane";
@@ -24,10 +22,7 @@ export interface OrgDraft {
   readonly orgName: string;
   readonly adminName: string;
   readonly teams: readonly string[];
-  readonly loadSamples: boolean;
 }
-
-export const DEFAULT_TEAMS = ["Engineering", "Product", "Sales", "Operations"];
 
 export function parseTeams(text: string): readonly string[] {
   return [
@@ -209,40 +204,7 @@ export function canAdvance(
   if (step !== "org") {
     return true;
   }
-  return connection !== "probing" && (orgExists || Object.keys(validateOrg(org)).length === 0);
-}
-
-export function applyOrgSetup(state: HorizonWorkbenchState, org: OrgDraft): HorizonWorkbenchState {
-  const admin = {
-    id: "usr-admin",
-    name: org.adminName.trim(),
-    role: "Org Admin",
-    team: org.teams[0] ?? "general",
-    personalConnectors: [],
-    subSessionPolicy: "Can configure the org, crews, and connectors",
-  };
-  const base = {
-    ...state,
-    orgName: org.orgName.trim(),
-    orgMembers: [admin, ...(org.loadSamples ? state.orgMembers : [])],
-  };
-  if (org.loadSamples) {
-    return base;
-  }
-  return {
-    ...base,
-    crews: [],
-    inbox: [],
-    threads: [],
-    workingNow: [],
-    upcoming: [],
-    artifacts: [],
-    metaProposals: [],
-    refiningScenarios: [],
-    busEvents: [],
-    decisionLedger: [],
-    proceduralMemory: [],
-  };
+  return connection === "live" && (orgExists || Object.keys(validateOrg(org)).length === 0);
 }
 
 export type CheckState = "running" | "ok" | "failed";
@@ -367,36 +329,4 @@ export function joinErrorCopy(error: ApiError): string {
     default:
       return "Something went wrong joining. Try again.";
   }
-}
-
-export function joinMember(
-  state: HorizonWorkbenchState,
-  session: JoinSession,
-  personalTools: readonly string[],
-): HorizonWorkbenchState {
-  if (state.orgMembers.some((m) => m.id === session.userId)) {
-    return state;
-  }
-  return {
-    ...state,
-    orgMembers: [
-      ...state.orgMembers,
-      {
-        id: session.userId,
-        name: session.name,
-        role: ROLE_LABEL[session.role],
-        team: session.team,
-        personalConnectors: [...personalTools],
-        subSessionPolicy: "Personal tools stay private to this sub-session",
-      },
-    ],
-  };
-}
-
-export function reconcileUserId(members: readonly OrgMember[], userId: string): string {
-  return members.some((m) => m.id === userId) ? userId : (members[0]?.id ?? userId);
-}
-
-export function crewsInPool(crews: readonly Crew[], poolId: string): readonly Crew[] {
-  return crews.filter((c) => c.sandboxPoolId === poolId);
 }

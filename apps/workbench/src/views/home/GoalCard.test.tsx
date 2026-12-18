@@ -2,8 +2,8 @@ import type { Goal } from "@horizon/core";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { createControlPlane } from "../../api/controlPlane";
-import { NewCrewChat } from "../new-crew/NewCrewChat";
 import { GoalCard } from "./GoalCard";
+import { NewGoal } from "./NewGoal";
 
 const evidence = (a: number, b: number) => [
   { id: `raw-${a}`, label: `Review ${a}`, href: `https://example.org/reviews/${a}` },
@@ -16,6 +16,16 @@ const draft: Goal = {
   source: {
     id: "internal-source",
     label: "Support reviews",
+    tools: [
+      { tool: "reviews", effect: "read", scope: "personal", description: "View replies" },
+      {
+        tool: "note",
+        effect: "write",
+        scope: "service",
+        description: "Add a note",
+        costMicroUsd: 25_000,
+      },
+    ],
     metrics: {
       correctionRate: { label: "Corrections", unit: "%", direction: "lower", aggregate: "mean" },
       quality: { label: "QA score", unit: "points", direction: "higher", aggregate: "median" },
@@ -24,6 +34,7 @@ const draft: Goal = {
   revision: 1,
   state: "draft",
   health: "unknown",
+  budgetMicroUsd: 5_000_000,
   spentMicroUsd: 25_000,
   heldMicroUsd: 0,
   proposal: {
@@ -44,19 +55,13 @@ function render(goal: Goal) {
 }
 
 describe("measured goals", () => {
-  it("starts with a single objective and keeps general crew planning opt-in", () => {
+  it("uses one objective and requires review before activation", () => {
     const html = renderToStaticMarkup(
-      <NewCrewChat
-        api={createControlPlane()}
-        takenNames={[]}
-        onLaunch={() => {}}
-        onGoalCreated={() => {}}
-      />,
+      <NewGoal api={createControlPlane()} onCreated={() => {}} onCancel={() => {}} />,
     );
-    expect(html).toMatch(/aria-selected="true"[^>]*>Measured goal/);
-    expect(html).toMatch(/aria-selected="false"[^>]*>General crew/);
+    expect(html).toContain("Propose measurement");
     expect(html).toContain("<textarea");
-    expect(html).not.toMatch(/owner\/repository|GitHub Actions|<input/);
+    expect(html).not.toMatch(/General crew|Launch|owner\/repository|GitHub Actions|<input/);
   });
 
   it("asks for feedback without offering approval when discovery needs a source", () => {
@@ -85,6 +90,21 @@ describe("measured goals", () => {
     expect(html).toContain("Unknown");
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Approve &amp; monitor/);
     expect(html).not.toContain("Check now");
+  });
+
+  it("offers the draft allowance for approval and shows the exact approved total thereafter", () => {
+    const proposed = render(draft);
+    expect(proposed).toContain("Discovery usage $0.025 of $5");
+    expect(proposed).toContain("Total budget including discovery (USD)");
+    expect(proposed).toMatch(/<input[^>]+inputMode="decimal"[^>]+value="5"/i);
+    const approved = render({ ...draft, state: "active", budgetMicroUsd: 8_500_001 });
+    expect(approved).toContain("Goal usage $0.025 of $8.500001");
+    expect(approved).not.toContain("Total budget");
+    expect(approved).not.toContain("<input");
+    for (const html of [proposed, approved]) {
+      expect(html).toContain("Read · Personal account · View replies</li>");
+      expect(html).toContain("Write · Service account · Add a note · $0.025 per call");
+    }
   });
 
   it("shows a real zero and the breached guard without implying completion", () => {

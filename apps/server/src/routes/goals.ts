@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
-import { goalActions } from "@horizon/core";
-import { GoalConflict, openGoalRuntime, utcMonthStartMs } from "@horizon/runtime";
-import { checkGoalSource, goalSources, readGoalEvidence } from "../goal-sources.js";
+import { goalActions, isGoalBudget } from "@horizon/core";
+import { GoalConflict, openGoalRuntime } from "@horizon/runtime";
+import { checkGoalSource, goalSources, goalTools, readGoalEvidence } from "../goal-sources.js";
 import { LiveModelUnavailableError, goalModelSelection, invokeGoalModel } from "../llm-adapter.js";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
@@ -10,13 +10,15 @@ export function createGoalRoutes(ctx: RouteContext) {
   const runtime = openGoalRuntime({
     path: join(ctx.dataDir, "goals-v2.sqlite"),
     now: ctx.nowMs,
-    availableMicroUsd() {
+    availableMicroUsd(): number {
       const cap = ctx.getOrgModel().monthlyCapUsd;
       if (cap <= 0) return Number.POSITIVE_INFINITY;
-      const committed = ctx.store.spentTotalSince(utcMonthStartMs(ctx.nowMs()));
-      return Math.round(cap * 1_000_000) - Math.round(committed * 1_000_000);
+      const now = new Date(ctx.nowMs());
+      const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+      return Math.round(cap * 1_000_000) - runtime.committedSince(start);
     },
     sources: (owner, context) => goalSources(ctx, owner, context),
+    tools: (owner, source) => goalTools(ctx, owner, source),
     read: (owner, source) => readGoalEvidence(ctx, owner, source),
     model(owner, source) {
       checkGoalSource(ctx, owner, source);
@@ -53,6 +55,8 @@ export function createGoalRoutes(ctx: RouteContext) {
     try {
       if (path === "/api/goals") {
         const objective = typeof body.objective === "string" ? body.objective.trim() : "";
+        if (body.budgetMicroUsd !== undefined)
+          return sendJson(res, 400, { error: "invalid_command" });
         if (!objective || objective.length > 2000)
           return sendJson(res, 400, {
             error: "invalid_goal",
@@ -63,16 +67,21 @@ export function createGoalRoutes(ctx: RouteContext) {
       const match = /^\/api\/goals\/([0-9a-f-]+)\/([a-z]+)$/.exec(path);
       const action = goalActions.find((a) => a === match?.[2]);
       if (!match?.[1] || !action) return sendJson(res, 404, { error: "not_found" });
-      const { revision, feedback } = body;
+      const { revision, feedback, budgetMicroUsd } = body;
       if (
         typeof revision !== "number" ||
         !Number.isSafeInteger(revision) ||
         revision < 1 ||
+        (budgetMicroUsd !== undefined && (action !== "approve" || !isGoalBudget(budgetMicroUsd))) ||
         (feedback !== undefined &&
           (action !== "revise" || typeof feedback !== "string" || feedback.length > 2000))
       )
         return sendJson(res, 400, { error: "invalid_command" });
-      return sendJson(res, 200, await runtime.command(owner, match[1], action, revision, feedback));
+      return sendJson(
+        res,
+        200,
+        await runtime.command(owner, match[1], action, revision, feedback, budgetMicroUsd),
+      );
     } catch (error) {
       if (error instanceof GoalConflict)
         return sendJson(res, 409, { error: "conflict", message: error.message });

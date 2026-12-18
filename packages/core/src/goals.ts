@@ -1,8 +1,15 @@
+import type { ToolCallRequest } from "./replay.js";
+
 // Sources describe what the host can verify. A model can select metrics but
 // cannot invent their values, scope, aggregation or direction.
 export interface GoalSource {
   readonly id: string;
   readonly label: string;
+  readonly tools?: readonly (Pick<ToolCallRequest, "tool" | "scope" | "effect"> & {
+    readonly description?: string;
+    readonly inputSchema?: string;
+    readonly costMicroUsd?: number;
+  })[];
   readonly metrics: Readonly<
     Record<
       string,
@@ -67,6 +74,7 @@ export interface Goal {
   readonly blocker?: string;
   readonly checkedAt?: number;
   readonly nextCheckAt?: number;
+  readonly budgetMicroUsd: number;
   readonly spentMicroUsd: number;
   readonly heldMicroUsd: number;
 }
@@ -75,6 +83,18 @@ export const goalActions = ["approve", "revise", "check", "pause", "resume", "ca
 export type GoalAction = (typeof goalActions)[number];
 export const GOAL_BUDGET_MICRO_USD = 5_000_000;
 export const TURN_BUDGET_MICRO_USD = 1_000_000;
+
+export function isGoalBudget(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= TURN_BUDGET_MICRO_USD;
+}
+
+export function parseGoalBudgetUsd(text: string): number | undefined {
+  if (!/^\d+(?:\.\d{1,6})?$/.test(text)) return undefined;
+  const [whole, fraction = ""] = text.split(".");
+  // Convert decimal digits directly so a floating-point round trip cannot change the approval.
+  const amount = Number(`${whole}${fraction.padEnd(6, "0")}`);
+  return isGoalBudget(amount) ? amount : undefined;
+}
 
 // From the donor's operational transitions. Measurement never changes lifecycle.
 const transitions: Readonly<Record<GoalState, readonly GoalState[]>> = {

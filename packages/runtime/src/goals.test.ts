@@ -1331,3 +1331,42 @@ it("restores a standing worker's last decision when a suspended lead moves its g
     expect(runtime.list("owner")[0]?.tasks).toHaveLength(2);
   }
 });
+
+it("does not relaunch a report with unconfirmed cleanup after restart", async () => {
+  const execute = vi.fn(async () => {
+    if (execute.mock.calls.length > 1) throw new Error("Container removal unconfirmed");
+    return { finding: "Independently checked output" };
+  });
+  const { open, clock, infer } = fixture(() => [
+    {
+      name: "rank",
+      effect: "read",
+      scope: "personal",
+      reportVersion: "test",
+      validate: () => true,
+      execute,
+    },
+  ]);
+  let runtime = open();
+  const draft = await runtime.create("owner", "Report damage");
+  await runtime.command("owner", draft.id, "approve", 1);
+  infer.mockImplementation(async (request) => {
+    const { tools, observations } = JSON.parse(request.messages[1]?.content ?? "{}");
+    return tools.length && !observations.length
+      ? charge(JSON.stringify({ type: "tool_call", tool: "rank", args: { code: "v1" } }))
+      : finding("Manual review");
+  });
+  clock.day++;
+  await runtime.runDue();
+  clock.day++;
+  await runtime.runDue();
+  expect(runtime.list("owner")[0]?.blocker).toBeDefined();
+  await runtime.close();
+  runtime = open();
+  clock.day++;
+  await runtime.runDue();
+  expect(execute).toHaveBeenCalledTimes(2);
+  const latest = runtime.list("owner")[0];
+  expect(latest?.readings.at(-1)?.finding).toBe("Manual review");
+  expect(latest?.blocker).toBeUndefined();
+});

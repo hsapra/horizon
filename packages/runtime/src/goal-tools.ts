@@ -100,6 +100,18 @@ export async function invokeTool(
   );
 }
 
+// A missing receipt can mean that the host never confirmed container
+// removal. Disable this report for the revision, including after a restart.
+export function reportInterrupted(store: GoalStore, task: Activation, tool: string) {
+  return store.db
+    .prepare(`
+    SELECT 1 FROM operations o JOIN events i ON i.goal=o.goal AND i.revision=o.revision
+      AND i.kind='intent' AND json_extract(i.data,'$.key')=o.key
+    WHERE o.goal=? AND o.revision=? AND o.capability='tool.read.v1'
+      AND o.status<>'confirmed' AND json_extract(i.data,'$.input.tool')=? LIMIT 1`)
+    .get(task.id, task.revision, tool);
+}
+
 // Only host-graded reports can replace a model turn. Two distinct successful
 // windows are required. The latest failed check disables the program, even
 // across restarts. Neither the program nor the model can choose the verdict.

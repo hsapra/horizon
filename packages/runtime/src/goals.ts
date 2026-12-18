@@ -20,7 +20,7 @@ import { type Activation, GoalConflict, GoalStore, contractHash, digest } from "
 
 export type { GoalTool } from "./goal-tools.js";
 import { RuntimeStopping, investigate } from "./crew.js";
-import { type GoalTool, describe, invokeTool } from "./goal-tools.js";
+import { type GoalTool, describe, invokeTool, reportInterrupted } from "./goal-tools.js";
 import { lessons, recall, reviewLesson } from "./lessons.js";
 import { EntityMailbox } from "./mailbox.js";
 
@@ -287,7 +287,8 @@ export function openGoalRuntime(options: Options) {
         const catalog = options.tools?.(task.owner, source) ?? [];
         const available = tools?.filter(
           (grant) =>
-            (health === "on_track" || !grant.reportVersion) &&
+            (!grant.reportVersion ||
+              (health === "on_track" && !reportInterrupted(store, task, grant.tool))) &&
             catalog.some((def) => digest(describe(def)) === digest(grant)),
         );
         await investigate(

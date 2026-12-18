@@ -109,7 +109,15 @@ export class LiveModelUnavailableError extends Error {
   }
 }
 
-export const REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const REASONING_EFFORTS = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface ModelSelection {
@@ -171,6 +179,21 @@ export function resolveFleetModels(
     return { lead: sonnet, specialist: sonnet, fast: haiku };
   }
   if (config.provider === "openai") {
+    if (config.mode === "cli") {
+      const selected = config.model?.trim();
+      if (tier === "economy") {
+        return {
+          lead: selected || "gpt-6-luna",
+          specialist: "gpt-6-luna",
+          fast: "gpt-6-luna",
+        };
+      }
+      return {
+        lead: selected || "gpt-6.3-astra",
+        specialist: selected || "gpt-6.2-sol",
+        fast: "gpt-6-luna",
+      };
+    }
     if (tier === "frontier") {
       return { lead: "gpt-4.1", specialist: "gpt-4.1", fast: "gpt-4o-mini" };
     }
@@ -253,6 +276,18 @@ interface ClaudeCliJson {
   readonly usage?: { readonly input_tokens?: number; readonly output_tokens?: number };
 }
 
+const TOOL_BLOCKERS_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "array",
+  items: {
+    type: "object",
+    required: ["tool"],
+    properties: {
+      tool: { type: "string" },
+      receiptSeq: { type: "integer" },
+    },
+  },
+};
+
 /**
  * JSON Schema for Horizon Lead Orchestrator turns (`tool_call` or `final`).
  * Passed to providers supporting native schema enforcement (e.g. Claude CLI `--json-schema`).
@@ -287,6 +322,7 @@ export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
         },
       },
     },
+    toolBlockers: TOOL_BLOCKERS_SCHEMA,
   },
 };
 
@@ -305,6 +341,7 @@ export const WORKER_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
     output: { type: "string" },
     verdict: { type: "string", enum: ["pass", "fail"] },
     findings: { type: "array", items: { type: "string" } },
+    toolBlockers: TOOL_BLOCKERS_SCHEMA,
   },
 };
 
@@ -376,7 +413,7 @@ export function resolveWriterModel(config: OrgModelConfig): string | undefined {
     return "anthropic/claude-opus-4-6";
   }
   if (config.provider === "openai") {
-    return "gpt-4.1";
+    return config.mode === "cli" ? config.model || "gpt-6.3-astra" : "gpt-4.1";
   }
   if (config.provider === "gemini") {
     return config.mode === "cli" ? config.model || "gemini-4-neon-high" : "gemini-2.5-pro";
@@ -583,6 +620,77 @@ export async function invokeOrgModel(
     }
   }
 
+  if (config.provider === "openai" && config.mode === "cli" && options?.allowLiveCli) {
+    const prompt = `[SYSTEM]\n${system}\n\n${turns.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join("\n\n")}`;
+    const model =
+      options?.modelOverride ||
+      config.model ||
+      (request.model !== "default" ? request.model : undefined);
+    const rawEffort = config.speedMode === "fast" ? "low" : config.reasoningEffort;
+    const effort = rawEffort && REASONING_EFFORTS.includes(rawEffort) ? rawEffort : undefined;
+    const args = [
+      "exec",
+      "--skip-git-repo-check",
+      "--ephemeral",
+      "--sandbox",
+      "read-only",
+      "--json",
+      ...(model ? ["-m", model] : []),
+      ...(effort ? ["-c", `model_reasoning_effort="${effort}"`] : []),
+      "-",
+    ];
+    const timeoutMs =
+      effort !== undefined && effort !== "low" && effort !== "medium" ? 300_000 : 120_000;
+    try {
+      const run = execFileAsync(resolveCliBin("codex"), args, {
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      run.child.stdin?.end(prompt, "utf8");
+      const { stdout } = await run;
+      let content = "";
+      let inputTokens = 0;
+      let outputTokens = 0;
+      for (const line of stdout.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) {
+          continue;
+        }
+        try {
+          const evt = JSON.parse(trimmed) as {
+            type?: string;
+            item?: { type?: string; text?: string };
+            usage?: { input_tokens?: number; output_tokens?: number };
+          };
+          if (
+            evt.type === "item.completed" &&
+            evt.item?.type === "agent_message" &&
+            typeof evt.item.text === "string"
+          ) {
+            content = evt.item.text;
+          } else if (evt.type === "turn.completed" && evt.usage) {
+            inputTokens = evt.usage.input_tokens ?? inputTokens;
+            outputTokens = evt.usage.output_tokens ?? outputTokens;
+          }
+        } catch {
+          // Ignore non-JSON lines.
+        }
+      }
+      if (content.trim()) {
+        return {
+          content: content.trim(),
+          actualCostUsd: 0,
+          inputTokens,
+          outputTokens,
+        };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new LiveModelUnavailableError(`Codex CLI call failed: ${msg}`);
+    }
+    throw new LiveModelUnavailableError("Codex CLI returned no usable agent message");
+  }
+
   if (config.provider === "gemini" && config.mode === "cli" && options?.allowLiveCli) {
     const prompt = `[SYSTEM]\n${system}\n\n${turns.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join("\n\n")}`;
     const model =
@@ -644,7 +752,6 @@ export async function invokeOrgModel(
       "",
       "--system-prompt",
       system,
-      "--model",
       model,
       ...(effort ? ["--effort", effort] : []),
       ...(!tools?.length && options?.jsonSchema
@@ -652,7 +759,7 @@ export async function invokeOrgModel(
         : []),
     ];
     const timeoutMs =
-      model.includes("opus") || effort === "high" || effort === "xhigh" || effort === "max"
+      model.includes("opus") || (effort !== undefined && effort !== "low" && effort !== "medium")
         ? 300_000
         : 120_000;
     const bridge = tools?.length ? await openClaudeToolBridge(tools) : undefined;

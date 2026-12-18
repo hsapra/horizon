@@ -14,7 +14,7 @@ import {
   discoverMcpTools,
 } from "@horizon/proxy";
 import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/sandbox";
-import { runHostDoctor, testModelProvider, testOrgConnector } from "../doctor.js";
+import { testModelProvider, testOrgConnector } from "../doctor.js";
 import {
   type ModelSelection,
   type OrgModelConfig,
@@ -149,7 +149,7 @@ export async function handlePublicSetupRoutes(
   res: ServerResponse,
   method: string,
   path: string,
-  _url?: URL,
+  url?: URL,
 ): Promise<boolean> {
   if (method === "GET" && path === "/api/org") {
     sendJson(res, 200, ctx.getOrgMeta());
@@ -215,7 +215,8 @@ export async function handlePublicSetupRoutes(
   }
 
   if (method === "GET" && path === "/api/doctor") {
-    const report = await runHostDoctor(ctx.fetchImpl, ctx.skipCliProbes);
+    const refresh = url?.searchParams.get("refresh") === "1";
+    const report = await ctx.getDoctor(refresh);
     sendJson(res, 200, report);
     return true;
   }
@@ -592,6 +593,7 @@ export async function handleMutatingSetupRoutes(
       });
       ctx.persist();
     }
+    ctx.invalidateDoctor();
     sendJson(res, 200, result);
     return true;
   }
@@ -666,6 +668,7 @@ export async function handleMutatingSetupRoutes(
     };
     ctx.setOrgModel(nextModel);
     ctx.persist();
+    ctx.invalidateDoctor();
     sendJson(res, 200, { ok: true, orgModel: nextModel });
     return true;
   }

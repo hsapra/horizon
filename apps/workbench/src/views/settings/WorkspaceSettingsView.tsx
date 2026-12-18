@@ -12,7 +12,7 @@ import { StatusDot } from "../../components/StatusDot";
 import { Tabs } from "../../components/Tabs";
 import type { SettingsTab } from "../../shell/route";
 import type { Connection } from "../onboarding/setupFlow";
-import { useHostInfo } from "../shared/useHostInfo";
+import type { HostInfo } from "../shared/useHostInfo";
 import { AccessPanel } from "./AccessPanel";
 import { ModelsPanel } from "./ModelsPanel";
 import { PoolBoard } from "./PoolBoard";
@@ -37,6 +37,7 @@ interface WorkspaceSettingsViewProps {
   readonly onMembersImported?: (members: readonly OrgMember[], teams: readonly string[]) => void;
   readonly onTeamsChanged?: (teams: readonly string[]) => void;
   readonly api: ControlPlane;
+  readonly host: HostInfo;
   readonly connection: Connection;
   readonly apiBase: string;
   readonly onRerunSetup: () => void;
@@ -46,7 +47,7 @@ interface WorkspaceSettingsViewProps {
 export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
   const [tab, setTab] = useState<SettingsTab>(props.initialTab ?? "sandboxes");
   const [backdrop, setBackdrop] = useBackdropPreference();
-  const host = useHostInfo(props.api, props.connection);
+  const { host } = props;
   const offline = props.connection !== "live";
 
   useEffect(() => {
@@ -133,9 +134,12 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
               routes={props.routes}
               rows={host.rows}
               doctor={host.doctor}
+              modelStatus={host.modelStatus}
               api={props.api}
               offline={offline}
+              onRefresh={host.refresh}
               onRecheck={host.recheck}
+              onModelSaved={host.setOrgModel}
               onVerified={host.verify}
             />
           ) : null}

@@ -508,6 +508,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         ) {
           return {
             error: "missing_credential:github",
+            errorCode: "missing_credential",
             message: `GitHub authentication required to clone ${owner}/${repo}. Connect your personal GitHub account in Workspace settings -> Connectors.`,
           };
         }

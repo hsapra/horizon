@@ -8,6 +8,7 @@ import type { SandboxProviderRegistry } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
 import type { PendingToolWrite } from "../crew-runner.js";
 import type { CrewDaemon } from "../daemon.js";
+import type { HostDoctorReport } from "../doctor.js";
 import type { ConnectorEventPoller } from "../event-poller.js";
 import type { GmailEventPoller } from "../gmail-poller.js";
 import type { OrgModelConfig } from "../llm-adapter.js";
@@ -60,6 +61,8 @@ export interface RouteContext {
   readonly usedInvites: Set<string>;
   resolveCaller(req: IncomingMessage, queryToken?: string | null): AuthenticatedSession | null;
   readonly readGitHubCliToken: () => Promise<string | null>;
+  getDoctor(refresh?: boolean): Promise<HostDoctorReport>;
+  invalidateDoctor(): void;
   getState(): HorizonWorkbenchState;
   setState(next: HorizonWorkbenchState): void;
   getOrgMeta(): PersistedOrgMeta;

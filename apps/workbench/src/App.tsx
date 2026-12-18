@@ -76,6 +76,7 @@ import {
   reconcileUserId,
 } from "./views/onboarding/setupFlow";
 import { WorkspaceSettingsView } from "./views/settings/WorkspaceSettingsView";
+import { useHostInfo } from "./views/shared/useHostInfo";
 
 const SESSION_KEY = "horizon.session";
 const SIGNIN_HASH_PREFIX = "#signin=";
@@ -165,6 +166,7 @@ export function App() {
     return client;
   }, []);
   const live = connection === "live";
+  const host = useHostInfo(api, connection, authenticated);
 
   useEffect(() => {
     setUserId((id) => reconcileUserId(state.orgMembers, id));
@@ -1141,6 +1143,7 @@ export function App() {
           setUserId(me.data.session.userId);
         }
       }
+      host.refresh();
       return;
     }
     setOrgTeams(org.teams);
@@ -1189,6 +1192,7 @@ export function App() {
       setState((prev) => joinMember(prev, session, []));
     }
     setUserId(me?.ok ? me.data.session.userId : session.userId);
+    host.refresh();
     go({ kind: "home" });
     notify(`Welcome, ${session.name}.`);
   }
@@ -1254,6 +1258,7 @@ export function App() {
     return (
       <SetupWizard
         api={api}
+        host={host}
         connection={connection}
         controlPlaneUrl={state.hostAppliance.tailscaleUrl}
         takenNames={state.crews.map((c) => c.name)}
@@ -1402,6 +1407,7 @@ export function App() {
               onMembersImported={handleMembersImported}
               onTeamsChanged={setOrgTeams}
               api={api}
+              host={host}
               connection={connection}
               apiBase={API_BASE}
               onRerunSetup={() => go({ kind: "setup" })}
@@ -1436,6 +1442,7 @@ export function App() {
               ]}
               api={api}
               offline={!live}
+              host={host}
               onOpenSettings={() => go({ kind: "settings" })}
               onPlanGoal={handlePlanGoal}
               onLaunch={handleLaunch}

@@ -828,7 +828,7 @@ export async function runTraceReplayedMetaLoop(
   const companyContext = `${input.crew.name}: ${input.crew.goal?.headline ?? input.crew.summary}`;
   const callWorldLlm = async (prompt: string): Promise<string> => {
     const r = await invokeOrgModel(
-      input.orgModel,
+      { ...input.orgModel, reasoningEffort: "low" },
       {
         model: fastModel,
         estimatedMaxCostUsd: 0.02,

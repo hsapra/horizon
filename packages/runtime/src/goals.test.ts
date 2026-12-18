@@ -808,6 +808,88 @@ it("preserves the same suspended worker and pending parent through restart, paus
   expect(infer).toHaveBeenCalledTimes(5);
 });
 
+it("wakes only unfinished assignments when a goal receives new evidence", async () => {
+  const { open, infer, clock, read } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  const delays = { objective: "Check delays" };
+  const wait = charge(JSON.stringify({ suspend: "Check the next shipment." }));
+  infer.mockClear();
+  infer
+    .mockResolvedValueOnce(
+      charge(
+        JSON.stringify({ delegate: [{ objective: "Inspect damage" }, { ...delays, after: 0 }] }),
+      ),
+    )
+    .mockResolvedValueOnce(finding("One damaged shipment."))
+    .mockResolvedValueOnce(wait);
+  const first = await runtime.command("owner", id, "approve", 1);
+  expect(first.tasks?.map((t) => t.status)).toEqual(["waiting", "done", "waiting"]);
+  const turns = () => infer.mock.calls.map(([r]) => JSON.parse(r.messages[1]?.content ?? "{}"));
+  const [lead, , worker] = turns();
+  expect(worker).toMatchObject({ assignment: delays.objective, principal: expect.any(String) });
+  await runtime.close();
+  runtime = open();
+  await runtime.start();
+  await runtime.runDue();
+  await runtime.command("owner", id, "check", 1);
+  expect(infer).toHaveBeenCalledTimes(3);
+
+  // Damage changes, delays do not. The waiting delay worker runs before the lead.
+  clock.day++;
+  infer.mockResolvedValueOnce(finding("No delays.")).mockResolvedValueOnce(wait);
+  await runtime.runDue();
+  const [second] = runtime.list("owner");
+  expect(second?.tasks?.map((t) => t.status)).toEqual(["waiting", "done", "done"]);
+  expect(turns().slice(3)).toMatchObject([
+    { role: "worker", principal: worker.principal, current: { value: 0, guardValue: 0 } },
+    {
+      role: "lead",
+      principal: lead.principal,
+      findings: [
+        { reading: first.readings[0]?.seq, result: "One damaged shipment." },
+        { reading: second?.readings.at(-1)?.seq, result: "No delays." },
+      ],
+    },
+  ]);
+  await runtime.close();
+  runtime = open();
+
+  // Now delays change. The old worker is done, so the lead must delegate again.
+  clock.day++;
+  read.mockResolvedValueOnce(samples(clock.day, "late"));
+  infer
+    .mockResolvedValueOnce(charge(JSON.stringify({ delegate: [delays] })))
+    .mockResolvedValueOnce(wait);
+  await runtime.runDue();
+  const [resumed, replacement] = turns().slice(5);
+  expect(resumed).toMatchObject({
+    role: "lead",
+    principal: lead.principal,
+    current: { value: 0, guardValue: 50 },
+  });
+  expect(replacement).toMatchObject({
+    role: "worker",
+    assignment: delays.objective,
+    principal: expect.any(String),
+  });
+  expect(replacement.principal).not.toBe(worker.principal);
+  expect(replacement.continuation).toBeUndefined();
+
+  const cancelled = await runtime.command("owner", id, "cancel", 1);
+  expect(cancelled.tasks?.map((t) => t.status)).toEqual(["cancelled", "done", "done", "cancelled"]);
+  expect(cancelled).toMatchObject({ state: "closed", heldMicroUsd: 0 });
+  await runtime.close();
+  runtime = open();
+  read.mockClear();
+  await runtime.start();
+  clock.day++;
+  await runtime.runDue();
+  expect(infer).toHaveBeenCalledTimes(7);
+  expect(read).not.toHaveBeenCalled();
+  expect(runtime.list("owner")[0]?.tasks).toEqual(cancelled.tasks);
+});
+
 it("retains exact requests and verified receipts without trusting claims of action or success", async () => {
   const execute = vi.fn(async () => ({ ticket: 42 }));
   const tool: GoalTool = {

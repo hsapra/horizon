@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { Goal, GoalLesson, GoalSample } from "@horizon/core";
+import {
+  type CaseRunSummary,
+  type Goal,
+  type GoalLesson,
+  type GoalSample,
+  evaluatePromotionGate,
+} from "@horizon/core";
 import type { LlmChatRequest } from "@horizon/proxy";
 import { type GoalTool, openGoalRuntime } from "@horizon/runtime";
 import { expect, it } from "vitest";
@@ -96,6 +102,68 @@ function scopedBook(world: ReturnType<typeof retention>, failed?: ReturnType<typ
   };
 }
 
+// Reuse paid decisions only when the full prompt matches the new execution.
+// Principal and operation IDs are generated anew. Preserve identity across turns.
+function recordedModel(path: string) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  const steps = (() => {
+    try {
+      return db
+        .prepare(`
+        SELECT i.data intent, o.inputHash, o.receipt, o.cost, r.data settlement
+        FROM operations o JOIN goals g ON g.id=o.goal AND g.revision=o.revision
+        JOIN events i ON i.goal=g.id AND i.kind='intent' AND json_extract(i.data,'$.key')=o.key
+        JOIN events r ON r.goal=g.id AND r.kind='receipt' AND json_extract(r.data,'$.key')=o.key
+        WHERE g.owner='operator' AND g.state='paused' AND g.objective=? AND o.status='confirmed'
+          AND o.capability='model.inference.v1' ORDER BY i.seq`)
+        .all(retentionBrief);
+    } finally {
+      db.close();
+    }
+  })();
+  expect(steps.length).toBeGreaterThan(1);
+  function normalize() {
+    const ids = new Map<string, number>();
+    return (request: LlmChatRequest) => {
+      const context = JSON.parse(request.messages[1]?.content ?? "{}");
+      return JSON.stringify(
+        [request.estimatedMaxCostUsd, request.messages[0], context],
+        (key, value) => {
+          if ((key !== "principal" && key !== "operationId") || typeof value !== "string")
+            return value;
+          if (!ids.has(value)) ids.set(value, ids.size);
+          return ids.get(value);
+        },
+      );
+    };
+  }
+  const recorded = normalize();
+  const replayed = normalize();
+  let matched = 0;
+  return {
+    async infer(request: LlmChatRequest) {
+      const step = steps[matched];
+      if (!step) throw new Error("Unrecorded turn");
+      const { input, key, hash } = JSON.parse(String(step.intent));
+      const receipt = JSON.parse(String(step.receipt));
+      expect(input.model).toBe("sonnet");
+      expect(sha(JSON.stringify(input))).toBe(hash);
+      expect(hash).toBe(step.inputHash);
+      expect(JSON.parse(String(step.settlement))).toEqual({
+        key,
+        status: "confirmed",
+        cost: step.cost,
+        receiptHash: sha(String(step.receipt)),
+      });
+      expect(Math.ceil(receipt.actualCostUsd * 1e6)).toBe(step.cost);
+      expect(replayed(request)).toBe(recorded(input));
+      matched++;
+      return receipt;
+    },
+    verify: () => expect(matched).toBe(steps.length),
+  };
+}
+
 function modelInputs(path: string, goal: string) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -162,6 +230,12 @@ it.skipIf(!directory)(
     if (!directory) return;
     if (extended && (archive || review !== 18 || !process.env.HORIZON_REVIEW_HASH))
       throw new Error("The 98-day panel requires frozen procedure 18 and no history feed.");
+    const replay = process.env.HORIZON_REPLAY_FROM;
+    if (replay && (panel !== "history" || !review))
+      throw new Error("Replay requires a frozen history panel.");
+    const cases: CaseRunSummary[] = [];
+    const cost = { fresh: 0, shared: 0 };
+    const score = { fresh: 0, shared: 0 };
     if (archive && !history) throw new Error("Set HORIZON_RETENTION_PANEL=history.");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     async function trial(
@@ -215,11 +289,14 @@ it.skipIf(!directory)(
           await runtime.close();
         }
       }
+      const tape = replay
+        ? recordedModel(join(replay, shifted ? "pressure" : "", arm, `${seed}-single.sqlite`))
+        : undefined;
       const result = await runTrial(
         {
           seed,
           arm: runner,
-          infer: arm === "reference" ? reference : undefined,
+          infer: arm === "reference" ? reference : tape?.infer,
           directory: folder,
           world,
           source: retentionSource,
@@ -255,6 +332,8 @@ it.skipIf(!directory)(
             shifted,
             closes,
             lessons: train ? final.lessons : undefined,
+            spent: final.spentMicroUsd,
+            held: final.heldMicroUsd,
             initialBlocker: goal.blocker,
             pass:
               !goal.blocker &&
@@ -264,6 +343,7 @@ it.skipIf(!directory)(
           };
         },
       );
+      tape?.verify();
       if (train && !failed) return;
       const inputs = modelInputs(path, result.goal);
       if (failed) {
@@ -276,6 +356,27 @@ it.skipIf(!directory)(
         expect(lessons.filter((l: GoalLesson) => l.seq === review)).toEqual(
           assignment && arm === "shared" ? [frozen] : [],
         );
+      if (panel !== "history") return;
+      if (
+        !result.closes ||
+        result.closes.length !== rounds ||
+        result.held ||
+        result.initialBlocker ||
+        result.closes.some((c) => c.blocker)
+      )
+        throw new Error("Incomplete evaluation");
+      const last = result.closes.at(-1);
+      if (!last) throw new Error("No independent outcome.");
+      return {
+        goal: result.goal,
+        pass: Number(result.pass),
+        score: last.value / retentionContract.target,
+        deficit: Math.max(
+          0,
+          ...result.closes.map((c) => retentionContract.guardTarget - c.guardValue),
+        ),
+        cost: result.spent / 1e6,
+      };
     }
     if (!process.env.HORIZON_LESSON_SEQ) return void (await trial(training, "train"));
     if (!Number.isSafeInteger(review) || review <= 0) throw new Error("Review a lesson first.");
@@ -288,11 +389,69 @@ it.skipIf(!directory)(
     for (const shifted of followup ? [false, true] : [response || extended]) {
       for (const seed of books) {
         const outcomes = await Promise.allSettled(arms.map((arm) => trial(seed, arm, shifted)));
+        const [control, candidate] = outcomes;
+        if (
+          control?.status === "fulfilled" &&
+          candidate?.status === "fulfilled" &&
+          control.value &&
+          candidate.value
+        ) {
+          const a = control.value;
+          const b = candidate.value;
+          score.fresh += a.score;
+          score.shared += b.score;
+          cost.fresh += a.cost;
+          cost.shared += b.cost;
+          cases.push({
+            caseId: seed + (shifted ? "-shift" : "-stable"),
+            role: shifted ? "guard" : "target",
+            runsTotal: 1,
+            runsPassed: b.pass,
+            controlRunsTotal: 1,
+            controlRunsPassed: a.pass,
+            inferredFieldRatio: 0,
+            counterMetricMax: b.deficit,
+            sampleSessionIds: [a.goal, b.goal],
+          });
+        }
         for (const result of outcomes)
           if (result.status === "rejected") failures.push(result.reason);
       }
     }
     if (failures.length) throw new AggregateError(failures, "Incomplete trial panel");
+    if (panel !== "history") return;
+    const version = process.env.HORIZON_REVIEW_HASH;
+    if (!version || cases.length !== books.length * 2) throw new Error("Incomplete paired history");
+    const rate = (role: "guard" | "target", field: "runsPassed" | "controlRunsPassed") =>
+      cases.filter((c) => c.role === role).reduce((sum, c) => sum + c[field], 0) / books.length;
+    const id = `procedure-${review}`;
+    const decision = evaluatePromotionGate(
+      {
+        id,
+        version,
+        targetKind: "strategy_arm",
+        targetPath: `lessons/${review}`,
+        summary: "Frozen review procedure",
+      },
+      {
+        proposalId: id,
+        configVersion: version,
+        runsPerCase: 1,
+        cases,
+        targetPassRate: rate("target", "runsPassed"),
+        guardPassRate: rate("guard", "runsPassed"),
+        controlGuardPassRate: rate("guard", "controlRunsPassed"),
+        avgPrimaryScore: score.shared / cases.length,
+        controlAvgPrimaryScore: score.fresh / cases.length,
+        avgCostUsd: cost.shared / cases.length,
+        controlAvgCostUsd: cost.fresh / cases.length,
+        maxCounterMetric: Math.max(...cases.map((c) => c.counterMetricMax)),
+        inferredFieldRatio: 0,
+      },
+      { maxAllowedCounterMetric: 0, maxInferredFieldRatio: 0 },
+      Date.now(),
+    );
+    process.stdout.write(`${JSON.stringify(decision)}\n`);
   },
   1_800_000,
 );

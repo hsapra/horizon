@@ -9,6 +9,8 @@ export interface GoalSource {
     readonly description?: string;
     readonly inputSchema?: string;
     readonly costMicroUsd?: number;
+    /** Host-verified read-only report. Pins the grader and execution environment. */
+    readonly reportVersion?: string;
   })[];
   readonly metrics: Readonly<
     Record<

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Goal, GoalProposal, GoalSource, GoalTask, ToolCallRequest } from "@horizon/core";
 import { type Activation, GoalConflict, type GoalStore } from "./goal-store.js";
 
+import { reportCandidate } from "./goal-tools.js";
 import { parseLesson } from "./lessons.js";
 import { decisionJson, parseToolCall, toolProtocol } from "./runner.js";
 
@@ -198,6 +199,19 @@ export async function investigate(
   const active = new Map<number, Promise<void>>();
   let failure: unknown;
 
+  function complete(task: Assignment, finding: string, lesson = false) {
+    db.prepare("UPDATE tasks SET status='done', result=? WHERE id=?").run(
+      finding.slice(0, 2000),
+      task.id,
+    );
+    store.record(activation, "finding", {
+      reading,
+      task: task.id,
+      principal: task.principal,
+      lesson: lesson || undefined,
+    });
+  }
+
   async function execute(task: Assignment, tasks: Assignment[]) {
     const children = tasks.filter((t) => t.parent === task.id);
     const prior = tasks.find((t) => t.id === task.prerequisite);
@@ -251,6 +265,37 @@ export async function investigate(
       findings,
     };
     const observations = store.observations(activation, reading, task.id, !!parent);
+    const eligible =
+      !parent &&
+      !children.length &&
+      !roles.length &&
+      !suspension &&
+      tools.some((t) => t.reportVersion) &&
+      tools.every((t) => t.effect === "read") &&
+      store.view(activation).health === "on_track" &&
+      !!previous;
+    const program = eligible ? reportCandidate(store, activation, reading) : undefined;
+    if (program && tools.some((t) => t.reportVersion && t.tool === program.last.tool)) {
+      const { tool, args } = program.last;
+      if (!observations.length) observations.push(await invoke(task.id, 0, { tool, args }));
+      const checked = observations[0];
+      if (
+        program.live &&
+        checked?.tool === tool &&
+        checked.result &&
+        typeof checked.result === "object" &&
+        "finding" in checked.result &&
+        typeof checked.result.finding === "string" &&
+        checked.result.finding
+      ) {
+        const finding = checked.result.finding;
+        store.atomic(() => {
+          if (store.current(activation)) complete(task, finding);
+        });
+        changed();
+        return;
+      }
+    }
     let written = observations.some((obs) =>
       tools.some((t) => t.effect === "write" && t.tool === obs.tool),
     );
@@ -259,7 +304,11 @@ export async function investigate(
     for (;;) {
       const available =
         observations.length < maxCalls
-          ? tools.filter((t) => t.effect === "read" || (!parent && !written))
+          ? tools.filter((t) =>
+              t.reportVersion
+                ? eligible && !observations.some((o) => o.tool === t.tool)
+                : t.effect === "read" || (!parent && !written),
+            )
           : [];
       const prompt =
         (canDelegate && !direct && !written ? organize : "") +
@@ -350,16 +399,7 @@ export async function investigate(
           const next = roster(result.roles, limit, known);
           store.record(activation, "responsibilities", next);
         }
-        db.prepare("UPDATE tasks SET status='done', result=? WHERE id=?").run(
-          finding.slice(0, 2000),
-          task.id,
-        );
-        store.record(activation, "finding", {
-          reading,
-          task: task.id,
-          principal: task.principal,
-          lesson: result.lesson ? true : undefined,
-        });
+        complete(task, finding, !!result.lesson);
       }
     });
     changed();

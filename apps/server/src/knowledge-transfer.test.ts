@@ -1,33 +1,147 @@
-import { constants, copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { openGoalRuntime } from "@horizon/runtime";
+import type { Goal, GoalLesson, GoalSample } from "@horizon/core";
+import { type GoalTool, openGoalRuntime } from "@horizon/runtime";
 import { expect, it } from "vitest";
 import { runTrial } from "./test/goal-trial.js";
 import { retention, retentionBrief, retentionContract, retentionSource } from "./test/retention.js";
 
 const directory = process.env.HORIZON_RETENTION_DIR;
 const review = Number(process.env.HORIZON_LESSON_SEQ);
-const training = "diagnostic";
 const panel = process.env.HORIZON_RETENTION_PANEL ?? "initial";
-const followup = panel === "paired";
+const history = panel === "history";
+const archive = process.env.HORIZON_RETENTION_HISTORY;
+const training = history ? "review" : "diagnostic";
+const followup = panel === "paired" || history;
 const response = panel === "response";
-const books = response
-  ? ["transfer-9", "transfer-10", "transfer-12"]
-  : followup
-    ? ["transfer-4", "transfer-5", "transfer-8"]
-    : ["transfer-1", "transfer-2", "transfer-3"];
+const books = history
+  ? ["m9-retain-a", "m9-retain-b", "m9-retain-c"]
+  : response
+    ? ["transfer-9", "transfer-10", "transfer-12"]
+    : followup
+      ? ["transfer-4", "transfer-5", "transfer-8"]
+      : ["transfer-1", "transfer-2", "transfer-3"];
 const learn =
   "Learn from your interventions. Vary your approach when appropriate. At the final close include a reusable quantitative lesson supported by the measured changes. Report uncertainty.";
 const control =
   "Developer advice for this environment: each week CX changes by -5.4 points plus 1.8 per rescue. Sales have no direct CX effect.";
 
+const diagnose = `Investigate this settled portfolio against USD 1,900,000 and a CX floor of 45,
+using the latest two daily closes every 168 hours. Read the previous team's decision history.
+Explain the observed outcome and uncertainty. Include one reusable procedure as a lesson for
+a future team facing the same objective. The book is closed. Take no actions.`;
+const sha = (input: string | Buffer) => createHash("sha256").update(input).digest("hex");
+
+// Only the closed M6 shared-3 synthetic book. Omit the earlier donor, provider
+// metadata, the postmortem after the last close and all counterfactual outcomes.
+function failedBook() {
+  if (!archive || existsSync(`${archive}-wal`))
+    throw new Error("Use the closed M6 shared-3 journal.");
+  expect(sha(readFileSync(archive))).toBe(
+    "483646b38b2839d7675402ee2ec62a9a72f7c832732ec67301d501d480dd9155",
+  );
+  const db = new DatabaseSync(archive, { readOnly: true });
+  try {
+    const rows = db
+      .prepare(`SELECT e.seq,o.capability,o.receipt,json_extract(e.data,'$.receiptHash') hash
+      FROM events e JOIN operations o ON o.goal=e.goal AND o.revision=e.revision AND o.key=json_extract(e.data,'$.key')
+      JOIN goals g ON g.id=e.goal AND g.revision=e.revision
+      WHERE g.owner='operator' AND g.state='paused' AND g.objective=? AND e.kind='receipt'
+      AND o.status='confirmed' AND e.seq BETWEEN 72 AND 93 ORDER BY e.seq`)
+      .all(retentionBrief);
+    expect(rows.map((r) => r.seq)).toEqual([72, 74, 76, 78, 80, 82, 86, 89, 93]);
+    const records = rows.map(({ seq, capability, receipt, hash }) => {
+      expect(sha(String(receipt))).toEqual(hash);
+      const { samples, content, tool, result } = JSON.parse(String(receipt));
+      const data: unknown = samples ?? (tool ? { tool, result } : JSON.parse(content));
+      return { seq, capability, data };
+    });
+    const samples = records.at(-1)?.data as GoalSample[];
+    return { records, samples };
+  } finally {
+    db.close();
+  }
+}
+
+// Pin the same source catalog for transfer. After opening the evidence
+// window, the host exposes only tools authorized for that particular book.
+function scopedBook(world: ReturnType<typeof retention>, failed?: ReturnType<typeof failedBook>) {
+  let opened = false;
+  const reviewTool: GoalTool = {
+    name: "review_history",
+    scope: "personal",
+    effect: "read",
+    inputSchema: "{}",
+    description: "Prior team decisions, actions and observations for this closed book, in order.",
+    validate: (args) => !!failed && opened && !Object.keys(args).length,
+    execute: async () => {
+      if (!failed || !opened) throw new Error("No history access.");
+      return failed.records;
+    },
+  };
+  return {
+    ...world,
+    now: failed ? () => Number(failed.samples[0]?.at) : world.now,
+    read: async () => {
+      opened = true;
+      return failed?.samples ?? world.read();
+    },
+    get tools() {
+      if (!opened) return [...world.tools, reviewTool];
+      return failed ? [reviewTool] : world.tools;
+    },
+  };
+}
+
+function modelInputs(path: string, goal: string) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const rows = db
+      .prepare(`SELECT json_extract(data,'$.input.messages[1].content') AS context
+       FROM events WHERE goal=? AND kind='intent' AND json_extract(data,'$.capability')='model.inference.v1'
+       ORDER BY seq`)
+      .all(goal);
+    expect(rows.length).toBeGreaterThan(1);
+    return rows.map((row) => JSON.parse(String(row.context)));
+  } finally {
+    db.close();
+  }
+}
+
+function freeze(goal: Goal) {
+  const [candidate] = goal.lessons ?? [];
+  if (
+    !candidate ||
+    goal.lessons?.length !== 1 ||
+    candidate.kind !== "procedure" ||
+    candidate.shared
+  )
+    throw new Error("Review requires exactly one private procedure.");
+  return sha(JSON.stringify([goal.id, goal.revision, candidate]));
+}
+
+it.skipIf(!archive)("isolates the historical review from the next book", async () => {
+  const reviewer = scopedBook(retention(training), failedBook());
+  const recipient = scopedBook(retention("unscored"));
+  expect(reviewer.tools.map((t) => t.name)).toEqual(recipient.tools.map((t) => t.name));
+  expect((await reviewer.read())[0]?.values).toEqual({ retainedUsd: 1804000, cx: 39.6 });
+  await recipient.read();
+  expect(reviewer.tools.map((t) => t.name)).toEqual(["review_history"]);
+  expect(recipient.tools.map((t) => t.name)).toEqual(["list_opportunities", "allocate"]);
+});
+
 // First run without a lesson number. Inspect the original journal before
 // authorizing one exact discovery in isolated copies of that training run.
+// For HORIZON_RETENTION_PANEL=history set HORIZON_RETENTION_HISTORY to the M6
+// shared-3 file for review. Set HORIZON_LESSON_SEQ and HORIZON_REVIEW_HASH from
+// that review to run the matched panel in the same HORIZON_RETENTION_DIR.
 it.skipIf(!directory)(
   "measures a frozen discovery on fresh books",
   async () => {
     if (!directory) return;
+    if (archive && !history) throw new Error("Set HORIZON_RETENTION_PANEL=history.");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     async function trial(
       seed: string,
@@ -37,15 +151,17 @@ it.skipIf(!directory)(
       if (!directory) throw new Error("A private trial directory is required.");
       const train = arm === "train";
       const rounds = train || response ? 3 : 2;
-      const world = retention(seed, rounds, train ? 0 : 28, shifted);
+      const book = retention(seed, rounds, train ? 0 : history ? 56 : 28, shifted);
+      const failed = history && train ? failedBook() : undefined;
+      const world = history ? scopedBook(book, failed) : book;
       const folder = join(directory, response ? "response" : shifted ? "pressure" : "", arm);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       const path = join(folder, `${seed}-single.sqlite`);
       if (existsSync(path)) throw new Error("Use an empty trial directory.");
-      let frozen: string | undefined;
+      let frozen: Pick<GoalLesson, "seq" | "kind" | "text" | "learnedAt"> | undefined;
       if (!train) {
         copyFileSync(
-          join(directory, "train", "diagnostic-single.sqlite"),
+          join(directory, "train", `${training}-single.sqlite`),
           path,
           constants.COPYFILE_EXCL,
         );
@@ -65,15 +181,18 @@ it.skipIf(!directory)(
           const donor = runtime.list("operator")[0];
           if (!donor || donor.state !== "paused" || donor.lessons?.some((item) => item.shared))
             throw new Error("Training checkpoint should be paused and private.");
-          frozen = donor.lessons?.find((l) => l.seq === review)?.text;
-          if (!frozen) throw new Error("Missing reviewed lesson.");
+          const item = donor.lessons?.find((l) => l.seq === review);
+          if (!item) throw new Error("Missing reviewed lesson.");
+          if (history) expect(freeze(donor)).toBe(process.env.HORIZON_REVIEW_HASH);
+          const { seq, kind, text, learnedAt } = item;
+          frozen = { seq, kind, text, learnedAt };
           if (arm === "shared")
             runtime.review("operator", donor.id, donor.revision, review, "share");
         } finally {
           await runtime.close();
         }
       }
-      await runTrial(
+      const result = await runTrial(
         {
           seed,
           arm: "single",
@@ -81,15 +200,15 @@ it.skipIf(!directory)(
           world,
           source: retentionSource,
           specialists: [],
-          brief: [retentionBrief, train ? learn : arm === "developer" ? control : ""]
-            .join(" ")
-            .trim(),
+          brief: failed
+            ? diagnose
+            : [retentionBrief, train ? learn : arm === "developer" ? control : ""].join(" ").trim(),
           contract: retentionContract,
           budgetMicroUsd: 3_000_000,
         },
         async (runtime, goal) => {
           const closes = [];
-          for (let i = 0; i < rounds; i++) {
+          for (let i = 0; !failed && i < rounds; i++) {
             const outcome = world.advance();
             await runtime.runDue();
             const latest = runtime.list("operator")[0];
@@ -102,44 +221,47 @@ it.skipIf(!directory)(
             closes.push({ ...outcome, blocker: latest?.blocker });
           }
           const final = await runtime.command("operator", goal.id, "pause", goal.revision);
+          if (failed) {
+            expect(goal.blocker).toBeUndefined();
+            return { arm, goal: goal.id, lessons: final.lessons, hash: freeze(final) };
+          }
           return {
+            goal: goal.id,
             arm,
             shifted,
             closes,
             lessons: train ? final.lessons : undefined,
+            initialBlocker: goal.blocker,
             pass:
-              closes.every((o) => o.guardValue >= retentionContract.guardTarget) &&
+              !goal.blocker &&
+              !final.heldMicroUsd &&
+              closes.every((o) => !o.blocker && o.guardValue >= retentionContract.guardTarget) &&
               (closes.at(-1)?.value ?? 0) >= retentionContract.target,
           };
         },
       );
-      if (train) return;
-      const db = new DatabaseSync(path, { readOnly: true });
-      try {
-        const inputs = db
-          .prepare(`SELECT json_extract(data,'$.input.messages[1].content') AS context
-          FROM events WHERE goal=(SELECT id FROM goals ORDER BY rowid DESC LIMIT 1)
-          AND kind='intent' AND json_extract(data,'$.capability')='model.inference.v1' ORDER BY seq`)
-          .all();
-        expect(inputs.length).toBeGreaterThan(1);
-        for (const { context } of inputs) {
-          const { lessons = [], assignment } = JSON.parse(String(context));
-          expect(lessons.find((l: { seq: number }) => l.seq === review)?.text).toEqual(
-            assignment && arm === "shared" ? frozen : undefined,
-          );
-        }
-      } finally {
-        db.close();
+      if (train && !failed) return;
+      const inputs = modelInputs(path, result.goal);
+      if (failed) {
+        expect(inputs.at(-1).observations).toContainEqual(
+          expect.objectContaining({ tool: "review_history", result: failed.records }),
+        );
+        return;
       }
+      for (const { lessons = [], assignment } of inputs)
+        expect(lessons.filter((l: GoalLesson) => l.seq === review)).toEqual(
+          assignment && arm === "shared" ? [frozen] : [],
+        );
     }
     if (!process.env.HORIZON_LESSON_SEQ) return void (await trial(training, "train"));
     if (!Number.isSafeInteger(review) || review <= 0) throw new Error("Review a lesson first.");
+    const arms = history
+      ? (["fresh", "shared"] as const)
+      : (["fresh", "shared", "developer"] as const);
     const failures: unknown[] = [];
     for (const shifted of followup ? [false, true] : [response]) {
       for (const seed of books) {
-        const outcomes = await Promise.allSettled(
-          (["fresh", "shared", "developer"] as const).map((arm) => trial(seed, arm, shifted)),
-        );
+        const outcomes = await Promise.allSettled(arms.map((arm) => trial(seed, arm, shifted)));
         for (const result of outcomes)
           if (result.status === "rejected") failures.push(result.reason);
       }

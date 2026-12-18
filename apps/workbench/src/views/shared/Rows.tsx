@@ -1,5 +1,12 @@
 import { Check, ChevronDown, Trash2 } from "lucide-react";
-import { type ComponentProps, type ReactNode, useCallback, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useDismiss } from "../../components/useDismiss";
 
 export const INPUT =
@@ -39,15 +46,38 @@ export function ConfirmRemoveButton({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
 
+  useEffect(() => {
+    if (open) {
+      cancelRef.current?.focus();
+    }
+  }, [open]);
+
+  function closeToTrigger() {
+    setOpen(false);
+    triggerRef.current?.focus();
+  }
+
   return (
-    <div ref={ref} className="relative inline-flex shrink-0 items-center">
+    <div
+      ref={ref}
+      className="relative inline-flex shrink-0 items-center"
+      onBlur={(e) => {
+        if (open && !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         aria-label={label}
+        aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -59,11 +89,22 @@ export function ConfirmRemoveButton({
         <Trash2 aria-hidden="true" strokeWidth={1.75} className="h-3.5 w-3.5" />
       </button>
       {open ? (
-        <div className="fade-in absolute top-1/2 right-full z-[var(--z-dropdown)] mr-2 flex -translate-y-1/2 items-center gap-1.5 whitespace-nowrap rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[12px] shadow-[var(--shadow-pop)]">
+        <div
+          role="alertdialog"
+          aria-label={label}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              closeToTrigger();
+            }
+          }}
+          className="fade-in absolute top-1/2 right-full z-[var(--z-dropdown)] mr-2 flex -translate-y-1/2 items-center gap-1.5 whitespace-nowrap rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[12px] shadow-[var(--shadow-pop)]"
+        >
           <span className="pr-0.5 text-[var(--ink-secondary)]">Remove?</span>
           <button
+            ref={cancelRef}
             type="button"
-            onClick={() => setOpen(false)}
+            onClick={closeToTrigger}
             className="h-6 cursor-pointer rounded-[6px] px-2 text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
           >
             Cancel

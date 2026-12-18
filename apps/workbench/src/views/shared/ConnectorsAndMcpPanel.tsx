@@ -9,6 +9,7 @@ import type {
   InviteRole,
 } from "../../api/controlPlane";
 import { ProviderLogo } from "../../components/ProviderLogo";
+import { Tabs } from "../../components/Tabs";
 import { CheckLine, useCheck } from "./CheckLine";
 import { McpPanel } from "./McpPanel";
 import { OAuthConnectorsBand } from "./OAuthConnectorsBand";
@@ -200,19 +201,7 @@ function slackCreateAppUrl(manifestYaml: string): string {
   return `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(manifestYaml)}`;
 }
 
-/**
- * Renders personal and company connectors, Google OAuth, and MCP/Executor tools.
- * When `hideWorkspace` is set (invite onboarding), only personal connections are shown.
- */
-export function ConnectorsAndMcpPanel({
-  api,
-  offline,
-  doctor,
-  activeUserId,
-  activeUserRole,
-  hideWorkspace = false,
-  onConnectorChanged,
-}: {
+interface ConnectorsAndMcpPanelProps {
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly doctor?: Doctor | null;
@@ -220,7 +209,21 @@ export function ConnectorsAndMcpPanel({
   readonly activeUserRole: InviteRole;
   readonly hideWorkspace?: boolean;
   readonly onConnectorChanged?: (id: ConnectorId, connected: boolean) => void;
-}) {
+}
+
+export function ConnectorsAndMcpPanel(props: ConnectorsAndMcpPanelProps) {
+  return <ConnectorsAndMcpPanelInner key={props.activeUserId ?? "anon"} {...props} />;
+}
+
+function ConnectorsAndMcpPanelInner({
+  api,
+  offline,
+  doctor,
+  activeUserId,
+  activeUserRole,
+  hideWorkspace = false,
+  onConnectorChanged,
+}: ConnectorsAndMcpPanelProps) {
   const isAdmin = activeUserRole === "admin";
   const [scope, setScope] = useState<ConnectorScope>("personal");
   const [personalStatus, setPersonalStatus] = useState<
@@ -247,7 +250,7 @@ export function ConnectorsAndMcpPanel({
       } else {
         setPersonalStatus({});
         setCompanyStatus({});
-        setStatusError(result.message ?? null);
+        setStatusError(result.message ?? "Could not load connection status.");
       }
     });
     return () => {
@@ -261,7 +264,6 @@ export function ConnectorsAndMcpPanel({
   const surfaces =
     activeScope === "service" ? [SLACK_SURFACE, ...COMMON_SURFACES] : COMMON_SURFACES;
   const canUseGhCli =
-    !readOnly &&
     isAdmin &&
     (activeUserId === "usr_admin" || activeUserId === "usr-1") &&
     Boolean(doctor?.githubCli?.authenticated);
@@ -309,51 +311,25 @@ export function ConnectorsAndMcpPanel({
   }
 
   return (
-    <section aria-labelledby={hideWorkspace ? undefined : "connections-heading"}>
+    <section aria-label={hideWorkspace ? undefined : "Connections"}>
       {!hideWorkspace ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
-          <div>
-            <h2 id="connections-heading" className="text-[14.5px] font-semibold text-[var(--ink)]">
-              {activeScope === "service" ? "Company" : "Personal"}
-            </h2>
-            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-              {activeScope === "service"
-                ? isAdmin
-                  ? "Used by shared crews."
-                  : "Used by shared crews. Only admins can edit."
-                : "Used by your private crews."}
-            </p>
-          </div>
-          <div
-            role="tablist"
-            aria-label="Connection scope"
-            className="inline-flex shrink-0 rounded-[7px] border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[12.5px]"
-          >
-            {(
-              [
-                ["personal", "Personal"],
-                ["service", "Company"],
-              ] as const
-            ).map(([id, label]) => {
-              const selected = activeScope === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => setScope(id)}
-                  className={`pressable rounded-[5px] px-2.5 py-1 transition-colors duration-150 ${
-                    selected
-                      ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
-                      : "text-[var(--muted)] hover:text-[var(--ink)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
+        <div className="space-y-2 border-b border-[var(--border)] pb-3">
+          <Tabs
+            label="Connection scope"
+            active={activeScope}
+            onChange={setScope}
+            tabs={[
+              { id: "personal", label: "Personal" },
+              { id: "service", label: "Company" },
+            ]}
+          />
+          <p className="text-[12.5px] text-[var(--muted)]">
+            {activeScope === "service"
+              ? isAdmin
+                ? "Used by shared crews."
+                : "Used by shared crews. Only admins can edit."
+              : "Used by your private crews."}
+          </p>
         </div>
       ) : null}
 
@@ -374,7 +350,6 @@ export function ConnectorsAndMcpPanel({
         offline={offline}
         scope={activeScope}
         readOnly={readOnly}
-        activeUserId={activeUserId}
         canManageOrgConfig={isAdmin}
       />
 
@@ -417,7 +392,7 @@ function SurfaceRow({
   const [secret, setSecret] = useState("");
   const [copiedManifest, setCopiedManifest] = useState(false);
   const [check, runCheck] = useCheck(offline);
-  const connected = Boolean(entry?.connected) || check.kind === "ok";
+  const connected = Boolean(entry?.connected);
   const account = entry?.account;
   const ghLogin = ghCli?.login ? `@${ghCli.login.replace(/^@/, "")}` : undefined;
   const manifest = surface.id === "slack" ? slackAppManifest() : null;
@@ -468,7 +443,7 @@ function SurfaceRow({
           )
         }
       />
-      {!readOnly && !connected && (open || check.kind !== "idle") ? (
+      {!readOnly && !connected && (open || check.kind === "running" || check.kind === "failed") ? (
         <Panel>
           {open ? (
             <form

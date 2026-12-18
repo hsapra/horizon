@@ -8,10 +8,9 @@ import {
   TURN_BUDGET_MICRO_USD,
   crewAccessLevel,
   isPrivateCrew,
-  memberTeams,
   parseGoalBudgetUsd,
 } from "@horizon/core";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LineChart } from "../../components/LineChart";
@@ -88,6 +87,7 @@ export function GoalCard({
   const [draftEditors, setDraftEditors] = useState<CrewAudience | undefined>(goal.editors);
   const [savingAccess, setSavingAccess] = useState(false);
   const [accessError, setAccessError] = useState("");
+  const accessTriggerRef = useRef<HTMLButtonElement>(null);
   const { state, source, proposal, readings, tasks = [] } = goal;
   const accessLevel = viewer ? crewAccessLevel(goal, viewer) : "owner";
   const isOwner = accessLevel === "owner";
@@ -99,11 +99,10 @@ export function GoalCard({
     ? (members.find((m) => m.id === goal.owner)?.name ??
       (goal.owner === viewer?.userId ? viewer?.name : undefined))
     : undefined;
-  const allTeams = [...new Set([...orgTeams, ...members.flatMap((m) => memberTeams(m))])];
   const draftShared = !isPrivateCrew({
-    ...(goal.owner ? { owner: goal.owner } : {}),
-    ...(draftViewers ? { viewers: draftViewers } : {}),
-    ...(draftEditors ? { editors: draftEditors } : {}),
+    owner: goal.owner,
+    viewers: draftViewers,
+    editors: draftEditors,
   });
   const metric = proposal && source?.metrics[proposal.metric];
   const guard = proposal && source?.metrics[proposal.guard];
@@ -181,22 +180,24 @@ export function GoalCard({
     setAccessOpen(true);
   }
 
+  function closeAccessEditor(restoreFocus = false) {
+    setAccessOpen(false);
+    if (restoreFocus) accessTriggerRef.current?.focus();
+  }
+
   async function saveAccess() {
     if (savingAccess || (isPrivate && !draftShared)) return;
     setSavingAccess(true);
     setAccessError("");
     const result = isPrivate
-      ? await api.shareGoalCopy(goal.id, {
-          ...(draftViewers ? { viewers: draftViewers } : {}),
-          ...(draftEditors ? { editors: draftEditors } : {}),
-        })
+      ? await api.shareGoalCopy(goal.id, { viewers: draftViewers, editors: draftEditors })
       : await api.updateGoalAccess(goal.id, {
           viewers: draftViewers ?? null,
           editors: draftEditors ?? null,
         });
     setSavingAccess(false);
     if (result.ok) {
-      setAccessOpen(false);
+      closeAccessEditor(true);
     } else {
       setAccessError(
         result.message ?? (isPrivate ? "Couldn’t share a copy." : "Couldn’t update crew access."),
@@ -449,9 +450,11 @@ export function GoalCard({
             <>
               {canManageAccess && (
                 <Button
+                  ref={accessTriggerRef}
                   variant="ghost"
+                  disabled={savingAccess}
                   aria-expanded={accessOpen}
-                  onClick={() => (accessOpen ? setAccessOpen(false) : openAccessEditor())}
+                  onClick={() => (accessOpen ? closeAccessEditor() : openAccessEditor())}
                 >
                   Access
                 </Button>
@@ -465,15 +468,23 @@ export function GoalCard({
         </fieldset>
       )}
       {canManageAccess && accessOpen && state !== "closed" && state !== "cancelling" && (
-        <div className="space-y-3 border-t border-[var(--border)] pt-3">
+        <div
+          className="space-y-3 border-t border-[var(--border)] pt-3"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !savingAccess) {
+              e.stopPropagation();
+              closeAccessEditor(true);
+            }
+          }}
+        >
           <CrewAccessPicker
             viewers={draftViewers}
             editors={draftEditors}
             members={members}
-            teams={allTeams}
+            teams={orgTeams}
             disabled={savingAccess}
             showScope={!isPrivate}
-            {...(goal.owner ? { ownerId: goal.owner } : {})}
+            ownerId={goal.owner}
             onChange={(next) => {
               setAccessError("");
               setDraftViewers(next.viewers);
@@ -508,7 +519,7 @@ export function GoalCard({
                   ? "Share a copy"
                   : "Save access"}
             </Button>
-            <Button variant="ghost" disabled={savingAccess} onClick={() => setAccessOpen(false)}>
+            <Button variant="ghost" disabled={savingAccess} onClick={() => closeAccessEditor(true)}>
               Cancel
             </Button>
           </div>

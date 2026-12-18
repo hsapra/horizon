@@ -125,7 +125,13 @@ export function SetupWizard(props: SetupWizardProps) {
       </div>
 
       {step === "crew" ? (
-        <NewGoal api={api} onCreated={props.onExit} onCancel={() => setIndex(index - 1)} />
+        <NewGoal
+          api={api}
+          ownerId={props.session?.userId}
+          orgTeams={org.teams}
+          onCreated={props.onExit}
+          onCancel={() => setIndex(index - 1)}
+        />
       ) : (
         <div className="mx-auto w-full max-w-[680px] px-6 pt-8 pb-16">
           {error && (

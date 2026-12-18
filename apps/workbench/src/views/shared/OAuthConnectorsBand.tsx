@@ -1,5 +1,5 @@
 import { ExternalLink } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ConnectorId,
   ConnectorScope,
@@ -15,53 +15,48 @@ interface OAuthConnectorsBandProps {
   readonly offline: boolean;
   readonly scope?: ConnectorScope;
   readonly readOnly?: boolean;
-  readonly activeUserId?: string;
   readonly canManageOrgConfig?: boolean;
   readonly defaultOpen?: boolean;
   readonly onConnected?: (connectorIds: readonly ConnectorId[], account?: string) => void;
 }
 
-/**
- * OAuth connectors band for Google Workspace accounts (Gmail, Calendar, Drive)
- * in either company or personal scope.
- */
 export function OAuthConnectorsBand({
   api,
   offline,
   scope = "personal",
   readOnly = false,
-  activeUserId,
   canManageOrgConfig = true,
   defaultOpen = false,
   onConnected,
 }: OAuthConnectorsBandProps) {
   const [providers, setProviders] = useState<readonly OAuthProviderStatus[]>([]);
-  const resolvedUserId = activeUserId ?? "usr_admin";
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const reqRef = useRef(0);
 
   const refresh = useCallback(async () => {
     if (offline) {
       return;
     }
+    const reqId = ++reqRef.current;
+    setLoadError(null);
     const res = await api.listOAuthProviders(scope);
+    if (reqId !== reqRef.current) {
+      return;
+    }
     if (res.ok) {
       setProviders(res.data.providers);
+    } else {
+      setProviders([]);
+      setLoadError(res.message ?? "Could not load Google connections.");
     }
   }, [api, offline, scope]);
 
   useEffect(() => {
-    if (offline) {
-      return;
-    }
-    let cancelled = false;
-    void api.listOAuthProviders(scope).then((res) => {
-      if (!cancelled && res.ok) {
-        setProviders(res.data.providers);
-      }
-    });
+    void refresh();
     return () => {
-      cancelled = true;
+      reqRef.current += 1;
     };
-  }, [api, offline, scope]);
+  }, [refresh]);
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
@@ -82,9 +77,14 @@ export function OAuthConnectorsBand({
 
   return (
     <Band title="Google">
+      {loadError ? (
+        <p role="alert" className="py-2.5 text-[12.5px] text-[var(--danger)]">
+          {loadError}
+        </p>
+      ) : null}
       {providers.map((provider) => (
         <OAuthProviderRow
-          key={`${scope}:${resolvedUserId}:${provider.id}`}
+          key={`${scope}:${provider.id}`}
           provider={provider}
           api={api}
           offline={offline}
@@ -284,7 +284,11 @@ function OAuthProviderRow({
           ) : (
             <div className="flex shrink-0 items-center gap-2">
               {accounts.length > 0 ? <Ready /> : null}
-              <RowButton aria-expanded={open} disabled={offline} onClick={() => setOpen((v) => !v)}>
+              <RowButton
+                aria-expanded={open}
+                disabled={!readOnly && offline}
+                onClick={() => setOpen((v) => !v)}
+              >
                 {toggleLabel}
               </RowButton>
             </div>
@@ -484,58 +488,55 @@ function OAuthProviderRow({
                   </p>
                 ) : null}
 
-                <div className="space-y-2.5">
-                  <div className="text-[12.5px] font-medium text-[var(--ink)]">
-                    {accounts.length > 0
-                      ? "Add another Google account"
-                      : "Connect a Google account"}
+                {provider.clientConfigured || canManageOrgConfig ? (
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--ink)]">
+                      {accounts.length > 0
+                        ? "Add another Google account"
+                        : "Connect a Google account"}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-4">
+                      {provider.services.map((svc) => (
+                        <label
+                          key={svc.connectorId}
+                          htmlFor={`oauth-svc-${svc.connectorId}-${scope}`}
+                          className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--ink)]"
+                        >
+                          <input
+                            id={`oauth-svc-${svc.connectorId}-${scope}`}
+                            type="checkbox"
+                            checked={selectedServices.includes(svc.connectorId)}
+                            onChange={() => toggleService(svc.connectorId)}
+                            className="h-3.5 w-3.5 accent-[var(--accent)]"
+                          />
+                          <ProviderLogo id={svc.connectorId} />
+                          <span>{svc.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={accountLabel}
+                        onChange={(e) => setAccountLabel(e.target.value)}
+                        aria-label="Account label"
+                        placeholder={
+                          scope === "service"
+                            ? "Label (optional)"
+                            : "Label (optional, e.g. work, personal)"
+                        }
+                        className={`${INPUT} w-full sm:w-64`}
+                      />
+                      <RowButton disabled={offline || busy} onClick={() => void addAccount()}>
+                        {busy
+                          ? "Opening…"
+                          : accounts.length > 0
+                            ? "+ Add Google account"
+                            : "Sign in with Google"}
+                      </RowButton>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-4">
-                    {provider.services.map((svc) => (
-                      <label
-                        key={svc.connectorId}
-                        htmlFor={`oauth-svc-${svc.connectorId}-${scope}`}
-                        className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--ink)]"
-                      >
-                        <input
-                          id={`oauth-svc-${svc.connectorId}-${scope}`}
-                          type="checkbox"
-                          checked={selectedServices.includes(svc.connectorId)}
-                          onChange={() => toggleService(svc.connectorId)}
-                          className="h-3.5 w-3.5 accent-[var(--accent)]"
-                        />
-                        <ProviderLogo id={svc.connectorId} />
-                        <span>{svc.label}</span>
-                      </label>
-                    ))}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={accountLabel}
-                      onChange={(e) => setAccountLabel(e.target.value)}
-                      aria-label="Account label"
-                      placeholder={
-                        scope === "service"
-                          ? "Label (optional)"
-                          : "Label (optional, e.g. work, personal)"
-                      }
-                      className={`${INPUT} w-full sm:w-64`}
-                    />
-                    <RowButton
-                      disabled={
-                        offline || busy || (!provider.clientConfigured && !canManageOrgConfig)
-                      }
-                      onClick={() => void addAccount()}
-                    >
-                      {busy
-                        ? "Opening…"
-                        : accounts.length > 0
-                          ? "+ Add Google account"
-                          : "Sign in with Google"}
-                    </RowButton>
-                  </div>
-                </div>
+                ) : null}
               </>
             ) : null}
 

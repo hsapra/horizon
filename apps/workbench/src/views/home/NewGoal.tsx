@@ -1,4 +1,4 @@
-import { type CrewAudience, type OrgMember, isPrivateCrew, memberTeams } from "@horizon/core";
+import type { CrewAudience, OrgMember } from "@horizon/core";
 import { useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
@@ -26,25 +26,13 @@ export function NewGoal({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
-  const allTeams = [...new Set([...orgTeams, ...members.flatMap((m) => memberTeams(m))])];
-
   async function submit() {
     if (!objective.trim() || pending) return;
     setPending(true);
     setError("");
-    const shared = !isPrivateCrew({
-      ...(ownerId ? { owner: ownerId } : {}),
-      ...(viewers ? { viewers } : {}),
-      ...(editors ? { editors } : {}),
-    });
     const result = await api.createGoal(
       objective.trim(),
-      shared
-        ? {
-            ...(viewers ? { viewers } : {}),
-            ...(editors ? { editors } : {}),
-          }
-        : undefined,
+      viewers || editors ? { viewers, editors } : undefined,
     );
     setPending(false);
     if (result.ok) onCreated();
@@ -79,9 +67,9 @@ export function NewGoal({
           viewers={viewers}
           editors={editors}
           members={members}
-          teams={allTeams}
+          teams={orgTeams}
           disabled={pending}
-          {...(ownerId ? { ownerId } : {})}
+          ownerId={ownerId}
           onChange={(next) => {
             setViewers(next.viewers);
             setEditors(next.editors);

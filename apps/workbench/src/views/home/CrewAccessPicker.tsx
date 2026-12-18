@@ -1,4 +1,5 @@
 import {
+  type CrewAccessLevel,
   type CrewAudience,
   type OrgMember,
   memberTeams,
@@ -7,7 +8,8 @@ import {
 } from "@horizon/core";
 import { ConfirmRemoveButton, SelectField } from "../shared/Rows";
 
-type EntryLevel = "read" | "steer";
+type EntryLevel = Extract<CrewAccessLevel, "read" | "steer">;
+const KIND_ORDER = { everyone: 0, team: 1, person: 2 } as const;
 interface AccessEntry {
   readonly key: string;
   readonly kind: "everyone" | "team" | "person";
@@ -53,13 +55,9 @@ function toEntries(
   members: readonly OrgMember[],
   ownerId?: string,
 ): readonly AccessEntry[] {
-  const out: AccessEntry[] = [];
-  const seen = new Set<string>();
+  const byKey = new Map<string, AccessEntry>();
   const add = (entry: AccessEntry) => {
-    if (!seen.has(entry.key)) {
-      seen.add(entry.key);
-      out.push(entry);
-    }
+    if (!byKey.has(entry.key)) byKey.set(entry.key, entry);
   };
   if (editors?.everyone) add(everyoneEntry("steer"));
   else if (viewers?.everyone) add(everyoneEntry("read"));
@@ -76,7 +74,9 @@ function toEntries(
       if (clean && clean !== ownerId) add(personEntry(clean, members, level));
     }
   }
-  return out;
+  return [...byKey.values()].sort(
+    (a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.label.localeCompare(b.label),
+  );
 }
 
 function fromEntries(entries: readonly AccessEntry[], ownerId?: string) {
@@ -119,7 +119,7 @@ export function CrewAccessPicker({
   const entries = toEntries(viewers, editors, members, ownerId);
   const selected = new Set(entries.map((e) => e.key));
   const seenTeams = new Set<string>();
-  const availableTeams = teams
+  const availableTeams = [...teams, ...members.flatMap((m) => memberTeams(m))]
     .map((t) => t.trim())
     .filter((name) => {
       const slug = teamSlug(name);

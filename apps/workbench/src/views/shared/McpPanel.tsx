@@ -64,17 +64,14 @@ const MCP_GUIDES: Readonly<
   stripe: {
     linkLabel: "Open Stripe API keys",
     linkUrl: "https://dashboard.stripe.com/apikeys",
-    steps: [
-      "Create a Restricted key with only the read/write scopes you want crews to use.",
-      "Paste the rk_… key below.",
-    ],
+    steps: ["Create a read-only Restricted key in Stripe.", "Paste the rk_… key below."],
   },
   sentry: {
     linkLabel: "Open Sentry auth tokens",
     linkUrl: "https://sentry.io/settings/account/api/auth-tokens/",
     steps: [
       "Create a User Auth Token with event:read and project:read scopes.",
-      "Paste the token below so crews can inspect stack traces and releases.",
+      "Paste the token below to connect Sentry tools.",
     ],
   },
   hubspot: {
@@ -93,18 +90,6 @@ const MCP_GUIDES: Readonly<
   },
 };
 
-function isExecutorUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      /^\/org\/[^/]+\/mcp\/?$/.test(parsed.pathname)
-    );
-  } catch {
-    return false;
-  }
-}
-
 export function McpPanel({
   api,
   offline,
@@ -118,25 +103,32 @@ export function McpPanel({
 }) {
   const [presets, setPresets] = useState<readonly McpPreset[]>(FALLBACK_PRESETS);
   const [servers, setServers] = useState<readonly ConnectedMcpServer[]>([]);
+  const [loading, setLoading] = useState(!offline);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [autoOpenId, setAutoOpenId] = useState<string | null>(null);
 
   useEffect(() => {
     setPicked(null);
     setAutoOpenId(null);
+    setServers([]);
+    setLoadError(null);
     if (offline) {
+      setLoading(false);
       return;
     }
     let cancelled = false;
+    setLoading(true);
     void api.listMcpServers(scope).then((r) => {
       if (cancelled) {
         return;
       }
+      setLoading(false);
       if (r.ok) {
         setPresets(r.data.presets);
         setServers(r.data.servers);
       } else {
-        setServers([]);
+        setLoadError(r.message ?? "Could not load MCP servers.");
       }
     });
     return () => {
@@ -150,8 +142,14 @@ export function McpPanel({
     setAutoOpenId(server.kind === "executor" ? server.id : null);
   }
 
-  function updated(server: ConnectedMcpServer) {
-    setServers((prev) => prev.map((s) => (s.id === server.id ? server : s)));
+  function toolUpdated(serverId: string, tool: McpTool) {
+    setServers((prev) =>
+      prev.map((s) =>
+        s.id === serverId
+          ? { ...s, tools: s.tools.map((t) => (t.name === tool.name ? tool : t)) }
+          : s,
+      ),
+    );
   }
 
   function removed(serverId: string) {
@@ -164,7 +162,12 @@ export function McpPanel({
 
   return (
     <Band title="MCP tools">
-      {servers.length === 0 && readOnly ? (
+      {loadError ? (
+        <p role="alert" className="py-2.5 text-[12.5px] text-[var(--danger)]">
+          {loadError}
+        </p>
+      ) : null}
+      {!loading && !loadError && servers.length === 0 && readOnly ? (
         <p className="py-2.5 text-[12.5px] text-[var(--muted)]">None connected.</p>
       ) : null}
       {servers.map((server) => (
@@ -175,7 +178,7 @@ export function McpPanel({
           offline={offline}
           readOnly={readOnly}
           defaultOpen={autoOpenId === server.id}
-          onUpdated={updated}
+          onToolUpdated={toolUpdated}
           onRemoved={removed}
         />
       ))}
@@ -276,10 +279,6 @@ function ConnectForm({
   async function connect() {
     const trimmedUrl = url.trim();
     const trimmedToken = token.trim();
-    if (isExecutor && !isExecutorUrl(trimmedUrl)) {
-      setError("URL must end in /org/<slug>/mcp.");
-      return;
-    }
     setBusy(true);
     setError(null);
     const result = await api.connectMcpServer(
@@ -387,7 +386,7 @@ function ServerRow({
   offline,
   readOnly,
   defaultOpen,
-  onUpdated,
+  onToolUpdated,
   onRemoved,
 }: {
   readonly server: ConnectedMcpServer;
@@ -395,11 +394,11 @@ function ServerRow({
   readonly offline: boolean;
   readonly readOnly: boolean;
   readonly defaultOpen: boolean;
-  readonly onUpdated: (server: ConnectedMcpServer) => void;
+  readonly onToolUpdated: (serverId: string, tool: McpTool) => void;
   readonly onRemoved: (serverId: string) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const [busyTool, setBusyTool] = useState<string | null>(null);
+  const [busyTools, setBusyTools] = useState<ReadonlySet<string>>(() => new Set());
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -410,22 +409,30 @@ function ServerRow({
   const toolCountLabel = `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
 
   async function toggleTool(tool: McpTool) {
-    if (!canEdit || !isExecutor || tool.effect !== "read") {
+    if (!canEdit || !isExecutor || tool.effect !== "read" || busyTools.has(tool.name) || removing) {
       return;
     }
-    setBusyTool(tool.name);
+    setBusyTools((prev) => new Set(prev).add(tool.name));
     setError(null);
     const res = await api.setMcpToolEnabled(server.id, tool.name, !tool.enabled, server.scope);
-    setBusyTool(null);
+    setBusyTools((prev) => {
+      const next = new Set(prev);
+      next.delete(tool.name);
+      return next;
+    });
     if (res.ok) {
-      onUpdated(res.data.server);
+      const updatedTool = res.data.server.tools.find((t) => t.name === tool.name) ?? {
+        ...tool,
+        enabled: !tool.enabled,
+      };
+      onToolUpdated(server.id, updatedTool);
     } else {
       setError(res.message ?? "Could not update tool.");
     }
   }
 
   async function handleRemove() {
-    if (!canEdit) {
+    if (!canEdit || removing) {
       return;
     }
     setRemoving(true);
@@ -468,66 +475,67 @@ function ServerRow({
           </div>
         }
       />
-      {error && !open ? (
+      {open || error ? (
         <Panel>
-          <p role="alert" className="text-[12.5px] text-[var(--danger)]">
-            {error}
-          </p>
-        </Panel>
-      ) : null}
-      {open ? (
-        <Panel>
-          {!isExecutor ? (
-            <p className="text-[12px] text-[var(--muted)]">Not used by crews yet.</p>
-          ) : null}
           {error ? (
             <p role="alert" className="text-[12.5px] text-[var(--danger)]">
               {error}
             </p>
           ) : null}
-          {tools.length === 0 ? (
-            <p className="text-[12.5px] text-[var(--muted)]">No tools found.</p>
-          ) : (
-            <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
-              {tools.map((tool) => (
-                <li
-                  key={tool.name}
-                  className="flex min-h-10 items-center justify-between gap-3 py-2"
-                >
-                  <div className="min-w-0 flex-1 text-[13px]">
-                    <span className="font-mono-code break-all text-[12.5px] text-[var(--ink)]">
-                      {tool.name}
-                    </span>
-                    {!isExecutor || tool.effect === "write" ? (
-                      <span className="text-[var(--muted)]">
-                        {" "}
-                        · {tool.effect === "write" ? "Write" : "Read only"}
-                      </span>
-                    ) : null}
-                    {tool.description ? (
-                      <div className="mt-0.5 text-[12px] text-[var(--muted)]">
-                        {tool.description}
+          {open ? (
+            <>
+              {!isExecutor ? (
+                <p className="text-[12px] text-[var(--muted)]">Not used by crews yet.</p>
+              ) : null}
+              {tools.length === 0 ? (
+                <p className="text-[12.5px] text-[var(--muted)]">No tools found.</p>
+              ) : (
+                <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
+                  {tools.map((tool) => (
+                    <li
+                      key={tool.name}
+                      className="flex min-h-10 items-center justify-between gap-3 py-2"
+                    >
+                      <div className="min-w-0 flex-1 text-[13px]">
+                        <span className="font-mono-code break-all text-[12.5px] text-[var(--ink)]">
+                          {tool.name}
+                        </span>
+                        {!isExecutor || tool.effect === "write" ? (
+                          <span className="text-[var(--muted)]">
+                            {" "}
+                            · {tool.effect === "write" ? "Write" : "Read only"}
+                          </span>
+                        ) : null}
+                        {tool.description ? (
+                          <div className="mt-0.5 text-[12px] text-[var(--muted)]">
+                            {tool.description}
+                          </div>
+                        ) : null}
                       </div>
-                    ) : null}
-                  </div>
-                  {isExecutor ? (
-                    tool.effect === "write" ? (
-                      <span className="shrink-0 text-[12px] text-[var(--muted)]">
-                        Not available
-                      </span>
-                    ) : (
-                      <Switch
-                        checked={tool.enabled}
-                        label={`${tool.enabled ? "Disable" : "Enable"} ${tool.name}`}
-                        disabled={!canEdit || busyTool === tool.name}
-                        onChange={() => void toggleTool(tool)}
-                      />
-                    )
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          )}
+                      {isExecutor ? (
+                        tool.effect === "write" ? (
+                          <span className="shrink-0 text-[12px] text-[var(--muted)]">
+                            Not available
+                          </span>
+                        ) : readOnly ? (
+                          <span className="shrink-0 text-[12px] text-[var(--muted)]">
+                            {tool.enabled ? "On" : "Off"}
+                          </span>
+                        ) : (
+                          <Switch
+                            checked={tool.enabled}
+                            label={`${tool.enabled ? "Disable" : "Enable"} ${tool.name}`}
+                            disabled={!canEdit || removing || busyTools.has(tool.name)}
+                            onChange={() => void toggleTool(tool)}
+                          />
+                        )
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          ) : null}
         </Panel>
       ) : null}
     </div>

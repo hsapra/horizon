@@ -1,6 +1,6 @@
 import { type OrgMember, memberTeams, roleFromLabel } from "@horizon/core";
 import { Users } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ControlPlane,
   Doctor,
@@ -70,6 +70,7 @@ export function AccessPanel({
   >({});
   const [importingSlackId, setImportingSlackId] = useState<string | null>(null);
   const [importingAllSlack, setImportingAllSlack] = useState(false);
+  const slackReqRef = useRef(0);
 
   useEffect(() => {
     setEffectiveUrl(orgUrl);
@@ -79,12 +80,23 @@ export function AccessPanel({
     if (offline || !isAdmin) {
       return;
     }
+    const reqId = ++slackReqRef.current;
     setSlackLoading(true);
     const res = await api.getSlackDirectory();
-    setSlackLoading(false);
-    if (!res.ok) {
+    if (reqId !== slackReqRef.current) {
       return;
     }
+    setSlackLoading(false);
+    if (!res.ok) {
+      setSlackConnected(false);
+      setSlackMembers([]);
+      setSlackChannels([]);
+      setSlackUserGroups([]);
+      setSlackWarnings([]);
+      setSlackTeamError(res.message ?? "Could not load Slack directory.");
+      return;
+    }
+    setSlackTeamError(null);
     setSlackConnected(res.data.connected);
     setSlackMembers(res.data.members);
     setSlackChannels(res.data.channels);
@@ -138,8 +150,11 @@ export function AccessPanel({
     setSlackTeamBusy(null);
     if (res.ok) {
       setSkippedSlackTeams((res.data.skippedGroups ?? []).map((g) => g.name));
-      onMembersImported?.(res.data.members, res.data.teams);
-      onTeamsChanged?.(res.data.teams);
+      if (onMembersImported) {
+        onMembersImported(res.data.members, res.data.teams);
+      } else {
+        onTeamsChanged?.(res.data.teams);
+      }
       void refreshSlackDirectory();
     } else {
       setSlackTeamError(res.message ?? "Could not sync Slack teams.");
@@ -239,6 +254,8 @@ export function AccessPanel({
               if (isConnected) {
                 void refreshSlackDirectory();
               } else {
+                slackReqRef.current += 1;
+                setSlackLoading(false);
                 setSlackConnected(false);
                 setSlackMembers([]);
                 setSlackChannels([]);
@@ -389,7 +406,9 @@ export function AccessPanel({
                 ) : null}
               </div>
             ) : null}
-            {(slackConnected || slackTeams.length > 0) && isAdmin && !offline ? (
+            {(slackTeamRows.length > 0 || slackTeamError || skippedSlackTeams.length > 0) &&
+            isAdmin &&
+            !offline ? (
               <div className="mt-4 border-t border-[var(--border)] pt-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="tabular-nums text-[13px] font-medium text-[var(--ink)]">
@@ -415,7 +434,7 @@ export function AccessPanel({
                           : `Import all (${unimportedSlackGroups.length})`}
                       </RowButton>
                     ) : null}
-                    {slackTeams.length > 0 ? (
+                    {slackConnected && slackTeams.length > 0 ? (
                       <RowButton
                         disabled={Boolean(slackTeamBusy) || slackLoading}
                         onClick={() => void handleSyncSlackTeams(undefined, "refresh")}
@@ -448,7 +467,7 @@ export function AccessPanel({
                             <span className="text-[12px] text-[var(--muted)]">Synced</span>
                           ) : (
                             <RowButton
-                              disabled={Boolean(slackTeamBusy)}
+                              disabled={Boolean(slackTeamBusy) || slackLoading}
                               onClick={() => void handleSyncSlackTeams([group.id], group.id)}
                             >
                               {slackTeamBusy === group.id ? "Importing…" : "Import"}

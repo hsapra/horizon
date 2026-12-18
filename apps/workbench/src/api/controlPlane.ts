@@ -5,6 +5,8 @@ import type {
   HorizonWorkbenchState,
   OrgMember,
   SandboxPool,
+  ToolEffect,
+  ToolScope,
 } from "@horizon/core";
 import type { ProviderLogoId } from "../components/ProviderLogo";
 
@@ -217,7 +219,7 @@ export type ConnectorId =
   | "stripe"
   | "resend";
 
-export type ConnectorScope = "service" | "personal";
+export type ConnectorScope = ToolScope;
 
 export interface OAuthConnectedAccount {
   readonly id: string;
@@ -307,7 +309,7 @@ export interface McpPreset {
 export interface McpTool {
   readonly name: string;
   readonly description: string;
-  readonly effect: "read" | "write";
+  readonly effect: ToolEffect;
   readonly enabled: boolean;
   readonly inputSchema?: string;
 }
@@ -415,6 +417,8 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     call<T>(path, { method: "POST", body: JSON.stringify(body) });
   const patch = <T>(path: string, body: object) =>
     call<T>(path, { method: "PATCH", body: JSON.stringify(body) });
+  const scopeQuery = (scope?: ConnectorScope) =>
+    scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
   function keepToken<T extends { readonly sessionToken?: string }>(
     result: ApiResult<T>,
   ): ApiResult<T> {
@@ -445,11 +449,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       objective: string,
       access?: { readonly viewers?: CrewAudience; readonly editors?: CrewAudience },
     ) =>
-      post<Goal>("/api/goals", {
-        objective,
-        ...(access?.viewers ? { viewers: access.viewers } : {}),
-        ...(access?.editors ? { editors: access.editors } : {}),
-      }),
+      post<Goal>("/api/goals", { objective, viewers: access?.viewers, editors: access?.editors }),
     updateGoalAccess: (
       id: string,
       access: { readonly viewers?: CrewAudience | null; readonly editors?: CrewAudience | null },
@@ -457,11 +457,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     shareGoalCopy: (
       id: string,
       access: { readonly viewers?: CrewAudience; readonly editors?: CrewAudience },
-    ) =>
-      post<Goal>(`/api/goals/${encodeURIComponent(id)}/share-copy`, {
-        ...(access.viewers ? { viewers: access.viewers } : {}),
-        ...(access.editors ? { editors: access.editors } : {}),
-      }),
+    ) => post<Goal>(`/api/goals/${encodeURIComponent(id)}/share-copy`, access),
     reviewLesson: (
       { id, revision }: Pick<Goal, "id" | "revision">,
       lesson: number,
@@ -497,13 +493,11 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         `/api/sandboxes/pools/${encodeURIComponent(poolId)}`,
         input,
       ),
-    listMcpServers: (scope?: ConnectorScope) => {
-      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
-      return call<{
+    listMcpServers: (scope?: ConnectorScope) =>
+      call<{
         presets: readonly McpPreset[];
         servers: readonly ConnectedMcpServer[];
-      }>(`/api/mcp/servers${qs}`);
-    },
+      }>(`/api/mcp/servers${scopeQuery(scope)}`),
     connectMcpServer: (input: {
       readonly presetId?: string;
       readonly id?: string;
@@ -521,21 +515,17 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     ) =>
       patch<{ ok: true; server: ConnectedMcpServer }>(
         `/api/mcp/servers/${encodeURIComponent(serverId)}/tools`,
-        {
-          toolName,
-          enabled,
-          ...(scope ? { scope } : {}),
-        },
+        { toolName, enabled, scope },
       ),
-    removeMcpServer: (serverId: string, scope?: ConnectorScope) => {
-      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
-      return call<{
+    removeMcpServer: (serverId: string, scope?: ConnectorScope) =>
+      call<{
         readonly ok: true;
         readonly removed: true;
         readonly id: string;
         readonly scope: ConnectorScope;
-      }>(`/api/mcp/servers/${encodeURIComponent(serverId)}${qs}`, { method: "DELETE" });
-    },
+      }>(`/api/mcp/servers/${encodeURIComponent(serverId)}${scopeQuery(scope)}`, {
+        method: "DELETE",
+      }),
     getSlackDirectory: () => call<SlackDirectoryResponse>("/api/connectors/slack/directory"),
     importSlackMembers: (
       members: readonly {
@@ -658,26 +648,24 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       readonly speedMode?: SpeedMode;
       readonly monthlyCapUsd?: number;
     }) => post<{ ok: true; orgModel: OrgModelStatus["orgModel"] }>("/api/models/config", input),
-    getConnectorStatus: (scope?: ConnectorScope) => {
-      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
-      return call<{
+    getConnectorStatus: () =>
+      call<{
         readonly userId?: string;
         readonly scope?: ConnectorScope;
         readonly connected: Record<ConnectorId, ConnectorStatusEntry>;
         readonly service?: Record<ConnectorId, ConnectorStatusEntry>;
-      }>(`/api/connectors/status${qs}`);
-    },
+      }>("/api/connectors/status"),
     connectGitHubCli: (scope?: ConnectorScope) =>
       post<CheckResult & { readonly scope?: ConnectorScope }>("/api/connectors/test", {
         connector: "github",
         mode: "cli",
-        ...(scope ? { scope } : {}),
+        scope,
       }),
     testConnector: (connector: ConnectorId, secret: string, scope?: ConnectorScope) =>
       post<CheckResult & { readonly scope?: ConnectorScope }>("/api/connectors/test", {
         connector,
         token: secret,
-        ...(scope ? { scope } : {}),
+        scope,
       }),
     disconnectConnector: (connector: ConnectorId, scope?: ConnectorScope) =>
       post<{
@@ -685,17 +673,12 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly disconnected: boolean;
         readonly connector: ConnectorId;
         readonly scope: ConnectorScope;
-      }>("/api/connectors/disconnect", {
-        connector,
-        ...(scope ? { scope } : {}),
-      }),
-    listOAuthProviders: (scope?: ConnectorScope) => {
-      const qs = scope ? `?${new URLSearchParams({ scope }).toString()}` : "";
-      return call<{
+      }>("/api/connectors/disconnect", { connector, scope }),
+    listOAuthProviders: (scope?: ConnectorScope) =>
+      call<{
         readonly scope?: ConnectorScope;
         readonly providers: readonly OAuthProviderStatus[];
-      }>(`/api/oauth/providers${qs}`);
-    },
+      }>(`/api/oauth/providers${scopeQuery(scope)}`),
     saveOAuthConfig: (providerId: string, clientId: string, clientSecret: string) =>
       post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>("/api/oauth/config", {
         providerId,
@@ -707,7 +690,6 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       opts?: {
         readonly scope?: ConnectorScope;
         readonly services?: readonly ConnectorId[];
-        readonly userId?: string;
         readonly label?: string;
       },
     ) =>
@@ -724,31 +706,16 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       input: {
         readonly accountId: string;
         readonly scope?: ConnectorScope;
-        readonly userId?: string;
       },
     ) =>
       post<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
         `/api/oauth/${encodeURIComponent(providerId)}/default`,
         input,
       ),
-    updateOAuthAccountLabel: (
-      providerId: string,
-      input: {
-        readonly accountId: string;
-        readonly label: string;
-        readonly scope?: ConnectorScope;
-        readonly userId?: string;
-      },
-    ) =>
-      patch<{ readonly ok: true; readonly provider?: OAuthProviderStatus }>(
-        `/api/oauth/${encodeURIComponent(providerId)}/account`,
-        input,
-      ),
     disconnectOAuth: (
       providerId: string,
       opts?: {
         readonly scope?: ConnectorScope;
-        readonly userId?: string;
         readonly accountId?: string;
       },
     ) =>

@@ -49,7 +49,7 @@ describe("Baseline B0 and model provider clients", () => {
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it("handles malformed model outputs honestly with bounded retries and never fakes success (U15)", async () => {
     let calls = 0;

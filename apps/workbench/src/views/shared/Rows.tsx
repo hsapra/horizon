@@ -19,10 +19,10 @@ export function SelectField({
   ...rest
 }: ComponentProps<"select"> & { readonly wrapperClassName?: string }) {
   return (
-    <span className={`relative inline-flex items-center ${wrapperClassName}`}>
+    <span className={`relative inline-flex max-w-full items-center ${wrapperClassName}`}>
       <select
         {...rest}
-        className={`${INPUT} cursor-pointer appearance-none pl-3 pr-9 hover:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+        className={`${INPUT} max-w-full cursor-pointer appearance-none truncate pl-3 pr-9 hover:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
       >
         {children}
       </select>

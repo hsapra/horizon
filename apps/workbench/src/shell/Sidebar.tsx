@@ -149,11 +149,7 @@ export function Sidebar(props: SidebarProps) {
               type="button"
               aria-current={route.kind === "home" ? "page" : undefined}
               onClick={() => props.onNavigate({ kind: "home" })}
-              className={`rounded-[6px] px-2 py-1 text-[12px] font-medium transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] ${
-                route.kind === "home"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
-                  : "text-[var(--muted)]"
-              }`}
+              className="flex h-6 items-center rounded-[6px] px-2 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
             >
               Crews
             </button>
@@ -163,11 +159,7 @@ export function Sidebar(props: SidebarProps) {
               type="button"
               aria-current={route.kind === "new-crew" ? "page" : undefined}
               onClick={() => props.onNavigate({ kind: "new-crew" })}
-              className={`pressable flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[12px] transition-colors duration-150 ${
-                route.kind === "new-crew"
-                  ? current
-                  : "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
-              }`}
+              className="pressable flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={2} /> New crew
             </button>

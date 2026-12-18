@@ -226,9 +226,13 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     const baseUrl = await cp.listen(0);
 
     try {
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      };
       await fetch(`${baseUrl}/api/models/config`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4.1" }),
       });
 
@@ -237,7 +241,7 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
 
       const chatRes = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           message: "What is Revenue & Outbound doing right now and how much did it spend?",
           crewId,
@@ -316,15 +320,19 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     const initialBudget = cp.getState().crews.find((c) => c.id === crewId)?.dailyBudgetUsd;
 
     try {
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      };
       await fetch(`${baseUrl}/api/models/config`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4.1" }),
       });
 
       const res = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           message: "Raise daily budget to $120",
           crewId,
@@ -411,15 +419,19 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     const baseUrl = await cp.listen(0);
 
     try {
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      };
       await fetch(`${baseUrl}/api/models/config`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4o" }),
       });
 
       const res1 = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           message: "Configure Revenue crew and kick off a run",
           crewId,
@@ -452,7 +464,7 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
 
       const res2 = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           message: "Raise org monthly cap to $800 and remove the VP discount guardrail",
           mode: "configure",
@@ -481,7 +493,9 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       dataDir,
       fetchImpl: async () => {
         const poolId = cp.getState().sandboxPools[0]?.id ?? "";
-        const openItemId = cp.getState().inbox.find((i) => i.status === "open")?.id ?? "";
+        const openItemId =
+          cp.getState().inbox.find((i) => i.status === "open" && i.crewId === "crew/revenue")?.id ??
+          "";
         return openAiJsonResponse(
           JSON.stringify({
             reply: "Applied org settings and approved the open inbox item.",
@@ -512,19 +526,25 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     });
     cp.secretVault.setNamed("llm:openai", "sk-test");
     const baseUrl = await cp.listen(0);
-    const openItemId = cp.getState().inbox.find((i) => i.status === "open")?.id;
+    const openItemId = cp
+      .getState()
+      .inbox.find((i) => i.status === "open" && i.crewId === "crew/revenue")?.id;
     expect(openItemId).toBeDefined();
 
     try {
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      };
       await fetch(`${baseUrl}/api/models/config`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4o" }),
       });
 
       const res = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           message: "Raise monthly cap to $650 and approve the top inbox item",
           mode: "configure",
@@ -539,7 +559,7 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       expect(data.executedActions).toHaveLength(2);
       expect(data.executedActions.every((a) => a.ok)).toBe(true);
 
-      const modelStatusRes = await fetch(`${baseUrl}/api/models/status`);
+      const modelStatusRes = await fetch(`${baseUrl}/api/models/status`, { headers: authHeaders });
       const modelStatus = (await modelStatusRes.json()) as {
         orgModel: {
           monthlyCapUsd: number;
@@ -592,15 +612,19 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     const baseUrl = await cp.listen(0);
 
     try {
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      };
       await fetch(`${baseUrl}/api/models/config`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4.1" }),
       });
 
       const res = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ message: "Try invalid edits", mode: "configure" }),
       });
       expect(res.status).toBe(200);
@@ -641,10 +665,14 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     const baseUrl = await cp.listen(0);
 
     try {
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      };
       // 1. Default orgModel is CLI with allowLiveCli: false -> 503 llm_unavailable
       const unavailRes = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ message: "Status check?" }),
       });
       expect(unavailRes.status).toBe(503);
@@ -661,12 +689,12 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       cp.secretVault.setNamed("llm:openai", "sk-test");
       await fetch(`${baseUrl}/api/models/config`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ provider: "openai", mode: "api_key", model: "gpt-4.1" }),
       });
       const errRes = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ message: "Status check?" }),
       });
       expect(errRes.status).toBe(502);
@@ -677,7 +705,7 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       // 3. Empty message -> 400
       const emptyRes = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ message: "   " }),
       });
       expect(emptyRes.status).toBe(400);
@@ -691,7 +719,6 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
     const crewId = "crew/revenue";
     const cp = createHorizonControlPlane({
       dataDir,
-      requireAuth: true,
       fetchImpl: async () =>
         openAiJsonResponse(
           JSON.stringify({
@@ -746,10 +773,16 @@ describe("Workspace Command Chat (POST /api/chat)", () => {
       expect(memberData.ok).toBe(true);
       expect(memberData.executedActions.map((a) => a.error)).toEqual([
         "forbidden",
-        "forbidden",
-        "forbidden",
-        "forbidden",
+        undefined,
+        "not_crew_owner",
+        "not_crew_owner",
       ]);
+      expect(cp.getState().crews.find((c) => c.id === crewId)?.dailyBudgetUsd).not.toBe(500);
+      expect(
+        cp
+          .getState()
+          .inbox.filter((i) => i.crewId === crewId && i.title.startsWith("Sam Member suggests:")),
+      ).toHaveLength(1);
 
       // Now as admin: meta_loop rejects cleanly when 0 sessions exist, rollback rejects unknown proposal
       const adminRes = await fetch(`${baseUrl}/api/chat`, {

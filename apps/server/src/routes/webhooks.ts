@@ -323,12 +323,6 @@ export async function handleWebhookRoutes(
           ? (payload.user as Record<string, unknown>)
           : {};
       const slackUserId = typeof userObj.id === "string" ? userObj.id.trim() : "";
-      const slackUserName =
-        typeof userObj.name === "string" && userObj.name.trim()
-          ? userObj.name.trim()
-          : typeof userObj.username === "string" && userObj.username.trim()
-            ? userObj.username.trim()
-            : "Slack Teammate";
 
       if (
         !itemId ||
@@ -342,7 +336,7 @@ export async function handleWebhookRoutes(
       const member = slackUserId
         ? state.orgMembers.find((m) => m.slackUserId && m.slackUserId === slackUserId)
         : undefined;
-      if (ctx.requireAuth && !member) {
+      if (!member) {
         sendJson(res, 403, {
           error: "unauthorized_slack_user",
           response_type: "ephemeral",
@@ -365,8 +359,8 @@ export async function handleWebhookRoutes(
       const resolved = await resolveInboxItemServerSide(ctx, {
         itemId,
         decision,
-        actorUserId: member?.id ?? (slackUserId ? `slack_${slackUserId}` : "slack_user"),
-        actorName: member?.name ?? slackUserName,
+        actorUserId: member.id,
+        actorName: member.name,
         source: "slack",
       });
       if (!resolved.ok) {
@@ -423,7 +417,7 @@ export async function handleWebhookRoutes(
       );
       if (matchedInbox) {
         const member = state.orgMembers.find((m) => m.slackUserId && m.slackUserId === actor);
-        if (ctx.requireAuth && !member) {
+        if (!member) {
           sendJson(res, 403, { error: "unauthorized_slack_user" });
           return true;
         }
@@ -432,8 +426,8 @@ export async function handleWebhookRoutes(
           decision: "approve",
           resolutionNote: feedbackText,
           crystallizeToMemory: matchedInbox.category === "known_unknown",
-          actorUserId: member?.id ?? `slack_${actor}`,
-          actorName: member?.name ?? actor,
+          actorUserId: member.id,
+          actorName: member.name,
           source: "slack",
         });
         if (!resolved.ok) {
@@ -646,7 +640,7 @@ export async function handleWebhookRoutes(
 
 /**
  * Authenticated webhook configuration & local ETag poller control routes.
- * Mounted behind Bearer auth when `--require-auth` is enabled.
+ * Mounted behind Bearer auth.
  */
 export async function handleWebhookAdminRoutes(
   ctx: RouteContext,

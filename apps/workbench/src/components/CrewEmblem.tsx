@@ -29,7 +29,7 @@ const DOMAIN_ICON: Record<CrewDomain, LucideIcon> = {
 };
 
 export function CrewEmblem({ crew, size = 20 }: { readonly crew: Crew; readonly size?: number }) {
-  const Icon = DOMAIN_ICON[crew.domain];
+  const Icon = (DOMAIN_ICON as Partial<Record<string, LucideIcon>>)[crew.domain] ?? ShieldCheck;
   return (
     <span
       aria-hidden="true"

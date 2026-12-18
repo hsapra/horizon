@@ -30,9 +30,35 @@ let tray: Tray | null = null;
 let daemonIntentionalStop = false;
 let restartTimer: ReturnType<typeof setTimeout> | null = null;
 let recentRestartTimestamps: number[] = [];
+let adminToken: string | null = process.env.HORIZON_ADMIN_TOKEN?.trim() || null;
+let resolveTokenWaiter: (() => void) | null = null;
 
 const MAX_DAEMON_LOG_BYTES = 2 * 1024 * 1024;
 const RESTART_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
+const ADMIN_TOKEN_PATTERN = /^Admin Bearer token:\s*(\S+)\s*$/;
+
+function isTrustedWorkbenchOrigin(url: string | undefined): boolean {
+  if (!url) {
+    return false;
+  }
+  if (url === API || url.startsWith(`${API}/`) || url.startsWith("file://")) {
+    return true;
+  }
+  const devUrl = process.env.HORIZON_UI_URL?.trim().replace(/\/$/, "");
+  return Boolean(devUrl && (url === devUrl || url.startsWith(`${devUrl}/`)));
+}
+
+function captureDaemonStdoutLine(dataDir: string, line: string): void {
+  const match = ADMIN_TOKEN_PATTERN.exec(line.trim());
+  if (match?.[1]) {
+    adminToken = match[1];
+    resolveTokenWaiter?.();
+    resolveTokenWaiter = null;
+    appendDaemonLog(dataDir, "Admin Bearer token: [redacted]\n");
+    return;
+  }
+  appendDaemonLog(dataDir, `${line}\n`);
+}
 
 function appendDaemonLog(dataDir: string, line: string): void {
   try {
@@ -48,7 +74,10 @@ function appendDaemonLog(dataDir: string, line: string): void {
 
 async function api<T>(path: string): Promise<T | null> {
   try {
-    const res = await fetch(`${API}${path}`, { signal: AbortSignal.timeout(1000) });
+    const res = await fetch(`${API}${path}`, {
+      ...(adminToken ? { headers: { authorization: `Bearer ${adminToken}` } } : {}),
+      signal: AbortSignal.timeout(1000),
+    });
     return res.ok ? ((await res.json()) as T) : null;
   } catch {
     return null;
@@ -104,6 +133,7 @@ async function startDaemon(): Promise<DaemonStatus> {
     restartTimer = null;
   }
   if (!daemon && (await daemonStatus()).state === "stopped") {
+    adminToken = process.env.HORIZON_ADMIN_TOKEN?.trim() || null;
     const dataDir = join(app.getPath("userData"), "control-plane");
     mkdirSync(dataDir, { recursive: true });
     terminateStaleDaemon(dataDir);
@@ -127,8 +157,20 @@ async function startDaemon(): Promise<DaemonStatus> {
     if (daemon.pid) {
       writeFileSync(join(dataDir, "daemon.pid"), String(daemon.pid), "utf8");
     }
+    let stdoutBuffer = "";
     daemon.stdout?.on("data", (chunk: Buffer) => {
-      appendDaemonLog(dataDir, chunk.toString("utf8"));
+      stdoutBuffer += chunk.toString("utf8");
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        captureDaemonStdoutLine(dataDir, line);
+      }
+    });
+    daemon.stdout?.once("end", () => {
+      if (stdoutBuffer) {
+        captureDaemonStdoutLine(dataDir, stdoutBuffer);
+        stdoutBuffer = "";
+      }
     });
     daemon.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
@@ -138,6 +180,8 @@ async function startDaemon(): Promise<DaemonStatus> {
     startedAt = Date.now();
     daemon.once("exit", (code, signal) => {
       daemon = null;
+      resolveTokenWaiter?.();
+      resolveTokenWaiter = null;
       appendDaemonLog(
         dataDir,
         `[${new Date().toISOString()}] Horizon daemon exited (code=${String(code)}, signal=${String(signal)})\n`,
@@ -175,6 +219,18 @@ async function startDaemon(): Promise<DaemonStatus> {
     for (let i = 0; i < 30 && (await daemonStatus()).state !== "running"; i++) {
       await new Promise((r) => setTimeout(r, 250));
     }
+    if (daemon && !adminToken) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          resolveTokenWaiter = null;
+          resolve();
+        }, 500);
+        resolveTokenWaiter = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
   }
   return daemonStatus();
 }
@@ -187,6 +243,9 @@ async function stopDaemon(): Promise<DaemonStatus> {
   }
   daemon?.kill("SIGTERM");
   daemon = null;
+  adminToken = null;
+  resolveTokenWaiter?.();
+  resolveTokenWaiter = null;
   await new Promise((r) => setTimeout(r, 300));
   return daemonStatus();
 }
@@ -298,6 +357,9 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle(CHANNELS.startDaemon, startDaemon);
     ipcMain.handle(CHANNELS.stopDaemon, stopDaemon);
     ipcMain.handle(CHANNELS.getMenuBarSummary, summary);
+    ipcMain.handle(CHANNELS.getSessionToken, (event) =>
+      isTrustedWorkbenchOrigin(event.senderFrame?.url) ? adminToken : null,
+    );
     ipcMain.handle(CHANNELS.openExternalUrl, (_event, url: string) => {
       if (typeof url === "string" && isSafeExternalUrl(url)) {
         return shell.openExternal(url);

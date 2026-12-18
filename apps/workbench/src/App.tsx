@@ -31,6 +31,7 @@ import {
   updateMetricTarget,
   visibleThreads,
 } from "@horizon/core";
+import { getDesktopBridge } from "@horizon/desktop";
 import { useEffect, useMemo, useState } from "react";
 import {
   API_BASE,
@@ -66,6 +67,7 @@ import { CrewsHome } from "./views/home/CrewsHome";
 import { NewCrewChat } from "./views/new-crew/NewCrewChat";
 import { JoinView } from "./views/onboarding/JoinView";
 import { SetupWizard } from "./views/onboarding/SetupWizard";
+import { SignedOutView } from "./views/onboarding/SignedOutView";
 import {
   type Connection,
   type OrgDraft,
@@ -77,6 +79,7 @@ import { WorkspaceSettingsView } from "./views/settings/WorkspaceSettingsView";
 import { useHostInfo } from "./views/shared/useHostInfo";
 
 const SESSION_KEY = "horizon.session";
+const SIGNIN_HASH_PREFIX = "#signin=";
 
 function readSession(): string | null {
   try {
@@ -90,10 +93,31 @@ function saveSession(token: string | null) {
   try {
     if (token) {
       localStorage.setItem(SESSION_KEY, token);
+    } else {
+      localStorage.removeItem(SESSION_KEY);
     }
   } catch {
     // Storage can be unavailable in private windows; the session then lasts for this tab.
   }
+}
+
+function consumeSigninHash(): string | null {
+  if (typeof location === "undefined" || !location.hash.startsWith(SIGNIN_HASH_PREFIX)) {
+    return null;
+  }
+  const raw = location.hash.slice(SIGNIN_HASH_PREFIX.length);
+  let token: string;
+  try {
+    token = decodeURIComponent(raw).trim();
+  } catch {
+    token = raw.trim();
+  }
+  history.replaceState(null, "", `${location.pathname}${location.search}`);
+  if (!token) {
+    return null;
+  }
+  saveSession(token);
+  return token;
 }
 
 export function App() {
@@ -101,10 +125,30 @@ export function App() {
   const [route, setRoute] = useState<Route>(() => routeFromHash(location.hash) ?? { kind: "home" });
   const [userId, setUserId] = useState("usr-1");
   const [orgTeams, setOrgTeams] = useState<readonly string[]>([]);
+  const [orgInitialized, setOrgInitialized] = useState<boolean | null>(null);
+  const [serverOrgName, setServerOrgName] = useState<string | null>(null);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
+  const [sessionAttempt, setSessionAttempt] = useState(0);
   const [authenticatedRole, setAuthenticatedRole] = useState<InviteRole>("admin");
   const [authenticatedTeams, setAuthenticatedTeams] = useState<readonly string[]>([]);
   const [reviewId, setReviewId] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 767px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setCollapsed(true);
+      }
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const [toast, setToast] = useState<string | null>(null);
   const [connection, setConnection] = useState<Connection>("probing");
   const [wikiRevision, setWikiRevision] = useState(0);
@@ -118,68 +162,188 @@ export function App() {
   const [chatPending, setChatPending] = useState(false);
   const api = useMemo(() => {
     const client = createControlPlane();
-    client.setToken(readSession());
+    client.setToken(consumeSigninHash() ?? readSession());
     return client;
   }, []);
   const live = connection === "live";
-  const host = useHostInfo(api, connection);
+  const host = useHostInfo(api, connection, authenticated);
 
   useEffect(() => {
     setUserId((id) => reconcileUserId(state.orgMembers, id));
   }, [state.orgMembers]);
 
   useEffect(() => {
-    let stop = () => {};
+    if (!authenticated) {
+      api.setOnUnauthorized(null);
+      return;
+    }
+    api.setOnUnauthorized(() => {
+      saveSession(null);
+      setAuthenticated(false);
+      setSignedOut(true);
+    });
+    return () => api.setOnUnauthorized(null);
+  }, [api, authenticated]);
+
+  useEffect(() => {
+    if (!live || !authenticated) {
+      return;
+    }
+    return api.subscribe((evt) => {
+      setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
+      if (evt.topic === "wiki.page.updated") {
+        setWikiRevision((n) => n + 1);
+      } else if (
+        evt.topic === "crew.run.progress" ||
+        evt.topic === "crew.kpi.updated" ||
+        evt.topic === "meta.loop.completed"
+      ) {
+        setTraceRevision((n) => n + 1);
+      }
+      void api.getState().then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
+    });
+  }, [api, live, authenticated]);
+
+  useEffect(() => {
     let cancelled = false;
+    if (sessionAttempt > 0) {
+      setConnection("probing");
+    }
     void (async () => {
-      const found = await api.probe();
-      const [hydrated, org, me] = found
-        ? await Promise.all([api.getState(), api.getOrg(), api.getMe()])
-        : [null, null, null];
+      const desktop = getDesktopBridge();
+      const [found, desktopToken] = await Promise.all([
+        api.probe(),
+        desktop ? desktop.getSessionToken().catch(() => null) : Promise.resolve(null),
+      ]);
       if (cancelled) {
         return;
       }
-      setConnection(found ? "live" : "offline");
-      if (org?.ok) {
-        setOrgTeams(org.data.teams);
+      if (!found) {
+        setConnection("offline");
+        setAuthenticated(false);
+        setSignedOut(false);
+        return;
+      }
+      setConnection("live");
+
+      const storedToken = readSession() ?? api.getToken();
+      if (storedToken) {
+        api.setToken(storedToken);
+      } else if (desktopToken) {
+        api.setToken(desktopToken);
+        saveSession(desktopToken);
+      } else {
+        api.setToken(null);
+      }
+
+      const orgToken = api.getToken();
+      let org = await api.getOrg();
+      if (!org.ok && org.error === "unauthorized" && desktopToken && orgToken !== desktopToken) {
+        api.setToken(desktopToken);
+        saveSession(desktopToken);
+        org = await api.getOrg();
+      }
+      if (cancelled) {
+        return;
+      }
+      if (!org.ok && org.error === "unauthorized") {
+        saveSession(null);
+        api.setToken(null);
+        setAuthenticated(false);
+        setSignedOut(true);
+        return;
+      }
+
+      async function loadSession() {
+        const sentToken = api.getToken();
+        let [hydrated, me] = await Promise.all([api.getState(), api.getMe()]);
+        const isUnauthorized = () =>
+          (!hydrated.ok && hydrated.error === "unauthorized") ||
+          (!me.ok && me.error === "unauthorized");
+        if (isUnauthorized() && desktopToken && sentToken !== desktopToken) {
+          api.setToken(desktopToken);
+          saveSession(desktopToken);
+          [hydrated, me] = await Promise.all([api.getState(), api.getMe()]);
+        }
+        return { hydrated, me, unauthorized: isUnauthorized() };
+      }
+
+      if (org.ok) {
+        setOrgTeams(org.data.teams ?? []);
+        setOrgInitialized(org.data.initialized);
+        if (org.data.orgName.trim()) {
+          setServerOrgName(org.data.orgName.trim());
+        }
         if (!org.data.initialized) {
+          setSignedOut(false);
           setRoute((prev) => (prev.kind === "join" ? prev : { kind: "setup" }));
+          if (!api.getToken()) {
+            setAuthenticated(false);
+            return;
+          }
+          const { hydrated, me, unauthorized } = await loadSession();
+          if (cancelled) {
+            return;
+          }
+          if (unauthorized) {
+            saveSession(null);
+            api.setToken(null);
+            setAuthenticated(false);
+            return;
+          }
+          if (me.ok) {
+            setAuthenticatedRole(me.data.session.role);
+            setAuthenticatedTeams(me.data.session.teams);
+          }
+          if (hydrated.ok) {
+            setState(hydrated.data);
+            setAuthenticated(true);
+            if (me.ok && me.data.session.userId) {
+              setUserId(me.data.session.userId);
+            }
+          }
+          return;
         }
       }
-      if (me?.ok) {
+
+      const { hydrated, me, unauthorized } = await loadSession();
+      if (cancelled) {
+        return;
+      }
+      if (unauthorized) {
+        saveSession(null);
+        api.setToken(null);
+        setAuthenticated(false);
+        setSignedOut(true);
+        return;
+      }
+
+      setSignedOut(false);
+      if (me.ok) {
         setAuthenticatedRole(me.data.session.role);
         setAuthenticatedTeams(me.data.session.teams);
       }
-      if (hydrated?.ok) {
+      if (hydrated.ok) {
         setState(hydrated.data);
-        if (me?.ok && me.data.session.userId) {
+        setAuthenticated(true);
+        if (me.ok && me.data.session.userId) {
           setUserId(me.data.session.userId);
         }
-        stop = api.subscribe((evt) => {
-          setState((prev) => ({ ...prev, busEvents: [toBusEvent(evt), ...prev.busEvents] }));
-          if (evt.topic === "wiki.page.updated") {
-            setWikiRevision((n) => n + 1);
-          } else if (
-            evt.topic === "crew.run.progress" ||
-            evt.topic === "crew.kpi.updated" ||
-            evt.topic === "meta.loop.completed"
-          ) {
-            setTraceRevision((n) => n + 1);
-          }
-          void api
-            .getState()
-            .then((r) => r.ok && setState((prev) => mergeServerState(prev, r.data)));
-        });
       }
     })();
     return () => {
       cancelled = true;
-      stop();
     };
-  }, [api]);
+  }, [api, sessionAttempt]);
 
   useEffect(() => {
     const onHash = () => {
+      const signinToken = consumeSigninHash();
+      if (signinToken) {
+        api.setToken(signinToken);
+        setSessionAttempt((n) => n + 1);
+        return;
+      }
       const next = routeFromHash(location.hash);
       if (next) {
         setRoute(next);
@@ -187,7 +351,7 @@ export function App() {
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [api]);
 
   useEffect(() => {
     const hash = hashForRoute(route);
@@ -199,7 +363,7 @@ export function App() {
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "j") {
-        if (route.kind === "setup" || route.kind === "join") {
+        if (signedOut || route.kind === "setup" || route.kind === "join") {
           return;
         }
         event.preventDefault();
@@ -210,12 +374,14 @@ export function App() {
     }
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
-  }, [route.kind]);
+  }, [route.kind, signedOut]);
 
-  function sync(request: Promise<{ readonly ok: boolean; readonly message?: string }>) {
+  function sync(
+    request: Promise<{ readonly ok: boolean; readonly error?: string; readonly message?: string }>,
+  ) {
     if (live) {
       void request.then((r) => {
-        if (!r.ok) {
+        if (!r.ok && r.error !== "unauthorized") {
           notify(r.message ?? "Couldn't save to the control plane.");
         }
       });
@@ -413,9 +579,11 @@ export function App() {
     if (!r.ok) {
       const errMsg =
         r.message ??
-        (r.error === "forbidden"
-          ? "You don't have permission to resolve this item."
-          : "Couldn't save to the control plane.");
+        (r.error === "not_crew_owner"
+          ? "Only the crew owner can approve or decline this item."
+          : r.error === "forbidden"
+            ? "You don't have permission to resolve this item."
+            : "Couldn't save to the control plane.");
       notify(errMsg);
       return { ok: false, error: errMsg };
     }
@@ -539,11 +707,40 @@ export function App() {
         apply((prev) => updateCrewSettings(prev, crewId, patch), "Autonomy updated.");
       },
       onNudge: (text) => {
+        const targetCrew = state.crews.find((c) => c.id === crewId);
+        const isOwner = Boolean(targetCrew?.ownerId && targetCrew.ownerId === userId);
+        if (!isOwner) {
+          const ownerMember = targetCrew?.ownerId
+            ? state.orgMembers.find((m) => m.id === targetCrew.ownerId)
+            : undefined;
+          if (!live) {
+            notify(
+              ownerMember
+                ? `Suggestion sent to ${ownerMember.name}.`
+                : "Only the crew owner can steer this crew.",
+            );
+            return;
+          }
+          void api.nudge(crewId, text).then(async (res) => {
+            if (!res.ok) {
+              notify(res.message ?? "Only the crew owner can steer this crew.");
+              return;
+            }
+            const latest = await api.getState();
+            if (latest.ok) {
+              setState((prev) => mergeServerState(prev, latest.data));
+            }
+            notify(
+              `Suggestion sent to ${res.data.assignedTo ?? ownerMember?.name ?? "the owner"}.`,
+            );
+          });
+          return;
+        }
         const isRunning = state.workingNow.some((w) => w.crewId === crewId);
         sync(api.nudge(crewId, text));
         apply(
           (prev) => addNudge(prev, crewId, text),
-          isRunning ? "Nudge sent — applies on next turn." : "Steering saved.",
+          isRunning ? "Nudge sent (applies on next turn)." : "Steering saved.",
         );
       },
       onClearNudge: (text) => {
@@ -849,12 +1046,16 @@ export function App() {
       label: "Workspace settings",
       onSelect: () => go({ kind: "settings" }),
     },
-    {
-      id: "go-new-crew",
-      group: "Create",
-      label: "New crew",
-      onSelect: () => go({ kind: "new-crew" }),
-    },
+    ...(authenticatedRole === "admin" || authenticatedRole === "builder"
+      ? [
+          {
+            id: "go-new-crew",
+            group: "Create",
+            label: "New crew",
+            onSelect: () => go({ kind: "new-crew" }),
+          },
+        ]
+      : []),
     ...state.crews.map((c) => ({
       id: `crew-${c.id}`,
       group: "Crew",
@@ -893,17 +1094,43 @@ export function App() {
     }
   }
 
+  function handleTokenReady(token: string | null) {
+    if (token) {
+      saveSession(token);
+      setSignedOut(false);
+    }
+  }
+
   async function handleCreateOrg(org: OrgDraft) {
     const created = live ? await api.setupOrg(org) : null;
     if (created && (created.ok || (created.error !== "offline" && created.error !== "not_found"))) {
       if (created.ok) {
-        saveSession(api.getToken());
+        if (api.getToken()) {
+          saveSession(api.getToken());
+        }
+        setOrgInitialized(true);
+        setSignedOut(false);
+        setServerOrgName(created.data.orgName);
       } else {
         notify("Couldn't save the organization. Showing what the control plane has.");
       }
       const [server, orgRes, me] = await Promise.all([api.getState(), api.getOrg(), api.getMe()]);
       if (orgRes.ok) {
-        setOrgTeams(orgRes.data.teams);
+        setOrgTeams(orgRes.data.teams ?? []);
+        setOrgInitialized(orgRes.data.initialized);
+        if (orgRes.data.orgName.trim()) {
+          setServerOrgName(orgRes.data.orgName.trim());
+        }
+      }
+      if (
+        (!server.ok && server.error === "unauthorized") ||
+        (!me.ok && me.error === "unauthorized")
+      ) {
+        saveSession(null);
+        api.setToken(null);
+        setAuthenticated(false);
+        setSignedOut(true);
+        return;
       }
       if (me.ok) {
         setAuthenticatedRole(me.data.session.role);
@@ -911,6 +1138,7 @@ export function App() {
       }
       if (server.ok) {
         setState(server.data);
+        setAuthenticated(true);
         if (me.ok && me.data.session.userId) {
           setUserId(me.data.session.userId);
         }
@@ -924,13 +1152,32 @@ export function App() {
   }
 
   async function handleJoined(session: JoinSession) {
-    saveSession(api.getToken());
+    if (api.getToken()) {
+      saveSession(api.getToken());
+    }
     const [server, me, orgRes] = live
       ? await Promise.all([api.getState(), api.getMe(), api.getOrg()])
       : [null, null, null];
     if (orgRes?.ok) {
-      setOrgTeams(orgRes.data.teams);
+      setOrgTeams(orgRes.data.teams ?? []);
+      setOrgInitialized(orgRes.data.initialized);
+      if (orgRes.data.orgName.trim()) {
+        setServerOrgName(orgRes.data.orgName.trim());
+      }
     }
+    if (
+      live &&
+      ((server && !server.ok && server.error === "unauthorized") ||
+        (me && !me.ok && me.error === "unauthorized"))
+    ) {
+      saveSession(null);
+      api.setToken(null);
+      setAuthenticated(false);
+      setSignedOut(true);
+      go({ kind: "home" });
+      return;
+    }
+    setSignedOut(false);
     if (me?.ok) {
       setAuthenticatedRole(me.data.session.role);
       setAuthenticatedTeams(me.data.session.teams);
@@ -940,6 +1187,7 @@ export function App() {
     }
     if (server?.ok) {
       setState(server.data);
+      setAuthenticated(true);
     } else {
       setState((prev) => joinMember(prev, session, []));
     }
@@ -994,7 +1242,19 @@ export function App() {
     return planned.ok ? planned.data.plan : null;
   }
 
-  if (route.kind === "setup") {
+  if (route.kind === "join") {
+    return (
+      <JoinView
+        token={route.token}
+        orgName={serverOrgName ?? state.orgName}
+        api={api}
+        onTokenReady={handleTokenReady}
+        onJoined={handleJoined}
+      />
+    );
+  }
+
+  if (route.kind === "setup" && (!signedOut || orgInitialized === false)) {
     return (
       <SetupWizard
         api={api}
@@ -1013,14 +1273,11 @@ export function App() {
     );
   }
 
-  if (route.kind === "join") {
+  if (signedOut) {
     return (
-      <JoinView
-        token={route.token}
-        orgName={state.orgName}
-        api={api}
-        onTokenReady={saveSession}
-        onJoined={handleJoined}
+      <SignedOutView
+        {...(serverOrgName ? { orgName: serverOrgName } : {})}
+        onRetry={() => setSessionAttempt((n) => n + 1)}
       />
     );
   }
@@ -1047,6 +1304,7 @@ export function App() {
         collapsed={collapsed}
         inboxCount={openInbox.length}
         activeCrewId={activeCrewId}
+        activeUserRole={authenticatedRole}
         backdrop={backdrop}
         onCycleBackdrop={cycleBackdrop}
         onNavigate={go}
@@ -1068,10 +1326,11 @@ export function App() {
           onSelectUser={handleSelectUser}
         />
 
-        <main className="flex-1">
+        <main className="min-w-0 flex-1">
           {route.kind === "home" ? (
             <CrewsHome
               state={state}
+              activeUserRole={authenticatedRole}
               onOpenCrew={(crewId) => openCrew(crewId)}
               onOpenInboxItem={openInboxItem}
               onNewCrew={() => go({ kind: "new-crew" })}
@@ -1081,6 +1340,8 @@ export function App() {
             <CommandChatView
               state={state}
               crewId={route.crewId ?? null}
+              activeUserId={userId}
+              activeUserRole={authenticatedRole}
               onCrewChange={(nextCrewId) =>
                 setRoute(nextCrewId ? { kind: "chat", crewId: nextCrewId } : { kind: "chat" })
               }
@@ -1096,7 +1357,10 @@ export function App() {
             <ReviewView
               items={state.inbox}
               proposals={state.metaProposals}
+              crews={state.crews}
+              members={state.orgMembers}
               selectedId={reviewId}
+              activeUserId={userId}
               activeUserName={activeMember?.name}
               activeUserTeams={effectiveActiveTeams}
               onSelect={setReviewId}
@@ -1191,6 +1455,8 @@ export function App() {
               crew={crew}
               tab={route.tab}
               threads={threads.filter((t) => t.crewId === crew.id)}
+              activeUserId={userId}
+              activeUserRole={authenticatedRole}
               onTabChange={(tab) => setRoute({ kind: "crew", crewId: crew.id, tab })}
               actions={crewActions(crew.id)}
               api={api}
@@ -1204,6 +1470,7 @@ export function App() {
               thread={thread}
               crew={crew}
               owner={state.orgMembers.find((m) => m.id === thread.ownerId)}
+              canSteer={Boolean(crew?.ownerId && crew.ownerId === userId)}
               {...(state.workingNow.find((w) => w.crewId === thread.crewId)?.label
                 ? { runningLabel: state.workingNow.find((w) => w.crewId === thread.crewId)?.label }
                 : {})}

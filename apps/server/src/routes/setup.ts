@@ -22,38 +22,11 @@ import {
   type ReasoningEffort,
 } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
-import { teamSlug } from "../sessions.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
-import {
-  type RouteContext,
-  readJson,
-  requireRole,
-  requireTeamAccess,
-  sendJson,
-  toStringMap,
-} from "./context.js";
+import { type RouteContext, readJson, requireRole, sendJson, toStringMap } from "./context.js";
 
-type ConnectorScope = "service" | "team" | "personal";
-
-function parseConnectorScope(raw: unknown): ConnectorScope {
-  if (raw === "team" || raw === "personal") {
-    return raw;
-  }
-  return "service";
-}
-
-function connectorVaultKey(
-  connector: OrgConnectorId,
-  scope: ConnectorScope,
-  opts: { readonly userId?: string; readonly teamId?: string },
-): string {
-  if (scope === "team" && opts.teamId) {
-    return `team:${teamSlug(opts.teamId)}:${connector}`;
-  }
-  if (scope === "personal" && opts.userId) {
-    return `personal:${opts.userId}:${connector}`;
-  }
-  return connector;
+function connectorVaultKey(connector: OrgConnectorId, userId: string): string {
+  return connector === "slack" ? "slack" : `personal:${userId}:${connector}`;
 }
 
 function syncPersonalMemberConnector(
@@ -159,17 +132,14 @@ function buildCleanState(
 function connectorStatusEntry(
   ctx: RouteContext,
   id: OrgConnectorId,
-  scope: ConnectorScope = "service",
-  opts: { readonly userId?: string; readonly teamId?: string } = {},
+  userId: string,
 ): { readonly connected: boolean; readonly account?: string } {
-  const key = connectorVaultKey(id, scope, opts);
+  const key = connectorVaultKey(id, userId);
   const connected = Boolean(ctx.secretVault.getNamed(key));
   const account =
-    scope === "team" && opts.teamId
-      ? ctx.getTeamConnectorAccounts(opts.teamId)[id]
-      : scope === "personal" && opts.userId
-        ? ctx.getPersonalConnectorAccounts(opts.userId)[id]
-        : ctx.getConnectorAccounts()[id];
+    id === "slack"
+      ? ctx.getConnectorAccounts().slack
+      : ctx.getPersonalConnectorAccounts(userId)[id];
   return connected && account ? { connected, account } : { connected };
 }
 
@@ -290,46 +260,29 @@ export async function handlePublicSetupRoutes(
   }
 
   if (method === "GET" && path === "/api/connectors/status") {
-    const scope = parseConnectorScope(url?.searchParams.get("scope"));
-    let userId: string | undefined;
-    let teamId: string | undefined;
-    if (scope === "team") {
-      const rawTeam = url?.searchParams.get("teamId")?.trim() ?? "";
-      if (!rawTeam || !teamSlug(rawTeam)) {
-        sendJson(res, 400, { error: "team_required" });
-        return true;
-      }
-      if (!requireTeamAccess(ctx, req, res, rawTeam)) {
-        return true;
-      }
-      teamId = rawTeam;
-    } else if (scope === "personal") {
-      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-      if (!caller) {
-        return true;
-      }
-      userId = caller.userId;
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
+      return true;
     }
     const connected = Object.fromEntries(
       DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [
         id,
-        connectorStatusEntry(ctx, id, scope, {
-          ...(userId ? { userId } : {}),
-          ...(teamId ? { teamId } : {}),
-        }),
+        connectorStatusEntry(ctx, id, caller.userId),
       ]),
     );
     sendJson(res, 200, {
-      ...(scope !== "service" ? { scope } : {}),
-      ...(teamId ? { teamId } : {}),
-      ...(userId ? { userId } : {}),
+      userId: caller.userId,
       connected,
     });
     return true;
   }
 
   if (method === "GET" && path === "/api/mcp/servers") {
-    sendJson(res, 200, { presets: MCP_PRESETS, servers: ctx.getMcpServers() });
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
+      return true;
+    }
+    sendJson(res, 200, { presets: MCP_PRESETS, servers: ctx.getMcpServers(caller.userId) });
     return true;
   }
 
@@ -721,30 +674,11 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/connectors/test") {
-    const body = await readJson(req);
-    const scope = parseConnectorScope(body.scope);
-    let userId: string | undefined;
-    let teamId: string | undefined;
-    if (scope === "team") {
-      const rawTeam = typeof body.teamId === "string" ? body.teamId.trim() : "";
-      if (!rawTeam || !teamSlug(rawTeam)) {
-        sendJson(res, 400, { error: "team_required" });
-        return true;
-      }
-      if (!requireTeamAccess(ctx, req, res, rawTeam)) {
-        return true;
-      }
-      teamId = rawTeam;
-    } else if (scope === "personal") {
-      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-      if (!caller) {
-        return true;
-      }
-      userId = caller.userId;
-    } else if (!requireRole(ctx, req, res, ["admin"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
       return true;
     }
-
+    const body = await readJson(req);
     const plugin =
       typeof body.connector === "string"
         ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
@@ -754,9 +688,16 @@ export async function handleMutatingSetupRoutes(
       return true;
     }
     const connector: OrgConnectorId = plugin.id;
+    if (connector === "slack" && !requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
     const mode = body.mode === "cli" ? "cli" : "token";
     let token = typeof body.token === "string" ? body.token.trim() : "";
     if (connector === "github" && mode === "cli") {
+      // The host's gh login belongs to the admin who runs this machine, never to a teammate.
+      if (!requireRole(ctx, req, res, ["admin"])) {
+        return true;
+      }
       const cliToken = await ctx.readGitHubCliToken();
       if (!cliToken) {
         sendJson(res, 200, {
@@ -769,71 +710,35 @@ export async function handleMutatingSetupRoutes(
     }
     const result = await testOrgConnector(connector, token, ctx.fetchImpl);
     if (result.healthy) {
-      const vaultKey = connectorVaultKey(connector, scope, {
-        ...(userId ? { userId } : {}),
-        ...(teamId ? { teamId } : {}),
-      });
+      const vaultKey = connectorVaultKey(connector, caller.userId);
       ctx.secretVault.setNamed(vaultKey, token);
-      if (scope === "team" && teamId) {
-        const slug = teamSlug(teamId);
-        ctx.setTeamConnectorAccount(teamId, connector, result.account);
-        ctx.persist();
-        await ctx.bus.publish({
-          topic: "connector.connected",
-          sourcePrincipal: `team/${slug}`,
-          targetScope: `team/${slug}`,
-          payload: {
-            scope: "team",
-            teamId,
-            teamSlug: slug,
-            connector,
-            ...(result.account ? { account: result.account } : {}),
-          },
-        });
-      } else if (scope === "personal" && userId) {
-        ctx.setPersonalConnectorAccount(userId, connector, result.account);
-        syncPersonalMemberConnector(ctx, userId, connector, true);
-        ctx.persist();
-        await ctx.bus.publish({
-          topic: "connector.connected",
-          sourcePrincipal: `user/${userId}`,
-          targetScope: `personal/${userId}`,
-          payload: {
-            scope: "personal",
-            ownerUserId: userId,
-            connector,
-            ...(result.account ? { account: result.account } : {}),
-          },
-        });
-      } else {
-        ctx.setConnectorAccount(connector, result.account);
-        if (connector === "slack") {
-          const directory = await fetchSlackDirectory(token, ctx.fetchImpl);
-          if (directory.members.length > 0) {
-            const state = ctx.getState();
-            let linkedAny = false;
-            const nextMembers = state.orgMembers.map((m) => {
-              if (m.slackUserId) {
-                return m;
-              }
-              const match = directory.members.find(
-                (sm) =>
-                  (sm.email && m.email && sm.email.toLowerCase() === m.email.toLowerCase()) ||
-                  sm.name.trim().toLowerCase() === m.name.trim().toLowerCase(),
-              );
-              if (!match) {
-                return m;
-              }
-              linkedAny = true;
-              return {
-                ...m,
-                slackUserId: match.slackUserId,
-                ...(!m.email && match.email ? { email: match.email } : {}),
-              };
-            });
-            if (linkedAny) {
-              ctx.setState({ ...state, orgMembers: nextMembers });
+      if (connector === "slack") {
+        ctx.setConnectorAccount("slack", result.account);
+        const directory = await fetchSlackDirectory(token, ctx.fetchImpl);
+        if (directory.members.length > 0) {
+          const state = ctx.getState();
+          let linkedAny = false;
+          const nextMembers = state.orgMembers.map((m) => {
+            if (m.slackUserId) {
+              return m;
             }
+            const match = directory.members.find(
+              (sm) =>
+                (sm.email && m.email && sm.email.toLowerCase() === m.email.toLowerCase()) ||
+                sm.name.trim().toLowerCase() === m.name.trim().toLowerCase(),
+            );
+            if (!match) {
+              return m;
+            }
+            linkedAny = true;
+            return {
+              ...m,
+              slackUserId: match.slackUserId,
+              ...(!m.email && match.email ? { email: match.email } : {}),
+            };
+          });
+          if (linkedAny) {
+            ctx.setState({ ...state, orgMembers: nextMembers });
           }
         }
         ctx.persist();
@@ -843,13 +748,28 @@ export async function handleMutatingSetupRoutes(
           targetScope: "org",
           payload: {
             scope: "service",
-            connector,
+            connector: "slack",
             ...(result.account ? { account: result.account } : {}),
           },
         });
         if (ctx.getOrgMeta().initialized) {
-          ctx.wikiLibrarian.enqueueConnectorSync(connector);
+          ctx.wikiLibrarian.enqueueConnectorSync("slack");
         }
+      } else {
+        ctx.setPersonalConnectorAccount(caller.userId, connector, result.account);
+        syncPersonalMemberConnector(ctx, caller.userId, connector, true);
+        ctx.persist();
+        await ctx.bus.publish({
+          topic: "connector.connected",
+          sourcePrincipal: `user/${caller.userId}`,
+          targetScope: `personal/${caller.userId}`,
+          payload: {
+            scope: "personal",
+            ownerUserId: caller.userId,
+            connector,
+            ...(result.account ? { account: result.account } : {}),
+          },
+        });
       }
     }
     sendJson(res, 200, result);
@@ -857,30 +777,11 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/connectors/disconnect") {
-    const body = await readJson(req);
-    const scope = parseConnectorScope(body.scope);
-    let userId: string | undefined;
-    let teamId: string | undefined;
-    if (scope === "team") {
-      const rawTeam = typeof body.teamId === "string" ? body.teamId.trim() : "";
-      if (!rawTeam || !teamSlug(rawTeam)) {
-        sendJson(res, 400, { error: "team_required" });
-        return true;
-      }
-      if (!requireTeamAccess(ctx, req, res, rawTeam)) {
-        return true;
-      }
-      teamId = rawTeam;
-    } else if (scope === "personal") {
-      const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-      if (!caller) {
-        return true;
-      }
-      userId = caller.userId;
-    } else if (!requireRole(ctx, req, res, ["admin"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
       return true;
     }
-
+    const body = await readJson(req);
     const plugin =
       typeof body.connector === "string"
         ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
@@ -890,32 +791,30 @@ export async function handleMutatingSetupRoutes(
       return true;
     }
     const connector: OrgConnectorId = plugin.id;
-    const vaultKey = connectorVaultKey(connector, scope, {
-      ...(userId ? { userId } : {}),
-      ...(teamId ? { teamId } : {}),
-    });
+    if (connector === "slack" && !requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+    const vaultKey = connectorVaultKey(connector, caller.userId);
     const removed = ctx.secretVault.deleteNamed(vaultKey);
-    if (scope === "team" && teamId) {
-      ctx.setTeamConnectorAccount(teamId, connector, undefined);
-    } else if (scope === "personal" && userId) {
-      ctx.setPersonalConnectorAccount(userId, connector, undefined);
-      syncPersonalMemberConnector(ctx, userId, connector, false);
+    if (connector === "slack") {
+      ctx.setConnectorAccount("slack", undefined);
     } else {
-      ctx.setConnectorAccount(connector, undefined);
+      ctx.setPersonalConnectorAccount(caller.userId, connector, undefined);
+      syncPersonalMemberConnector(ctx, caller.userId, connector, false);
     }
     ctx.persist();
     sendJson(res, 200, {
       ok: true,
       disconnected: removed,
       connector,
-      scope,
-      ...(teamId ? { teamId } : {}),
+      scope: connector === "slack" ? "service" : "personal",
     });
     return true;
   }
 
   if (method === "POST" && path === "/api/mcp/servers") {
-    if (!requireRole(ctx, req, res, ["admin"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
       return true;
     }
     const body = await readJson(req);
@@ -935,18 +834,28 @@ export async function handleMutatingSetupRoutes(
     }
     try {
       const tools = await discoverMcpTools(urlStr, token, ctx.fetchImpl);
-      const secretId = token ? ctx.secretVault.setNamed(`mcp:${name}`, token) : undefined;
       const id = preset?.id ?? `mcp_${randomBytes(4).toString("hex")}`;
+      const serverSlug = id.replace(/[^a-zA-Z0-9_-]/g, "");
+      const connectorKey = `mcp:${serverSlug}`;
+      const vaultKey = `personal:${caller.userId}:${connectorKey}`;
+      if (token) {
+        ctx.secretVault.setNamed(vaultKey, token);
+      } else {
+        ctx.secretVault.deleteNamed(vaultKey);
+      }
       const serverEntry: ConnectedMcpServer = {
         id,
         name,
         logoId: preset?.logoId ?? "mcp",
         url: urlStr,
-        ...(secretId ? { secretId } : {}),
+        ...(token ? { secretId: connectorKey } : {}),
         status: "connected",
         tools,
       };
-      ctx.setMcpServers([...ctx.getMcpServers().filter((s) => s.id !== id), serverEntry]);
+      ctx.setMcpServers(caller.userId, [
+        ...ctx.getMcpServers(caller.userId).filter((s) => s.id !== id),
+        serverEntry,
+      ]);
       ctx.persist();
       sendJson(res, 201, { ok: true, server: serverEntry });
     } catch (err) {
@@ -960,7 +869,8 @@ export async function handleMutatingSetupRoutes(
 
   const mcpPermMatch = /^\/api\/mcp\/servers\/([^/]+)\/permissions$/.exec(path);
   if (method === "POST" && mcpPermMatch?.[1]) {
-    if (!requireRole(ctx, req, res, ["admin"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
+    if (!caller) {
       return true;
     }
     const serverId = decodeURIComponent(mcpPermMatch[1]);
@@ -976,12 +886,13 @@ export async function handleMutatingSetupRoutes(
       sendJson(res, 400, { error: "invalid_permission" });
       return true;
     }
-    const servers = ctx.getMcpServers();
+    const servers = ctx.getMcpServers(caller.userId);
     if (!servers.some((s) => s.id === serverId)) {
       sendJson(res, 404, { error: "mcp_server_not_found" });
       return true;
     }
     ctx.setMcpServers(
+      caller.userId,
       servers.map((s) =>
         s.id === serverId
           ? {

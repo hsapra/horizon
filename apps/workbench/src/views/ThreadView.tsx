@@ -54,6 +54,7 @@ interface ThreadViewProps {
   readonly thread: SessionThread;
   readonly crew: Crew | undefined;
   readonly owner: OrgMember | undefined;
+  readonly canSteer?: boolean;
   readonly runningLabel?: string;
   readonly pending?: boolean;
   readonly appliedNudges?: Readonly<Record<string, string>>;
@@ -64,6 +65,7 @@ export function ThreadView({
   thread,
   crew,
   owner,
+  canSteer = true,
   runningLabel,
   pending = false,
   appliedNudges,
@@ -80,7 +82,7 @@ export function ThreadView({
     }
     setDraft("");
     setSteerNext(false);
-    void onSend(clean, steerFlag ? { steer: true } : undefined);
+    void onSend(clean, canSteer && steerFlag ? { steer: true } : undefined);
   }
 
   return (
@@ -197,16 +199,20 @@ export function ThreadView({
           </button>
         </form>
         <div className="mt-2 flex items-center justify-between px-1 text-[12px] text-[var(--muted)]">
-          <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
-            <input
-              type="checkbox"
-              checked={steerNext}
-              onChange={(e) => setSteerNext(e.target.checked)}
-              disabled={pending}
-              className="h-3.5 w-3.5 accent-[var(--accent)]"
-            />
-            <span>Also steer running crew on next turn</span>
-          </label>
+          {canSteer ? (
+            <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+              <input
+                type="checkbox"
+                checked={steerNext}
+                onChange={(e) => setSteerNext(e.target.checked)}
+                disabled={pending}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              <span>Also steer running crew on next turn</span>
+            </label>
+          ) : (
+            <span>Read-only ask thread</span>
+          )}
           <span>Replies from live run &amp; memory</span>
         </div>
       </div>

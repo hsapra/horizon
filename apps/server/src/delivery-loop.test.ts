@@ -302,7 +302,10 @@ describe("Discovery-to-Delivery Loop & sandbox.devEnv permissions", () => {
 
     const patchRes = await fetch(`${base1}/api/crews/${encodeURIComponent(crewId)}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp1.adminToken}`,
+      },
       body: JSON.stringify({ devEnvironment }),
     });
     expect(patchRes.status).toBe(200);
@@ -321,7 +324,9 @@ describe("Discovery-to-Delivery Loop & sandbox.devEnv permissions", () => {
       await cp2.close();
     });
 
-    const stateRes = await fetch(`${base2}/api/state`);
+    const stateRes = await fetch(`${base2}/api/state`, {
+      headers: { authorization: `Bearer ${cp2.adminToken}` },
+    });
     expect(stateRes.status).toBe(200);
     const stateBody = (await stateRes.json()) as {
       crews: { id: string; devEnvironment?: typeof devEnvironment }[];

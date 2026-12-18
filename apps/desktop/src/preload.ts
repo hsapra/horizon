@@ -8,6 +8,7 @@ const bridge: DesktopBridge = {
   stopDaemon: () => ipcRenderer.invoke(CHANNELS.stopDaemon),
   openExternalUrl: (url) => ipcRenderer.invoke(CHANNELS.openExternalUrl, url),
   getMenuBarSummary: () => ipcRenderer.invoke(CHANNELS.getMenuBarSummary),
+  getSessionToken: () => ipcRenderer.invoke(CHANNELS.getSessionToken),
 };
 
 contextBridge.exposeInMainWorld("__HORIZON_DESKTOP__", bridge);

@@ -40,6 +40,9 @@ export interface ChatComposerProps {
   readonly onCrewChange: (crewId: string | null) => void;
   readonly mode: WorkspaceChatMode;
   readonly onModeChange: (mode: WorkspaceChatMode) => void;
+  readonly canSteerScopedCrew?: boolean;
+  readonly scopedOwnerName?: string;
+  readonly isAdmin?: boolean;
   readonly attachments: readonly WorkspaceChatAttachment[];
   readonly onAttachmentsChange: (next: readonly WorkspaceChatAttachment[]) => void;
   readonly pending: boolean;
@@ -58,6 +61,9 @@ export function ChatComposer(props: ChatComposerProps) {
     onCrewChange,
     mode,
     onModeChange,
+    canSteerScopedCrew = true,
+    scopedOwnerName,
+    isAdmin = false,
     attachments,
     onAttachmentsChange,
     pending,
@@ -126,18 +132,26 @@ export function ChatComposer(props: ChatComposerProps) {
   }
 
   const scopedCrew = crewId ? crews.find((c) => c.id === crewId) : undefined;
+  const nonOwnerScoped = Boolean(scopedCrew && !canSteerScopedCrew);
+  const unownedReadOnly = nonOwnerScoped && !scopedOwnerName && !isAdmin;
   const placeholder =
     mode === "inspect"
       ? scopedCrew
         ? `Ask about ${scopedCrew.name}'s live run, traces, backlog, or spend…`
         : "Ask what any crew is doing, inspect traces, check spend, or review blockers…"
-      : mode === "guide"
-        ? scopedCrew
-          ? `Steer ${scopedCrew.name}, trigger a run, or resolve its open Inbox items…`
-          : "Nudge a crew, trigger a cycle, pause/resume, or resolve an Inbox item…"
-        : scopedCrew
-          ? `Change ${scopedCrew.name}'s budget, guardrails, autonomy, or roll back a patch…`
-          : "Update crew budgets, guardrails, autonomy, org spend cap, or model settings…";
+      : nonOwnerScoped
+        ? scopedOwnerName
+          ? `Suggest a change to ${scopedOwnerName} for ${scopedCrew?.name ?? "this crew"} (sent to their Inbox)…`
+          : isAdmin
+            ? `Pause ${scopedCrew?.name ?? "this crew"} as admin, or ask about its status…`
+            : `Ask about ${scopedCrew?.name ?? "this crew"}'s live run, traces, or spend…`
+        : mode === "guide"
+          ? scopedCrew
+            ? `Steer ${scopedCrew.name}, trigger a run, or resolve its open Inbox items…`
+            : "Nudge a crew, trigger a cycle, pause/resume, or resolve an Inbox item…"
+          : scopedCrew
+            ? `Change ${scopedCrew.name}'s budget, guardrails, autonomy, or roll back a patch…`
+            : "Update crew budgets, guardrails, autonomy, org spend cap, or model settings…";
 
   const canSend = Boolean(value.trim()) && !pending && !offline;
 
@@ -206,15 +220,20 @@ export function ChatComposer(props: ChatComposerProps) {
             >
               {MODES.map((m) => {
                 const active = mode === m.id;
+                const modeDisabled = pending || (unownedReadOnly && m.id !== "inspect");
+                const modeHint =
+                  nonOwnerScoped && m.id !== "inspect" && scopedOwnerName
+                    ? `Send a suggestion to ${scopedOwnerName}'s Inbox`
+                    : m.hint;
                 return (
                   <button
                     key={m.id}
                     type="button"
                     aria-pressed={active}
-                    title={m.hint}
-                    disabled={pending}
+                    title={modeHint}
+                    disabled={modeDisabled}
                     onClick={() => onModeChange(m.id)}
-                    className={`rounded-[6px] px-2.5 py-1 transition-colors duration-150 ${
+                    className={`rounded-[6px] px-2.5 py-1 transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
                       active
                         ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-ink)]"
                         : "text-[var(--muted)] hover:text-[var(--ink)]"

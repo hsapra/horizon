@@ -11,10 +11,12 @@ import { fetchSlackDirectory, updateSlackInboxMessage } from "../slack-bridge.js
 import {
   type InvitePayload,
   type RouteContext,
+  canMutateCrew,
   readJson,
   requireRole,
   sendJson,
 } from "./context.js";
+import { STEERING_SUGGESTION_ID_PREFIX, applyLiveSteeringNudge } from "./crews.js";
 
 function roleLabelFor(role: SessionRole): string {
   return role === "admin" ? "Org Admin" : role === "builder" ? "Crew Builder" : "Team Member";
@@ -62,31 +64,12 @@ function ensureOrgTeams(ctx: RouteContext, incoming: readonly string[]): readonl
   return merged;
 }
 
-function resolveWikiCaller(
-  ctx: RouteContext,
-  req: IncomingMessage,
-  defaultTeams: readonly string[],
-): WikiCaller {
+function resolveWikiCaller(ctx: RouteContext, req: IncomingMessage): WikiCaller {
   const caller = ctx.resolveCaller(req);
   if (caller) {
     return { userId: caller.userId, teamIds: [...caller.teams] };
   }
-  if (ctx.requireAuth) {
-    return { teamIds: [] };
-  }
-  const userId = req.headers["x-horizon-user"];
-  const teamsHeader = req.headers["x-horizon-teams"];
-  const teamIds =
-    typeof teamsHeader === "string"
-      ? teamsHeader
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [...defaultTeams];
-  return {
-    ...(typeof userId === "string" && userId ? { userId } : {}),
-    teamIds,
-  };
+  return { teamIds: [] };
 }
 
 function formatExternalResult(result: unknown): string {
@@ -148,6 +131,16 @@ export async function resolveInboxItemServerSide(
   let state = ctx.getState();
   const item = state.inbox.find((i) => i.id === input.itemId);
   const crew = item ? state.crews.find((c) => c.id === item.crewId) : undefined;
+  if (crew && !canMutateCrew(crew, { userId: input.actorUserId, role: "member" }, "steer")) {
+    return {
+      ok: false,
+      status: 403,
+      error: "not_crew_owner",
+      message: "Only the crew owner can approve or resolve Inbox items for this crew.",
+    };
+  }
+  const isSteeringSuggestion = Boolean(item?.id.startsWith(STEERING_SUGGESTION_ID_PREFIX));
+  const wasOpen = item?.status === "open";
 
   let executedWrite: ExecutedWriteOutcome | null = null;
   if (decision === "approve" && ctx.pendingWrites.has(input.itemId)) {
@@ -159,7 +152,7 @@ export async function resolveInboxItemServerSide(
         pendingWrites: ctx.pendingWrites,
         store: ctx.store,
         secretVault: ctx.secretVault,
-        mcpServers: ctx.getMcpServers(),
+        mcpServers: ctx.getMcpServers(crew?.ownerId),
         fetchImpl: ctx.fetchImpl,
         nowMs: ctx.nowMs,
       });
@@ -240,6 +233,20 @@ export async function resolveInboxItemServerSide(
 
   ctx.setState(state);
   ctx.persist();
+
+  if (item && isSteeringSuggestion && wasOpen && decision !== "reject") {
+    await applyLiveSteeringNudge(
+      ctx,
+      item.crewId,
+      item.proposedAction,
+      `Approved suggestion in ${sourceLabel}`,
+      {
+        actorUserId: input.actorUserId,
+        actorName: input.actorName,
+        source: input.source ?? "workbench",
+      },
+    );
+  }
 
   if (item) {
     const crewDir = join(ctx.dataDir, "crews", crewSlug(item.crewId));
@@ -323,7 +330,7 @@ export async function resolveInboxItemServerSide(
         : {}),
     },
   });
-  if (item) {
+  if (item && !isSteeringSuggestion) {
     ctx.daemon.wake(item.crewId);
   }
 
@@ -346,13 +353,13 @@ export async function handlePublicOrgRoutes(
 ): Promise<boolean> {
   if (method === "GET" && path === "/api/wiki/search") {
     const q = url.searchParams.get("q") ?? "";
-    const hits = ctx.wiki.search(q, resolveWikiCaller(ctx, req, []));
+    const hits = ctx.wiki.search(q, resolveWikiCaller(ctx, req));
     sendJson(res, 200, { hits });
     return true;
   }
 
   if (method === "GET" && path === "/api/wiki/pages") {
-    const caller = resolveWikiCaller(ctx, req, ctx.getOrgMeta().teams);
+    const caller = resolveWikiCaller(ctx, req);
     const pages = ctx.wiki.listPages(caller);
     const lint = ctx.wiki.lint(caller);
     const log = ctx.wiki.readLog(30);
@@ -368,7 +375,7 @@ export async function handlePublicOrgRoutes(
       return true;
     }
     try {
-      const page = ctx.wiki.readPage(reqPath, resolveWikiCaller(ctx, req, ctx.getOrgMeta().teams));
+      const page = ctx.wiki.readPage(reqPath, resolveWikiCaller(ctx, req));
       if (!page) {
         sendJson(res, 404, { error: "not_found" });
         return true;
@@ -609,10 +616,11 @@ export async function handleMutatingOrgRoutes(
   }
 
   if (method === "POST" && path === "/api/wiki/bootstrap") {
-    if (!requireRole(ctx, req, res, ["admin", "builder"])) {
+    const caller = requireRole(ctx, req, res, ["admin", "builder"]);
+    if (!caller) {
       return true;
     }
-    const result = await ctx.wikiLibrarian.bootstrap();
+    const result = await ctx.wikiLibrarian.bootstrap(caller.userId);
     sendJson(res, 200, { ok: true, ...result });
     return true;
   }

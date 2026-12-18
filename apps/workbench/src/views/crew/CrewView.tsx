@@ -8,7 +8,7 @@ import {
   crewStatus,
 } from "@horizon/core";
 import { useState } from "react";
-import type { ControlPlane } from "../../api/controlPlane";
+import type { ControlPlane, InviteRole } from "../../api/controlPlane";
 import { CrewEmblem, MODE_LABEL } from "../../components/CrewEmblem";
 import { Tabs } from "../../components/Tabs";
 import { CREW_TAB_LABEL, type CrewTab } from "../../shell/route";
@@ -39,6 +39,8 @@ interface CrewViewProps {
   readonly crew: Crew;
   readonly tab: CrewTab;
   readonly threads: readonly SessionThread[];
+  readonly activeUserId: string;
+  readonly activeUserRole: InviteRole;
   readonly onTabChange: (tab: CrewTab) => void;
   readonly actions: CrewActions;
   readonly api?: ControlPlane;
@@ -51,6 +53,8 @@ export function CrewView({
   crew,
   tab,
   threads,
+  activeUserId,
+  activeUserRole,
   onTabChange,
   actions,
   api,
@@ -65,6 +69,13 @@ export function CrewView({
   const ownerMember = crew.ownerId
     ? state.orgMembers.find((m) => m.id === crew.ownerId)
     : undefined;
+  const isOwner = Boolean(crew.ownerId && crew.ownerId === activeUserId);
+  const isAdmin = activeUserRole === "admin";
+  const isUnowned = !crew.ownerId?.trim();
+  const canSteer = isOwner;
+  const canPause = isOwner || isAdmin;
+  const canArchive = isOwner || isAdmin;
+  const canAssignOwner = isOwner || (isAdmin && isUnowned);
 
   function openTraces(sessionId?: string) {
     setFocusSessionId(sessionId ?? null);
@@ -72,46 +83,61 @@ export function CrewView({
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1080px] px-8 pt-7 pb-16">
-      <header className="flex items-start gap-4">
+    <div className="mx-auto w-full max-w-[1080px] px-4 pt-7 pb-16 sm:px-8">
+      <header className="flex flex-wrap items-start gap-4">
         <CrewEmblem crew={crew} size={40} />
         <div className="min-w-0 flex-1">
           <h1 className="text-[19px] font-semibold tracking-[-0.01em]">{crew.name}</h1>
           <p className="tabular-nums mt-0.5 text-[13px] text-[var(--muted)]">
             {MODE_LABEL[crewMode(crew)]}
-            {ownerMember ? ` · Owner: ${ownerMember.name}` : ""}
+            {ownerMember ? ` · Owner: ${ownerMember.name}` : " · Unowned"}
             {(crew.channels?.length ?? 0) > 0 ? ` · ${crew.channels?.join(", ")}` : ""}
           </p>
         </div>
-        <StatusMenu crew={crew} onChange={actions.onStatus} />
+        <StatusMenu
+          crew={crew}
+          onChange={actions.onStatus}
+          canSteer={canSteer}
+          canPause={canPause}
+        />
       </header>
 
       {status !== "active" ? (
         <p className="mt-4 flex items-center justify-between gap-4 border-y border-[var(--border)] py-2 text-[13px] text-[var(--ink-secondary)]">
-          {status === "paused"
-            ? "Paused. Nothing runs until you resume."
-            : "Dry run. It drafts everything and sends nothing."}
-          <button
-            type="button"
-            onClick={() => actions.onStatus("active")}
-            className="shrink-0 font-medium text-[var(--ink)] hover:underline"
-          >
-            {status === "paused" ? "Resume" : "Go active"}
-          </button>
+          <span>
+            {status === "paused"
+              ? canSteer
+                ? "Paused. Nothing runs until you resume."
+                : ownerMember
+                  ? `Paused. Only ${ownerMember.name} can resume.`
+                  : "Paused. Assign an owner before resuming."
+              : "Dry run. It drafts everything and sends nothing."}
+          </span>
+          {canSteer ? (
+            <button
+              type="button"
+              onClick={() => actions.onStatus("active")}
+              className="shrink-0 font-medium text-[var(--ink)] hover:underline"
+            >
+              {status === "paused" ? "Resume" : "Go active"}
+            </button>
+          ) : null}
         </p>
       ) : null}
 
       <div className="glass-sheet mt-6">
-        <Tabs
-          label={`${crew.name} sections`}
-          active={tab}
-          onChange={onTabChange}
-          tabs={[
-            { id: "live", label: CREW_TAB_LABEL.live, count: waiting.length || undefined },
-            { id: "controls", label: CREW_TAB_LABEL.controls },
-            { id: "runs", label: CREW_TAB_LABEL.runs },
-          ]}
-        />
+        <div className="overflow-x-auto">
+          <Tabs
+            label={`${crew.name} sections`}
+            active={tab}
+            onChange={onTabChange}
+            tabs={[
+              { id: "live", label: CREW_TAB_LABEL.live, count: waiting.length || undefined },
+              { id: "controls", label: CREW_TAB_LABEL.controls },
+              { id: "runs", label: CREW_TAB_LABEL.runs },
+            ]}
+          />
+        </div>
         <div className="mt-6">
           {tab === "live" ? (
             <LiveTab
@@ -120,6 +146,8 @@ export function CrewView({
               running={state.workingNow.filter((w) => w.crewId === crew.id)}
               upcoming={state.upcoming.filter((u) => u.crewId === crew.id)}
               threads={threads}
+              canSteer={canSteer}
+              {...(ownerMember ? { ownerName: ownerMember.name } : {})}
               onNudge={actions.onNudge}
               onClearNudge={actions.onClearNudge}
               onTarget={actions.onTarget}
@@ -141,6 +169,10 @@ export function CrewView({
               pools={state.sandboxPools}
               defaultPoolId={state.defaultSandboxPoolId}
               scenarios={state.refiningScenarios.filter((s) => s.crewId === crew.id)}
+              canSteer={canSteer}
+              canAssignOwner={canAssignOwner}
+              canArchive={canArchive}
+              isAdmin={isAdmin}
               {...(api ? { api } : {})}
               offline={offline}
               actions={actions}
@@ -152,6 +184,7 @@ export function CrewView({
               artifacts={state.artifacts.filter((a) => a.crewId === crew.id)}
               proposals={state.metaProposals.filter((p) => p.crewId === crew.id)}
               replayCases={(state.replayCases ?? []).filter((c) => c.crewId === crew.id)}
+              canSteer={canSteer}
               onRollbackPatch={actions.onRollbackPatch}
               onRollbackCanary={actions.onRollbackCanary}
               onRunMetaLoop={actions.onRunMetaLoop}

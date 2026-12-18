@@ -107,7 +107,6 @@ async function bootAuthServer(opts?: {
   const ownsDir = !opts?.dataDir;
   const cp: HorizonControlPlane = createHorizonControlPlane({
     dataDir,
-    requireAuth: true,
     skipCliProbes: true,
     ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
   });
@@ -130,7 +129,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url1 = await cp1.listen(0);
@@ -202,7 +200,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     await cp1.close();
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url2 = await cp2.listen(0);
@@ -387,10 +384,10 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     expect(
       (
-        await fetch(`${baseUrl}/api/oauth/start`, {
+        await fetch(`${baseUrl}/api/connectors/test`, {
           method: "POST",
           headers: authHeaders(bob.token),
-          body: JSON.stringify({ providerId: "google", scope: "service" }),
+          body: JSON.stringify({ connector: "slack", token: "xoxb-bob" }),
         })
       ).status,
     ).toBe(403);
@@ -665,7 +662,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url1 = await cp1.listen(0);
@@ -739,7 +735,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url2 = await cp2.listen(0);
@@ -857,7 +852,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url1 = await cp1.listen(0);
@@ -914,11 +908,13 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     });
     expect(carolDeniedTeam.status).toBe(403);
 
-    // Carol cannot access Sales team connectors yet (403 team_access_denied)
-    const carolSalesBefore = await fetch(`${url1}/api/connectors/status?scope=team&teamId=Sales`, {
+    // Carol (member) cannot create crews yet (403)
+    const carolCrewBefore = await fetch(`${url1}/api/crews`, {
+      method: "POST",
       headers: authHeaders(carolJoin.sessionToken),
+      body: JSON.stringify({ crew: makeTestCrew("crew/carol-test", "Carol Crew") }),
     });
-    expect(carolSalesBefore.status).toBe(403);
+    expect(carolCrewBefore.status).toBe(403);
 
     // Admin reassigns Carol to Sales + builder role -> takes effect IMMEDIATELY on live session!
     const patchRes = await fetch(`${url1}/api/org/members/${encodeURIComponent(added.member.id)}`, {
@@ -939,16 +935,17 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(carolMe.session.role).toBe("builder");
     expect(carolMe.session.teams).toContain("Sales");
 
-    const carolSalesAfter = await fetch(`${url1}/api/connectors/status?scope=team&teamId=Sales`, {
+    const carolCrewAfter = await fetch(`${url1}/api/crews`, {
+      method: "POST",
       headers: authHeaders(carolJoin.sessionToken),
+      body: JSON.stringify({ crew: makeTestCrew("crew/carol-test", "Carol Crew") }),
     });
-    expect(carolSalesAfter.status).toBe(200);
+    expect(carolCrewAfter.status).toBe(201);
 
     // Restart control plane -> teams, Carol's assignment, and updated session survive
     await cp1.close();
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
     });
     const url2 = await cp2.listen(0);
@@ -980,21 +977,21 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(carolAfterDelete.status).toBe(401);
   });
 
-  it("enforces strict team ACL across token connectors, OAuth connectors, and SSE streams", async () => {
+  it("enforces per-user isolation on token & OAuth connectors and strict team ACL on SSE streams", async () => {
     const fakeFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes("api.github.com/user")) {
         const auth = new Headers(init?.headers).get("authorization") ?? "";
-        if (auth.includes("ghp_sales_team_token")) {
-          return new Response(JSON.stringify({ login: "sales-bot" }), { status: 200 });
+        if (auth.includes("ghp_alice_personal_token")) {
+          return new Response(JSON.stringify({ login: "alice-gh" }), { status: 200 });
         }
         return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
       }
       if (url.includes("oauth2.googleapis.com/token")) {
         return new Response(
           JSON.stringify({
-            access_token: "tok_sales_google",
-            refresh_token: "ref_sales_google",
+            access_token: "tok_alice_google",
+            refresh_token: "ref_alice_google",
             expires_in: 3600,
             token_type: "Bearer",
           }),
@@ -1002,7 +999,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
         );
       }
       if (url.includes("/userinfo")) {
-        return new Response(JSON.stringify({ email: "sales-team@acme.com" }), { status: 200 });
+        return new Response(JSON.stringify({ email: "alice@acme.com" }), { status: 200 });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     };
@@ -1024,10 +1021,8 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       team: "Engineering",
     });
 
-    // Unauthenticated call to team OAuth providers must return 401 (never bootstrap-public)
-    expect((await fetch(`${baseUrl}/api/oauth/providers?scope=team&teamId=Sales`)).status).toBe(
-      401,
-    );
+    // Unauthenticated call to OAuth providers must return 401
+    expect((await fetch(`${baseUrl}/api/oauth/providers`)).status).toBe(401);
 
     // Admin configures Google OAuth client once
     await fetch(`${baseUrl}/api/oauth/config`, {
@@ -1040,96 +1035,65 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       }),
     });
 
-    // Alice (Sales) connects a Sales team GitHub token connector
-    const connectSalesGh = await fetch(`${baseUrl}/api/connectors/test`, {
+    // Alice connects GitHub (even if a legacy team scope is sent, it saves strictly to Alice's personal key)
+    const connectAliceGh = await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
       headers: authHeaders(alice1.token),
       body: JSON.stringify({
         connector: "github",
-        token: "ghp_sales_team_token",
-        scope: "team",
-        teamId: "Sales",
+        token: "ghp_alice_personal_token",
       }),
     });
-    expect(connectSalesGh.status).toBe(200);
-    expect(((await connectSalesGh.json()) as { healthy: boolean }).healthy).toBe(true);
+    expect(connectAliceGh.status).toBe(200);
+    expect(((await connectAliceGh.json()) as { healthy: boolean }).healthy).toBe(true);
+    expect(cp.secretVault.getNamed(`personal:${alice1.userId}:github`)).toBe(
+      "ghp_alice_personal_token",
+    );
+    expect(cp.secretVault.getNamed("github")).toBeUndefined();
 
-    // Alice (Sales) connects a Sales team Google OAuth account
-    const startTeamOAuth = await fetch(`${baseUrl}/api/oauth/start`, {
+    // Alice connects Google OAuth
+    const startOAuth = await fetch(`${baseUrl}/api/oauth/start`, {
       method: "POST",
       headers: authHeaders(alice1.token),
-      body: JSON.stringify({ providerId: "google", scope: "team", teamId: "Sales" }),
+      body: JSON.stringify({ providerId: "google" }),
     });
-    expect(startTeamOAuth.status).toBe(200);
-    const { state: oauthState } = (await startTeamOAuth.json()) as { state: string };
+    expect(startOAuth.status).toBe(200);
+    const { state: oauthState } = (await startOAuth.json()) as { state: string };
     const cbRes = await fetch(
-      `${baseUrl}/api/oauth/google/callback?code=sales_code&state=${encodeURIComponent(oauthState)}`,
+      `${baseUrl}/api/oauth/google/callback?code=alice_code&state=${encodeURIComponent(oauthState)}`,
     );
     expect(cbRes.status).toBe(200);
 
-    // Sam (Sales teammate) can view BOTH Sales token connectors and Sales OAuth accounts
-    const samStatus = await fetch(`${baseUrl}/api/connectors/status?scope=team&teamId=Sales`, {
-      headers: authHeaders(alice2.token),
-    });
-    expect(samStatus.status).toBe(200);
-    const samStatusBody = (await samStatus.json()) as {
-      connected: { github: { connected: boolean; account?: string } };
-    };
-    expect(samStatusBody.connected.github).toMatchObject({
-      connected: true,
-      account: "sales-bot",
-    });
+    // Alice sees her own GitHub and Google accounts
+    const aliceStatus = (await (
+      await fetch(`${baseUrl}/api/connectors/status`, { headers: authHeaders(alice1.token) })
+    ).json()) as { connected: { github: { connected: boolean; account?: string } } };
+    expect(aliceStatus.connected.github).toMatchObject({ connected: true, account: "alice-gh" });
 
-    const samOAuth = await fetch(`${baseUrl}/api/oauth/providers?scope=team&teamId=Sales`, {
-      headers: authHeaders(alice2.token),
-    });
-    expect(samOAuth.status).toBe(200);
-    const samOAuthBody = (await samOAuth.json()) as {
-      providers: { id: string; accounts: { email: string }[] }[];
-    };
-    expect(samOAuthBody.providers.find((p) => p.id === "google")?.accounts[0]?.email).toBe(
-      "sales-team@acme.com",
-    );
+    // Sam (same team) and Bob (other team) do NOT see Alice's GitHub or Google connections
+    for (const other of [alice2, bob]) {
+      const otherStatus = (await (
+        await fetch(`${baseUrl}/api/connectors/status`, { headers: authHeaders(other.token) })
+      ).json()) as { connected: { github: { connected: boolean } } };
+      expect(otherStatus.connected.github.connected).toBe(false);
 
-    // Bob (Engineering) gets strict 403 team_access_denied on EVERY Sales team endpoint
-    const bobChecks = [
-      fetch(`${baseUrl}/api/connectors/status?scope=team&teamId=Sales`, {
-        headers: authHeaders(bob.token),
-      }),
-      fetch(`${baseUrl}/api/connectors/test`, {
-        method: "POST",
-        headers: authHeaders(bob.token),
-        body: JSON.stringify({
-          connector: "github",
-          token: "ghp_sales_team_token",
-          scope: "team",
-          teamId: "Sales",
-        }),
-      }),
-      fetch(`${baseUrl}/api/connectors/disconnect`, {
-        method: "POST",
-        headers: authHeaders(bob.token),
-        body: JSON.stringify({ connector: "github", scope: "team", teamId: "Sales" }),
-      }),
-      fetch(`${baseUrl}/api/oauth/providers?scope=team&teamId=Sales`, {
-        headers: authHeaders(bob.token),
-      }),
-      fetch(`${baseUrl}/api/oauth/start`, {
-        method: "POST",
-        headers: authHeaders(bob.token),
-        body: JSON.stringify({ providerId: "google", scope: "team", teamId: "Sales" }),
-      }),
-      fetch(`${baseUrl}/api/oauth/google/disconnect`, {
-        method: "POST",
-        headers: authHeaders(bob.token),
-        body: JSON.stringify({ scope: "team", teamId: "Sales" }),
-      }),
-    ];
-    for (const reqPromise of bobChecks) {
-      const res = await reqPromise;
-      expect(res.status).toBe(403);
-      expect(await res.json()).toMatchObject({ error: "team_access_denied", teamId: "Sales" });
+      const otherOAuth = (await (
+        await fetch(`${baseUrl}/api/oauth/providers`, { headers: authHeaders(other.token) })
+      ).json()) as { providers: { id: string; accounts: { email: string }[] }[] };
+      expect(otherOAuth.providers.find((p) => p.id === "google")?.accounts).toEqual([]);
     }
+
+    // Bob disconnecting GitHub does NOT disconnect Alice's personal GitHub
+    const bobDisc = await fetch(`${baseUrl}/api/connectors/disconnect`, {
+      method: "POST",
+      headers: authHeaders(bob.token),
+      body: JSON.stringify({ connector: "github" }),
+    });
+    expect(bobDisc.status).toBe(200);
+    expect(((await bobDisc.json()) as { disconnected: boolean }).disconnected).toBe(false);
+    expect(cp.secretVault.getNamed(`personal:${alice1.userId}:github`)).toBe(
+      "ghp_alice_personal_token",
+    );
 
     // Team SSE isolation: team/sales events reach Alice (Sales) & Admin, NEVER Bob (Engineering)
     const acAlice = new AbortController();
@@ -1196,7 +1160,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     expect(sBob).not.toContain("sales-only-evt-777");
   });
 
-  it("scopes crew runtime connector credentials strictly to sharedTeams and never leaks other teams", async () => {
+  it("scopes crew runtime connector credentials strictly to ownerId personal keys and never borrows org, team, or other users' tokens", async () => {
     const seenTokens: string[] = [];
     const fakeFetch: typeof fetch = async (_input, init) => {
       const auth = new Headers(init?.headers).get("authorization") ?? "";
@@ -1205,61 +1169,97 @@ describe("multi-user session isolation & RBAC enforcement", () => {
     };
 
     const { cp } = await bootAuthServer({ fetchImpl: fakeFetch });
-    cp.secretVault.setNamed("team:engineering:github", "ghp_eng_only_secret");
-    cp.secretVault.setNamed("team:sales:github", "ghp_sales_only_secret");
+    cp.secretVault.setNamed("personal:usr_alice:github", "ghp_alice_only_secret");
+    cp.secretVault.setNamed("personal:usr_bob:github", "ghp_bob_only_secret");
+    cp.secretVault.setNamed("github", "ghp_org_admin_secret");
+    cp.secretVault.setNamed("team:operations:github", "ghp_ops_team_secret");
 
-    const engCrew = makeTestCrew("crew/eng-only", "Eng Crew");
-    const opsCrew: Crew = {
-      ...makeTestCrew("crew/ops-only", "Ops Crew"),
-      access: { ...makeTestCrew("crew/ops-only", "Ops Crew").access, sharedTeams: ["Operations"] },
+    const aliceCrew: Crew = {
+      ...makeTestCrew("crew/alice-only", "Alice Crew"),
+      ownerId: "usr_alice",
+    };
+    const unownedCrew: Crew = {
+      ...makeTestCrew("crew/no-owner", "Unowned Crew"),
+      access: {
+        ...makeTestCrew("crew/no-owner", "Unowned Crew").access,
+        sharedTeams: ["Operations"],
+      },
+    };
+    const charlieCrew: Crew = {
+      ...makeTestCrew("crew/charlie-only", "Charlie Crew"),
+      ownerId: "usr_charlie",
+      access: {
+        ...makeTestCrew("crew/charlie-only", "Charlie Crew").access,
+        sharedTeams: ["Operations"],
+      },
     };
 
-    // Engineering crew discovers github tools and injects Engineering secret (never Sales)
-    const engTools = buildLiveConnectorTools({
+    // Alice's crew discovers github tools and injects Alice's personal secret (never Bob's or org)
+    const aliceTools = buildLiveConnectorTools({
       secretVault: cp.secretVault,
       mcpServers: [],
       fetchImpl: fakeFetch,
-      teamIds: engCrew.access.sharedTeams,
+      userId: aliceCrew.ownerId,
     });
-    const listIssues = engTools.get("github.listIssues");
+    const listIssues = aliceTools.get("github.listIssues");
     expect(listIssues).toBeDefined();
 
     if (listIssues) {
       const invoked = await invokeLiveTool({
         def: listIssues.def,
-        runId: "run_eng_1",
-        crew: engCrew,
-        crewId: engCrew.id,
+        runId: "run_alice_1",
+        crew: aliceCrew,
+        crewId: aliceCrew.id,
         args: { repo: "acme/app" },
         secretVault: cp.secretVault,
         nowSec: Math.floor(Date.now() / 1000),
-        teamIds: engCrew.access.sharedTeams,
+        userId: aliceCrew.ownerId,
       });
       expect(invoked.ok).toBe(true);
-      expect(seenTokens).toEqual(["Bearer ghp_eng_only_secret"]);
+      expect(seenTokens).toEqual(["Bearer ghp_alice_only_secret"]);
     }
 
-    // Operations crew has no org secret and no Operations team secret -> zero github tools!
-    const opsTools = buildLiveConnectorTools({
+    // Charlie has no personal github secret (even though org and Operations team secrets exist) -> zero github tools!
+    const charlieTools = buildLiveConnectorTools({
       secretVault: cp.secretVault,
       mcpServers: [],
       fetchImpl: fakeFetch,
-      teamIds: opsCrew.access.sharedTeams,
+      userId: charlieCrew.ownerId,
     });
-    expect(opsTools.has("github.listIssues")).toBe(false);
+    expect(charlieTools.has("github.listIssues")).toBe(false);
+
+    // Crew with no ownerId fails closed -> zero github tools!
+    const unownedTools = buildLiveConnectorTools({
+      secretVault: cp.secretVault,
+      mcpServers: [],
+      fetchImpl: fakeFetch,
+      ...(unownedCrew.ownerId ? { userId: unownedCrew.ownerId } : {}),
+    });
+    expect(unownedTools.has("github.listIssues")).toBe(false);
 
     if (listIssues) {
       const denied = await invokeLiveTool({
         def: listIssues.def,
-        runId: "run_ops_1",
-        crew: opsCrew,
-        crewId: opsCrew.id,
+        runId: "run_charlie_1",
+        crew: charlieCrew,
+        crewId: charlieCrew.id,
         args: { repo: "acme/app" },
         secretVault: cp.secretVault,
         nowSec: Math.floor(Date.now() / 1000),
-        teamIds: opsCrew.access.sharedTeams,
+        userId: charlieCrew.ownerId,
       });
       expect(denied).toEqual({ ok: false, error: "missing_credential:github" });
+
+      const deniedUnowned = await invokeLiveTool({
+        def: listIssues.def,
+        runId: "run_unowned_1",
+        crew: unownedCrew,
+        crewId: unownedCrew.id,
+        args: { repo: "acme/app" },
+        secretVault: cp.secretVault,
+        nowSec: Math.floor(Date.now() / 1000),
+      });
+      expect(deniedUnowned).toEqual({ ok: false, error: "missing_credential:github" });
     }
   });
 
@@ -1332,7 +1332,6 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const cp = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       skipCliProbes: true,
       fetchImpl: fakeFetch,
     });
@@ -1341,9 +1340,10 @@ describe("multi-user session isolation & RBAC enforcement", () => {
       await cp.close();
     });
 
-    // Configure Anthropic API key + org GitHub token + propose-mode crew
+    // Configure Anthropic API key + owner's personal GitHub token + propose-mode crew
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
     cp.secretVault.setNamed("llm:anthropic", "sk-ant-test");
-    cp.secretVault.setNamed("github", "ghp_test_token");
+    cp.secretVault.setNamed(`personal:${adminUserId}:github`, "ghp_test_token");
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
       headers: authHeaders(cp.adminToken),
@@ -1352,6 +1352,7 @@ describe("multi-user session isolation & RBAC enforcement", () => {
 
     const crew: Crew = {
       ...makeTestCrew("crew/inbox-dedup", "Inbox Dedup Crew"),
+      ownerId: adminUserId,
       autonomy: "propose",
     };
     const createRes = await fetch(`${baseUrl}/api/crews`, {

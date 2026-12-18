@@ -50,19 +50,13 @@ export function JoinView({ token, orgName, api, onTokenReady, onJoined }: JoinVi
     return (
       <div className="min-h-screen bg-[var(--bg)] px-6 py-12">
         <div className="mx-auto w-full max-w-[680px]">
-          <div className="flex items-baseline justify-between gap-4">
-            <div>
-              <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
-                Set up your personal connectors
-              </h1>
-              <p className="mt-1.5 text-[13.5px] text-[var(--muted)]">
-                Welcome, {session.name}. Connect your personal Google Workspace accounts (Gmail,
-                Calendar, Drive) for your private sub-session. Everything here is optional.
-              </p>
-            </div>
-            <span className="tabular-nums shrink-0 text-[12px] text-[var(--muted)]">
-              Step 2 of 2
-            </span>
+          <div>
+            <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
+              Connect your accounts
+            </h1>
+            <p className="mt-1.5 text-[13.5px] text-[var(--muted)]">
+              Crews you own act as you. Everything here is optional.
+            </p>
           </div>
 
           <div className="mt-6">
@@ -70,14 +64,12 @@ export function JoinView({ token, orgName, api, onTokenReady, onJoined }: JoinVi
               api={api}
               offline={false}
               activeUserId={session.userId}
-              activeUserName={session.name}
               activeUserRole={session.role}
-              hideOrgScope={session.role !== "admin"}
-              hideMcp
+              hideWorkspace
             />
           </div>
 
-          <div className="mt-8 flex items-center justify-end gap-2 border-t border-[var(--border)] pt-5">
+          <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
             <Button variant="ghost" disabled={finishing} onClick={() => void finish()}>
               Skip for now
             </Button>
@@ -94,12 +86,9 @@ export function JoinView({ token, orgName, api, onTokenReady, onJoined }: JoinVi
     <div className="flex min-h-screen items-start justify-center bg-[var(--bg)] px-6 pt-[14vh]">
       <div className="w-full max-w-[440px]">
         <HorizonLogo size={40} variant="tile" className="mb-4" />
-        <div className="flex items-baseline justify-between gap-4">
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
-            Join {orgName}
-          </h1>
-          <span className="tabular-nums text-[12px] text-[var(--muted)]">Step 1 of 2</span>
-        </div>
+        <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
+          Join {orgName}
+        </h1>
         {claims ? (
           <p className="tabular-nums mt-1.5 text-[13.5px] text-[var(--muted)]">
             Invited as <span className="text-[var(--ink)]">{ROLE_LABEL[claims.role]}</span> on the{" "}

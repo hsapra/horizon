@@ -47,6 +47,7 @@ import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oau
 import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import { handleMutatingSetupRoutes, handlePublicSetupRoutes } from "./routes/setup.js";
 import { handleWebhookAdminRoutes } from "./routes/webhooks.js";
+import { resolveScopedConnectorSecret } from "./runner-connectors.js";
 import { createSandboxManager } from "./sandbox-manager.js";
 import {
   type AuthenticatedSession,
@@ -67,7 +68,6 @@ export interface ControlPlaneOptions {
   readonly staticDir?: string;
   readonly allowedOrigins?: readonly string[];
   readonly publicUrl?: string;
-  readonly requireAuth?: boolean;
   readonly requireSignedWebhooks?: boolean;
   readonly adminToken?: string;
   readonly skipCliProbes?: boolean;
@@ -114,7 +114,14 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     orgName: state.orgName,
     teams: ["Engineering", "Product", "Sales", "Operations"],
   };
-  let mcpServers: readonly ConnectedMcpServer[] = [...(persisted?.mcpServers ?? [])];
+  let mcpServersByUser: Record<string, readonly ConnectedMcpServer[]> =
+    persisted?.mcpServers && !Array.isArray(persisted.mcpServers)
+      ? { ...persisted.mcpServers }
+      : {};
+  const getMcpServersForUser = (userId?: string): readonly ConnectedMcpServer[] => {
+    const clean = userId?.trim();
+    return clean ? (mcpServersByUser[clean] ?? []) : [];
+  };
   let orgModel: OrgModelConfig = persisted?.orgModel ?? DEFAULT_ORG_MODEL;
   let connectorAccounts: Partial<Record<OrgConnectorId, string>> = {
     ...(persisted?.connectorAccounts ?? {}),
@@ -137,15 +144,14 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     options.requireSignedWebhooks ??
     persisted?.requireSignedWebhooks ??
     (process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "true" ||
-      process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "1" ||
-      Boolean(options.requireAuth));
+      process.env.HORIZON_REQUIRE_SIGNED_WEBHOOKS === "1");
   let controlPlaneUrl = "http://127.0.0.1:4310";
   const persist = () => {
     try {
       savePersistedData(options.dataDir, {
         org: orgMeta,
         state,
-        mcpServers,
+        mcpServers: mcpServersByUser,
         orgModel,
         connectorAccounts,
         teamConnectorAccounts,
@@ -197,7 +203,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const codeModeBridge = createCodeModeBridge({
     secretVault,
     getState: () => state,
-    getMcpServers: () => mcpServers,
+    getMcpServers: getMcpServersForUser,
     getOrgModel: () => orgModel,
     fetchImpl,
     allowLiveCli: options.allowLiveCli ?? false,
@@ -217,9 +223,11 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const pendingWrites = new Map<string, PendingToolWrite>();
   const proxy = createHorizonProxyServer({
     credentials: {
-      getServiceSecret: (c) => secretVault.getNamed(c) ?? secretVault.getById(c),
-      getPersonalSecret: (userId, c) => secretVault.getNamed(`personal:${userId}:${c}`),
+      getServiceSecret: () => undefined,
+      getPersonalSecret: (userId, c) => resolveScopedConnectorSecret(secretVault, c, userId),
     },
+    resolveServiceSecret: (c, claims) =>
+      resolveScopedConnectorSecret(secretVault, c, claims.userId),
     tools: DEFAULT_CONNECTOR_REGISTRY.list().flatMap((plugin) => plugin.createTools({ fetchImpl })),
     llmHandler: (req) =>
       invokeOrgModel(orgModel, req, { fetchImpl, allowLiveCli: options.allowLiveCli ?? false }),
@@ -234,7 +242,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     secretVault,
     sandboxManager,
     pendingWrites,
-    getMcpServers: () => mcpServers,
+    getMcpServers: getMcpServersForUser,
     nowMs,
     getState: () => state,
     setState(next) {
@@ -285,10 +293,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   });
 
   const activeRunsByCrew = new Map<string, Set<string>>();
-  const sseClients = new Map<
-    ServerResponse,
-    { readonly rawToken: string | null; readonly fallbackSession: AuthenticatedSession | null }
-  >();
+  const sseClients = new Map<ServerResponse, string>();
   const inviteSigner = createInviteSigner(randomBytes(32));
   const usedInvites = new Set<string>();
   const persistedAdminToken = secretVault.getNamed("control-plane:admin-token");
@@ -386,15 +391,13 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
   bus.subscribe("*", (evt) => {
     const frame = `event: bus\ndata: ${JSON.stringify(evt)}\n\n`;
-    for (const [res, client] of sseClients.entries()) {
+    for (const [res, rawToken] of sseClients.entries()) {
       if (res.destroyed || res.writableEnded) {
         sseClients.delete(res);
         continue;
       }
-      const liveSession = client.rawToken
-        ? sessionStore.resolveToken(client.rawToken)
-        : client.fallbackSession;
-      if (client.rawToken && !liveSession && Boolean(options.requireAuth)) {
+      const liveSession = sessionStore.resolveToken(rawToken);
+      if (!liveSession) {
         // Session was revoked while SSE stream was open.
         try {
           res.end();
@@ -404,7 +407,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      if (!isBusEventVisibleToCaller(evt, liveSession, Boolean(options.requireAuth))) {
+      if (!isBusEventVisibleToCaller(evt, liveSession)) {
         continue;
       }
       try {
@@ -417,7 +420,6 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
   const ctx: RouteContext = {
     dataDir: options.dataDir,
-    requireAuth: Boolean(options.requireAuth),
     nowMs,
     fetchImpl,
     skipCliProbes: options.skipCliProbes ?? false,
@@ -452,9 +454,13 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     setOrgMeta: (next) => {
       orgMeta = next;
     },
-    getMcpServers: () => mcpServers,
-    setMcpServers: (next) => {
-      mcpServers = next;
+    getMcpServers: getMcpServersForUser,
+    setMcpServers: (userId, next) => {
+      const clean = userId.trim();
+      if (!clean) {
+        return;
+      }
+      mcpServersByUser = { ...mcpServersByUser, [clean]: [...next] };
     },
     getOrgModel: () => orgModel,
     setOrgModel: (next) => {
@@ -577,31 +583,23 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       const queryToken = path === "/api/events" ? url.searchParams.get("token") : null;
       const caller = resolveCaller(req, queryToken);
-      const oauthScope = url.searchParams.get("scope");
       const isBootstrapPublic =
         path === "/api/org" ||
         path === "/api/org/setup" ||
         path === "/api/auth/join" ||
         path === "/api/doctor" ||
-        path === "/api/sandboxes/providers" ||
-        (method === "GET" &&
-          path === "/api/oauth/providers" &&
-          oauthScope !== "personal" &&
-          oauthScope !== "team");
-      if (options.requireAuth && !isBootstrapPublic && !caller) {
+        path === "/api/sandboxes/providers";
+      if (!isBootstrapPublic && !caller) {
         sendJson(res, 401, { error: "unauthorized" });
         return;
       }
 
       if (method === "GET" && path === "/api/auth/me") {
-        const effective = caller ?? {
-          userId: state.orgMembers[0]?.id ?? "usr_admin",
-          name: orgMeta.adminName ?? state.orgMembers[0]?.name ?? "Org Admin",
-          role: "admin" as const,
-          teams: orgMeta.teams,
-          createdAtMs: 0,
-        };
-        sendJson(res, 200, { session: effective });
+        if (!caller) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
+        sendJson(res, 200, { session: caller });
         return;
       }
 
@@ -617,14 +615,18 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         return;
       }
       if (method === "GET" && path === "/api/events") {
+        const rawTok = extractRequestToken(req, queryToken);
+        if (!rawTok || !caller) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
         res.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-cache",
           connection: "keep-alive",
         });
         res.write(": connected\n\n");
-        const rawTok = extractRequestToken(req, queryToken);
-        sseClients.set(res, { rawToken: rawTok, fallbackSession: caller });
+        sseClients.set(res, rawTok);
         const dropClient = () => sseClients.delete(res);
         req.on("close", dropClient);
         res.on("error", dropClient);

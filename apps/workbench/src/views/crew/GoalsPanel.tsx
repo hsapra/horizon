@@ -54,11 +54,17 @@ function targetValue(metric: ResponsibilityMetric): number | undefined {
 
 interface GoalsPanelProps {
   readonly crew: Crew;
+  readonly readOnly?: boolean;
   readonly onTarget: (metricId: string, target: string) => void;
   readonly onInspectSession?: (sessionId: string) => void;
 }
 
-export function GoalsPanel({ crew, onTarget, onInspectSession }: GoalsPanelProps) {
+export function GoalsPanel({
+  crew,
+  readOnly = false,
+  onTarget,
+  onInspectSession,
+}: GoalsPanelProps) {
   const [openId, setOpenId] = useState<string | null>(null);
   const [selectedRunByMetric, setSelectedRunByMetric] = useState<Readonly<Record<string, number>>>(
     {},
@@ -131,6 +137,7 @@ export function GoalsPanel({ crew, onTarget, onInspectSession }: GoalsPanelProps
                   <TargetField
                     value={metric.target}
                     label={metric.label}
+                    readOnly={readOnly}
                     onSave={(t) => onTarget(metric.id, t)}
                   />
                 </div>
@@ -230,14 +237,24 @@ export function GoalsPanel({ crew, onTarget, onInspectSession }: GoalsPanelProps
 function TargetField({
   value,
   label,
+  readOnly = false,
   onSave,
 }: {
   readonly value: string;
   readonly label: string;
+  readonly readOnly?: boolean;
   readonly onSave: (target: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(value);
+
+  if (readOnly) {
+    return (
+      <span className="tabular-nums min-w-[96px] shrink-0 px-1.5 py-1 text-right text-[12px] whitespace-nowrap text-[var(--muted)]">
+        target {value}
+      </span>
+    );
+  }
 
   if (!editing) {
     return (

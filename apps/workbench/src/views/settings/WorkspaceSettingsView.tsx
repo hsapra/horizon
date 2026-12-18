@@ -57,19 +57,19 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
   }, [props.initialTab]);
 
   return (
-    <div className="mx-auto w-full max-w-[1080px] px-8 pt-8 pb-16">
+    <div className="mx-auto w-full max-w-[1080px] px-3 pt-6 pb-16 sm:px-8 sm:pt-8">
       <PageHeader
         title="Workspace settings"
-        description="Set up once for the whole org. Crews run on the default sandbox and share these models and connectors unless a crew overrides them."
+        description="Sandboxes and models are shared across the org. Crews you own act as your connected accounts."
       />
       <div className="glass-sheet mt-5">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-[var(--border)] py-2.5 text-[13px]">
-          <span className="flex min-w-0 flex-1 items-center gap-2 text-[var(--ink-secondary)]">
+          <span className="flex min-w-0 basis-full flex-wrap items-center gap-x-2 gap-y-1 text-[var(--ink-secondary)] sm:basis-auto sm:flex-1">
             <StatusDot tone={props.connection === "live" ? "live" : "idle"} />
             {props.connection === "live" ? (
               <>
                 Connected to{" "}
-                <code className="font-mono-code text-[12px] text-[var(--ink)]">
+                <code className="font-mono-code break-all text-[12px] text-[var(--ink)]">
                   {props.apiBase || location.origin}
                 </code>
               </>
@@ -102,7 +102,7 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
 
         <AppearanceRow backdrop={backdrop} onChange={setBackdrop} />
 
-        <div className="mt-6">
+        <div className="mt-6 overflow-x-auto">
           <Tabs
             label="Workspace settings sections"
             active={tab}

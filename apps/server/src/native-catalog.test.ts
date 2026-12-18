@@ -15,7 +15,7 @@ it("advertises only each owner's native actions and dispatches the worker's requ
     const crew = createInitialWorkbenchState().crews[0];
     if (!crew) throw new Error("Missing crew fixture");
     const secretVault = createEncryptedHostVault(dataDir);
-    secretVault.setNamed("github", "fake-github");
+    secretVault.setNamed(`personal:${crew.ownerId}:github`, "fake-github");
     secretVault.setNamed("llm:openai", "fake-model");
     const fleetTopology = buildStarterFleetTopology({
       strictRoster: true,

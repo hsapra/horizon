@@ -1,4 +1,4 @@
-import type { InboxItem, InboxResolutionInput, MetaProposal } from "@horizon/core";
+import type { Crew, InboxItem, InboxResolutionInput, MetaProposal, OrgMember } from "@horizon/core";
 import { ArrowUpRight, Inbox, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "../components/Button";
@@ -97,7 +97,10 @@ function matchesQuery(item: InboxItem, needle: string): boolean {
 interface ReviewViewProps {
   readonly items: readonly InboxItem[];
   readonly proposals: readonly MetaProposal[];
+  readonly crews?: readonly Crew[];
+  readonly members?: readonly OrgMember[];
   readonly selectedId: string | null;
+  readonly activeUserId?: string;
   readonly activeUserName?: string;
   readonly activeUserTeams?: readonly string[];
   readonly onSelect: (itemId: string) => void;
@@ -108,7 +111,10 @@ interface ReviewViewProps {
 export function ReviewView({
   items,
   proposals,
+  crews = [],
+  members = [],
   selectedId,
+  activeUserId,
   activeUserName,
   activeUserTeams,
   onSelect,
@@ -163,10 +169,10 @@ export function ReviewView({
   }
 
   return (
-    <div className="flex h-[calc(100vh-48px)] min-h-[520px]">
+    <div className="flex flex-col md:h-[calc(100vh-48px)] md:min-h-[520px] md:flex-row">
       <section
         aria-label="Messages"
-        className="glass-pane-list flex w-[360px] shrink-0 flex-col border-r border-[var(--border-chrome)]"
+        className="glass-pane-list flex max-h-[38vh] w-full shrink-0 flex-col border-b border-[var(--border-chrome)] md:max-h-none md:w-[360px] md:border-r md:border-b-0"
       >
         <div className="flex items-center justify-between gap-2 px-4 pt-4">
           <h1 className="text-[15px] font-semibold">Inbox</h1>
@@ -223,7 +229,7 @@ export function ReviewView({
         <div
           role="tablist"
           aria-label="Filter messages"
-          className="flex gap-4 border-b border-[var(--border)] px-4 pt-3"
+          className="flex gap-4 overflow-x-auto border-b border-[var(--border)] px-4 pt-3"
         >
           {FILTERS.map((f) => (
             <button
@@ -232,7 +238,7 @@ export function ReviewView({
               role="tab"
               aria-selected={filter === f.id}
               onClick={() => setFilter(f.id)}
-              className={`-mb-px border-b-[1.5px] pb-2 text-[12.5px] transition-[color,border-color] duration-150 ${
+              className={`-mb-px shrink-0 border-b-[1.5px] pb-2 text-[12.5px] whitespace-nowrap transition-[color,border-color] duration-150 ${
                 filter === f.id
                   ? "border-[var(--accent)] font-medium text-[var(--ink)]"
                   : "border-transparent text-[var(--muted)] hover:text-[var(--ink)]"
@@ -288,19 +294,33 @@ export function ReviewView({
 
       <section aria-label="Message" className="min-w-0 flex-1 overflow-y-auto px-4 py-4">
         {current ? (
-          <Message
-            key={current.id}
-            item={current}
-            patch={
-              current.category === "meta_proposal"
-                ? (proposals.find((p) => p.id === current.proposalId) ??
-                  proposals.find((p) => current.contextEntity.includes(p.targetPath)))
-                : undefined
-            }
-            onOpenCrew={onOpenCrew}
-            onResolve={resolve}
-            onSkip={skip}
-          />
+          (() => {
+            const currentCrew = crews.find((c) => c.id === current.crewId);
+            const crewOwner = currentCrew?.ownerId
+              ? members.find((m) => m.id === currentCrew.ownerId)
+              : undefined;
+            const canResolve =
+              !currentCrew ||
+              !activeUserId ||
+              Boolean(currentCrew.ownerId && currentCrew.ownerId === activeUserId);
+            return (
+              <Message
+                key={current.id}
+                item={current}
+                patch={
+                  current.category === "meta_proposal"
+                    ? (proposals.find((p) => p.id === current.proposalId) ??
+                      proposals.find((p) => current.contextEntity.includes(p.targetPath)))
+                    : undefined
+                }
+                canResolve={canResolve}
+                {...(crewOwner ? { ownerName: crewOwner.name } : {})}
+                onOpenCrew={onOpenCrew}
+                onResolve={resolve}
+                onSkip={skip}
+              />
+            );
+          })()
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center">
             <Inbox aria-hidden="true" className="h-5 w-5 text-[var(--muted)]" strokeWidth={1.75} />
@@ -322,12 +342,16 @@ export function ReviewView({
 function Message({
   item,
   patch,
+  canResolve = true,
+  ownerName,
   onOpenCrew,
   onResolve,
   onSkip,
 }: {
   readonly item: InboxItem;
   readonly patch: MetaProposal | undefined;
+  readonly canResolve?: boolean;
+  readonly ownerName?: string;
   readonly onOpenCrew?: (crewId: string) => void;
   readonly onResolve: (input: InboxResolutionInput) => Promise<InboxResolveResult>;
   readonly onSkip: () => void;
@@ -373,9 +397,9 @@ function Message({
   }
 
   return (
-    <article className="glass-sheet mx-auto max-w-[720px] px-8 pt-7 pb-10">
-      <div className="flex items-start justify-between gap-4">
-        <h2 className="text-[19px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
+    <article className="glass-sheet mx-auto max-w-[720px] px-4 pt-5 pb-8 sm:px-8 sm:pt-7 sm:pb-10">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <h2 className="min-w-0 flex-1 text-[19px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
           {item.title}
         </h2>
         {onOpenCrew ? (
@@ -451,6 +475,12 @@ function Message({
             maxLines={4}
             className="text-[var(--ink-secondary)]"
           />
+        </div>
+      ) : !canResolve ? (
+        <div className="mt-8 border-t border-[var(--border)] pt-4 text-[13px] leading-[1.55] text-[var(--muted)]">
+          {ownerName
+            ? `Owned by ${ownerName}. Only the crew owner can approve or decline this item.`
+            : "This crew has no owner assigned. Assign an owner before resolving Inbox items."}
         </div>
       ) : (
         <form

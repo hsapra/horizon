@@ -25,8 +25,8 @@ interface TopBarProps {
 
 export function TopBar(props: TopBarProps) {
   return (
-    <header className="glass-topbar sticky top-0 z-[var(--z-sticky)] flex h-12 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-6">
-      <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[13px]">
+    <header className="glass-topbar sticky top-0 z-[var(--z-sticky)] flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 sm:gap-4 sm:px-6">
+      <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px]">
         {props.crumbs.map((crumb, i) => {
           const last = i === props.crumbs.length - 1;
           return (
@@ -56,7 +56,7 @@ export function TopBar(props: TopBarProps) {
           );
         })}
       </nav>
-      <div className="flex items-center gap-3">
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
         <SearchBox entries={props.searchIndex} />
         <UserMenu members={props.members} userId={props.userId} onSelect={props.onSelectUser} />
       </div>
@@ -102,7 +102,7 @@ function SearchBox({ entries }: { readonly entries: readonly SearchEntry[] }) {
 
   return (
     <div ref={ref} className="relative">
-      <label className="glass-panel flex h-7 w-[220px] items-center gap-2 rounded-[8px] border border-[var(--border-chrome)] px-2.5 text-[12.5px] focus-within:border-[var(--border-strong)]">
+      <label className="glass-panel flex h-7 w-[112px] items-center gap-1.5 rounded-[8px] border border-[var(--border-chrome)] px-2 text-[12.5px] focus-within:border-[var(--border-strong)] sm:w-[220px] sm:gap-2 sm:px-2.5">
         <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
         <input
           ref={inputRef}
@@ -128,14 +128,14 @@ function SearchBox({ entries }: { readonly entries: readonly SearchEntry[] }) {
           aria-label="Search workbench"
           className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--muted)]"
         />
-        <kbd className="font-mono-code rounded-[4px] border border-[var(--border)] px-1 text-[10.5px] text-[var(--muted)]">
+        <kbd className="font-mono-code hidden rounded-[4px] border border-[var(--border)] px-1 text-[10.5px] text-[var(--muted)] sm:inline">
           ⌘K
         </kbd>
       </label>
       {open && results.length > 0 ? (
         <div
           aria-label="Search results"
-          className="fade-in absolute top-9 right-0 z-[var(--z-dropdown)] w-[360px] rounded-[10px] border border-[var(--border)] bg-[var(--bg)] p-1 shadow-[var(--shadow-pop)]"
+          className="fade-in absolute top-9 right-0 z-[var(--z-dropdown)] w-[min(360px,calc(100vw-72px))] rounded-[10px] border border-[var(--border)] bg-[var(--bg)] p-1 shadow-[var(--shadow-pop)]"
         >
           {results.map((entry, index) => (
             <button
@@ -181,17 +181,17 @@ function UserMenu({
         aria-expanded={open}
         aria-label={`Signed in as ${current?.name ?? "unknown"}. Switch sub-session`}
         onClick={() => setOpen((v) => !v)}
-        className="pressable flex h-7 items-center gap-1.5 rounded-[7px] px-2 hover:bg-[var(--surface-hover)]"
+        className="pressable flex h-7 max-w-[116px] items-center gap-1 rounded-[7px] px-1.5 hover:bg-[var(--surface-hover)] sm:max-w-none sm:gap-1.5 sm:px-2"
       >
-        <span className="text-[13px] whitespace-nowrap text-[var(--ink-secondary)]">
+        <span className="truncate text-[13px] whitespace-nowrap text-[var(--ink-secondary)]">
           {current?.name}
         </span>
-        <ChevronDown className="h-3.5 w-3.5 text-[var(--muted)]" />
+        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
       </button>
       {open ? (
         <div
           aria-label="Sub-session"
-          className="fade-in absolute top-9 right-0 z-[var(--z-dropdown)] w-[320px] rounded-[10px] border border-[var(--border)] bg-[var(--bg)] p-1 shadow-[var(--shadow-pop)]"
+          className="fade-in absolute top-9 right-0 z-[var(--z-dropdown)] w-[min(320px,calc(100vw-72px))] rounded-[10px] border border-[var(--border)] bg-[var(--bg)] p-1 shadow-[var(--shadow-pop)]"
         >
           <div className="px-2.5 pt-1.5 pb-1 text-[11.5px] text-[var(--muted)]">
             Active sub-session and personal connectors

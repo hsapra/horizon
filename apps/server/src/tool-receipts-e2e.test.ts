@@ -232,7 +232,7 @@ function createToolReceiptsHarness(options: HarnessOptions = {}) {
   const crewDir = join(dir, "crews", crewSlug(crew.id));
   const vault = createEncryptedHostVault(dir);
   vault.setNamed("llm:openai", "sk-test-receipts");
-  vault.setNamed("github", "ghp_test_receipts");
+  vault.setNamed(`personal:${crew.ownerId}:github`, "ghp_test_receipts");
   vault.setNamed("slack", "xoxb-test-receipts");
 
   const store = createRuntimeStore(join(dir, "runtime.json"));

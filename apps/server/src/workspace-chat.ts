@@ -225,8 +225,15 @@ export async function runWorkspaceChat(
 
   const parsed = parseWorkspaceChatModelOutput(rawModelReply);
   const executedActions: WorkspaceChatActionReceipt[] = [];
+  const suggestedCrews = new Set<string>();
+  const trimmedMessage = input.message.trim();
   for (const rawAction of parsed.rawActions.slice(0, 8)) {
-    executedActions.push(await executeValidatedAction(ctx, input.caller, mode, rawAction));
+    executedActions.push(
+      await executeValidatedAction(ctx, input.caller, mode, rawAction, {
+        userMessage: trimmedMessage,
+        suggestedCrews,
+      }),
+    );
   }
 
   const anyMutated = executedActions.some((a) => a.ok);

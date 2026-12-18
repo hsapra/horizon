@@ -54,10 +54,6 @@ async function main(): Promise<void> {
     const port = Number(readFlag("--port") ?? process.env.HORIZON_PORT ?? "4310");
     const dataDir =
       readFlag("--data-dir") ?? process.env.HORIZON_DATA_DIR ?? join(homedir(), ".horizon");
-    const requireAuth =
-      rest.includes("--require-auth") ||
-      process.env.HORIZON_REQUIRE_AUTH === "true" ||
-      process.env.HORIZON_REQUIRE_AUTH === "1";
     const publicUrl = readFlag("--public-url") ?? process.env.HORIZON_PUBLIC_URL;
     const rawOrigins = readFlag("--allowed-origins") ?? process.env.HORIZON_ALLOWED_ORIGINS;
     const allowedOrigins = rawOrigins
@@ -76,7 +72,6 @@ async function main(): Promise<void> {
 
     const cp = createHorizonControlPlane({
       dataDir,
-      requireAuth,
       autoStartDaemon: true,
       daemonTickIntervalMs,
       allowLiveCli: true,
@@ -95,9 +90,10 @@ async function main(): Promise<void> {
     if (staticDir) {
       process.stdout.write(`Workbench UI served at ${url}\n`);
     }
-    if (requireAuth) {
-      process.stdout.write(`Admin Bearer token: ${cp.adminToken}\n`);
-    }
+    process.stdout.write(`Admin Bearer token: ${cp.adminToken}\n`);
+    process.stdout.write(
+      `Admin sign-in link: ${url.replace(/\/$/, "")}/#signin=${encodeURIComponent(cp.adminToken)}\n`,
+    );
 
     const shutdown = async () => {
       const timer = setTimeout(() => process.exit(0), 2_000);

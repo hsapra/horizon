@@ -8,7 +8,7 @@ import type {
 } from "../../api/controlPlane";
 import { type Connection, FALLBACK_PROVIDERS, modelRows } from "../onboarding/setupFlow";
 
-export function useHostInfo(api: ControlPlane, connection: Connection) {
+export function useHostInfo(api: ControlPlane, connection: Connection, authenticated = true) {
   const [doctor, setDoctor] = useState<Doctor | null>(null);
   const [modelStatus, setModelStatus] = useState<OrgModelStatus | null>(null);
   const [providers, setProviders] =
@@ -26,10 +26,10 @@ export function useHostInfo(api: ControlPlane, connection: Connection) {
   );
 
   const loadModelStatus = useCallback(() => {
-    if (live) {
+    if (live && authenticated) {
       void api.getModelStatus().then((r) => r.ok && setModelStatus(r.data));
     }
-  }, [api, live]);
+  }, [api, live, authenticated]);
 
   const refresh = useCallback(() => {
     loadDoctor(false);
@@ -63,10 +63,13 @@ export function useHostInfo(api: ControlPlane, connection: Connection) {
   useEffect(() => {
     if (live) {
       loadDoctor(false);
-      loadModelStatus();
       void api.listSandboxProviders().then((r) => r.ok && setProviders(r.data.providers));
     }
-  }, [api, live, loadDoctor, loadModelStatus]);
+  }, [api, live, loadDoctor]);
+
+  useEffect(() => {
+    loadModelStatus();
+  }, [loadModelStatus]);
 
   return {
     doctor,

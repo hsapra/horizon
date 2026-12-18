@@ -28,6 +28,13 @@ afterEach(async () => {
   }
 });
 
+function authHeaders(token: string): Record<string, string> {
+  return {
+    "content-type": "application/json",
+    authorization: `Bearer ${token}`,
+  };
+}
+
 async function bootServer() {
   const dir = mkdtempSync(join(tmpdir(), "horizon-srv-"));
   const cp: HorizonControlPlane = createHorizonControlPlane({ dataDir: dir });
@@ -44,7 +51,10 @@ describe("@horizon/server live control plane integration", () => {
     const { cp, baseUrl } = await bootServer();
 
     const ac = new AbortController();
-    const sseRes = await fetch(`${baseUrl}/api/events`, { signal: ac.signal });
+    const sseRes = await fetch(`${baseUrl}/api/events`, {
+      signal: ac.signal,
+      headers: { authorization: `Bearer ${cp.adminToken}` },
+    });
     expect(sseRes.status).toBe(200);
     const reader = sseRes.body?.getReader();
     expect(reader).toBeDefined();
@@ -56,7 +66,7 @@ describe("@horizon/server live control plane integration", () => {
       `${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/nudge`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders(cp.adminToken),
         body: JSON.stringify({ text: "Focus on EMEA accounts this week" }),
       },
     );
@@ -88,7 +98,7 @@ describe("@horizon/server live control plane integration", () => {
 
     const res = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/status`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ status: "paused" }),
     });
     const body = (await res.json()) as { ok: boolean; revokedRuns: number };
@@ -98,11 +108,11 @@ describe("@horizon/server live control plane integration", () => {
   });
 
   it("enforces single-use signed invite links and rejects replay or tampering", async () => {
-    const { baseUrl } = await bootServer();
+    const { cp, baseUrl } = await bootServer();
 
     const invRes = await fetch(`${baseUrl}/api/auth/invite`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ role: "builder", team: "sales" }),
     });
     expect(invRes.status).toBe(201);
@@ -145,13 +155,26 @@ describe("@horizon/server live control plane integration", () => {
       body: "Target gross margin floor is 78%.",
     });
 
+    const salesToken = cp.sessionStore.issue({
+      userId: "usr_sales",
+      name: "Sales Member",
+      role: "member",
+      teams: ["sales"],
+    });
+    const financeToken = cp.sessionStore.issue({
+      userId: "usr_finance",
+      name: "Finance Member",
+      role: "member",
+      teams: ["finance"],
+    });
+
     const salesRes = await fetch(`${baseUrl}/api/wiki/search?q=margin`, {
-      headers: { "x-horizon-teams": "sales" },
+      headers: authHeaders(salesToken),
     });
     expect(((await salesRes.json()) as { hits: unknown[] }).hits).toHaveLength(0);
 
     const financeRes = await fetch(`${baseUrl}/api/wiki/search?q=margin`, {
-      headers: { "x-horizon-teams": "finance" },
+      headers: authHeaders(financeToken),
     });
     expect(((await financeRes.json()) as { hits: unknown[] }).hits).toHaveLength(1);
   });
@@ -160,7 +183,7 @@ describe("@horizon/server live control plane integration", () => {
     const { cp, baseUrl } = await bootServer();
     const res = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/watchdog`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         previousVersion: "v2.4.0",
         observedPrimaryScore: 0.88,
@@ -212,7 +235,6 @@ describe("@horizon/server live control plane integration", () => {
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
       staticDir,
-      requireAuth: true,
       fetchImpl: fakeFetch,
       skipCliProbes: true,
     });
@@ -365,7 +387,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(baseCrew).toBeDefined();
     const createRes = await fetch(`${baseUrl}/api/crews`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ crew: { ...baseCrew, id: "crew/p1-eng", name: "P1 Engineering" } }),
     });
     expect(createRes.status).toBe(201);
@@ -374,7 +396,7 @@ describe("@horizon/server live control plane integration", () => {
     // 2. Add a custom Modal pool and set it as org default
     const poolRes = await fetch(`${baseUrl}/api/sandboxes/pools`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         providerId: "modal",
         name: "Modal GPU Burst",
@@ -387,7 +409,7 @@ describe("@horizon/server live control plane integration", () => {
 
     const defRes = await fetch(`${baseUrl}/api/settings/default-sandbox`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ poolId: pool.id }),
     });
     expect(defRes.status).toBe(200);
@@ -396,7 +418,7 @@ describe("@horizon/server live control plane integration", () => {
     // 3. Connect Linear MCP preset -> discover tools -> toggle write permission
     const mcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ presetId: "linear", token: "lin_api_test" }),
     });
     expect(mcpRes.status).toBe(201);
@@ -407,12 +429,14 @@ describe("@horizon/server live control plane integration", () => {
 
     const permRes = await fetch(`${baseUrl}/api/mcp/servers/linear/permissions`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ toolName: "update_issue", permission: "allow" }),
     });
     expect(permRes.status).toBe(200);
 
-    const listMcp = (await (await fetch(`${baseUrl}/api/mcp/servers`)).json()) as {
+    const listMcp = (await (
+      await fetch(`${baseUrl}/api/mcp/servers`, { headers: authHeaders(cp.adminToken) })
+    ).json()) as {
       presets: unknown[];
       servers: { id: string; tools: { name: string; permission: string }[] }[];
     };
@@ -424,7 +448,7 @@ describe("@horizon/server live control plane integration", () => {
     // 4. Microsoft Teams webhook check succeeds
     const teamsRes = await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         connector: "teams",
         token: "https://acme.webhook.office.com/webhookb2/abc",
@@ -451,7 +475,7 @@ describe("@horizon/server live control plane integration", () => {
     // Save a secret to encrypted vault and verify it survives restart
     await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         connector: "teams",
         token: "https://acme.webhook.office.com/webhookb2/persisted",
@@ -462,16 +486,23 @@ describe("@horizon/server live control plane integration", () => {
 
     // 3 live ticks record 3 JSONL SessionRecords, update KPI progress, and automatically fire the Meta-Loop asynchronously!
     for (let i = 0; i < 3; i += 1) {
-      const tickRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/tick`, { method: "POST" });
+      const tickRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/tick`, {
+        method: "POST",
+        headers: authHeaders(cp.adminToken),
+      });
       expect(tickRes.status).toBe(200);
     }
     await cp.daemon.waitForIdleMetaLoops();
 
-    const sessRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/sessions`);
+    const sessRes = await fetch(`${baseUrl}/api/crews/crew%2Frevenue/sessions`, {
+      headers: authHeaders(cp.adminToken),
+    });
     const { sessions } = (await sessRes.json()) as { sessions: { sessionId: string }[] };
     expect(sessions).toHaveLength(3);
 
-    const statusRes = await fetch(`${baseUrl}/api/daemon/status`);
+    const statusRes = await fetch(`${baseUrl}/api/daemon/status`, {
+      headers: authHeaders(cp.adminToken),
+    });
     const daemonStatus = (await statusRes.json()) as {
       totalTicks: number;
       totalSessionsRecorded: number;
@@ -530,7 +561,7 @@ describe("@horizon/server live control plane integration", () => {
     // POST /api/crews/plan synthesizes a domain-accurate plan with budget extracted
     const planRes = await fetch(`${baseUrl}/api/crews/plan`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         goal: "Triage P0 incidents and CVE advisories with < 20m MTTR and cap daily spend at $15",
       }),
@@ -571,22 +602,28 @@ describe("@horizon/server live control plane integration", () => {
     };
     expect(doc.githubCli).toEqual({ installed: false, authenticated: false });
 
-    const beforeStatus = (await (await fetch(`${baseUrl}/api/connectors/status`)).json()) as {
+    const beforeStatus = (await (
+      await fetch(`${baseUrl}/api/connectors/status`, { headers: authHeaders(cp.adminToken) })
+    ).json()) as {
       connected: Record<string, { connected: boolean; account?: string }>;
     };
     expect(beforeStatus.connected.github).toEqual({ connected: false });
 
     const testRes = await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ connector: "github", mode: "cli" }),
     });
     const rawBody = await testRes.text();
     expect(rawBody).not.toContain("gho_secret_cli_token");
     expect(JSON.parse(rawBody)).toMatchObject({ healthy: true, account: "octocat-ops" });
-    expect(cp.secretVault.getNamed("github")).toBe("gho_secret_cli_token");
+    const ownerId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:github`)).toBe("gho_secret_cli_token");
+    expect(cp.secretVault.getNamed("github")).toBeUndefined();
 
-    const afterStatus = (await (await fetch(`${baseUrl}/api/connectors/status`)).json()) as {
+    const afterStatus = (await (
+      await fetch(`${baseUrl}/api/connectors/status`, { headers: authHeaders(cp.adminToken) })
+    ).json()) as {
       connected: Record<string, { connected: boolean; account?: string }>;
     };
     expect(afterStatus.connected.github).toEqual({ connected: true, account: "octocat-ops" });
@@ -599,7 +636,7 @@ describe("@horizon/server live control plane integration", () => {
       .sandboxPools.find((p) => p.id !== cp.getState().crews[0]?.sandboxPoolId);
     const patchRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         status: "dry_run",
         autonomy: "guarded",
@@ -633,7 +670,7 @@ describe("@horizon/server live control plane integration", () => {
 
     const archiveRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ archived: true }),
     });
     expect(archiveRes.status).toBe(200);
@@ -782,18 +819,20 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5-coder:14b" }),
     });
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
     await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ connector: "github", token: "ghp_mock_token" }),
     });
     await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
+        ownerId: adminUserId,
         status: "active",
         autonomy: "guarded",
         guardrails: ["Ask before posting public comments on external GitHub issues"],
@@ -802,6 +841,7 @@ describe("@horizon/server live control plane integration", () => {
 
     const tickRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/tick`, {
       method: "POST",
+      headers: authHeaders(cp.adminToken),
     });
     expect(tickRes.status).toBe(200);
     const { session } = (await tickRes.json()) as {
@@ -835,7 +875,7 @@ describe("@horizon/server live control plane integration", () => {
 
     const approveRes = await fetch(`${baseUrl}/api/inbox/${approvalItem?.id}/resolve`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         decision: "approve",
         resolutionNote: "Always mention reproduction steps on bug comments",
@@ -857,7 +897,7 @@ describe("@horizon/server live control plane integration", () => {
     // Re-resolving must NOT double-execute externally (idempotent outbox)
     await fetch(`${baseUrl}/api/inbox/${approvalItem?.id}/resolve`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ decision: "approve" }),
     });
     expect(ghCommentCalls).toBe(1);
@@ -867,6 +907,7 @@ describe("@horizon/server live control plane integration", () => {
       `${baseUrl}/api/crews/${encodeURIComponent("crew/revenue")}/meta-loop`,
       {
         method: "POST",
+        headers: authHeaders(cp.adminToken),
       },
     );
     expect(metaRes.status).toBe(200);
@@ -1002,12 +1043,14 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
 
     const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
-    const sbStatusRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}/sandbox`);
+    const sbStatusRes = await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}/sandbox`, {
+      headers: authHeaders(cp.adminToken),
+    });
     expect(sbStatusRes.status).toBe(200);
     const sbStatus = (await sbStatusRes.json()) as {
       isolation: string;
@@ -1102,19 +1145,21 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
     await fetch(`${baseUrl}/api/connectors/test`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ connector: "github", token: "ghp_mock" }),
     });
     const crewId = cp.getState().crews[0]?.id ?? "crew/revenue";
     await fetch(`${baseUrl}/api/crews/${encodeURIComponent(crewId)}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
+        ownerId: adminUserId,
         status: "active",
         autonomy: "guarded",
         guardrails: ["Never push directly to main; all changes go through a pull request."],
@@ -1193,7 +1238,7 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
 
@@ -1317,7 +1362,7 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
 
@@ -1513,7 +1558,7 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
 
@@ -1676,13 +1721,17 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
-    cp.secretVault.setNamed("github", "ghp_mock");
+    const adminUserId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    cp.secretVault.setNamed(`personal:${adminUserId}:github`, "ghp_mock");
 
     // 1. Bootstrap dense wiki from connected GitHub repo
-    const bootRes = await fetch(`${baseUrl}/api/wiki/bootstrap`, { method: "POST" });
+    const bootRes = await fetch(`${baseUrl}/api/wiki/bootstrap`, {
+      method: "POST",
+      headers: authHeaders(cp.adminToken),
+    });
     expect(bootRes.status).toBe(200);
     const bootBody = (await bootRes.json()) as {
       ok: boolean;
@@ -1695,7 +1744,7 @@ describe("@horizon/server live control plane integration", () => {
     // 2. Ingest a new finding -> hybrid-matches & deepens repos/acme-core.md + emits wiki.page.updated
     const ingestRes = await fetch(`${baseUrl}/api/wiki/ingest`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         title: "Schema sprawl rule for acme/core",
         content: "All canonical billing types must live strictly in packages/schema.",
@@ -1707,7 +1756,9 @@ describe("@horizon/server live control plane integration", () => {
     expect(cp.bus.replay(1).some((e) => e.topic === "wiki.page.updated")).toBe(true);
 
     // 3. Verify GET /api/wiki/pages & GET /api/wiki/page
-    const listRes = await fetch(`${baseUrl}/api/wiki/pages`);
+    const listRes = await fetch(`${baseUrl}/api/wiki/pages`, {
+      headers: authHeaders(cp.adminToken),
+    });
     expect(listRes.status).toBe(200);
     const listBody = (await listRes.json()) as {
       pages: { path: string }[];
@@ -1716,7 +1767,9 @@ describe("@horizon/server live control plane integration", () => {
     expect(listBody.pages.some((p) => p.path === "repos/acme-core.md")).toBe(true);
     expect(listBody.lint.totalPages).toBeGreaterThanOrEqual(1);
 
-    const pageRes = await fetch(`${baseUrl}/api/wiki/page?path=repos/acme-core.md`);
+    const pageRes = await fetch(`${baseUrl}/api/wiki/page?path=repos/acme-core.md`, {
+      headers: authHeaders(cp.adminToken),
+    });
     expect(pageRes.status).toBe(200);
     const pageBody = (await pageRes.json()) as { page: { body: string } };
     expect(pageBody.page.body).toContain("packages/schema");
@@ -1803,7 +1856,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       skipCliProbes: true,
       fetchImpl: mockFetch,
     });
@@ -1824,7 +1876,7 @@ describe("@horizon/server live control plane integration", () => {
     // Configure org default model vs dedicated wikiModel
     const cfgRes = await fetch(`${baseUrl1}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp1.adminToken),
       body: JSON.stringify({
         provider: "ollama",
         mode: "local",
@@ -1833,20 +1885,24 @@ describe("@horizon/server live control plane integration", () => {
       }),
     });
     expect(cfgRes.status).toBe(200);
-    const statusRes = await fetch(`${baseUrl1}/api/models/status`);
+    const statusRes = await fetch(`${baseUrl1}/api/models/status`, {
+      headers: authHeaders(cp1.adminToken),
+    });
     const statusBody = (await statusRes.json()) as {
       orgModel: { model: string; wikiModel?: { model: string } };
     };
     expect(statusBody.orgModel.model).toBe("qwen2.5:14b");
     expect(statusBody.orgModel.wikiModel?.model).toBe("qwen2.5:7b-wiki");
 
-    // Connecting GitHub automatically triggers incremental wiki sync using wikiModel
+    // Connecting personal GitHub and triggering wiki sync uses wikiModel and the user's personal token
+    const adminUserId = cp1.getState().orgMembers[0]?.id ?? "usr_admin";
     const connRes = await fetch(`${baseUrl1}/api/connectors/test`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp1.adminToken),
       body: JSON.stringify({ connector: "github", token: "ghp_test_auto" }),
     });
     expect(connRes.status).toBe(200);
+    cp1.wikiLibrarian.enqueueConnectorSync("github", adminUserId);
     // Drain the librarian queue deterministically via lint()
     await cp1.wikiLibrarian.lint();
     expect(cp1.wiki.hasRaw("onboarding/github.md")).toBe(true);
@@ -1857,20 +1913,19 @@ describe("@horizon/server live control plane integration", () => {
     // Resetting wikiModel to null restores fallback to org default
     const resetRes = await fetch(`${baseUrl1}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp1.adminToken),
       body: JSON.stringify({ wikiModel: null }),
     });
     const resetBody = (await resetRes.json()) as { orgModel: { wikiModel?: unknown } };
     expect(resetBody.orgModel.wikiModel).toBeUndefined();
 
-    // Add Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
+    // Add personal Slack secret to vault without archiving raw/onboarding/slack.md, then reboot server
     cp1.secretVault.setNamed("slack", "xoxb-test-boot");
     await cp1.close();
 
     seenConnectorReads.length = 0;
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       skipCliProbes: true,
       fetchImpl: mockFetch,
     });
@@ -1878,9 +1933,10 @@ describe("@horizon/server live control plane integration", () => {
       await cp2.close();
     });
     await cp2.listen(0);
+    cp2.wikiLibrarian.syncMissingConnectors(adminUserId);
     await cp2.wikiLibrarian.lint();
 
-    // Boot auto-sync fetched missing Slack snapshot and did NOT redundantly re-fetch GitHub
+    // Syncing missing connectors for the user fetched Slack and did NOT redundantly re-fetch GitHub
     expect(cp2.wiki.hasRaw("onboarding/slack.md")).toBe(true);
     expect(seenConnectorReads).toContain("slack:channels");
     expect(seenConnectorReads).not.toContain("github:repos");
@@ -2080,7 +2136,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       skipCliProbes: true,
       fetchImpl: mockFetch,
     });
@@ -2092,7 +2147,7 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
 
@@ -2169,7 +2224,6 @@ describe("@horizon/server live control plane integration", () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-stale-wn-"));
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       skipCliProbes: true,
     });
     const base1 = await cp1.listen(0);
@@ -2199,7 +2253,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       skipCliProbes: true,
     });
     cleanups.push(async () => {
@@ -2207,7 +2260,9 @@ describe("@horizon/server live control plane integration", () => {
       rmSync(dir, { recursive: true, force: true });
     });
     const base2 = await cp2.listen(0);
-    const res = await fetch(`${base2}/api/state`);
+    const res = await fetch(`${base2}/api/state`, {
+      headers: authHeaders(cp2.adminToken),
+    });
     const body = (await res.json()) as { workingNow: unknown[] };
     expect(body.workingNow).toEqual([]);
   });
@@ -2263,7 +2318,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       skipCliProbes: true,
       fetchImpl: mockFetch,
     });
@@ -2275,7 +2329,7 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
 
@@ -2412,7 +2466,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       skipCliProbes: true,
       fetchImpl: mockFetch,
     });
@@ -2424,7 +2477,7 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ provider: "ollama", mode: "local", model: "qwen2.5:7b" }),
     });
     const crew = cp.getState().crews[0];
@@ -2661,7 +2714,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       fetchImpl: fakeFetch,
       skipCliProbes: true,
     });
@@ -2672,7 +2724,9 @@ describe("@horizon/server live control plane integration", () => {
     });
 
     // 1. Discover guided OAuth provider & allowlist URLs
-    const listBefore = (await (await fetch(`${baseUrl}/api/oauth/providers`)).json()) as {
+    const listBefore = (await (
+      await fetch(`${baseUrl}/api/oauth/providers`, { headers: authHeaders(cp.adminToken) })
+    ).json()) as {
       providers: {
         id: string;
         redirectUri: string;
@@ -2688,7 +2742,7 @@ describe("@horizon/server live control plane integration", () => {
     // 2. Save BYOK client credentials & start PKCE OAuth flow
     const cfgRes = await fetch(`${baseUrl}/api/oauth/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         providerId: "google",
         clientId: "123456.apps.googleusercontent.com",
@@ -2699,7 +2753,7 @@ describe("@horizon/server live control plane integration", () => {
 
     const startRes = await fetch(`${baseUrl}/api/oauth/start`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({ providerId: "google", services: ["gmail", "gcal", "gdrive"] }),
     });
     expect(startRes.status).toBe(200);
@@ -2711,16 +2765,18 @@ describe("@horizon/server live control plane integration", () => {
     expect(authorizeUrl).toContain("calendar");
     expect(authorizeUrl).toContain("drive");
 
-    // 3. Complete OAuth callback -> verifies PKCE, stores encrypted bundles for gmail/gcal/gdrive
+    // 3. Complete OAuth callback -> verifies PKCE, stores encrypted bundles under caller's personal key
     const cbRes = await fetch(
       `${baseUrl}/api/oauth/google/callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
     );
     expect(cbRes.status).toBe(200);
     expect(await cbRes.text()).toContain("alex@northstar.dev");
     expect(exchangedCodeVerifier.length).toBeGreaterThan(20);
-    expect(cp.secretVault.getNamed("gmail")).toBeDefined();
-    expect(cp.secretVault.getNamed("gcal")).toBeDefined();
-    expect(cp.secretVault.getNamed("gdrive")).toBeDefined();
+    const ownerId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gmail`)).toBeDefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gcal`)).toBeDefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gdrive`)).toBeDefined();
+    expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
 
     // Reusing the same OAuth state must fail closed
     const replayCb = await fetch(
@@ -2739,7 +2795,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(p2.historyId).toBe("505");
     const gmailEvents = cp.bus.replay(1).filter((e) => e.topic === "webhook.gmail");
     expect(gmailEvents).toHaveLength(1);
-    expect(gmailEvents[0]?.targetScope).toBe("email/alex@northstar.dev/thread/th_77");
+    expect(gmailEvents[0]?.targetScope).toBe(`personal/${ownerId}`);
 
     // Pub/Sub push webhook marks push active
     const pubsubData = Buffer.from(
@@ -2757,20 +2813,18 @@ describe("@horizon/server live control plane integration", () => {
     // 5. Disconnect removes all 3 stored Google Workspace tokens
     const discRes = await fetch(`${baseUrl}/api/oauth/google/disconnect`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({}),
     });
     expect(discRes.status).toBe(200);
-    expect(cp.secretVault.getNamed("gmail")).toBeUndefined();
-    expect(cp.secretVault.getNamed("gcal")).toBeUndefined();
-    expect(cp.secretVault.getNamed("gdrive")).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gmail`)).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gcal`)).toBeUndefined();
+    expect(cp.secretVault.getNamed(`personal:${ownerId}:gdrive`)).toBeUndefined();
   }, 15_000);
 
-  it("supports multiple accounts per person AND multiple org shared accounts with strict user isolation", async () => {
+  it("supports multiple personal accounts per person with strict user isolation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "horizon-multi-oauth-"));
     const codeToEmail: Record<string, string> = {
-      code_support: "support@acme.dev",
-      code_sales: "sales@acme.dev",
       code_h_work: "hritik@acme.dev",
       code_h_pers: "hritik@gmail.com",
       code_s_work: "sarah@acme.dev",
@@ -2801,7 +2855,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: false,
       fetchImpl: fakeFetch,
       skipCliProbes: true,
     });
@@ -2813,7 +2866,7 @@ describe("@horizon/server live control plane integration", () => {
 
     await fetch(`${baseUrl}/api/oauth/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(cp.adminToken),
       body: JSON.stringify({
         providerId: "google",
         clientId: "cid.apps.googleusercontent.com",
@@ -2821,13 +2874,23 @@ describe("@horizon/server live control plane integration", () => {
       }),
     });
 
-    const connectOne = async (
-      code: string,
-      opts: { scope: "service" | "personal"; userId?: string; label?: string },
-    ) => {
+    const hritikToken = cp.sessionStore.issue({
+      userId: "usr_hritik",
+      name: "Hritik",
+      role: "member",
+      teams: ["Engineering"],
+    });
+    const sarahToken = cp.sessionStore.issue({
+      userId: "usr_sarah",
+      name: "Sarah",
+      role: "member",
+      teams: ["Sales"],
+    });
+
+    const connectOne = async (code: string, token: string, opts: { label?: string }) => {
       const start = await fetch(`${baseUrl}/api/oauth/start`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders(token),
         body: JSON.stringify({ providerId: "google", ...opts }),
       });
       const { state } = (await start.json()) as { state: string };
@@ -2837,47 +2900,38 @@ describe("@horizon/server live control plane integration", () => {
       expect(cb.status).toBe(200);
     };
 
-    // 2 org shared accounts + 2 personal accounts for Hritik + 1 personal account for Sarah
-    await connectOne("code_support", { scope: "service", label: "support" });
-    await connectOne("code_sales", { scope: "service", label: "sales" });
-    await connectOne("code_h_work", { scope: "personal", userId: "usr_hritik", label: "work" });
-    await connectOne("code_h_pers", { scope: "personal", userId: "usr_hritik", label: "personal" });
-    await connectOne("code_s_work", { scope: "personal", userId: "usr_sarah", label: "work" });
+    // 2 personal accounts for Hritik + 1 personal account for Sarah
+    await connectOne("code_h_work", hritikToken, { label: "work" });
+    await connectOne("code_h_pers", hritikToken, { label: "personal" });
+    await connectOne("code_s_work", sarahToken, { label: "work" });
 
-    const orgList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=service`)
-    ).json()) as {
-      providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
-    };
     const hritikList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_hritik`)
+      await fetch(`${baseUrl}/api/oauth/providers`, {
+        headers: authHeaders(hritikToken),
+      })
     ).json()) as {
       providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
     };
     const sarahList = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_sarah`)
+      await fetch(`${baseUrl}/api/oauth/providers`, {
+        headers: authHeaders(sarahToken),
+      })
     ).json()) as {
       providers: { accounts: { email: string; label?: string; isDefault: boolean }[] }[];
     };
 
-    expect(orgList.providers[0]?.accounts.map((a) => a.email)).toEqual([
-      "support@acme.dev",
-      "sales@acme.dev",
-    ]);
     expect(hritikList.providers[0]?.accounts.map((a) => a.email)).toEqual([
       "hritik@acme.dev",
       "hritik@gmail.com",
     ]);
     expect(sarahList.providers[0]?.accounts.map((a) => a.email)).toEqual(["sarah@acme.dev"]);
 
-    // Switch Hritik's default personal account & rename label
+    // Switch Hritik's default personal account
     const defRes = await fetch(`${baseUrl}/api/oauth/google/default`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(hritikToken),
       body: JSON.stringify({
         accountId: "hritik@gmail.com",
-        scope: "personal",
-        userId: "usr_hritik",
       }),
     });
     expect(defRes.status).toBe(200);
@@ -2885,22 +2939,22 @@ describe("@horizon/server live control plane integration", () => {
     // Remove just one of Hritik's accounts -> his other account stays intact & Sarah is untouched
     const rmRes = await fetch(`${baseUrl}/api/oauth/google/disconnect`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders(hritikToken),
       body: JSON.stringify({
         accountId: "hritik@acme.dev",
-        scope: "personal",
-        userId: "usr_hritik",
       }),
     });
     expect(rmRes.status).toBe(200);
 
     const hritikAfter = (await (
-      await fetch(`${baseUrl}/api/oauth/providers?scope=personal&userId=usr_hritik`)
+      await fetch(`${baseUrl}/api/oauth/providers`, {
+        headers: authHeaders(hritikToken),
+      })
     ).json()) as {
       providers: { accounts: { email: string; isDefault: boolean }[] }[];
     };
     expect(hritikAfter.providers[0]?.accounts.map((a) => a.email)).toEqual(["hritik@gmail.com"]);
-    expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(4);
+    expect(cp.oauthManager.listAllConnectedAccounts("gmail")).toHaveLength(2);
   }, 15_000);
 
   it("enforces read/write auth, persists adminToken & pool configs, enforces signed webhooks, and polls GitHub with ETags", async () => {
@@ -2964,7 +3018,6 @@ describe("@horizon/server live control plane integration", () => {
 
     const cp1 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       requireSignedWebhooks: true,
       publicUrl: "https://horizon.acme.test",
       fetchImpl: mockFetch,
@@ -2976,7 +3029,7 @@ describe("@horizon/server live control plane integration", () => {
       rmSync(dir, { recursive: true, force: true });
     });
 
-    // 1. Sensitive reads require Bearer auth when requireAuth=true
+    // 1. Sensitive reads require Bearer auth
     expect((await fetch(`${url1}/api/state`)).status).toBe(401);
     expect((await fetch(`${url1}/api/webhooks/config`)).status).toBe(401);
     const authHeaders = {
@@ -3051,7 +3104,8 @@ describe("@horizon/server live control plane integration", () => {
     expect(patchPool.status).toBe(200);
 
     // 4. Local GitHub ETag poller: baseline -> 304 -> new events -> suppressed after live webhook
-    cp1.secretVault.setNamed("github", "ghp_poller_test");
+    const pollerOwnerId = cp1.getState().orgMembers[0]?.id ?? "usr_admin";
+    cp1.secretVault.setNamed(`personal:${pollerOwnerId}:github`, "ghp_poller_test");
     const baseCrew = cp1.getState().crews[0];
     if (baseCrew) {
       await fetch(`${url1}/api/crews`, {
@@ -3061,6 +3115,7 @@ describe("@horizon/server live control plane integration", () => {
           crew: {
             ...baseCrew,
             id: "crew/acme-repo",
+            ownerId: pollerOwnerId,
             name: "Acme Repo Crew",
             summary: "Maintains acme/app repository",
             access: { ...baseCrew.access, serviceConnectors: ["github"] },
@@ -3107,7 +3162,6 @@ describe("@horizon/server live control plane integration", () => {
     await cp1.close();
     const cp2 = createHorizonControlPlane({
       dataDir: dir,
-      requireAuth: true,
       fetchImpl: mockFetch,
       skipCliProbes: true,
     });

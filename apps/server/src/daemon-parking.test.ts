@@ -154,10 +154,14 @@ function jsonReq(
   url: string,
   body?: unknown,
   method: "POST" | "PATCH" = "POST",
+  token?: string,
 ): Promise<Response> {
   return fetch(url, {
     method,
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
 }
@@ -181,6 +185,7 @@ async function createTestControlPlane(opts: {
   });
   cleanups.push(() => cp.close());
   const baseUrl = await cp.listen(0);
+  const token = cp.adminToken;
   if (opts.crew) {
     await jsonReq(`${baseUrl}/api/org/setup`, {
       orgName: "TestOrg",
@@ -188,14 +193,29 @@ async function createTestControlPlane(opts: {
       teams: ["Engineering"],
     });
     cp.secretVault.setNamed("llm:openai", "sk-test-cp");
-    await jsonReq(`${baseUrl}/api/models/config`, {
-      provider: "openai",
-      mode: "api_key",
-      model: "gpt-4.1",
-    });
-    expect((await jsonReq(`${baseUrl}/api/crews`, { crew: opts.crew })).status).toBe(201);
+    await jsonReq(
+      `${baseUrl}/api/models/config`,
+      {
+        provider: "openai",
+        mode: "api_key",
+        model: "gpt-4.1",
+      },
+      "POST",
+      token,
+    );
+    const adminId = cp.getState().orgMembers[0]?.id ?? "usr_admin";
+    expect(
+      (
+        await jsonReq(
+          `${baseUrl}/api/crews`,
+          { crew: { ...opts.crew, ownerId: adminId } },
+          "POST",
+          token,
+        )
+      ).status,
+    ).toBe(201);
   }
-  return { cp, baseUrl };
+  return { cp, baseUrl, token };
 }
 
 function createTestDaemon(opts: {
@@ -459,7 +479,11 @@ describe("Daemon Parking (Contract Item 7)", () => {
       name: "Audit Crew",
       nudges: ["Audit latest PR changes"],
     });
-    const { cp: cp1, baseUrl: baseUrl1 } = await createTestControlPlane({
+    const {
+      cp: cp1,
+      baseUrl: baseUrl1,
+      token: token1,
+    } = await createTestControlPlane({
       dir,
       nowMs: () => clock,
       fetchImpl: mockFetch,
@@ -484,9 +508,14 @@ describe("Daemon Parking (Contract Item 7)", () => {
 
     clock += 600_000;
     cp1.daemon.start();
-    await jsonReq(`${baseUrl1}/api/crews/${encodeURIComponent(targetCrew.id)}/nudge`, {
-      text: "Audit latest PR changes",
-    });
+    await jsonReq(
+      `${baseUrl1}/api/crews/${encodeURIComponent(targetCrew.id)}/nudge`,
+      {
+        text: "Audit latest PR changes",
+      },
+      "POST",
+      token1,
+    );
     await sleep(160);
     expect(await cp1.daemon.tickCrew(targetCrew.id)).toBeNull();
     expect(llmLeadCalls).toBe(1);
@@ -496,7 +525,11 @@ describe("Daemon Parking (Contract Item 7)", () => {
 
     await cp1.close();
     clock += 120_000;
-    const { cp: cp2, baseUrl: baseUrl2 } = await createTestControlPlane({
+    const {
+      cp: cp2,
+      baseUrl: baseUrl2,
+      token: token2,
+    } = await createTestControlPlane({
       dir,
       nowMs: () => clock,
       fetchImpl: mockFetch,
@@ -511,6 +544,8 @@ describe("Daemon Parking (Contract Item 7)", () => {
     const resolveRes = await jsonReq(
       `${baseUrl2}/api/inbox/${encodeURIComponent(questionId)}/resolve`,
       { decision: "approve", resolutionNote: "Use main as base branch." },
+      "POST",
+      token2,
     );
     expect(resolveRes.status).toBe(200);
     cp2.daemon.wake(targetCrew.id);
@@ -792,7 +827,7 @@ describe("Daemon Parking (Contract Item 7)", () => {
       dailyBudgetUsd: 25,
       nudges: ["Check release status"],
     });
-    const { cp, baseUrl } = await createTestControlPlane({
+    const { cp, baseUrl, token } = await createTestControlPlane({
       dir,
       nowMs: () => clock,
       fetchImpl: mockFetch,
@@ -805,29 +840,34 @@ describe("Daemon Parking (Contract Item 7)", () => {
     expect(cp.daemon.getParkState(crew.id)?.crew.retryAtMs).toBeNull();
 
     cp.daemon.start();
-    await jsonReq(`${crewPath}/nudge`, { text: "Check release status" });
+    await jsonReq(`${crewPath}/nudge`, { text: "Check release status" }, "POST", token);
     await sleep(140);
     expect(leadCalls).toBe(1);
 
-    expect((await jsonReq(`${crewPath}/tick`)).status).toBe(200);
+    expect((await jsonReq(`${crewPath}/tick`, undefined, "POST", token)).status).toBe(200);
     expect(leadCalls).toBe(2);
     expect(cp.daemon.getParkState(crew.id)?.crew.retryAtMs).toBeNull();
 
-    await jsonReq(crewPath, { dailyBudgetUsd: 60 }, "PATCH");
+    await jsonReq(crewPath, { dailyBudgetUsd: 60 }, "PATCH", token);
     await sleep(140);
     expect(leadCalls).toBe(3);
     expect(cp.daemon.getParkState(crew.id)?.crew.retryAtMs).toBeNull();
 
-    await jsonReq(`${crewPath}/status`, { status: "active" });
+    await jsonReq(`${crewPath}/status`, { status: "active" }, "POST", token);
     await sleep(140);
     expect(leadCalls).toBe(4);
     expect(cp.daemon.getParkState(crew.id)?.crew.retryAtMs).toBeNull();
 
-    const chatRes = await jsonReq(`${baseUrl}/api/chat`, {
-      message: "Run Release Crew right now",
-      crewId: crew.id,
-      mode: "configure",
-    });
+    const chatRes = await jsonReq(
+      `${baseUrl}/api/chat`,
+      {
+        message: "Run Release Crew right now",
+        crewId: crew.id,
+        mode: "configure",
+      },
+      "POST",
+      token,
+    );
     expect(chatRes.status).toBe(200);
     await sleep(140);
     expect(leadCalls).toBe(5);

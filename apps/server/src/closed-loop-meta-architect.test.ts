@@ -727,7 +727,10 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     cp.secretVault.setNamed("llm:openai", "sk-watchdog");
     await fetch(`${baseUrl}/api/models/config`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cp.adminToken}`,
+      },
       body: JSON.stringify({
         provider: "openai",
         mode: "api_key",

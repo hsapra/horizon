@@ -39,7 +39,7 @@ export interface CodeModeBridge {
 export interface CodeModeBridgeOptions {
   readonly secretVault: EncryptedHostVault;
   readonly getState: () => HorizonWorkbenchState;
-  readonly getMcpServers: () => readonly ConnectedMcpServer[];
+  readonly getMcpServers: (userId?: string) => readonly ConnectedMcpServer[];
   readonly getOrgModel: () => OrgModelConfig;
   readonly fetchImpl: typeof fetch;
   readonly allowLiveCli: boolean;
@@ -88,10 +88,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
       accessTtlSeconds: 120,
       ...(options.nowMs ? { nowMs: options.nowMs } : {}),
       credentials: {
-        getServiceSecret: (connector) =>
-          options.secretVault.getNamed(connector) ?? options.secretVault.getById(connector),
+        getServiceSecret: () => undefined,
         getPersonalSecret: (userId, connector) =>
-          options.secretVault.getNamed(`personal:${userId}:${connector}`),
+          resolveScopedConnectorSecret(options.secretVault, connector, userId),
       },
       tools: [],
       resolveTool: (toolName: string, claims: CapabilityClaims) =>
@@ -105,7 +104,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
         const secret = resolveScopedConnectorSecret(
           options.secretVault,
           connector,
-          run?.crew.access.sharedTeams,
+          claims.userId ?? run?.crew.ownerId,
         );
         if (secret) {
           return secret;
@@ -227,12 +226,13 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
       const { server, url } = await ensureListening();
       const state = options.getState();
       const promoted = isPromotedCrewScript(crew, state, input.relPath);
+      const ownerId = crew.ownerId?.trim() || undefined;
       const resolvedTools = buildLiveConnectorTools({
         secretVault: options.secretVault,
-        mcpServers: options.getMcpServers(),
+        mcpServers: options.getMcpServers(ownerId),
         fetchImpl: options.fetchImpl,
         allowAskInbox: true,
-        teamIds: crew.access.sharedTeams,
+        ...(ownerId ? { userId: ownerId } : {}),
       });
 
       const normPath = input.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -272,7 +272,8 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
         crewId: crew.id,
         responsibilityId: crew.responsibilities[0]?.id ?? `${crew.id}/code-mode`,
         goalId: crew.goal?.kpiLabel ?? crew.id,
-        authMode: "service-only",
+        authMode: ownerId ? "user-scoped" : "service-only",
+        ...(ownerId ? { userId: ownerId } : {}),
         allowedTools,
         budgetCapUsd: crew.dailyBudgetUsd ?? 25,
         ttlSeconds,

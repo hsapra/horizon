@@ -35,6 +35,7 @@ interface HowItRunsTabProps {
   readonly artifacts: readonly HarnessArtifact[];
   readonly proposals: readonly MetaProposal[];
   readonly replayCases?: readonly ReplayCase[];
+  readonly canSteer: boolean;
   readonly onRollbackPatch: (proposalId: string) => void;
   readonly onRollbackCanary: (canaryId: string) => void;
   readonly onRunMetaLoop: () => void | Promise<void>;
@@ -117,6 +118,7 @@ export function HowItRunsTab({
   artifacts,
   proposals,
   replayCases = [],
+  canSteer,
   onRollbackPatch,
   onRollbackCanary,
   onRunMetaLoop,
@@ -274,17 +276,19 @@ export function HowItRunsTab({
           <h2 id="improve-heading" className="text-[13px] font-semibold">
             Self-improvement
           </h2>
-          <Button
-            variant="ghost"
-            disabled={optimizing}
-            onClick={() => {
-              setOptimizing(true);
-              void Promise.resolve(onRunMetaLoop()).finally(() => setOptimizing(false));
-            }}
-            className="h-7 px-2.5 text-[12.5px]"
-          >
-            {optimizing ? "Optimizing…" : "Run optimization"}
-          </Button>
+          {canSteer ? (
+            <Button
+              variant="ghost"
+              disabled={optimizing}
+              onClick={() => {
+                setOptimizing(true);
+                void Promise.resolve(onRunMetaLoop()).finally(() => setOptimizing(false));
+              }}
+              className="h-7 px-2.5 text-[12.5px]"
+            >
+              {optimizing ? "Optimizing…" : "Run optimization"}
+            </Button>
+          ) : null}
         </div>
         <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
           Changes that passed simulation go live on their own. Roll any of them back in one click.
@@ -345,7 +349,7 @@ export function HowItRunsTab({
                     <span className="shrink-0 text-[12px] text-[var(--muted)]">In Inbox</span>
                   ) : item.revised ? (
                     <span className="shrink-0 text-[12px] text-[var(--muted)]">Revised</span>
-                  ) : (
+                  ) : canSteer ? (
                     <Button
                       variant="ghost"
                       onClick={item.rollback}
@@ -353,6 +357,8 @@ export function HowItRunsTab({
                     >
                       Rollback
                     </Button>
+                  ) : (
+                    <span className="shrink-0 text-[12px] text-[var(--muted)]">Live</span>
                   )}
                 </div>
                 {open && (item.rationale || item.diffPreview || item.verdict) ? (

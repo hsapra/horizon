@@ -11,31 +11,27 @@ import {
 } from "@horizon/proxy";
 import type { RuntimeStore } from "@horizon/runtime";
 import { crewSlug } from "./daemon-helpers.js";
-import { teamSlug } from "./sessions.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 /**
- * Resolves a connector credential strictly within a crew's authorized boundary:
- * 1. Matching team connector `team:<teamSlug>:<connectorId>` for teams in `teamIds`
- * 2. Fallback to org-wide service connector `<connectorId>`
- * Never accesses credentials belonging to teams outside `teamIds`.
+ * Resolves a connector credential strictly from the specified user's personal vault slot
+ * (`personal:<userId>:<connectorId>`), except the org-level Slack bot. Fails closed (returns `undefined`) when no userId
+ * is provided or when that user has not connected the connector.
  */
 export function resolveScopedConnectorSecret(
   secretVault: EncryptedHostVault,
   connectorId: string,
-  teamIds?: readonly string[],
+  userId?: string,
 ): string | undefined {
-  for (const team of teamIds ?? []) {
-    const slug = teamSlug(team);
-    if (!slug) {
-      continue;
-    }
-    const teamSecret = secretVault.getNamed(`team:${slug}:${connectorId}`);
-    if (teamSecret) {
-      return teamSecret;
-    }
+  // Slack is the workspace bot app, not a person; every other connector acts as the user.
+  if (connectorId === "slack") {
+    return secretVault.getNamed("slack");
   }
-  return secretVault.getNamed(connectorId) ?? secretVault.getById(connectorId);
+  const cleanUserId = userId?.trim();
+  if (!cleanUserId) {
+    return undefined;
+  }
+  return secretVault.getNamed(`personal:${cleanUserId}:${connectorId}`);
 }
 
 export interface PendingToolWrite {
@@ -64,11 +60,11 @@ export function buildLiveConnectorTools(params: {
   readonly mcpServers: readonly ConnectedMcpServer[];
   readonly fetchImpl: typeof fetch;
   readonly allowAskInbox?: boolean;
-  readonly teamIds?: readonly string[];
+  readonly userId?: string;
 }): Map<string, ResolvedToolEntry> {
   const map = new Map<string, ResolvedToolEntry>();
   for (const plugin of DEFAULT_CONNECTOR_REGISTRY.list()) {
-    if (!resolveScopedConnectorSecret(params.secretVault, plugin.id, params.teamIds)) {
+    if (!resolveScopedConnectorSecret(params.secretVault, plugin.id, params.userId)) {
       continue;
     }
     for (const def of plugin.createTools({ fetchImpl: params.fetchImpl })) {
@@ -77,6 +73,12 @@ export function buildLiveConnectorTools(params: {
   }
   for (const server of params.mcpServers) {
     if (server.status !== "connected") {
+      continue;
+    }
+    if (
+      server.secretId &&
+      !resolveScopedConnectorSecret(params.secretVault, server.secretId, params.userId)
+    ) {
       continue;
     }
     const effectiveServer: ConnectedMcpServer = params.allowAskInbox
@@ -110,13 +112,16 @@ function makeClaims(
   crewId: string,
   allowedTools: readonly string[],
   nowSec: number,
+  userId?: string,
 ): CapabilityClaims {
+  const cleanUserId = userId?.trim() || undefined;
   return {
     runId,
     crewId: crew?.id ?? crewId,
     responsibilityId: crew?.responsibilities[0]?.id ?? `${crewId}/resp-1`,
     goalId: crew?.goal?.kpiLabel ?? crewId,
-    authMode: "service-only",
+    authMode: cleanUserId ? "user-scoped" : "service-only",
+    ...(cleanUserId ? { userId: cleanUserId } : {}),
     allowedTools,
     budgetCapUsd: crew?.dailyBudgetUsd ?? 25,
     iat: nowSec,
@@ -132,13 +137,13 @@ export async function invokeLiveTool(params: {
   readonly args: Record<string, unknown>;
   readonly secretVault: EncryptedHostVault;
   readonly nowSec: number;
-  readonly teamIds?: readonly string[];
+  readonly userId?: string;
 }): Promise<
   { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly error: string }
 > {
-  const effectiveTeams = params.teamIds ?? params.crew?.access.sharedTeams;
+  const effectiveUserId = params.userId ?? params.crew?.ownerId;
   const secret =
-    resolveScopedConnectorSecret(params.secretVault, params.def.connector, effectiveTeams) ??
+    resolveScopedConnectorSecret(params.secretVault, params.def.connector, effectiveUserId) ??
     (params.def.name.startsWith("mcp.") ? "mcp_public" : undefined);
   if (!secret) {
     return { ok: false, error: `missing_credential:${params.def.connector}` };
@@ -149,6 +154,7 @@ export async function invokeLiveTool(params: {
     params.crewId,
     [params.def.name],
     params.nowSec,
+    effectiveUserId,
   );
   try {
     const result = await params.def.handler({ claims, injectedSecret: secret, args: params.args });
@@ -400,13 +406,13 @@ export async function executeApprovedWrite(params: {
     params.pendingWrites.delete(params.itemId);
     return { tool: pending.tool, result: existing.result, alreadyExecuted: true };
   }
-  const crewTeamIds = params.crew?.access.sharedTeams;
+  const ownerId = params.crew?.ownerId;
   const tools = buildLiveConnectorTools({
     secretVault: params.secretVault,
     mcpServers: params.mcpServers,
     fetchImpl: params.fetchImpl,
     allowAskInbox: true,
-    ...(crewTeamIds ? { teamIds: crewTeamIds } : {}),
+    ...(ownerId ? { userId: ownerId } : {}),
   });
   const entry = tools.get(pending.tool);
   if (!entry) {
@@ -424,7 +430,7 @@ export async function executeApprovedWrite(params: {
     args: resolvedArgs,
     secretVault: params.secretVault,
     nowSec: Math.floor(params.nowMs() / 1000),
-    ...(crewTeamIds ? { teamIds: crewTeamIds } : {}),
+    ...(ownerId ? { userId: ownerId } : {}),
   });
   if (!invoked.ok) {
     throw new Error(invoked.error);

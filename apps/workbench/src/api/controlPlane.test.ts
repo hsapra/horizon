@@ -386,7 +386,7 @@ describe("control plane client", () => {
     expect(calls[4]?.init?.method).toBe("POST");
   });
 
-  it("supports getMe, team & member CRUD, and team-scoped connectors", async () => {
+  it("supports getMe, team & member CRUD, and personal connector disconnect", async () => {
     const replies = [
       json(200, {
         session: {
@@ -427,17 +427,14 @@ describe("control plane client", () => {
       }),
       json(200, { ok: true, removedId: "usr_carol" }),
       json(200, {
-        scope: "team",
-        teamId: "Sales",
-        connected: { github: { connected: true, account: "@sales-bot" } },
+        userId: "usr_alice",
+        connected: { github: { connected: true, account: "@alice" } },
       }),
-      json(403, { error: "team_access_denied", teamId: "Engineering" }),
       json(200, {
         ok: true,
         disconnected: true,
         connector: "github",
-        scope: "team",
-        teamId: "Sales",
+        scope: "personal",
       }),
     ];
     const { calls, fetchImpl } = fakeFetch(() => replies.shift() ?? json(500, {}));
@@ -464,16 +461,13 @@ describe("control plane client", () => {
     expect(removed.ok && removed.data.removedId).toBe("usr_carol");
     expect(calls[4]?.init?.method).toBe("DELETE");
 
-    const salesStatus = await api.getConnectorStatus({ scope: "team", teamId: "Sales" });
-    expect(salesStatus.ok && salesStatus.data.connected.github.account).toBe("@sales-bot");
-    expect(calls[5]?.url).toBe("http://cp/api/connectors/status?scope=team&teamId=Sales");
+    const status = await api.getConnectorStatus();
+    expect(status.ok && status.data.connected.github.account).toBe("@alice");
+    expect(calls[5]?.url).toBe("http://cp/api/connectors/status");
 
-    const denied = await api.getConnectorStatus({ scope: "team", teamId: "Engineering" });
-    expect(!denied.ok && denied.error).toBe("team_access_denied");
-
-    const disc = await api.disconnectConnector("github", { scope: "team", teamId: "Sales" });
+    const disc = await api.disconnectConnector("github");
     expect(disc.ok && disc.data.disconnected).toBe(true);
-    expect(calls[7]?.url).toBe("http://cp/api/connectors/disconnect");
+    expect(calls[6]?.url).toBe("http://cp/api/connectors/disconnect");
   });
 
   it("clears nudges and calls persistent crew thread and chat endpoints", async () => {

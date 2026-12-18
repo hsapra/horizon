@@ -12,6 +12,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApiError,
+  InviteRole,
   WorkspaceChatActionReceipt,
   WorkspaceChatAttachment,
   WorkspaceChatMode,
@@ -43,6 +44,8 @@ export interface CommandChatMessage {
 interface CommandChatViewProps {
   readonly state: HorizonWorkbenchState;
   readonly crewId: string | null;
+  readonly activeUserId?: string;
+  readonly activeUserRole?: InviteRole;
   readonly onCrewChange: (crewId: string | null) => void;
   readonly messages: readonly CommandChatMessage[];
   readonly pending: boolean;
@@ -83,6 +86,14 @@ export function CommandChatView(props: CommandChatViewProps) {
   const scrollEndRef = useRef<HTMLDivElement>(null);
 
   const scopedCrew = crewId ? state.crews.find((c) => c.id === crewId) : undefined;
+  const scopedOwner = scopedCrew?.ownerId
+    ? state.orgMembers.find((m) => m.id === scopedCrew.ownerId)
+    : undefined;
+  const canSteerScopedCrew =
+    !scopedCrew ||
+    !props.activeUserId ||
+    Boolean(scopedCrew.ownerId && scopedCrew.ownerId === props.activeUserId);
+  const isAdmin = props.activeUserRole === "admin";
   const runningCrewsCount = useMemo(() => {
     const ids = new Set(state.workingNow.map((w) => w.crewId));
     return ids.size;
@@ -149,12 +160,18 @@ export function CommandChatView(props: CommandChatViewProps) {
         <div className="flex flex-col items-center text-center">
           <HorizonLogo size={56} variant="tile" />
           <h1 className="mt-4 text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink)]">
-            {scopedCrew ? `Ask or direct ${scopedCrew.name}` : "Ask or direct your workspace"}
+            {scopedCrew
+              ? canSteerScopedCrew
+                ? `Ask or direct ${scopedCrew.name}`
+                : `Ask about ${scopedCrew.name}`
+              : "Ask or direct your workspace"}
           </h1>
           <div className="tabular-nums mt-2 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-[12.5px] text-[var(--muted)]">
             <span>
               {scopedCrew
-                ? scopedCrew.harnessVersion
+                ? scopedOwner
+                  ? `Owner: ${scopedOwner.name}`
+                  : "Unowned"
                 : `${state.crews.length} ${state.crews.length === 1 ? "crew" : "crews"}`}
             </span>
             <span aria-hidden="true">·</span>
@@ -186,6 +203,9 @@ export function CommandChatView(props: CommandChatViewProps) {
             onCrewChange={onCrewChange}
             mode={mode}
             onModeChange={setMode}
+            canSteerScopedCrew={canSteerScopedCrew}
+            isAdmin={isAdmin}
+            {...(scopedOwner ? { scopedOwnerName: scopedOwner.name } : {})}
             attachments={attachments}
             onAttachmentsChange={setAttachments}
             pending={pending}
@@ -265,6 +285,14 @@ export function CommandChatView(props: CommandChatViewProps) {
           <span className="truncate font-medium text-[var(--ink)]">
             {scopedCrew ? scopedCrew.name : "Workspace Command Chat"}
           </span>
+          {scopedCrew ? (
+            <>
+              <span className="text-[var(--muted)]">·</span>
+              <span className="truncate text-[12.5px] text-[var(--muted)]">
+                {scopedOwner ? `Owner: ${scopedOwner.name}` : "Unowned"}
+              </span>
+            </>
+          ) : null}
           <span className="text-[var(--muted)]">·</span>
           <span className="text-[12.5px] text-[var(--muted)]">{MODE_LABEL[mode]}</span>
         </div>
@@ -446,6 +474,9 @@ export function CommandChatView(props: CommandChatViewProps) {
             onCrewChange={onCrewChange}
             mode={mode}
             onModeChange={setMode}
+            canSteerScopedCrew={canSteerScopedCrew}
+            isAdmin={isAdmin}
+            {...(scopedOwner ? { scopedOwnerName: scopedOwner.name } : {})}
             attachments={attachments}
             onAttachmentsChange={setAttachments}
             pending={pending}

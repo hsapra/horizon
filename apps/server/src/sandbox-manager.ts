@@ -41,6 +41,7 @@ import {
 } from "@horizon/sandbox";
 import type { CodeModeBridge } from "./code-mode-bridge.js";
 import { crewSlug } from "./daemon-helpers.js";
+import { resolveScopedConnectorSecret } from "./runner-connectors.js";
 import {
   runRemoteCode,
   runRemoteFs,
@@ -397,13 +398,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
 
     async repoSync(crew, input): Promise<Record<string, unknown>> {
       const lease = await acquire(crew);
+      const ghToken = resolveScopedConnectorSecret(options.secretVault, "github", crew.ownerId);
       if (lease.isolation === "cloud-microvm") {
-        return runRemoteRepoSync(
-          lease.driver,
-          lease.handle,
-          input,
-          options.secretVault.getNamed("github"),
-        );
+        return runRemoteRepoSync(lease.driver, lease.handle, input, ghToken);
       }
       const owner = input.owner.trim();
       const repo = input.repo.trim();
@@ -417,7 +414,6 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const cleanUrl = `https://github.com/${owner}/${repo}.git`;
 
       // Pass host vault GitHub token strictly via ephemeral git -c header (never persisted in .git/config).
-      const ghToken = options.secretVault.getNamed("github");
       const authArgs = ghToken
         ? [
             "-c",
@@ -511,8 +507,9 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           /could not read Username|Authentication failed|Repository not found/i.test(msg)
         ) {
           return {
-            error: `GitHub authentication required to clone ${owner}/${repo}. Connect GitHub in Workspace settings → Connectors.`,
+            error: "missing_credential:github",
             errorCode: "missing_credential",
+            message: `GitHub authentication required to clone ${owner}/${repo}. Connect your personal GitHub account in Workspace settings -> Connectors.`,
           };
         }
         return {
@@ -600,7 +597,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         >;
       }
       if (req.op === "preview") {
-        const ghToken = options.secretVault.getNamed("github");
+        const ghToken = resolveScopedConnectorSecret(options.secretVault, "github", crew.ownerId);
         const discovered = await discoverOrLaunchPreviewEnv({
           driver: lease.driver,
           handle: lease.handle,

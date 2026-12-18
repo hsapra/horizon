@@ -15,13 +15,8 @@ import { useEffect, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LineChart } from "../../components/LineChart";
-import { INPUT } from "../shared/Rows";
-import {
-  AccessModeToggle,
-  CrewAccessList,
-  ShareCopyDialog,
-  hasSharedAudience,
-} from "./CrewAccessPicker";
+import { INPUT, SelectField } from "../shared/Rows";
+import { CrewAccessPicker, hasSharedAudience } from "./CrewAccessPicker";
 
 const states = {
   draft: "Draft",
@@ -86,8 +81,6 @@ export function GoalCard({
   const [pending, setPending] = useState<GoalAction | "share" | "withdraw" | null>(null);
   const [error, setError] = useState("");
   const [accessOpen, setAccessOpen] = useState(false);
-  const [shareCopyOpen, setShareCopyOpen] = useState(false);
-  const [draftPrivate, setDraftPrivate] = useState(() => isPrivateCrew(goal));
   const [draftViewers, setDraftViewers] = useState<CrewAudience | undefined>(goal.viewers);
   const [draftEditors, setDraftEditors] = useState<CrewAudience | undefined>(goal.editors);
   const [savingAccess, setSavingAccess] = useState(false);
@@ -173,28 +166,32 @@ export function GoalCard({
   }
 
   function openAccessEditor() {
-    setDraftPrivate(isPrivate);
-    setDraftViewers(goal.viewers);
-    setDraftEditors(goal.editors);
+    setDraftViewers(isPrivate ? undefined : goal.viewers);
+    setDraftEditors(isPrivate ? undefined : goal.editors);
     setAccessError("");
     setAccessOpen(true);
   }
 
   async function saveAccess() {
-    if (savingAccess || (!draftPrivate && !draftShared)) return;
+    if (savingAccess || (isPrivate && !draftShared)) return;
     setSavingAccess(true);
     setAccessError("");
-    const result = await api.updateGoalAccess(
-      goal.id,
-      draftPrivate
-        ? { viewers: null, editors: null }
-        : { viewers: draftViewers ?? null, editors: draftEditors ?? null },
-    );
+    const result = isPrivate
+      ? await api.shareGoalCopy(goal.id, {
+          ...(draftViewers ? { viewers: draftViewers } : {}),
+          ...(draftEditors ? { editors: draftEditors } : {}),
+        })
+      : await api.updateGoalAccess(goal.id, {
+          viewers: draftViewers ?? null,
+          editors: draftEditors ?? null,
+        });
     setSavingAccess(false);
     if (result.ok) {
       setAccessOpen(false);
     } else {
-      setAccessError(result.message ?? "Couldn’t update crew access.");
+      setAccessError(
+        result.message ?? (isPrivate ? "Couldn’t share a copy." : "Couldn’t update crew access."),
+      );
     }
     onRefresh();
   }
@@ -458,109 +455,52 @@ export function GoalCard({
       )}
       {isOwner && accessOpen && state !== "closed" && state !== "cancelling" && (
         <div className="space-y-3 border-t border-[var(--border)] pt-3">
+          <CrewAccessPicker
+            viewers={draftViewers}
+            editors={draftEditors}
+            members={members}
+            teams={allTeams}
+            disabled={savingAccess}
+            {...(goal.owner ? { ownerId: goal.owner } : {})}
+            onChange={(next) => {
+              setAccessError("");
+              setDraftViewers(next.viewers);
+              setDraftEditors(next.editors);
+            }}
+          />
           {isPrivate ? (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-[var(--ink)]">Access</span>
-                <AccessModeToggle
-                  value="private"
-                  onChange={(next) => {
-                    if (next === "shared") setShareCopyOpen(true);
-                  }}
-                />
-              </div>
-              <p className="text-[12.5px] text-[var(--muted)]">
-                Private crews cannot be shared in place. Share a copy to start a new shared draft
-                with the goal text and nothing else.
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button onClick={() => setShareCopyOpen(true)}>Share a copy</Button>
-                <Button variant="ghost" onClick={() => setAccessOpen(false)}>
-                  Close
-                </Button>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-[var(--ink)]">Access</span>
-                <AccessModeToggle
-                  value={draftPrivate ? "private" : "shared"}
-                  disabled={savingAccess}
-                  onChange={(next) => {
-                    setAccessError("");
-                    setDraftPrivate(next === "private");
-                  }}
-                />
-              </div>
-              {draftPrivate ? (
-                <p className="text-[12.5px] text-[var(--muted)]">
-                  Making this crew private removes access for everyone else. Only you will be able
-                  to see or steer it.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  <CrewAccessList
-                    viewers={draftViewers}
-                    editors={draftEditors}
-                    members={members}
-                    teams={allTeams}
-                    disabled={savingAccess}
-                    {...(goal.owner ? { ownerId: goal.owner } : {})}
-                    onChange={(next) => {
-                      setAccessError("");
-                      setDraftViewers(next.viewers);
-                      setDraftEditors(next.editors);
-                    }}
-                  />
-                  {!draftShared && (
-                    <p className="text-[12px] text-[var(--muted)]">
-                      Add at least one person, team, or everyone, or switch to Private.
-                    </p>
-                  )}
-                </div>
-              )}
-              {accessError && (
-                <p role="alert" className="text-[12.5px] text-[var(--danger)]">
-                  {accessError}
-                </p>
-              )}
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="primary"
-                  disabled={savingAccess || (!draftPrivate && !draftShared)}
-                  onClick={() => void saveAccess()}
-                >
-                  {savingAccess ? "Saving…" : "Save access"}
-                </Button>
-                <Button
-                  variant="ghost"
-                  disabled={savingAccess}
-                  onClick={() => setAccessOpen(false)}
-                >
-                  Cancel
-                </Button>
-              </div>
-            </>
+            <p className="text-[12.5px] text-[var(--muted)]">
+              Makes a new shared crew with this goal. Nothing else is copied.
+            </p>
+          ) : !draftShared ? (
+            <p className="text-[12.5px] text-[var(--muted)]">
+              Saving with nobody listed makes this crew private.
+            </p>
+          ) : null}
+          {accessError && (
+            <p role="alert" className="text-[12.5px] text-[var(--danger)]">
+              {accessError}
+            </p>
           )}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              disabled={savingAccess || (isPrivate && !draftShared)}
+              onClick={() => void saveAccess()}
+            >
+              {savingAccess
+                ? isPrivate
+                  ? "Sharing…"
+                  : "Saving…"
+                : isPrivate
+                  ? "Share a copy"
+                  : "Save access"}
+            </Button>
+            <Button variant="ghost" disabled={savingAccess} onClick={() => setAccessOpen(false)}>
+              Cancel
+            </Button>
+          </div>
         </div>
-      )}
-      {isOwner && shareCopyOpen && (
-        <ShareCopyDialog
-          objective={goal.objective}
-          members={members}
-          teams={allTeams}
-          {...(goal.owner ? { ownerId: goal.owner } : {})}
-          onClose={() => setShareCopyOpen(false)}
-          onSubmit={async (access) => {
-            const result = await api.shareGoalCopy(goal.id, access);
-            if (result.ok) {
-              setAccessOpen(false);
-              onRefresh();
-            }
-            return result;
-          }}
-        />
       )}
     </article>
   );
@@ -603,9 +543,10 @@ function ObservationHistory({
         <summary className="cursor-pointer font-medium">
           Evidence · {reading.evidence.length}
         </summary>
-        <select
+        <SelectField
           aria-label="Observation"
-          className={`${INPUT} mt-2 w-full text-ellipsis`}
+          wrapperClassName="mt-2 w-full"
+          className="w-full text-ellipsis"
           value={reading.seq}
           onChange={(e) => setSelected(Number(e.target.value))}
         >
@@ -614,7 +555,7 @@ function ObservationHistory({
               {observationTime.format(r.observedAt)} · {measure(metric, r.value)}
             </option>
           ))}
-        </select>
+        </SelectField>
         {reading !== latest && (
           <div className="mt-2">
             <p>

@@ -1,8 +1,89 @@
-import { Check } from "lucide-react";
-import type { ComponentProps, ReactNode } from "react";
+import { Check, ChevronDown, Trash2 } from "lucide-react";
+import { type ComponentProps, type ReactNode, useCallback, useRef, useState } from "react";
+import { useDismiss } from "../../components/useDismiss";
 
 export const INPUT =
   "h-8 min-w-0 rounded-[7px] border border-[var(--border)] bg-[var(--bg)] px-2.5 text-[13px] outline-none transition-[border-color] duration-150 placeholder:text-[var(--muted)] focus:border-[var(--accent)]";
+
+export function SelectField({
+  className = "",
+  wrapperClassName = "",
+  children,
+  ...rest
+}: ComponentProps<"select"> & { readonly wrapperClassName?: string }) {
+  return (
+    <span className={`relative inline-flex items-center ${wrapperClassName}`}>
+      <select
+        {...rest}
+        className={`${INPUT} cursor-pointer appearance-none pl-3 pr-9 hover:border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+      >
+        {children}
+      </select>
+      <ChevronDown
+        aria-hidden="true"
+        strokeWidth={1.75}
+        className="pointer-events-none absolute right-3 h-3.5 w-3.5 text-[var(--muted)]"
+      />
+    </span>
+  );
+}
+
+export function ConfirmRemoveButton({
+  label,
+  disabled,
+  onConfirm,
+}: {
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly onConfirm: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(ref, open, close);
+
+  return (
+    <div ref={ref} className="relative inline-flex shrink-0 items-center">
+      <button
+        type="button"
+        disabled={disabled}
+        aria-label={label}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-40 ${
+          open
+            ? "bg-[var(--surface-active)] text-[var(--danger)]"
+            : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)]"
+        }`}
+      >
+        <Trash2 aria-hidden="true" strokeWidth={1.75} className="h-3.5 w-3.5" />
+      </button>
+      {open ? (
+        <div className="fade-in absolute top-1/2 right-full z-[var(--z-dropdown)] mr-2 flex -translate-y-1/2 items-center gap-1.5 whitespace-nowrap rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[12px] shadow-[var(--shadow-pop)]">
+          <span className="pr-0.5 text-[var(--ink-secondary)]">Remove?</span>
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            className="h-6 cursor-pointer rounded-[6px] px-2 text-[var(--ink-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => {
+              setOpen(false);
+              onConfirm();
+            }}
+            className="h-6 cursor-pointer rounded-[6px] bg-[var(--danger)] px-2 font-medium text-[var(--on-primary)] transition-opacity duration-150 hover:opacity-90 disabled:opacity-50"
+          >
+            Remove
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export function Band({
   title,

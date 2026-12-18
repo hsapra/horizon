@@ -3,7 +3,7 @@ import { useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LiveSpinner } from "../../components/LiveSpinner";
-import { AccessModeToggle, CrewAccessList, hasSharedAudience } from "./CrewAccessPicker";
+import { CrewAccessPicker, hasSharedAudience } from "./CrewAccessPicker";
 
 export function NewGoal({
   api,
@@ -21,22 +21,21 @@ export function NewGoal({
   readonly onCancel: () => void;
 }) {
   const [objective, setObjective] = useState("");
-  const [mode, setMode] = useState<"private" | "shared">("private");
   const [viewers, setViewers] = useState<CrewAudience | undefined>(undefined);
   const [editors, setEditors] = useState<CrewAudience | undefined>(undefined);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
   const allTeams = [...new Set([...orgTeams, ...members.flatMap((m) => memberTeams(m))])];
-  const sharedReady = mode === "private" || hasSharedAudience(viewers, editors, ownerId);
 
   async function submit() {
-    if (!objective.trim() || !sharedReady || pending) return;
+    if (!objective.trim() || pending) return;
     setPending(true);
     setError("");
+    const shared = hasSharedAudience(viewers, editors, ownerId);
     const result = await api.createGoal(
       objective.trim(),
-      mode === "shared"
+      shared
         ? {
             ...(viewers ? { viewers } : {}),
             ...(editors ? { editors } : {}),
@@ -71,34 +70,19 @@ export function NewGoal({
         onChange={(e) => setObjective(e.target.value)}
         placeholder="Describe the outcome, where to look and what must stay protected."
       />
-      <div className="glass-panel space-y-2.5 rounded-[10px] border border-[var(--border-chrome)] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[13px] font-medium text-[var(--ink)]">Access</span>
-          <AccessModeToggle value={mode} disabled={pending} onChange={setMode} />
-        </div>
-        {mode === "private" ? (
-          <p className="text-[12.5px] text-[var(--muted)]">Only you can see or steer this crew.</p>
-        ) : (
-          <div className="space-y-2">
-            <CrewAccessList
-              viewers={viewers}
-              editors={editors}
-              members={members}
-              teams={allTeams}
-              disabled={pending}
-              {...(ownerId ? { ownerId } : {})}
-              onChange={(next) => {
-                setViewers(next.viewers);
-                setEditors(next.editors);
-              }}
-            />
-            {!sharedReady && (
-              <p className="text-[12px] text-[var(--muted)]">
-                Add at least one person, team, or everyone, or switch back to Private.
-              </p>
-            )}
-          </div>
-        )}
+      <div className="glass-panel rounded-[10px] border border-[var(--border-chrome)] p-4">
+        <CrewAccessPicker
+          viewers={viewers}
+          editors={editors}
+          members={members}
+          teams={allTeams}
+          disabled={pending}
+          {...(ownerId ? { ownerId } : {})}
+          onChange={(next) => {
+            setViewers(next.viewers);
+            setEditors(next.editors);
+          }}
+        />
       </div>
       <p className="text-[13px] text-[var(--muted)]">
         Review the baseline, target, guard and budget before work starts.
@@ -112,11 +96,7 @@ export function NewGoal({
         <Button type="button" variant="ghost" onClick={onCancel} disabled={pending}>
           Back
         </Button>
-        <Button
-          variant="primary"
-          type="submit"
-          disabled={!objective.trim() || !sharedReady || pending}
-        >
+        <Button variant="primary" type="submit" disabled={!objective.trim() || pending}>
           {pending ? (
             <>
               <LiveSpinner /> Checking evidence…

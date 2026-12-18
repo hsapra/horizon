@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Goal, GoalProposal, GoalSource, GoalTask, ToolCallRequest } from "@horizon/core";
-import { type Activation, GoalConflict, type GoalStore } from "./goal-store.js";
+import { type Activation, GoalConflict, type GoalStore, digest } from "./goal-store.js";
 
 import { reportCandidate } from "./goal-tools.js";
 import { parseLesson } from "./lessons.js";
@@ -265,16 +265,17 @@ export async function investigate(
       !suspension &&
       tools.some((t) => t.reportVersion) &&
       tools.every((t) => t.effect === "read") &&
-      store.view(activation).health === "on_track" &&
       !!previous;
     const program = eligible ? reportCandidate(store, activation, reading) : undefined;
-    if (program && tools.some((t) => t.reportVersion && t.tool === program.last.tool)) {
+    const report = tools.find((t) => t.reportVersion && t.tool === program?.last.tool);
+    if (program && report) {
       const { tool, args } = program.last;
       if (!observations.length) observations.push(await invoke(task.id, 0, { tool, args }));
       const checked = observations[0];
       if (
         program.live &&
         checked?.tool === tool &&
+        digest([report, checked.args]) === program.last.program &&
         checked.result &&
         typeof checked.result === "object" &&
         "finding" in checked.result &&

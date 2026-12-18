@@ -1,6 +1,6 @@
 import type { GoalSource } from "@horizon/core";
 import type { GoalTool } from "@horizon/runtime";
-import { runIsolatedProgram } from "./isolated-program.js";
+import { ProgramRejected, runIsolatedProgram } from "./isolated-program.js";
 
 // The host checks a complete ordering (including ties) independently. Code
 // sees only numeric pairs. It cannot write the report, choose its inputs,
@@ -29,7 +29,13 @@ export function evidenceReport(source: GoalSource, image: string): GoalTool {
             Number(sample.values[key]) * (source.metrics[key]?.direction === "lower" ? 1 : -1),
         ),
       );
-      const output = await runIsolatedProgram(image, code, pairs);
+      let output: unknown;
+      try {
+        output = await runIsolatedProgram(image, code, pairs);
+      } catch (error) {
+        if (error instanceof ProgramRejected) return { rejected: error.message };
+        throw error;
+      }
       if (
         !Array.isArray(output) ||
         output.length !== samples.length ||

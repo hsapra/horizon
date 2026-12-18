@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
+export class ProgramRejected extends Error {}
+
 const exec = promisify(execFile);
 const runner = `import json, sys
 request = json.load(sys.stdin)
@@ -102,7 +104,7 @@ export async function runIsolatedProgram(
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(stdout), finite);
   } catch {
     // Never echo arbitrary stdout, stderr, input or code into a receipt.
-    throw new Error("Isolated program failed or exceeded its limits.");
+    throw new ProgramRejected("Isolated program failed or exceeded its limits.");
   } finally {
     await remove(name);
   }

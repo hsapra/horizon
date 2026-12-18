@@ -262,7 +262,8 @@ export function openGoalRuntime(options: Options) {
       } else {
         readingId = last.seq;
       }
-      if (goalHealth(source, proposal, reading, at, now()) === "unknown") {
+      const health = goalHealth(source, proposal, reading, at, now());
+      if (health === "unknown") {
         throw new GoalConflict(
           "Evidence is older than one check interval. Waiting for a new observation.",
         );
@@ -284,8 +285,10 @@ export function openGoalRuntime(options: Options) {
           current: summary(reading),
         };
         const catalog = options.tools?.(task.owner, source) ?? [];
-        const available = tools?.filter((grant) =>
-          catalog.some((def) => digest(describe(def)) === digest(grant)),
+        const available = tools?.filter(
+          (grant) =>
+            (health === "on_track" || !grant.reportVersion) &&
+            catalog.some((def) => digest(describe(def)) === digest(grant)),
         );
         await investigate(
           store,

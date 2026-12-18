@@ -402,7 +402,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(defRes.status).toBe(200);
     expect(cp.getState().defaultSandboxPoolId).toBe(pool.id);
 
-    // Connect Linear MCP preset -> discover tools -> toggle write permission
+    // Connect Linear MCP preset -> all tools start disabled -> read tool can be enabled, write tool is rejected
     const mcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
       method: "POST",
       headers: authHeaders(cp.adminToken),
@@ -410,27 +410,33 @@ describe("@horizon/server live control plane integration", () => {
     });
     expect(mcpRes.status).toBe(201);
     const { server: linear } = (await mcpRes.json()) as {
-      server: { id: string; tools: { name: string; permission: string }[] };
+      server: { id: string; tools: { name: string; effect: string; enabled: boolean }[] };
     };
-    expect(linear.tools.find((t) => t.name === "update_issue")?.permission).toBe("ask_inbox");
+    expect(linear.tools.every((t) => t.enabled === false)).toBe(true);
 
-    const permRes = await fetch(`${baseUrl}/api/mcp/servers/linear/permissions`, {
-      method: "POST",
+    const writeToggle = await fetch(`${baseUrl}/api/mcp/servers/linear/tools`, {
+      method: "PATCH",
       headers: authHeaders(cp.adminToken),
-      body: JSON.stringify({ toolName: "update_issue", permission: "allow" }),
+      body: JSON.stringify({ toolName: "update_issue", enabled: true }),
     });
-    expect(permRes.status).toBe(200);
+    expect(writeToggle.status).toBe(400);
+
+    const readToggle = await fetch(`${baseUrl}/api/mcp/servers/linear/tools`, {
+      method: "PATCH",
+      headers: authHeaders(cp.adminToken),
+      body: JSON.stringify({ toolName: "list_issues", enabled: true }),
+    });
+    expect(readToggle.status).toBe(200);
 
     const listMcp = (await (
       await fetch(`${baseUrl}/api/mcp/servers`, { headers: authHeaders(cp.adminToken) })
     ).json()) as {
       presets: unknown[];
-      servers: { id: string; tools: { name: string; permission: string }[] }[];
+      servers: { id: string; tools: { name: string; enabled: boolean }[] }[];
     };
     expect(listMcp.presets).toHaveLength(5);
-    expect(listMcp.servers[0]?.tools.find((t) => t.name === "update_issue")?.permission).toBe(
-      "allow",
-    );
+    expect(listMcp.servers[0]?.tools.find((t) => t.name === "list_issues")?.enabled).toBe(true);
+    expect(listMcp.servers[0]?.tools.find((t) => t.name === "update_issue")?.enabled).toBe(false);
 
     // Microsoft Teams webhook check succeeds
     const teamsRes = await fetch(`${baseUrl}/api/connectors/test`, {

@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { type GlobalEventBus, createGlobalEventBus } from "@horizon/bus";
 import { type HorizonWorkbenchState, memberTeams } from "@horizon/core";
-import type { ConnectedMcpServer } from "@horizon/proxy";
+import type { ConnectedMcpServer, ConnectionScope } from "@horizon/proxy";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
 import { type HostDoctorReport, readGitHubCliToken, runHostDoctor } from "./doctor.js";
@@ -98,13 +98,65 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     };
   }
   const getSetupAdmin = () => state.orgMembers.find((m) => m.id === setupAdminId);
+  const normalizeMcpServer = (
+    server: ConnectedMcpServer,
+    scope: ConnectionScope,
+    ownerUserId?: string,
+  ): ConnectedMcpServer => ({
+    id: server.id,
+    name: server.name,
+    kind: server.kind === "executor" ? "executor" : "mcp",
+    scope,
+    ...(scope === "personal" && ownerUserId ? { ownerUserId } : {}),
+    logoId: server.logoId,
+    url: server.url,
+    ...(server.hasToken ? { hasToken: true } : {}),
+    status: server.status,
+    tools: (server.tools ?? []).map((t) => ({
+      name: t.name,
+      description: t.description,
+      effect: t.effect === "read" ? "read" : "write",
+      enabled: typeof t.enabled === "boolean" ? t.enabled : false,
+      ...(t.inputSchema ? { inputSchema: t.inputSchema } : {}),
+    })),
+  });
+  let serviceMcpServers: readonly ConnectedMcpServer[] = Array.isArray(persisted?.serviceMcpServers)
+    ? persisted.serviceMcpServers.map((s) => normalizeMcpServer(s, "service"))
+    : [];
   let mcpServersByUser: Record<string, readonly ConnectedMcpServer[]> =
     persisted?.mcpServers && !Array.isArray(persisted.mcpServers)
-      ? { ...persisted.mcpServers }
+      ? Object.fromEntries(
+          Object.entries(persisted.mcpServers).map(([uid, list]) => [
+            uid,
+            Array.isArray(list) ? list.map((s) => normalizeMcpServer(s, "personal", uid)) : [],
+          ]),
+        )
       : {};
-  const getMcpServersForUser = (userId?: string): readonly ConnectedMcpServer[] => {
+  const getMcpServers = (
+    scope: ConnectionScope,
+    userId?: string,
+  ): readonly ConnectedMcpServer[] => {
+    if (scope === "service") {
+      return serviceMcpServers;
+    }
     const clean = userId?.trim();
     return clean ? (mcpServersByUser[clean] ?? []) : [];
+  };
+  const setMcpServers = (
+    scope: ConnectionScope,
+    next: readonly ConnectedMcpServer[],
+    userId?: string,
+  ): void => {
+    if (scope === "service") {
+      serviceMcpServers = next.map((s) => normalizeMcpServer(s, "service"));
+      return;
+    }
+    const clean = userId?.trim();
+    if (!clean) return;
+    mcpServersByUser = {
+      ...mcpServersByUser,
+      [clean]: next.map((s) => normalizeMcpServer(s, "personal", clean)),
+    };
   };
   let orgModel: OrgModelConfig = persisted?.orgModel ?? DEFAULT_ORG_MODEL;
   let connectorAccounts: Partial<Record<OrgConnectorId, string>> = {
@@ -128,6 +180,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         org: orgMeta,
         state,
         mcpServers: mcpServersByUser,
+        serviceMcpServers,
         orgModel,
         connectorAccounts,
         personalConnectorAccounts,
@@ -293,14 +346,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     setOrgMeta: (next) => {
       orgMeta = next;
     },
-    getMcpServers: getMcpServersForUser,
-    setMcpServers: (userId, next) => {
-      const clean = userId.trim();
-      if (!clean) {
-        return;
-      }
-      mcpServersByUser = { ...mcpServersByUser, [clean]: [...next] };
-    },
+    getMcpServers,
+    setMcpServers,
     getOrgModel: () => orgModel,
     setOrgModel: (next) => {
       orgModel = next;
@@ -458,7 +505,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
 
       if (
         (await handleMutatingOAuthRoutes(ctx, req, res, method, path)) ||
-        (await handleMutatingSetupRoutes(ctx, req, res, method, path)) ||
+        (await handleMutatingSetupRoutes(ctx, req, res, method, path, url)) ||
         (await handleMutatingOrgRoutes(ctx, req, res, method, path))
       ) {
         return;

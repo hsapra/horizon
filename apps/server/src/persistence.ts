@@ -27,6 +27,7 @@ export interface PersistedControlPlaneData {
   readonly org: PersistedOrgMeta;
   readonly state: HorizonWorkbenchState;
   readonly mcpServers?: Record<string, readonly ConnectedMcpServer[]>;
+  readonly serviceMcpServers?: readonly ConnectedMcpServer[];
   readonly orgModel?: OrgModelConfig;
   readonly connectorAccounts?: Partial<Record<OrgConnectorId, string>>;
   readonly personalConnectorAccounts?: Record<string, Partial<Record<OrgConnectorId, string>>>;

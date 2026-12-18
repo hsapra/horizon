@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { OrgConnectorId } from "@horizon/proxy";
+import { type ConnectionScope, type OrgConnectorId, parseConnectionScope } from "@horizon/proxy";
 import { type RouteContext, readJson, requireRole, sendJson } from "./context.js";
 
 function syncMemberPersonalConnector(
@@ -39,12 +39,28 @@ function syncMemberPersonalConnector(
   }
 }
 
-function resolvePersonalOAuthUser(
+function resolveOAuthCaller(
   ctx: RouteContext,
   req: IncomingMessage,
   res: ServerResponse,
-): string | null {
-  return requireRole(ctx, req, res, ["admin", "builder", "member"])?.userId ?? null;
+  rawScope: unknown,
+  requireAdminForService: boolean,
+): { readonly scope: ConnectionScope; readonly userId?: string } | null {
+  const scope = parseConnectionScope(rawScope, "personal");
+  if (!scope) {
+    sendJson(res, 400, { error: "invalid_scope" });
+    return null;
+  }
+  const caller = requireRole(
+    ctx,
+    req,
+    res,
+    scope === "service" && requireAdminForService ? ["admin"] : ["admin", "builder", "member"],
+  );
+  if (!caller) {
+    return null;
+  }
+  return scope === "service" ? { scope } : { scope, userId: caller.userId };
 }
 
 function escapeHtml(text: string): string {
@@ -131,26 +147,46 @@ export async function handlePublicOAuthRoutes(
       ...(error ? { error } : {}),
     });
 
-    if (result.ok && result.connectorIds && result.connectorIds.length > 0 && result.userId) {
-      for (const connectorId of result.connectorIds) {
-        if (result.account) {
-          ctx.setPersonalConnectorAccount(result.userId, connectorId, result.account);
+    if (result.ok && result.connectorIds && result.connectorIds.length > 0) {
+      if (result.scope === "service") {
+        for (const connectorId of result.connectorIds) {
+          if (result.account) {
+            ctx.setConnectorAccount(connectorId, result.account);
+          }
         }
-        syncMemberPersonalConnector(ctx, result.userId, connectorId, true);
+        ctx.persist();
+        await ctx.bus.publish({
+          topic: "connector.oauth.connected",
+          sourcePrincipal: "org/admin",
+          targetScope: "org",
+          payload: {
+            providerId: result.providerId,
+            connectorIds: result.connectorIds,
+            scope: "service",
+            ...(result.account ? { account: result.account } : {}),
+          },
+        });
+      } else if (result.userId) {
+        for (const connectorId of result.connectorIds) {
+          if (result.account) {
+            ctx.setPersonalConnectorAccount(result.userId, connectorId, result.account);
+          }
+          syncMemberPersonalConnector(ctx, result.userId, connectorId, true);
+        }
+        ctx.persist();
+        await ctx.bus.publish({
+          topic: "connector.oauth.connected",
+          sourcePrincipal: `user/${result.userId}`,
+          targetScope: `personal/${result.userId}`,
+          payload: {
+            providerId: result.providerId,
+            connectorIds: result.connectorIds,
+            scope: "personal",
+            ownerUserId: result.userId,
+            ...(result.account ? { account: result.account } : {}),
+          },
+        });
       }
-      ctx.persist();
-      await ctx.bus.publish({
-        topic: "connector.oauth.connected",
-        sourcePrincipal: `user/${result.userId}`,
-        targetScope: `personal/${result.userId}`,
-        payload: {
-          providerId: result.providerId,
-          connectorIds: result.connectorIds,
-          scope: "personal",
-          ownerUserId: result.userId,
-          ...(result.account ? { account: result.account } : {}),
-        },
-      });
     }
 
     const html = renderCallbackPage({
@@ -165,12 +201,13 @@ export async function handlePublicOAuthRoutes(
   }
 
   if (method === "GET" && path === "/api/oauth/providers") {
-    const userId = resolvePersonalOAuthUser(ctx, req, res);
-    if (!userId) {
+    const resolved = resolveOAuthCaller(ctx, req, res, url.searchParams.get("scope"), false);
+    if (!resolved) {
       return true;
     }
     sendJson(res, 200, {
-      providers: ctx.oauthManager.listProviders("personal", userId),
+      scope: resolved.scope,
+      providers: ctx.oauthManager.listProviders(resolved.scope, resolved.userId),
     });
     return true;
   }
@@ -217,8 +254,8 @@ export async function handleMutatingOAuthRoutes(
   if (method === "POST" && path === "/api/oauth/start") {
     const body = await readJson(req);
     const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
-    const userId = resolvePersonalOAuthUser(ctx, req, res);
-    if (!userId) {
+    const resolved = resolveOAuthCaller(ctx, req, res, body.scope, true);
+    if (!resolved) {
       return true;
     }
     const services = Array.isArray(body.services)
@@ -230,12 +267,12 @@ export async function handleMutatingOAuthRoutes(
       typeof body.label === "string" && body.label.trim() ? body.label.trim() : undefined;
     try {
       const started = ctx.oauthManager.startAuthorization(providerId, {
-        scope: "personal",
-        userId,
+        scope: resolved.scope,
+        ...(resolved.userId ? { userId: resolved.userId } : {}),
         ...(label ? { label } : {}),
         ...(services && services.length > 0 ? { services } : {}),
       });
-      sendJson(res, 200, { ok: true, ...started });
+      sendJson(res, 200, { ok: true, scope: resolved.scope, ...started });
     } catch (err) {
       sendJson(res, 400, {
         error: "oauth_start_failed",
@@ -250,22 +287,27 @@ export async function handleMutatingOAuthRoutes(
     const providerId = decodeURIComponent(defMatch[1]);
     const body = await readJson(req);
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
-    const userId = resolvePersonalOAuthUser(ctx, req, res);
-    if (!userId) {
+    const resolved = resolveOAuthCaller(ctx, req, res, body.scope, true);
+    if (!resolved) {
       return true;
     }
     const updated = Boolean(
-      accountId && ctx.oauthManager.setDefaultAccount(providerId, accountId, "personal", userId),
+      accountId &&
+        ctx.oauthManager.setDefaultAccount(providerId, accountId, resolved.scope, resolved.userId),
     );
     if (!updated) {
       sendJson(res, 404, { error: "account_not_found" });
       return true;
     }
     const prov = ctx.oauthManager
-      .listProviders("personal", userId)
+      .listProviders(resolved.scope, resolved.userId)
       .find((p) => p.id === providerId);
     for (const svc of prov?.connectedConnectors ?? []) {
-      ctx.setPersonalConnectorAccount(userId, svc, prov?.account);
+      if (resolved.scope === "service") {
+        ctx.setConnectorAccount(svc, prov?.account);
+      } else if (resolved.userId) {
+        ctx.setPersonalConnectorAccount(resolved.userId, svc, prov?.account);
+      }
     }
     ctx.persist();
     sendJson(res, 200, {
@@ -281,13 +323,19 @@ export async function handleMutatingOAuthRoutes(
     const body = await readJson(req);
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
     const label = typeof body.label === "string" ? body.label : "";
-    const userId = resolvePersonalOAuthUser(ctx, req, res);
-    if (!userId) {
+    const resolved = resolveOAuthCaller(ctx, req, res, body.scope, true);
+    if (!resolved) {
       return true;
     }
     const updated = Boolean(
       accountId &&
-        ctx.oauthManager.updateAccountLabel(providerId, accountId, label, "personal", userId),
+        ctx.oauthManager.updateAccountLabel(
+          providerId,
+          accountId,
+          label,
+          resolved.scope,
+          resolved.userId,
+        ),
     );
     if (!updated) {
       sendJson(res, 404, { error: "account_not_found" });
@@ -295,7 +343,9 @@ export async function handleMutatingOAuthRoutes(
     }
     sendJson(res, 200, {
       ok: true,
-      provider: ctx.oauthManager.listProviders("personal", userId).find((p) => p.id === providerId),
+      provider: ctx.oauthManager
+        .listProviders(resolved.scope, resolved.userId)
+        .find((p) => p.id === providerId),
     });
     return true;
   }
@@ -304,26 +354,35 @@ export async function handleMutatingOAuthRoutes(
   if (method === "POST" && discMatch?.[1]) {
     const providerId = decodeURIComponent(discMatch[1]);
     const body = await readJson(req);
-    const userId = resolvePersonalOAuthUser(ctx, req, res);
-    if (!userId) {
+    const resolved = resolveOAuthCaller(ctx, req, res, body.scope, true);
+    if (!resolved) {
       return true;
     }
     const accountId =
       typeof body.accountId === "string" && body.accountId.trim()
         ? body.accountId.trim()
         : undefined;
-    const removed = ctx.oauthManager.disconnect(providerId, "personal", userId, accountId);
+    const removed = ctx.oauthManager.disconnect(
+      providerId,
+      resolved.scope,
+      resolved.userId,
+      accountId,
+    );
     const prov = ctx.oauthManager
-      .listProviders("personal", userId)
+      .listProviders(resolved.scope, resolved.userId)
       .find((p) => p.id === providerId);
     for (const connectorId of removed) {
       const stillConnected = Boolean(prov?.connectedConnectors.includes(connectorId));
-      ctx.setPersonalConnectorAccount(
-        userId,
-        connectorId,
-        stillConnected ? prov?.account : undefined,
-      );
-      syncMemberPersonalConnector(ctx, userId, connectorId, stillConnected);
+      if (resolved.scope === "service") {
+        ctx.setConnectorAccount(connectorId, stillConnected ? prov?.account : undefined);
+      } else if (resolved.userId) {
+        ctx.setPersonalConnectorAccount(
+          resolved.userId,
+          connectorId,
+          stillConnected ? prov?.account : undefined,
+        );
+        syncMemberPersonalConnector(ctx, resolved.userId, connectorId, stillConnected);
+      }
     }
     ctx.persist();
     sendJson(res, 200, {

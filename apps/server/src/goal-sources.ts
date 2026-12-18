@@ -2,11 +2,11 @@ import type { GoalSample, GoalSource } from "@horizon/core";
 import { createGitHubConnectorTools, readWorkflowRuns } from "@horizon/proxy";
 import { GoalConflict, type GoalTool } from "@horizon/runtime";
 import { evidenceReport } from "./evidence-report.js";
-import type { RouteContext } from "./routes/context.js";
+import { type ExecutorToolContext, executorGoalTools } from "./executor-tools.js";
 import { roleFromLabel } from "./routes/org.js";
 import { invokeLiveTool, resolveScopedConnectorSecret } from "./runner-connectors.js";
 
-type SourceContext = Pick<RouteContext, "getState" | "secretVault" | "fetchImpl">;
+type SourceContext = ExecutorToolContext;
 
 const duration = {
   label: "Run time",
@@ -174,6 +174,7 @@ export function goalTools(
         },
       };
     });
+  tools.push(...executorGoalTools(ctx, owner, isPrivate));
   const image = process.env.HORIZON_REPORT_IMAGE;
   if (image && /^sha256:[a-f0-9]{64}$/.test(image)) tools.push(evidenceReport(source, image));
   return tools;

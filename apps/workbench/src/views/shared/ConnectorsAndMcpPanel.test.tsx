@@ -25,7 +25,9 @@ it("offers the host GitHub login exclusively to the setup admin", () => {
       />,
     );
   expect(render("usr_admin", "admin")).toContain("Use gh CLI (@host-owner)");
+  expect(render("usr-1", "admin")).toContain("Use gh CLI (@host-owner)");
   for (const html of [
+    render("usr-1", "builder"),
     render("other", "admin"),
     render("usr_admin", "builder"),
     render("member", "member"),

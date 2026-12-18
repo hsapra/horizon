@@ -32,6 +32,12 @@ export function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+// A matching aggregate cannot authenticate the underlying sample values.
+// Use the receipt event immediately preceding this reading, even after retries.
+const evidenceHash = `(SELECT json_extract(r.data,'$.receiptHash') FROM events r
+  WHERE r.goal=e.goal AND r.revision=e.revision AND r.kind='receipt' AND r.seq<e.seq
+    AND json_extract(r.data,'$.key')=o.key ORDER BY r.seq DESC LIMIT 1)`;
+
 export function contractHash(
   task: Activation,
   source: GoalSource,
@@ -196,15 +202,16 @@ export class GoalStore {
   evidence(task: Activation, source: GoalSource, sampleSize: number, which: "baseline" | "latest") {
     const row = this.db
       .prepare(`
-      SELECT e.seq, o.receipt, o.inputHash FROM events e
+      SELECT e.seq, o.receipt, o.inputHash, ${evidenceHash} AS hash FROM events e
       JOIN operations o ON o.goal=e.goal AND o.key='read:'||e.generation AND o.revision=e.revision
       WHERE e.goal=? AND e.revision=? AND e.kind='reading'
       AND o.capability='evidence.read.v1' AND o.status='confirmed'
       ORDER BY e.seq ${which === "baseline" ? "ASC" : "DESC"} LIMIT 1`)
       .get(task.id, task.revision);
     if (!row || row.inputHash !== digest({ source, owner: task.owner })) return;
-    const { samples } = JSON.parse(String(row.receipt)) as { samples: GoalSample[] };
-    return { seq: Number(row.seq), samples: samples.slice(0, sampleSize) };
+    const receipt = JSON.parse(String(row.receipt)) as { samples: GoalSample[] };
+    if (digest(receipt) !== row.hash) return;
+    return { seq: Number(row.seq), samples: receipt.samples.slice(0, sampleSize) };
   }
 
   private budget(task: Activation) {
@@ -354,7 +361,7 @@ export class GoalStore {
       .prepare(`
       WITH points AS (SELECT seq FROM events WHERE goal=? AND revision=? AND kind='reading'
         ORDER BY seq DESC LIMIT 27)
-      SELECT e.seq,e.data,o.inputHash,o.receipt,t.result AS finding FROM events e
+      SELECT e.seq,e.data,o.inputHash,o.receipt,${evidenceHash} AS hash,t.result AS finding FROM events e
       LEFT JOIN tasks t ON t.reading=e.seq AND t.parent IS NULL
       LEFT JOIN operations o ON o.goal=e.goal AND o.key='read:'||e.generation AND o.revision=e.revision
         AND o.capability='evidence.read.v1' AND o.status='confirmed'
@@ -364,8 +371,9 @@ export class GoalStore {
     const expected = digest({ source, owner: task.owner });
     const readings: Goal["readings"] = points.flatMap((row) => {
       if (!source || !proposal || !row.receipt || row.inputHash !== expected) return [];
-      const { samples } = JSON.parse(String(row.receipt)) as { samples: GoalSample[] };
-      const reading = evaluateGoal(source, proposal, samples);
+      const receipt = JSON.parse(String(row.receipt)) as { samples: GoalSample[] };
+      if (digest(receipt) !== row.hash) return [];
+      const reading = evaluateGoal(source, proposal, receipt.samples);
       if (JSON.stringify(reading) !== row.data) return [];
       return [
         {
@@ -469,6 +477,24 @@ export class GoalStore {
         if (prior.status !== "failed") {
           if (prior.status !== "confirmed" || prior.cost === null || Number(prior.cost) > reserve)
             throw new GoalConflict("Previous operation has no confirmed receipt");
+          const settlement = this.db
+            .prepare(`
+            SELECT kind,data FROM events
+            WHERE goal=? AND revision=? AND kind IN ('receipt','reconciled') AND json_extract(data,'$.key')=?
+            ORDER BY seq DESC LIMIT 1`)
+            .get(task.id, task.revision, key);
+          const recorded = JSON.parse(String(settlement?.data ?? "{}"));
+          const receipt = JSON.parse(String(prior.receipt));
+          // A charge-only reconciliation can never supply a missing answer.
+          const valid =
+            settlement?.kind === "reconciled"
+              ? model &&
+                receipt.content === "" &&
+                !!receipt.toolError &&
+                receipt.evidenceRef === recorded.evidenceRef
+              : digest(receipt) === recorded.receiptHash;
+          if (!valid || prior.cost !== recorded.cost)
+            throw new GoalConflict("Confirmed operation receipt mismatch.");
           return String(prior.receipt);
         }
       }

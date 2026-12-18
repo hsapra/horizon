@@ -46,6 +46,10 @@ it("settles only usage, rejects conflicting evidence and never redispatches the 
     content: "",
     toolError: expect.any(String),
   });
+  store.db.exec(
+    "UPDATE operations SET receipt=json_set(receipt,'$.content','fabricated answer') WHERE key='call'",
+  );
+  await expect(invoke("call")).rejects.toThrow("receipt mismatch");
   expect(dispatch).toHaveBeenCalledTimes(1);
 });
 

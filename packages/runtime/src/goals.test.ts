@@ -414,6 +414,8 @@ it("pins revised records with the same source ID to their original evidence", as
 });
 
 it.each([
+  // Swapping which package was damaged preserves every displayed aggregate.
+  "UPDATE operations SET receipt=json_set(receipt,'$.samples[0].values.damaged',0,'$.samples[1].values.damaged',100) WHERE key='read:1'",
   "UPDATE events SET data=json_set(data,'$.target',100) WHERE kind='proposal'",
   "UPDATE events SET data=json_set(data,'$.value',0) WHERE kind='reading'",
   "UPDATE operations SET capability='model.inference.v1' WHERE capability='evidence.read.v1'",

@@ -1,18 +1,20 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 11 verified & checkpointed; advancing sequentially through Sessions 12–15.
+> **Status:** In progress — Session 12 verified & checkpointed (progressive determinization complete; untrusted code-mode sandbox honestly fail-closed/blocked); advancing sequentially through Sessions 13–15.
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 11 — Compounding Scoped Institutional Knowledge
-- **Sessions In Progress / Pending:** Sessions 12–15 (next: Session 12 Code Mode & Progressive Determinization)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–11; `419` lines headroom)
-- **Last Verified Gate:** Biome 65 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Session 11 + storage tests 6/6 passed
-- **Actual Blockers:** None currently. Live LLM intelligence evaluation remains explicitly pending (\$0 external API budget).
+- **Highest Successfully Completed Session:** Session 11 (`3ce2122`) fully complete; Session 12 progressive determinization & fail-closed code-mode gate verified (**untrusted code-mode sandbox explicitly BLOCKED/fail-closed by missing OS/container isolation**)
+- **Sessions In Progress / Pending:** Sessions 13–15 (next: Session 13 Replay-Gated Controlled Evolution)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–12; `419` lines headroom)
+- **Last Verified Gate:** Biome 68 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Session 12 + storage tests 6/6 passed
+- **Actual Blockers:**
+  1. **Untrusted arbitrary code-mode isolation (Session 12):** On this macOS environment, `sandbox-exec` fails with `sandbox_apply: Operation not permitted` (exit 71), Docker daemon is unavailable (`exit 1`), and Node `vm` / `--experimental-permission` does not restrict network/resources. Per Charter §12, `executeUntrustedGeneratedCode` fails closed (`ISOLATION_UNAVAILABLE`) and untrusted code mode is **NOT** reported complete.
+  2. **Live external LLM API evaluation:** External API budget is \$0; all benchmarks use deterministic scripted providers and real-model intelligence evaluation is explicitly pending.
 
 ---
 
@@ -181,6 +183,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 11 — Compounding Scoped Institutional Knowledge
+- **Checkpoint Commit:** `3ce2122`
 - **Hypothesis:** Separating institutional knowledge (`knowledge_claims` + `knowledge_contradictions`) from operational state with evidence provenance, freshness (`observed_at` vs `max_age_seconds`), applicability predicates, scope/visibility authorization (`I11`), contradiction flagging, and invalidation reduces redundant capability invocations across related episodes while avoiding stale-note regressions under distribution shift.
 - **Files Added / Changed:**
   - Added: `src/runtime/knowledge.ts`, `tests/knowledge-reuse.test.ts`
@@ -192,6 +195,24 @@ Adapters & Independent Environments
   - *Episode 3 (distribution shift to `schema: v3`):* Flat single-agent notes **FAILED** (misled by stale note); Horizon scoped knowledge automatically excluded inapplicable `v2` claim (`knowledgeUsed=0`) and solved accurately!
 - **Known Limitations (Session 11):**
   - Retrieval uses simple relational/keyword matching by design (no vector embeddings or graph DB); multi-episode gains are demonstrated on deterministic scripted workloads.
+
+---
+
+### Session 12 — Code Mode (Fail-Closed / Blocked) & Progressive Determinization (Verified)
+- **Status:** **Partial (honest blocker):** Progressive capability lifecycle, trusted deterministic software interchangeability, abstention + agent fallback, version pinning, rollback, and held-out total-cost accounting are implemented and verified. **Untrusted arbitrary generated-code execution is BLOCKED (fails closed)** because no certified OS/container isolation backend is available in the local macOS environment (`sandbox-exec` exit 71; `docker` exit 1).
+- **Hypothesis:** Under a single protected capability contract, a trusted deterministic software adapter with explicit applicability conditions and abstention + eligible agent fallback reduces total recurring cost (even after including synthesis, validation, and maintenance overhead) while preserving accuracy, version pinning, and safe rollback — without weakening isolation for untrusted code.
+- **Files Added / Changed:**
+  - Added: `src/runtime/code-mode-guard.ts`, `src/runtime/determinization.ts`, `tests/progressive-determinization.test.ts`
+  - Changed: `src/runtime/sqlite-migrations.ts` (Migration `006_progressive_capabilities`), `specs/INVARIANTS.md`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Verification & Held-Out Cost Comparison (`tests/progressive-determinization.test.ts`, 2/2 passed):**
+  - `executeUntrustedGeneratedCode` fails closed (`ISOLATION_UNAVAILABLE`) — never executes untrusted JS/TS on host.
+  - 3-stage lifecycle (`ephemeral_utility -> validated_goal_local -> institutional_capability`) blocks stage skipping and agent self-promotion (`I14`); scope escape `../secrets` rejected (`SCOPE_DENIED`); in-flight pinned `1.0.0-program` survives pointer switch to faulty `2.0.0-program-bad` (`I10`); faulty v2 flags malformed output while preserving confirmed effect; atomic rollback restores `1.0.0-program`.
+  - Held-out evaluation (`N = 20`: `16` structured `v2` logs + `4` novel `v3` logs):
+    - Pure agent reasoning: `20/20` correct, settled cost = **`1,000` micro_usd**.
+    - Deterministic software + abstention (`4` abstentions -> `4` agent fallbacks): `20/20` correct, execution + fallback = `240` micro_usd + explicit synthesis/validation/maintenance overhead (`150 + 80 + 50 = 280`) = **`520` micro_usd total** (net savings of `480` micro_usd once recurring volume exceeds break-even; note small batches `< 6` calls would NOT amortize the `280` overhead).
+- **Known Limitations / Blocker (Session 12):**
+  - **Untrusted generated code execution requires a certified OS/container sandbox** (e.g., Docker/gVisor/Firecracker/Linux seccomp-unshare with zero network, scrubbed env, and read-only restricted filesystem) not present in this local macOS Seatbelt environment.
 
 ---
 

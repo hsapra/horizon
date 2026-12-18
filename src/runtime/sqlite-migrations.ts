@@ -383,6 +383,33 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
       );
     `,
   },
+  {
+    version: 6,
+    name: "006_progressive_capabilities",
+    sql: `
+      CREATE TABLE IF NOT EXISTS progressive_capabilities (
+        capability_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        implementation_kind TEXT NOT NULL,
+        goal_id TEXT,
+        applicability_json TEXT NOT NULL,
+        promoted_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (capability_id, version)
+      );
+
+      CREATE TABLE IF NOT EXISTS capability_active_pointers (
+        capability_id TEXT PRIMARY KEY,
+        active_version TEXT NOT NULL,
+        previous_version TEXT,
+        switched_by TEXT NOT NULL,
+        switched_at TEXT NOT NULL,
+        reason TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {

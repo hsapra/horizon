@@ -410,6 +410,52 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
       );
     `,
   },
+  {
+    version: 7,
+    name: "007_controlled_evolution",
+    sql: `
+      CREATE TABLE IF NOT EXISTS evolution_policies (
+        policy_domain TEXT NOT NULL,
+        version TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        parent_version TEXT,
+        proposed_by TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (policy_domain, version)
+      );
+
+      CREATE TABLE IF NOT EXISTS evolution_experiments (
+        experiment_id TEXT PRIMARY KEY,
+        policy_domain TEXT NOT NULL,
+        baseline_version TEXT NOT NULL,
+        candidate_version TEXT NOT NULL,
+        evaluator_principal_id TEXT NOT NULL,
+        evidence_source TEXT NOT NULL,
+        held_out_case_count INTEGER NOT NULL,
+        baseline_quality REAL NOT NULL,
+        candidate_quality REAL NOT NULL,
+        baseline_cost REAL NOT NULL,
+        candidate_cost REAL NOT NULL,
+        baseline_latency_ms REAL NOT NULL,
+        candidate_latency_ms REAL NOT NULL,
+        guardrails_passed INTEGER NOT NULL,
+        verdict TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        evaluated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS evolution_active_pointers (
+        policy_domain TEXT PRIMARY KEY,
+        active_version TEXT NOT NULL,
+        previous_version TEXT,
+        experiment_id TEXT,
+        switched_by TEXT NOT NULL,
+        switched_at TEXT NOT NULL,
+        reason TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {

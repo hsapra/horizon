@@ -1,17 +1,17 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 12 verified & checkpointed (progressive determinization complete; untrusted code-mode sandbox honestly fail-closed/blocked); advancing sequentially through Sessions 13–15.
+> **Status:** In progress — Session 13 verified & checkpointed; advancing sequentially through Sessions 14–15.
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 11 (`3ce2122`) fully complete; Session 12 progressive determinization & fail-closed code-mode gate verified (**untrusted code-mode sandbox explicitly BLOCKED/fail-closed by missing OS/container isolation**)
-- **Sessions In Progress / Pending:** Sessions 13–15 (next: Session 13 Replay-Gated Controlled Evolution)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–12; `419` lines headroom)
-- **Last Verified Gate:** Biome 68 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Session 12 + storage tests 6/6 passed
+- **Highest Successfully Completed Session:** Session 13 — Replay-Gated Controlled Evolution (Sessions 1–11 & 13 fully complete; Session 12 partial due to fail-closed OS isolation blocker for untrusted code mode)
+- **Sessions In Progress / Pending:** Sessions 14–15 (next: Session 14 Bounded Recursive Improvement)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–13; `419` lines headroom)
+- **Last Verified Gate:** Biome 70 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Session 13 + storage tests 5/5 passed
 - **Actual Blockers:**
   1. **Untrusted arbitrary code-mode isolation (Session 12):** On this macOS environment, `sandbox-exec` fails with `sandbox_apply: Operation not permitted` (exit 71), Docker daemon is unavailable (`exit 1`), and Node `vm` / `--experimental-permission` does not restrict network/resources. Per Charter §12, `executeUntrustedGeneratedCode` fails closed (`ISOLATION_UNAVAILABLE`) and untrusted code mode is **NOT** reported complete.
   2. **Live external LLM API evaluation:** External API budget is \$0; all benchmarks use deterministic scripted providers and real-model intelligence evaluation is explicitly pending.
@@ -199,6 +199,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 12 — Code Mode (Fail-Closed / Blocked) & Progressive Determinization (Verified)
+- **Checkpoint Commit:** `7c40591`
 - **Status:** **Partial (honest blocker):** Progressive capability lifecycle, trusted deterministic software interchangeability, abstention + agent fallback, version pinning, rollback, and held-out total-cost accounting are implemented and verified. **Untrusted arbitrary generated-code execution is BLOCKED (fails closed)** because no certified OS/container isolation backend is available in the local macOS environment (`sandbox-exec` exit 71; `docker` exit 1).
 - **Hypothesis:** Under a single protected capability contract, a trusted deterministic software adapter with explicit applicability conditions and abstention + eligible agent fallback reduces total recurring cost (even after including synthesis, validation, and maintenance overhead) while preserving accuracy, version pinning, and safe rollback — without weakening isolation for untrusted code.
 - **Files Added / Changed:**
@@ -213,6 +214,24 @@ Adapters & Independent Environments
     - Deterministic software + abstention (`4` abstentions -> `4` agent fallbacks): `20/20` correct, execution + fallback = `240` micro_usd + explicit synthesis/validation/maintenance overhead (`150 + 80 + 50 = 280`) = **`520` micro_usd total** (net savings of `480` micro_usd once recurring volume exceeds break-even; note small batches `< 6` calls would NOT amortize the `280` overhead).
 - **Known Limitations / Blocker (Session 12):**
   - **Untrusted generated code execution requires a certified OS/container sandbox** (e.g., Docker/gVisor/Firecracker/Linux seccomp-unshare with zero network, scrubbed env, and read-only restricted filesystem) not present in this local macOS Seatbelt environment.
+
+---
+
+### Session 13 — Replay-Gated Controlled Evolution
+- **Hypothesis:** A replay-gated evolution loop over immutable versioned `organization_routing` policies — analyzing development traces separately from an independent held-out evaluator behind a protected promotion gate (`I14`) — cleanly qualifies beneficial revisions, rejects known-bad and LLM-simulation-only candidates, retains baseline on insufficient evidence (`inconclusive`), pins concurrent in-flight activation versions (`I10`), and rolls back atomically without erasing historical external effects.
+- **Files Added / Changed:**
+  - Added: `src/runtime/evolution.ts`, `tests/controlled-evolution.test.ts`
+  - Changed: `src/runtime/sqlite-migrations.ts` (Migration `007_controlled_evolution`), `specs/INVARIANTS.md`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Verification Results (`tests/controlled-evolution.test.ts`, passed):**
+  - Trace analysis detected unnecessary sequential delegation & budget-tight breaches on dev traces.
+  - Known-bad candidate (`routing-bad-2.0.0`) -> `rejected` (budget guardrail breaches), baseline retained.
+  - Agent self-promotion -> `UNAUTHORIZED_PRINCIPAL` rejected (`I14`).
+  - LLM-simulation-only evidence -> `rejected` (requires `independent_environment`).
+  - Insufficient held-out evidence (`2 < 6` cases) -> `inconclusive`, baseline retained.
+  - Qualified candidate (`routing-1.1.0`) promoted mid-flight while an active `runBoundedActivation` remained pinned to `routing-1.0.0` (`I10`), and atomic rollback to `routing-1.0.0` preserved all historical external ledger effects, invocation traces, and experiment records.
+- **Known Limitations (Session 13):**
+  - Automated promotion is strictly restricted to isolated benchmark routing configuration records; never modifies production code, kernel rules, or acceptance contracts.
 
 ---
 

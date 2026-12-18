@@ -280,6 +280,72 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
       CREATE INDEX IF NOT EXISTS idx_acceptance_contracts_goal ON acceptance_contracts(goal_id);
     `,
   },
+  {
+    version: 4,
+    name: "004_adaptive_organization",
+    sql: `
+      CREATE TABLE IF NOT EXISTS strategies (
+        strategy_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        policy_id TEXT NOT NULL,
+        policy_version TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_strategies_goal ON strategies(goal_id);
+
+      CREATE TABLE IF NOT EXISTS hypotheses (
+        hypothesis_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        strategy_id TEXT NOT NULL,
+        statement TEXT NOT NULL,
+        status TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_hypotheses_goal ON hypotheses(goal_id);
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        task_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        parent_task_id TEXT,
+        hypothesis_id TEXT,
+        depth INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        depends_on_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        assigned_principal_id TEXT,
+        worker_grant_id TEXT,
+        lease_id TEXT,
+        fencing_token INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tasks_goal ON tasks(goal_id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);
+
+      CREATE TABLE IF NOT EXISTS findings (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        finding_id TEXT NOT NULL UNIQUE,
+        goal_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        hypothesis_id TEXT,
+        author_principal_id TEXT NOT NULL,
+        fencing_token INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_findings_goal ON findings(goal_id);
+    `,
+  },
 ];
 
 export function getAppliedMigrationVersions(db: DatabaseSync): readonly number[] {

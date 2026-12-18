@@ -1,17 +1,17 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 9 verified & checkpointed; advancing sequentially through Sessions 10–15.
+> **Status:** In progress — Session 10 verified & checkpointed; advancing sequentially through Sessions 11–15.
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 9 — Complete V2 Failure Atlas & Persistent Horizon H1 vs B0 Benchmark
-- **Sessions In Progress / Pending:** Sessions 10–15 (next: Session 10 Adaptive Organization)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–9; `419` lines headroom)
-- **Last Verified Gate:** Biome 61 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **20/20 files, 74/74 tests passed**
+- **Highest Successfully Completed Session:** Session 10 — Adaptive Organization (Single-Agent vs Director-Bounded-Workers, Exclusive Fenced Leases & Strategy Revision)
+- **Sessions In Progress / Pending:** Sessions 11–15 (next: Session 11 Compounding Scoped Knowledge)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–10; `419` lines headroom)
+- **Last Verified Gate:** Biome 63 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest Session 10 + storage tests 6/6 passed
 - **Actual Blockers:** None currently. Live LLM intelligence evaluation remains explicitly pending (\$0 external API budget).
 
 ---
@@ -137,6 +137,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 9 — Complete V2 Failure Atlas & Persistent H1 vs B0 Comparison
+- **Checkpoint Commit:** `6fa3bd7`
 - **Hypothesis:** Horizon's persistent SQLite single-agent runtime (`H1`) passes all 10 failure atlas scenarios while matching Baseline `B0`'s independently graded RepoProbe scores under identical scripted model clients and tool budgets, adding full durable event/activation persistence with negligible runtime overhead.
 - **Files Added / Changed:**
   - Added: `bench/systems/horizon-h1-runner.ts`, `tests/failure-atlas.test.ts`
@@ -158,6 +159,23 @@ Adapters & Independent Environments
   - `sequential-pipeline`: B0 `100/100` (`5` calls, `1342ms`) | H1-SQLite `100/100` (`5` calls, `1357ms`, `21` events, `reopenedOk=true`)
 - **Known Limitations (Session 9):**
   - Scripted model clients establish deterministic runtime parity and failure handling, **NOT** live LLM intelligence performance (live model run explicitly pending \$0 API budget).
+
+---
+
+### Session 10 — Adaptive Organization (Single-Agent vs Director + Bounded Workers)
+- **Hypothesis:** Separating reusable versioned `OrganizationPolicy` (`single_agent` default vs `director_bounded_workers`) from durable SQLite strategies, hypotheses, tasks, exclusive fenced leases (`I04`), and verified findings (`I13`) — with kernel-enforced attenuated delegation (`I02`) and waiting-parent slot release — enables mid-flight strategy pivots without adding any cognitive states to the 5-state kernel.
+- **Files Added / Changed:**
+  - Added: `src/runtime/organization.ts`, `tests/adaptive-organization.test.ts`
+  - Changed: `src/runtime/sqlite-migrations.ts` (Migration `004_adaptive_organization`), `specs/INVARIANTS.md`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Verification & Benchmark Results (`tests/adaptive-organization.test.ts`, 2/2 tests passed):**
+  - Verified exclusive leases (`LEASE_CONFLICT`), expired takeover with monotonic `fencingToken` (`STALE_FENCING_TOKEN`), waiting-parent capacity release under `maxActiveSlots = 1`, attenuated worker grant enforcement (`KERNEL_REJECTED` on escalation), history-preserving strategy revision & reassignment (`I13`), and recursive parent cancellation revoking descendant kernel grants.
+  - Comparative executed workloads (equal budgets, explicit coordination overhead):
+    - *Simple sequential:* `single_agent` strictly wins on both cost (`15` vs `55` effective) and critical-path latency (`300ms` vs `335ms`); default policy stays `single_agent`.
+    - *Independent parallel hypotheses:* `director_bounded_workers` reduces critical-path latency (`135ms` vs `300ms`) at explicit measured coordination overhead (`+40` effective cost).
+    - *Invalidated strategy pivot:* director revises strategy mid-flight (2 strategy versions), cancels redundant child tasks early (lower settled probe spend than exhaustive 4-step single-agent run), preserving prior verified findings while goal stays `active`.
+- **Known Limitations (Session 10):**
+  - Critical-path timing comparison models uniform per-probe latency deterministically; live multi-agent LLM coordination overhead awaits funded real-model evaluation.
 
 ---
 

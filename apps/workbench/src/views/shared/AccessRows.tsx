@@ -128,7 +128,7 @@ export function InviteRow({
               setMemberName(e.target.value);
               dispatch({ type: "reset" });
             }}
-            placeholder="Name (optional — adds teammate right away)"
+            placeholder="Name (optional, adds teammate right away)"
             className={`${INPUT} min-w-[220px] flex-1`}
           />
           <select
@@ -349,7 +349,7 @@ export function OrgAccessRows({
           name="Org URL"
           detail={
             localOnly
-              ? "Local only — paste a Tailscale or Cloudflare HTTPS URL to share with teammates"
+              ? "Local only. Paste a Tailscale or Cloudflare HTTPS URL to share with teammates"
               : "Shared HTTPS URL used for teammate invites"
           }
           trailing={!localOnly ? <Ready /> : undefined}

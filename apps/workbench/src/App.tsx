@@ -376,13 +376,29 @@ export function App() {
           {page.kind === "home" && (
             <CrewsHome
               api={api}
-              goalsRevision={session.role === "member" ? null : goalsRevision}
+              goalsRevision={goalsRevision}
               onRefreshGoals={() => setGoalsRevision((n) => n + 1)}
-              activeUserRole={session.role}
+              viewer={{
+                userId: session.userId,
+                name: session.name,
+                teams: session.teams,
+                role: session.role,
+              }}
+              members={state.orgMembers}
+              orgTeams={org?.teams ?? []}
               onNewCrew={() => go({ kind: "new-crew" })}
             />
           )}
-          {page.kind === "new-crew" && <NewGoal api={api} onCreated={home} onCancel={home} />}
+          {page.kind === "new-crew" && (
+            <NewGoal
+              api={api}
+              ownerId={session.userId}
+              members={state.orgMembers}
+              orgTeams={org?.teams ?? []}
+              onCreated={home}
+              onCancel={home}
+            />
+          )}
           {page.kind === "knowledge" && (
             <KnowledgeView
               api={api}
@@ -399,6 +415,7 @@ export function App() {
               defaultPoolId={state.defaultSandboxPoolId}
               members={state.orgMembers}
               orgTeams={org?.teams ?? []}
+              slackTeams={org?.slackTeams ?? []}
               activeUserId={session.userId}
               activeUserRole={session.role}
               controlPlaneUrl={url}

@@ -23,7 +23,7 @@ interface SurfaceItem {
 const SLACK_SURFACE: SurfaceItem = {
   id: "slack",
   name: "Slack",
-  detail: "Workspace directory",
+  detail: "Workspace directory and user groups",
   placeholder: "xoxb-…",
 };
 
@@ -186,6 +186,7 @@ function slackAppManifest(): string {
     "    bot:",
     "      - channels:read",
     "      - groups:read",
+    "      - usergroups:read",
     "      - users:read",
     "      - users:read.email",
     "settings:",

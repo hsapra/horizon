@@ -1,7 +1,7 @@
 import type { OrgMember, SandboxPool } from "@horizon/core";
 import { Check } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { ControlPlane, InviteRole } from "../../api/controlPlane";
+import type { ControlPlane, InviteRole, SlackManagedTeam } from "../../api/controlPlane";
 import {
   BACKDROP_OPTIONS,
   type BackdropPreset,
@@ -23,6 +23,7 @@ interface WorkspaceSettingsViewProps {
   readonly defaultPoolId: string;
   readonly members: readonly OrgMember[];
   readonly orgTeams: readonly string[];
+  readonly slackTeams?: readonly SlackManagedTeam[];
   readonly activeUserId?: string;
   readonly activeUserRole?: InviteRole;
   readonly controlPlaneUrl: string;
@@ -146,6 +147,7 @@ export function WorkspaceSettingsView(props: WorkspaceSettingsViewProps) {
             <AccessPanel
               members={props.members}
               orgTeams={props.orgTeams}
+              slackTeams={props.slackTeams ?? []}
               activeUserId={props.activeUserId}
               activeUserRole={props.activeUserRole}
               api={props.api}

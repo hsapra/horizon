@@ -1,3 +1,6 @@
+import { type OrgMember, memberTeams, teamSlug } from "@horizon/core";
+import type { PersistedOrgMeta, SlackManagedTeam } from "./persistence.js";
+
 export interface SlackDirectoryMember {
   readonly slackUserId: string;
   readonly name: string;
@@ -11,10 +14,24 @@ export interface SlackDirectoryChannel {
   readonly isPrivate: boolean;
 }
 
+export interface SlackDirectoryUserGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly handle: string;
+  readonly userIds: readonly string[];
+}
+
 export interface SlackDirectoryResult {
   readonly members: readonly SlackDirectoryMember[];
   readonly channels: readonly SlackDirectoryChannel[];
+  readonly userGroups: readonly SlackDirectoryUserGroup[];
   readonly warnings: readonly string[];
+}
+
+export interface SlackUserGroupsResult {
+  readonly ok: boolean;
+  readonly userGroups: readonly SlackDirectoryUserGroup[];
+  readonly error?: string;
 }
 
 interface SlackApiResponse {
@@ -42,6 +59,13 @@ interface SlackApiResponse {
     readonly name?: string;
     readonly is_private?: boolean;
     readonly is_archived?: boolean;
+  }[];
+  readonly usergroups?: readonly {
+    readonly id?: string;
+    readonly name?: string;
+    readonly handle?: string;
+    readonly date_delete?: number;
+    readonly users?: readonly string[];
   }[];
 }
 
@@ -73,13 +97,143 @@ function formatSlackScopeWarning(
   fallbackScope: string,
 ): string {
   if (!res) {
-    return `Could not reach Slack ${endpoint} — check network connectivity.`;
+    return `Could not reach Slack ${endpoint}. Check network connectivity.`;
   }
   if (res.error === "missing_scope") {
     const scope = res.needed?.trim() || fallbackScope;
-    return `Slack app is missing bot scope "${scope}" — add it under OAuth & Permissions and reinstall to workspace.`;
+    return `Slack app is missing bot scope "${scope}". Add it under OAuth & Permissions and reinstall to workspace.`;
   }
   return `Slack ${endpoint} returned "${res.error ?? "unknown_error"}".`;
+}
+
+export async function fetchSlackUserGroups(
+  botToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SlackUserGroupsResult> {
+  const res = await slackGet(
+    botToken,
+    "usergroups.list?include_users=true&include_disabled=false",
+    fetchImpl,
+  );
+  if (!res?.ok) {
+    return {
+      ok: false,
+      userGroups: [],
+      error: formatSlackScopeWarning("usergroups.list", res, "usergroups:read"),
+    };
+  }
+  const userGroups: SlackDirectoryUserGroup[] = [];
+  if (Array.isArray(res.usergroups)) {
+    for (const group of res.usergroups) {
+      const id = group.id?.trim() ?? "";
+      const name = group.name?.trim() ?? "";
+      if (!id || !name || (typeof group.date_delete === "number" && group.date_delete > 0)) {
+        continue;
+      }
+      const handle = group.handle?.trim() ?? "";
+      const rawUsers: readonly unknown[] = Array.isArray(group.users) ? group.users : [];
+      const userIds: string[] = [
+        ...new Set(
+          rawUsers
+            .filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+            .map((u) => u.trim()),
+        ),
+      ];
+      userGroups.push({ id, name, handle, userIds });
+    }
+  }
+  return { ok: true, userGroups };
+}
+
+function deduplicateTeamNames(rawTeams: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawTeams) {
+    const clean = raw.trim();
+    const key = teamSlug(clean);
+    if (!clean || !key || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function syncSlackUserGroupsToOrg(params: {
+  readonly members: readonly OrgMember[];
+  readonly orgMeta: PersistedOrgMeta;
+  readonly liveGroups: readonly SlackDirectoryUserGroup[];
+  readonly selectedGroupIds?: readonly string[];
+}): {
+  readonly nextMembers: readonly OrgMember[];
+  readonly nextOrgMeta: PersistedOrgMeta;
+  readonly changedMemberIds: readonly string[];
+  readonly syncedGroups: readonly SlackManagedTeam[];
+} {
+  const prevTracked = params.orgMeta.slackTeams ?? [];
+  const requestedIds = (params.selectedGroupIds ?? []).map((id) => id.trim()).filter(Boolean);
+  const targetIds =
+    requestedIds.length > 0
+      ? new Set([...prevTracked.map((t) => t.id), ...requestedIds])
+      : prevTracked.length > 0
+        ? new Set(prevTracked.map((t) => t.id))
+        : new Set(params.liveGroups.map((g) => g.id));
+
+  const activeLiveGroups = params.liveGroups.filter((g) => targetIds.has(g.id));
+  const nextSlackTeams: SlackManagedTeam[] = activeLiveGroups.map((g) => ({
+    id: g.id,
+    name: g.name,
+    ...(g.handle ? { handle: g.handle } : {}),
+  }));
+
+  // Replace only Slack-made teams so hand-made teams and member roles stay untouched.
+  const managedSlugs = new Set(
+    [
+      ...prevTracked.map((t) => teamSlug(t.name)),
+      ...nextSlackTeams.map((t) => teamSlug(t.name)),
+    ].filter(Boolean),
+  );
+
+  const handMadeOrgTeams = params.orgMeta.teams.filter((t) => !managedSlugs.has(teamSlug(t)));
+  const nextOrgTeams = deduplicateTeamNames([
+    ...handMadeOrgTeams,
+    ...nextSlackTeams.map((t) => t.name),
+  ]);
+
+  const changedMemberIds: string[] = [];
+  const nextMembers = params.members.map((member) => {
+    const existingTeams = memberTeams(member);
+    const handMadeForMember = existingTeams.filter((t) => !managedSlugs.has(teamSlug(t)));
+    const slackUserId = member.slackUserId?.trim();
+    const slackForMember = slackUserId
+      ? activeLiveGroups.filter((g) => g.userIds.includes(slackUserId)).map((g) => g.name)
+      : [];
+    const nextTeams = deduplicateTeamNames([...handMadeForMember, ...slackForMember]);
+    const nextPrimary = nextTeams[0] ?? "";
+    const changed =
+      nextPrimary !== member.team || JSON.stringify(nextTeams) !== JSON.stringify(existingTeams);
+    if (!changed) {
+      return member;
+    }
+    changedMemberIds.push(member.id);
+    return {
+      ...member,
+      team: nextPrimary,
+      teams: nextTeams,
+    };
+  });
+
+  return {
+    nextMembers,
+    nextOrgMeta: {
+      ...params.orgMeta,
+      teams: nextOrgTeams,
+      slackTeams: nextSlackTeams,
+    },
+    changedMemberIds,
+    syncedGroups: nextSlackTeams,
+  };
 }
 
 export async function fetchSlackDirectory(
@@ -175,5 +329,10 @@ export async function fetchSlackDirectory(
     }
   }
 
-  return { members, channels, warnings };
+  const groupsRes = await fetchSlackUserGroups(botToken, fetchImpl);
+  if (!groupsRes.ok && groupsRes.error) {
+    warnings.push(groupsRes.error);
+  }
+
+  return { members, channels, userGroups: groupsRes.userGroups, warnings };
 }

@@ -3,7 +3,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { type OrgMember, memberTeams, teamSlug } from "@horizon/core";
 import type { WikiCaller, WikiVisibility } from "@horizon/wiki";
 import { type SessionRole, roleFromLabel } from "../sessions.js";
-import { fetchSlackDirectory } from "../slack-bridge.js";
+import {
+  fetchSlackDirectory,
+  fetchSlackUserGroups,
+  syncSlackUserGroupsToOrg,
+} from "../slack-bridge.js";
 import {
   type InvitePayload,
   type RouteContext,
@@ -101,7 +105,8 @@ export async function handlePublicOrgRoutes(
   }
 
   if (method === "GET" && path === "/api/org/teams") {
-    sendJson(res, 200, { teams: ctx.getOrgMeta().teams });
+    const meta = ctx.getOrgMeta();
+    sendJson(res, 200, { teams: meta.teams, slackTeams: meta.slackTeams ?? [] });
     return true;
   }
 
@@ -125,7 +130,13 @@ export async function handlePublicOrgRoutes(
       botToken = ctx.secretVault.getNamed(`personal:${caller.userId}:slack`);
     }
     if (!botToken) {
-      sendJson(res, 200, { connected: false, members: [], channels: [], warnings: [] });
+      sendJson(res, 200, {
+        connected: false,
+        members: [],
+        channels: [],
+        userGroups: [],
+        warnings: [],
+      });
       return true;
     }
     const directory = await fetchSlackDirectory(botToken, ctx.fetchImpl);
@@ -133,6 +144,7 @@ export async function handlePublicOrgRoutes(
       connected: true,
       members: directory.members,
       channels: directory.channels,
+      userGroups: directory.userGroups,
       warnings: directory.warnings,
     });
     return true;
@@ -329,6 +341,57 @@ export async function handleMutatingOrgRoutes(
     const teams = ensureOrgTeams(ctx, [rawName]);
     ctx.persist();
     sendJson(res, 201, { ok: true, teams });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/org/teams/import-slack") {
+    if (!requireRole(ctx, req, res, ["admin"])) {
+      return true;
+    }
+    const botToken = ctx.secretVault.getNamed("slack");
+    if (!botToken) {
+      sendJson(res, 400, {
+        error: "slack_not_connected",
+        message: "Connect Slack before syncing Slack user groups.",
+      });
+      return true;
+    }
+    const body = await readJson(req);
+    const selectedGroupIds = Array.isArray(body.groupIds)
+      ? body.groupIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : undefined;
+    const fetched = await fetchSlackUserGroups(botToken, ctx.fetchImpl);
+    if (!fetched.ok) {
+      sendJson(res, 502, {
+        error: "slack_sync_failed",
+        message: fetched.error ?? "Could not fetch Slack user groups.",
+      });
+      return true;
+    }
+    const state = ctx.getState();
+    const synced = syncSlackUserGroupsToOrg({
+      members: state.orgMembers,
+      orgMeta: ctx.getOrgMeta(),
+      liveGroups: fetched.userGroups,
+      ...(selectedGroupIds && selectedGroupIds.length > 0 ? { selectedGroupIds } : {}),
+    });
+    ctx.setOrgMeta(synced.nextOrgMeta);
+    ctx.setState({ ...state, orgMembers: synced.nextMembers });
+    for (const memberId of synced.changedMemberIds) {
+      const updated = synced.nextMembers.find((m) => m.id === memberId);
+      if (updated) {
+        ctx.sessionStore.updateUser(memberId, { teams: memberTeams(updated) });
+      }
+    }
+    ctx.persist();
+    sendJson(res, 200, {
+      ok: true,
+      teams: synced.nextOrgMeta.teams,
+      slackTeams: synced.nextOrgMeta.slackTeams ?? [],
+      members: synced.nextMembers,
+      syncedGroups: synced.syncedGroups,
+      changedMemberIds: synced.changedMemberIds,
+    });
     return true;
   }
 

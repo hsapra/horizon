@@ -1,4 +1,5 @@
 import type {
+  CrewAudience,
   Goal,
   GoalAction,
   HorizonWorkbenchState,
@@ -100,10 +101,17 @@ export interface WireBusEvent {
   readonly payload: Record<string, unknown>;
 }
 
+export interface SlackManagedTeam {
+  readonly id: string;
+  readonly name: string;
+  readonly handle?: string;
+}
+
 export interface Org {
   readonly initialized: boolean;
   readonly orgName: string;
   readonly teams: readonly string[];
+  readonly slackTeams?: readonly SlackManagedTeam[];
   readonly adminName?: string;
 }
 
@@ -272,10 +280,18 @@ export interface SlackDirectoryChannel {
   readonly isPrivate: boolean;
 }
 
+export interface SlackDirectoryUserGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly handle: string;
+  readonly userIds: readonly string[];
+}
+
 export interface SlackDirectoryResponse {
   readonly connected: boolean;
   readonly members: readonly SlackDirectoryMember[];
   readonly channels: readonly SlackDirectoryChannel[];
+  readonly userGroups?: readonly SlackDirectoryUserGroup[];
   readonly warnings?: readonly string[];
 }
 
@@ -420,7 +436,27 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     },
     getState: () => call<HorizonWorkbenchState>("/api/state"),
     listGoals: () => call<readonly Goal[]>("/api/goals"),
-    createGoal: (objective: string) => post<Goal>("/api/goals", { objective }),
+    createGoal: (
+      objective: string,
+      access?: { readonly viewers?: CrewAudience; readonly editors?: CrewAudience },
+    ) =>
+      post<Goal>("/api/goals", {
+        objective,
+        ...(access?.viewers ? { viewers: access.viewers } : {}),
+        ...(access?.editors ? { editors: access.editors } : {}),
+      }),
+    updateGoalAccess: (
+      id: string,
+      access: { readonly viewers?: CrewAudience | null; readonly editors?: CrewAudience | null },
+    ) => patch<Goal>(`/api/goals/${encodeURIComponent(id)}/access`, access),
+    shareGoalCopy: (
+      id: string,
+      access: { readonly viewers?: CrewAudience; readonly editors?: CrewAudience },
+    ) =>
+      post<Goal>(`/api/goals/${encodeURIComponent(id)}/share-copy`, {
+        ...(access.viewers ? { viewers: access.viewers } : {}),
+        ...(access.editors ? { editors: access.editors } : {}),
+      }),
     reviewLesson: (
       { id, revision }: Pick<Goal, "id" | "revision">,
       lesson: number,
@@ -489,9 +525,22 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         readonly teams: readonly string[];
       }>("/api/org/members/import-slack", { members }),
     getMe: () => call<{ readonly session: AuthenticatedSession }>("/api/auth/me"),
-    listTeams: () => call<{ readonly teams: readonly string[] }>("/api/org/teams"),
+    listTeams: () =>
+      call<{
+        readonly teams: readonly string[];
+        readonly slackTeams?: readonly SlackManagedTeam[];
+      }>("/api/org/teams"),
     createTeam: (name: string) =>
       post<{ readonly ok: true; readonly teams: readonly string[] }>("/api/org/teams", { name }),
+    importSlackTeams: (groupIds?: readonly string[]) =>
+      post<{
+        readonly ok: true;
+        readonly teams: readonly string[];
+        readonly slackTeams: readonly SlackManagedTeam[];
+        readonly members: readonly OrgMember[];
+        readonly syncedGroups: readonly SlackManagedTeam[];
+        readonly changedMemberIds: readonly string[];
+      }>("/api/org/teams/import-slack", groupIds?.length ? { groupIds } : {}),
     addMember: (input: {
       readonly name: string;
       readonly role: InviteRole;

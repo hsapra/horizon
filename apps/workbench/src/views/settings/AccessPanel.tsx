@@ -1,4 +1,4 @@
-import { type OrgMember, memberTeams } from "@horizon/core";
+import { type OrgMember, memberTeams, teamSlug } from "@horizon/core";
 import { useCallback, useEffect, useState } from "react";
 import type {
   ControlPlane,
@@ -6,6 +6,8 @@ import type {
   InviteRole,
   SlackDirectoryChannel,
   SlackDirectoryMember,
+  SlackDirectoryUserGroup,
+  SlackManagedTeam,
 } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { ROLE_LABEL } from "../onboarding/setupFlow";
@@ -26,6 +28,7 @@ function memberRoleKey(roleLabel: string): InviteRole {
 export function AccessPanel({
   members,
   orgTeams,
+  slackTeams = [],
   activeUserId,
   activeUserRole = "admin",
   api,
@@ -41,6 +44,7 @@ export function AccessPanel({
 }: {
   readonly members: readonly OrgMember[];
   readonly orgTeams: readonly string[];
+  readonly slackTeams?: readonly SlackManagedTeam[];
   readonly activeUserId?: string;
   readonly activeUserRole?: InviteRole;
   readonly api: ControlPlane;
@@ -65,7 +69,10 @@ export function AccessPanel({
   const [slackLoading, setSlackLoading] = useState(false);
   const [slackMembers, setSlackMembers] = useState<readonly SlackDirectoryMember[]>([]);
   const [slackChannels, setSlackChannels] = useState<readonly SlackDirectoryChannel[]>([]);
+  const [slackUserGroups, setSlackUserGroups] = useState<readonly SlackDirectoryUserGroup[]>([]);
   const [slackWarnings, setSlackWarnings] = useState<readonly string[]>([]);
+  const [slackTeamBusy, setSlackTeamBusy] = useState<string | null>(null);
+  const [slackTeamError, setSlackTeamError] = useState<string | null>(null);
   const [slackAssignments, setSlackAssignments] = useState<
     Readonly<Record<string, { readonly team: string; readonly role: InviteRole }>>
   >({});
@@ -89,6 +96,7 @@ export function AccessPanel({
     setSlackConnected(res.data.connected);
     setSlackMembers(res.data.members);
     setSlackChannels(res.data.channels);
+    setSlackUserGroups(res.data.userGroups ?? []);
     setSlackWarnings(res.data.warnings ?? []);
   }, [api, offline, isAdmin]);
 
@@ -104,6 +112,29 @@ export function AccessPanel({
           (sm.email && m.email && m.email.toLowerCase() === sm.email.toLowerCase()),
       ),
   );
+
+  const syncedSlackTeamIds = new Set(slackTeams.map((t) => t.id));
+  const slackTeamSlugs = new Set(slackTeams.map((t) => teamSlug(t.name)));
+  const linkedSlackUserIds = new Set(
+    members.map((m) => m.slackUserId?.trim()).filter((id): id is string => Boolean(id)),
+  );
+  const unimportedSlackGroups = slackUserGroups.filter((g) => !syncedSlackTeamIds.has(g.id));
+
+  async function handleSyncSlackTeams(groupIds?: readonly string[], key = "refresh") {
+    setSlackTeamBusy(key);
+    setSlackTeamError(null);
+    const res = await api.importSlackTeams(groupIds);
+    setSlackTeamBusy(null);
+    if (res.ok) {
+      onMembersImported?.(res.data.members, res.data.teams);
+      onTeamsChanged?.(res.data.teams);
+      void refreshSlackDirectory();
+    } else {
+      setSlackTeamError(
+        res.message ?? "Could not sync Slack user groups. Previous team membership was kept.",
+      );
+    }
+  }
 
   async function handleImportAllSlackMembers() {
     if (unlinkedSlackMembers.length === 0) {
@@ -201,7 +232,9 @@ export function AccessPanel({
                 setSlackConnected(false);
                 setSlackMembers([]);
                 setSlackChannels([]);
+                setSlackUserGroups([]);
                 setSlackWarnings([]);
+                setSlackTeamError(null);
               }
             }
           }}
@@ -345,6 +378,117 @@ export function AccessPanel({
                 ) : null}
               </div>
             ) : null}
+            {(slackConnected || slackTeams.length > 0) && isAdmin && !offline ? (
+              <div className="mt-4 border-t border-[var(--border)] pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="tabular-nums text-[13px] font-medium text-[var(--ink)]">
+                      {slackTeams.length > 0
+                        ? `Slack teams · ${slackTeams.length} synced`
+                        : unimportedSlackGroups.length > 0
+                          ? `Import teams from Slack (${unimportedSlackGroups.length} available)`
+                          : "Slack teams"}
+                    </div>
+                    <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
+                      Matches teammates by Slack user id. Hand-made teams and roles stay unchanged.
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {unimportedSlackGroups.length > 0 ? (
+                      <Button
+                        variant="primary"
+                        disabled={Boolean(slackTeamBusy) || slackLoading}
+                        onClick={() =>
+                          void handleSyncSlackTeams(
+                            unimportedSlackGroups.map((g) => g.id),
+                            "all",
+                          )
+                        }
+                        className="h-7 px-2.5 text-[12px]"
+                      >
+                        {slackTeamBusy === "all"
+                          ? "Importing…"
+                          : `Import all (${unimportedSlackGroups.length})`}
+                      </Button>
+                    ) : null}
+                    {slackTeams.length > 0 ? (
+                      <Button
+                        variant="secondary"
+                        disabled={Boolean(slackTeamBusy) || slackLoading}
+                        onClick={() => void handleSyncSlackTeams(undefined, "refresh")}
+                        className="h-7 px-2.5 text-[12px]"
+                      >
+                        {slackTeamBusy === "refresh" ? "Refreshing…" : "Refresh teams"}
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+                {slackTeamError ? (
+                  <p role="alert" className="mt-2 text-[12px] text-[var(--danger)]">
+                    {slackTeamError}
+                  </p>
+                ) : null}
+                {slackUserGroups.length > 0 ? (
+                  <ul className="mt-3 divide-y divide-[var(--border)] border-t border-[var(--border)]">
+                    {slackUserGroups.map((group) => {
+                      const synced = syncedSlackTeamIds.has(group.id);
+                      const matchedCount = group.userIds.filter((id) =>
+                        linkedSlackUserIds.has(id),
+                      ).length;
+                      return (
+                        <li
+                          key={group.id}
+                          className="flex flex-wrap items-center justify-between gap-2.5 py-2 text-[13px]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="font-medium text-[var(--ink)]">{group.name}</span>
+                            {group.handle ? (
+                              <span className="ml-1.5 text-[12px] text-[var(--muted)]">
+                                @{group.handle}
+                              </span>
+                            ) : null}
+                            <div className="tabular-nums text-[12px] text-[var(--muted)]">
+                              {matchedCount} of {group.userIds.length} Slack members linked
+                            </div>
+                          </div>
+                          {synced ? (
+                            <span className="text-[12px] text-[var(--muted)]">Synced</span>
+                          ) : (
+                            <Button
+                              variant="secondary"
+                              disabled={Boolean(slackTeamBusy)}
+                              onClick={() => void handleSyncSlackTeams([group.id], group.id)}
+                              className="h-7 px-2.5 text-[12px]"
+                            >
+                              {slackTeamBusy === group.id ? "Importing…" : "Import"}
+                            </Button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : slackTeams.length > 0 ? (
+                  <ul className="mt-3 divide-y divide-[var(--border)] border-t border-[var(--border)]">
+                    {slackTeams.map((group) => (
+                      <li
+                        key={group.id}
+                        className="flex items-center justify-between gap-2 py-2 text-[13px]"
+                      >
+                        <span className="font-medium text-[var(--ink)]">
+                          {group.name}
+                          {group.handle ? (
+                            <span className="ml-1.5 font-normal text-[12px] text-[var(--muted)]">
+                              @{group.handle}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="text-[12px] text-[var(--muted)]">Synced</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
           </Band>
         </div>
       </div>
@@ -391,6 +535,9 @@ export function AccessPanel({
                       ? member.personalConnectors.join(", ")
                       : "No connected accounts"}
                     {member.slackUserId ? " · Slack linked" : ""}
+                    {teamsForMember.some((t) => slackTeamSlugs.has(teamSlug(t)))
+                      ? ` · Slack teams: ${teamsForMember.filter((t) => slackTeamSlugs.has(teamSlug(t))).join(", ")}`
+                      : ""}
                   </div>
                 </div>
                 {isAdmin && !offline ? (
@@ -402,6 +549,7 @@ export function AccessPanel({
                       onChange={(e) => void handleUpdateMember(member.id, { team: e.target.value })}
                       className={`${INPUT} h-7 py-0 text-[12px]`}
                     >
+                      {!member.team ? <option value="">No team</option> : null}
                       {allTeams.map((t) => (
                         <option key={t} value={t}>
                           {t}

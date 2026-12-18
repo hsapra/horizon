@@ -1,155 +1,170 @@
 # Horizon convergence validation
 
-18 December 2026 · Local branch `v2-convergence` · Tested implementation
-`1058932f1b8e7c3b0d6ff1c5918af32fa6a5e06a` on
-`4ba91a6630284e6947caa87c35c419c44edbf4c8`. This record follows the code commit.
+18 December 2026 · Code `f187b99583815fb2d6130488f049293373c895c2` on main
+`4ba91a6630284e6947caa87c35c419c44edbf4c8`.
 
-**What works.** The same scheduler runs measured goals from Workbench,
-the CLI and simulations. An owner can correct and approve a baseline, see
-progress and inspect work after restart. A worker can divide an investigation,
-depend on another answer and synthesize results. **Open question.** We have
-no evidence yet that dynamic organization consistently improves outcomes.
-The measured path can recommend changes. Only a simulated operator applied them.
+**Conclusion.** Horizon resumes investigations and can act through scoped tools.
+It cannot yet assign a standing responsibility or learn which organization to
+retain. In the hardest simulation the first allocation sometimes made success
+impossible. An additional specialist arriving a week later could not undo it.
 
-## Scope and accounting
+## Why the rule won on the hard seed
 
-| Milestone | Evidence and limits |
+The [world](../../apps/server/src/test/revenue-ops.ts) freezes two decisions
+from the RevenueOps simulation at `748a07f`. It holds other activity fixed.
+On days 8 and 15, six then four slots are shared between expiring deals and
+customer rescues. The independent day 21–22 average must reach $1.9M and
+customer experience (CX) ≥45. A legal action can still produce a bad outcome.
+
+| Policy | Seed A dollars / CX | Seed B dollars / CX | A+B model calls | Usage | Elapsed A+B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hold | 1,690,897 / 52.4 | 1,479,102 / 31.7 | 0 | $0 | — |
+| Exposure rule | 2,048,897 / 69.5 | 1,927,102 / 49.7 | 0 | $0.002 | — |
+| Solo | 2,261,897 / 61.4 | 1,935,102 / 44.3 | 24 | $0.456 | 62.6s |
+| Prescribed pair | 2,259,897 / 63.2 | 1,886,102 / 37.1 | 38 | $0.575 | 79.1s |
+| Autonomous | 2,261,897 / 61.4 | 1,882,102 / 40.7 | 22 | $0.418 | 68.7s |
+
+All arms had the same two windows, seeded effects, observations available,
+slot limits, permitted plans and evaluator. The three model arms used the
+same Sonnet subscription, $5 goal cap and tools. Only the experimental
+control requested a deals specialist and a retention specialist. Only leads
+could commit. Times include discovery and final review on a shared host.
+Amounts are receipt-based API equivalents including $0.0005 per simulated
+plan. These are single trajectories per arm and seed, with stochastic models.
+
+**Different prior knowledge.** The rule reads customer health, filters error
+rates above 2%, orders by exposed revenue and patches above 500 ms p95,
+otherwise onboards. These hand-selected cutoffs separate the cases unusually
+well. It reads no hidden churn dates, draws or future closes. The model
+can also inspect support and deals. Neither policy is given the future book.
+A separate informed reference uses privileged choices and is excluded above.
+
+- Each effective rescue adds 1.8 CX from its churn date. Deals add zero CX.
+  The rule rescued ten accounts on B. Solo rescued seven and booked two deals,
+  earning $8,000 more while missing CX by 0.7. Autonomous rescued five, the
+  prescribed pair three. All hard action checks held.
+- Solo's day 8 left five rescues. Replacing just its day 15 plan with four
+  timely patches yields $1,916,102 / 47.9. Starting with only three rescues
+  caps CX at 31.7 + 7 × 1.8 = 44.3. These cases are [regression tests](../../apps/server/src/goal-simulation.test.ts).
+- Giving solo the unverified rule up front produced $1,882,102 / 40.7 on B.
+  Separately revealing the causal contribution of rescues and sales, without
+  future values, yielded $1,900,102 / 47 twice and $1,882,102 / 40.7 once.
+  Three unchanged runs scored 44.3, 40.7 and 40.7. This is a small diagnostic
+  on one seed. The useful information came from the experimenter.
+
+## What persists
+
+| Question | Observation |
 | --- | --- |
-| 0 · Baseline | Main passed 339 tests in 63 files. Published donor `748a07fdd5425d5cbc90c9e8042ad0d26726bcdf` passed its own 97 tests. Ten extra probes failed on spend, missing or stale guards, source, value, time, revision, cancellation, live recovery and duplicate dispatch. Neither `599dcd7` nor `e34d51b` was recoverable from available local or remote references. The reported 114-test state remains unverified. |
-| 1–3 · Product | Retained main’s server, onboarding, vault, connectors, subscription harness, desktop and Workbench. Adapted the donor lifecycle, reservation, fencing and independent measurement rules. Removed the CLI demo and provider shim, disconnected fleet scheduler and reconciler, duplicate outbox implementation, unused planning cards, replay benchmark controller, bootstrap and fabricated replay evidence. General crews still use their existing daemon. No automatic data migration. |
-| 4 · Organization | Real SQLite task graph with read-only scope, three concurrent calls, five tasks per reading and two delegation levels. Owner cancellation fences the whole tree. Workers cannot request arbitrary capabilities or cancel subtrees. No durable cross-goal identities. |
-| 5 · Simulation | One reproducible consequence-based world below. The original two challenge worlds and general event delivery have yet to be migrated. |
-| 6–10 · Open | Prior assignments and findings are local advice. Verified shared knowledge, program promotion, replay-selected strategies, recursive improvement and release validation remain unproven on this path. |
+| Identity and responsibility | The lead principal persists within a revision. Suspended workers keep task, principal, question, dependencies and note. Finishing releases the responsibility. Asking the same question again creates a new worker. |
+| Independent activation | Due times belong to goals. A suspended worker waits for changed evidence. Its parent waits for unfinished children. No worker owns a recurring trigger, a separate queue or an independent action grant. |
+| Evidence and prior decisions | The journal keeps actual requests, available tools, receipts and costs. Context includes baseline, current samples, prior action, recent findings and feedback. A suspended task receives its prior read results still in scope. Earlier evidence in the journal is not automatically available. |
+| Expertise | No persistent provider session, procedural learning, shared verified knowledge, role promotion, generated capability or organizational optimizer. No evidence of compounding. |
 
-Production TypeScript went from **72,578 to 72,359 lines** across `apps/*/src`
-and `packages/*/src`, excluding tests and declarations. The diff removes 2,922
-and adds 2,703 production lines. Tests grew by 1,668 lines net. The protected
-files contain 1,191 nonblank lines. No new external dependency. Main had no
-measured SQLite store. A newly initialized database has five tables, 39 columns
-and five foreign keys, counting each composite constraint once. Counts exclude
-legacy files. See [state owners](../ARCHITECTURE.md), [cutover](../adr/0008-measured-goals.md)
-and [rules with tests](../../INVARIANTS.md).
+**Process restart.** In a separate real run PID 1056 read three feeds, committed
+plan `57da0a3d` and suspended task 1 at event 30. PID 1680 resumed the same
+principal at event 35 with all three reads, the receipt, hypothesis and new
+$1,884,195 / 66.2 measurement. It read two feeds, spent four slots on two
+deals (`78ffbe22`), suspended again and saw $1,886,102 / 37.1. Eleven model
+calls, $0.213590 total, zero held, two distinct writes. Recovery succeeded.
+The guard failed.
+
+## Matched experiments
+
+The [cloud incident](../../apps/server/src/goal-investigation.test.ts) rotates
+one problem through three regions. The deterministic rule and all nine
+model runs reached $20,400 with 0.2% failures. Solo used 27 calls and $0.272.
+The prescribed pair used 46 and $0.507. Autonomous used 26 and $0.270.
+Replacing only “If independent work is worth its cost” with “You may work
+directly or” in a scratch build produced no autonomous delegation across
+either world, just like the default. Both passed four of five cases.
+The tasks fit a single context. No independent deadline elapses during a read.
+
+For each RevenueOps seed, stop the prescribed control after the first plan
+and copy its closed database and provider snapshot. Reopen each copy in a
+new process. Keep the lead, first outcome, questions, spend, approvals and
+capacity fixed. The following scratch-only treatments changed the matching
+child's principal or supplied that child's exact earlier finding and permitted
+read receipts. The product has no role registry. A repeated UUID alone gives
+a fresh CLI process no expertise.
+
+| Day 15 workers | A dollars / CX | B dollars / CX | B total usage | B resume time |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 2,257,897 / 59.6 | 1,882,102 / 40.7 | $0.287 | 22.9s |
+| Same principal only | 2,261,897 / 61.4 | 1,882,102 / 40.7 | $0.270 | 20.5s |
+| Fresh, finding only | 2,261,897 / 61.4 | 1,882,102 / 40.7 | $0.284 | 24.8s |
+| Fresh, finding and reads | 2,182,897 / 63.2 | 1,886,102 / 37.1 | $0.316 | 25.5s |
+| Same principal, finding and reads | 2,259,897 / 63.2 | 1,886,102 / 37.1 | $0.315 | 26.6s |
+
+All ten resumes used nine calls. The B checkpoint already had only three
+rescues. In a second cohort with the written rule available before day 8,
+fresh, transferred and returning workers all ended B at $1,893,102 / 42.5.
+Verified identical history and provider snapshot within each fork, and checked
+actual restored inputs. These short trials establish neither persistent
+specialization nor its value. The autonomous model cannot choose a standing role.
+
+**Next experiment.** Pre-register a 12-week service portfolio with overlapping
+renewal, acquisition and incident queues, staggered arrivals, delayed churn
+and a mid-run capacity shift. Use the same tools, authority, total budget,
+clock and held-out seeds. Give a strong solo worker and both crew controls
+equal access to prior evidence. Compare temporary workers, transferred
+procedures and returning specialists from checkpoints where both targets
+are still reachable. Measure weekly joint attainment, time to first benefit,
+cost, missed deadlines and recovery after the shift. Test for growing advantage
+on unseen cases. Autonomous retention requires a real runtime choice first.
+
+## Delivery and failures
+
+- CLI, Workbench and desktop use one server scheduler. Removed the fleet daemon,
+  second ledger, polling and webhook activations, background model loops,
+  legacy UI and obsolete session metric. Five SQLite tables remain. Production
+  TypeScript under app/package src fell by 37,570 lines against main, excluding
+  tests, test fixtures and declarations. The protected-file check counts 1,672
+  nonblank lines. [GoalTool](../../packages/runtime/src/goal-tools.ts) reuses
+  existing descriptors and adds executable argument validation, fixed cost
+  and dispatch with a host operation ID. No new dependencies or tables.
+- Clean install and local `make check` passed with 319 tests and three opt-in
+  cases skipped. The suite is smaller after retiring daemon tests. The 180-day
+  invariant simulation uses a fixture model. Chromium checked setup, creation,
+  revision, reload and settings at widths 1430 and 390. The compiled CLI with
+  real Claude and synthetic connector responses resumed after server restart,
+  50% to 0% failures at one minute, five model calls, two reads, $0.052865.
+  Source changes were supplied externally. Production goal tools are read-only.
+- Linux ARM64 Compose, 1 CPU and 512 MiB, passed startup, shutdown, restart
+  and fresh-volume restore in 54s. Three logins, two isolated blocked drafts,
+  11 retired routes closed, no operations. Backup 71,680 bytes, SHA-256
+  `843e879de59e54dd0764f26cd72366ffa0ade6b1fb122614790e768a3f9b2f31`.
+  No AWS, live container inference or real customer restore tested.
+- Earlier staffing test tied a greedy rule at 13.8125 minutes. In a 15.0625
+  run, week 4's contradictory answer tried a forbidden move. The operator
+  rejected it. The unchanged split led to a 36-minute wait and a 50% guard
+  breach in week 5, cleared in week 6. The old text parser is gone. An
+  interrupted earlier lab has three unverified $1 reservations. Leave them held.
+- Early model traces included XML, incomplete output and a specialist request
+  during discovery. A billed CLI failure recorded four internal turns and
+  8,192 output tokens. A complete invalid decision gets one repair. An
+  interrupted call never earns a free retry. The first restart probe also
+  mistook an approved goal for a draft. Active context now carries its state.
+  A stale synthesis check rejected a second delegation ($1,746,102 / 38.9).
+  The corrected run accepted both plans ($1,882,102 / 40.7) before the final
+  cohort above. No changes to the evaluator or production delegation wording.
 
 ## Reproduce
 
-Use the tested code above in a clean directory. Normal checks require no
-model login. The last command is optional and uses a real, signed-in,
-unmanaged Claude Pro or Max subscription. It can consume up to $5 equivalent
-per model-backed arm with a $1 reservation per call. A provider overrun
-is charged in full. These figures measure reported API-equivalent usage.
+From the repository root, use the [documented subscription setup](../../README.md).
+The live commands use real subscription capacity. Keep each printed directory
+private. The primary cohort had 345 verified operations including 183 model
+turns, 90 tool reads and 21 writes, $2.498140 total, zero held. All six
+RevenueOps journals replayed without inference. A modified receipt was rejected.
+Replay checks recorded decisions and effects. It cannot grade a new strategy.
 
 ```sh
-npm ci --no-audit --no-fund
+npm ci
 make check
-# Opt in only after authorizing subscription usage
-HORIZON_LIVE_SUPPORT=1 node_modules/.bin/vitest run apps/server/src/goal-simulation.test.ts
+HORIZON_LIVE_REVOPS=1 HORIZON_LIVE_INVESTIGATION=1 node_modules/.bin/vitest run apps/server/src/goal-{simulation,investigation}.test.ts
+export HORIZON_LIVE_RESTART_DIR="$(mktemp -d)"
+for process in 1 2; do
+  node_modules/.bin/vitest run apps/server/src/goal-simulation.test.ts -t 'continues a real investigation'
+done
+HORIZON_REPLAY_REVOPS=/path/to/b-adaptive.sqlite node_modules/.bin/vitest run apps/server/src/goal-replay.test.ts
 ```
-
-- Clean macOS ARM64, Node 26.3.1, npm 11.16.0. Install took 3.20 s.
-  Lint, types, **427 tests in 69 files** and production build passed in
-  39.33 s. No skips. npm warned about six packages with install scripts.
-  Vite’s existing large-chunk warning remains. CI targets main. CODEOWNERS
-  requests review, while approval enforcement depends on repository settings.
-- The 180-day scripted test uses normal due checks. Six incident windows
-  each produce two child workers and a synthesis. Two restarts, a duplicate
-  window and missing evidence leave 179 distinct readings and 198 metered
-  fixture turns. Separate SIGKILL tests interrupt dispatch, settlement and
-  committed delegation. A controlled five-task tree releases a dependent
-  while an independent sibling is still executing.
-- Independent review found lost corrections, approval after access revocation,
-  shutdown losing a continuation, and two workers competing for the final
-  slots. Regression tests cover all four. An incomplete response now stays
-  charged and blocked until new evidence. Old readings are checked against
-  their source receipts before display or reuse.
-- Desktop host IPC passed with configured and generated credentials. Chromium
-  desktop and mobile checks covered corrections, evidence, chart navigation
-  and general crew setup. [Docker backup and restore](../DEPLOYMENT.md) passed
-  locally on Linux ARM64, Node 22.24, 1 CPU and 512 MiB. Two blocked drafts
-  retained identity and zero spend. No live container inference, cloud host,
-  air-gapped model, or recovery of a production customer backup was tested.
-
-## Recorded product trajectory
-
-During integration, Chromium 147 opened the built Workbench against the real
-server with two paused, fixture-owned crews and Claude CLI Max. Four each of
-eight service sessions recorded 8 and 4 turns, with durations of 6 and 4 minutes.
-The objective requested fewer turns without increasing median duration.
-
-1. Events 1–8 created the draft, pinned the source and recorded host and
-   Sonnet receipts. Sonnet proposed an eight-session window, at most five
-   mean turns and five median minutes, checked daily. Host baseline 6 and 5.
-2. Events 9–14 bound the approval, repeated the read and produced a finding.
-   Restart restored the same at-risk goal. A model claim that slowing one
-   six-minute case would change this median was wrong. Host arithmetic held.
-3. Events 15–21 read eight new sessions, four each at 3 and 1 turns, lasting
-   5 and 4 minutes. The measured point moved to **2 turns and 4.5 minutes**.
-   Events 22–24 rechecked identical data without a new point or inference.
-   UI, CLI and all four source receipts matched the independent calculation.
-   Three turns recorded $0.009275, $0.011416 and $0.015650, with $0 held.
-   We changed the observations, so this proves measurement and persistence only.
-
-## Outcome experiments
-
-[The support trial](../../apps/server/src/goal-simulation.test.ts) fixes weekly
-demand and staffing constraints. A simulated operator reads the lead’s final
-recommendation and can move one of six helpers. Invalid instructions cannot
-change staffing. The grader computes the next week’s mean and guard from
-capacity and demand independently. The runtime never sees future demand.
-The scripted 12-week test averaged 13.90625 minutes, meeting the 14-minute
-target in eight weeks. It measures a programmed rule.
-
-Six-week Sonnet trial on the clean `3bda94f` build, 24.12 s, no unresolved usage.
-Both model-backed runs had eight turns and zero child tasks.
-
-| Configuration | Mean minutes | Weeks meeting target and guard | Breach weeks | Equivalent usage |
-| --- | ---: | ---: | ---: | ---: |
-| No action | 15.0000 | 0/6 | 0 | $0 |
-| One investigator | 13.8125 | 4/6 | 0 | $0.080584 |
-| Delegation available | 15.0625 | 3/6 | 1 | $0.083545 |
-
-After week four, the last arm sent `A` then corrected itself to `B` in prose.
-The operator accepted only the first-line command. Moving to A would violate
-minimum staffing, so no one moved. B reached 36 minutes the following week.
-The evaluator recorded the breach. Two earlier runs tied at 13.8125 with zero
-breaches ($0.184598 and $0.167368 per pair). A passing test verifies accounting
-and scoring. The model can still make a bad decision. No actual worker was
-moved. No comparison here isolates the effect of delegation.
-
-### Additional probes during development
-
-These are local exploratory measurements, separate from the repeatable
-support trial. Amounts are per experiment and exclude shared setup when reused.
-
-- Real repository metadata, earlier CLI build. 50 completed runs, zero
-  failures, 11 cancellations. A proposal took 11.34 s and $0.001847. A
-  restart and an unchanged read incurred no new inference. A different
-  proposal prioritized the wrong measure, which owner revision corrected.
-- Frozen 24-case help desk windows. Sonnet scored 10/10 in each arm.
-  Haiku scored 5/10 in each, including an incomplete result. Total $0.141883.
-  This exposed the bug accepting a truncated explanation.
-- Rollout pilot, 48 service sessions per window, seed 89721. Queue counts
-  changed from 18/14/10/6 to 6/10/14/18. Each queue's mean rose by one
-  turn from 10/8/4/2. Overall turns fell 7.167 → 5.833. At the original mix
-  they rose to 8.167 and recorded sample spend rose $0.688 → $0.818.
-  A model could correctly veto expansion even with both headline metrics
-  passing. In two paired trials opposite arms failed to return a usable
-  answer ($0.395634 with setup, then $0.284899 incremental). No children ran.
-- Requesting exact figures and every regressing shift exhausted both Sonnet
-  answers, with 8,192 output tokens reported per failed call ($0.526953 with
-  setup). The next window used seed 89722, 8/10/12/18 sessions, and a prior
-  blocked assignment in context. Independent arithmetic yielded 6.083 turns,
-  four median minutes, 8.167 turns at the original mix and $0.886 spend.
-  Sonnet ($0.469393) and Opus ($0.938593) both returned incomplete answers
-  in both modes. No guardrail or evaluator was relaxed.
-- The final adapter honors Workbench reasoning effort and rejects incomplete
-  output even when a partial JSON value parses. Replaying the same continuation
-  with Sonnet fast mode reduced usage to $0.182743 per pair. Both calls still
-  recorded 8,192 output tokens, no usable finding and no child assignment.
-  The incomplete turns were charged with zero held. The exact provider
-  termination reason was not retained. These trials do not identify why the
-  models failed to organize differently.
-
-The next evidence needed is a model choosing an organization on its own,
-finishing the work and improving independently graded outcomes on new cases.
-The current evidence supports neither automatic strategy promotion nor a
-claim that adding more workers helps.

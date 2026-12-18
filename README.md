@@ -21,7 +21,7 @@ Use Git, Make, npm and Node with built-in SQLite (22.13+ on Node 22, or
 23.4+). For a live investigation, sign in to the Claude CLI with Pro or Max
 as the user running Horizon. The adapter currently supports unmanaged
 first-party subscriptions. Self-hosting still sends the objective, corrections,
-scoped evidence, prior findings and selected tool results to Anthropic.
+scoped evidence, prior findings, retrieved lessons and selected tool results to Anthropic.
 
 ```sh
 git clone https://github.com/hsapra/horizon.git
@@ -46,6 +46,10 @@ node packages/cli/dist/cli.js start
    **Check now** requests a fresh read. The server also checks on schedule,
    including after a restart with the same data directory. **Pause** stops new
    work. **Cancel goal** keeps history.
+5. Review **Lessons** before sharing. A finding starts private to the goal.
+   **Share lesson** makes that version available to other authorized goals
+   using the same source and measurement window. **Withdraw** stops future
+   retrieval. Past decisions keep the inputs they actually used.
 
 ## Use the CLI
 
@@ -79,10 +83,16 @@ evidence cannot establish success.
 - The original fleet daemon, session metrics, webhook launchers, ambient tool
   execution and background optimizers have been retired. There is no legacy
   import. The connector, [sandbox provider](docs/SANDBOX_PLUGINS.md), wiki
-  and replay packages remain available. Goal workers cannot run arbitrary code.
+  and replay packages remain available.
 - A lead can create up to four additional tasks and resume suspended work
-  when observations change. Completed workers have no independent schedule.
-  Persistent specializations and compounding improvement remain unproven.
+  when observations change. It can retain workers for recurring checks,
+  change their responsibilities or retire them. They have read access only.
+- An optional [isolated report](docs/DEPLOYMENT.md#optional-local-report-automation)
+  can rank samples on healthy checks. A verified report can replace a model
+  call. No generated code gets connector credentials or runs on the host.
+- The validation record separates measured outcomes from model claims.
+  Autonomous specialization, general learning and recursive improvement
+  remain open research questions.
 
 [Architecture](docs/ARCHITECTURE.md) · [Invariants](INVARIANTS.md) ·
 [Decisions](docs/adr/README.md) · [Contributing](CONTRIBUTING.md) ·

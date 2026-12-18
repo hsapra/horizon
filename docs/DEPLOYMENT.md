@@ -31,6 +31,32 @@ and tool results to Claude. The host computes the measurement. Other configured 
 can contact their own services. This path needs network access and has no
 dependency on a Horizon telemetry or control service.
 
+## Optional local report automation
+
+For a local installation with a dedicated Docker engine, an operator can
+offer a read-only ranking tool to **new** goal approvals. It requires a local
+Unix socket at `/var/run/docker.sock`, a cached Python image without volumes,
+GNU timeout and Docker resource controls. The validated image was
+`python:3.12-slim` on Linux ARM64. Inspect and trust the exact image first.
+
+```sh
+export HORIZON_REPORT_IMAGE="$(docker image inspect --format '{{.Id}}' python:3.12-slim)"
+node packages/cli/dist/cli.js start
+```
+
+The lead may propose Python to order numeric samples by primary risk, guard
+risk and input position. Each invocation gets a disposable, non-root,
+read-only container without network, host mounts or credentials. The host
+checks the complete order and renders the three highest-risk labels. After
+two successful windows the same program can replace a healthy lead check.
+This applies only to read-only goals with no ongoing duties or continuations.
+The host rechecks every output. Invalid output returns the work to the model.
+Unconfirmed cleanup blocks that check and disables the tool for the revision.
+Inspect the local Docker engine for leftover `horizon-program-` containers.
+
+To disable the tool, unset `HORIZON_REPORT_IMAGE` and restart. Changing the image
+requires new approval. Do not mount a Docker socket in the stock Compose service.
+
 ## Docker Compose
 
 Use a current Docker Engine with Compose. Supply a durable, randomly generated

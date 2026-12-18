@@ -6,6 +6,7 @@ import {
   type GoalSample,
   type GoalSource,
   type GoalState,
+  TURN_BUDGET_MICRO_USD,
   canTransitionGoal,
   evaluateGoal,
   extractFirstJsonObject,
@@ -116,6 +117,13 @@ export function openGoalRuntime(options: Options) {
     context: Record<string, unknown>,
     assignment?: number,
   ) {
+    // A sibling's reservation is temporary. Wait for settlement before
+    // offering a smaller cap, without waiting on an unknown provider bill.
+    function waitingOnCharge() {
+      if (store.inferenceReserve(task, key) >= TURN_BUDGET_MICRO_USD) return false;
+      const { heldMicroUsd, unresolved } = store.balance(task.id);
+      return heldMicroUsd > 0 && !unresolved;
+    }
     return limited(async () => {
       const source = store.source(task);
       const selection = options.model(task.owner, source);
@@ -146,7 +154,7 @@ export function openGoalRuntime(options: Options) {
         assignment,
       );
       return response.toolError ? "" : response.content.trim();
-    });
+    }, waitingOnCharge);
   }
 
   function corrections(task: Activation) {
@@ -358,19 +366,19 @@ export function openGoalRuntime(options: Options) {
     return inspect(store.task(task.id));
   }
 
-  // Keep the queue FIFO and release each slot as soon as its own work finishes.
+  // Recheck eligibility in arrival order after a slot or reservation is released.
   const waiting: Array<() => void> = [];
   let slots = 3;
-  async function limited<T>(fn: () => Promise<T>) {
-    if (slots) slots--;
-    else await new Promise<void>((resolve) => waiting.push(resolve));
+  async function limited<T>(fn: () => Promise<T>, blocked?: () => boolean) {
+    while (!stopping && (!slots || blocked?.()))
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    if (stopping) throw new RuntimeStopping("Runtime is shutting down");
+    slots--;
     try {
-      if (stopping) throw new RuntimeStopping("Runtime is shutting down");
       return await fn();
     } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else slots++;
+      slots++;
+      for (const wake of waiting.splice(0)) wake();
     }
   }
 

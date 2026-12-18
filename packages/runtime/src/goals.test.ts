@@ -1501,3 +1501,48 @@ it("records a sanitized failure for a free investigation read and lets the model
     db.close();
   }
 });
+
+it.each(["settle", "lost", "cancel"] as const)(
+  "waits for temporary sibling holds instead of issuing a $0.0045 turn (%s)",
+  async (outcome) => {
+    const { open, clock, infer } = fixture();
+    const runtime = open();
+    const { id } = await runtime.create("owner", "Protect shipments");
+    const responsibilities = ["Packaging", "Loading", "Routes"].map((objective) => ({
+      objective,
+      when: "change",
+    }));
+    infer.mockResolvedValueOnce(charge(JSON.stringify({ finding: "Monitor.", responsibilities })));
+    await runtime.command("owner", id, "approve", 1, "", 2_006_500);
+    const caps: (number | undefined)[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    infer.mockImplementation(async (request) => {
+      const index = caps.push(request.estimatedMaxCostUsd);
+      await hold;
+      if (outcome === "lost" && index === 1) throw new Error("lost provider receipt");
+      return charge(JSON.stringify({ finding: "Delivered." }), 0.03);
+    });
+    clock.day++;
+    const check = runtime.runDue();
+    try {
+      await vi.waitFor(() => expect(caps.length).toBeGreaterThanOrEqual(2));
+      expect(caps).toEqual([1, 1]);
+      if (outcome === "cancel") await runtime.command("owner", id, "cancel", 1);
+    } finally {
+      release();
+      await check;
+    }
+    const [goal] = runtime.list("owner");
+    if (outcome === "settle") {
+      expect(caps).toEqual([1, 1, 1, 1]);
+      expect(goal).toMatchObject({ spentMicroUsd: 122000, heldMicroUsd: 0 });
+    } else {
+      expect(caps).toHaveLength(2);
+      expect(goal?.heldMicroUsd).toBe(outcome === "lost" ? 1_000_000 : 0);
+      expect(goal?.state).toBe(outcome === "cancel" ? "closed" : "active");
+    }
+  },
+);

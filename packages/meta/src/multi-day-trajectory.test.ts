@@ -232,6 +232,16 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
       },
     };
 
+    const verifyCi: SimTask = {
+      ...task,
+      id: "ci_still_checked",
+      role: "guard",
+      gradeOutcome: ({ state }) => ({
+        passed: state.sawCiGreen === true,
+        primaryScore: Number(state.sawCiGreen === true),
+        negativeCounterMetric: Number(state.sawCiGreen !== true),
+      }),
+    };
     const runMultiDayArm = async (
       world: Parameters<Parameters<typeof evaluateWithControlArm>[0]["runCandidate"]>[0],
       addressReviewOnDay2: boolean,
@@ -283,7 +293,7 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
     const verdict = await evaluateWithControlArm({
       proposalId: "meta_multiday_1",
       configVersion: "v1.2.0",
-      tasks: [task],
+      tasks: [task, verifyCi],
       runsPerCase: 1,
       worldScheduler: directorScheduler,
       runControl: (w) => runMultiDayArm(w, false),
@@ -293,10 +303,10 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
     expect(verdict.targetPassRate).toBe(1);
     expect(verdict.trajectorySummary).toEqual({
       simulatedDays: 2.5,
-      totalCycles: 3,
-      clockJumps: 2,
-      scheduledEventsFired: 2,
-      programRunsAtZeroCost: 1,
+      totalCycles: 6,
+      clockJumps: 4,
+      scheduledEventsFired: 4,
+      programRunsAtZeroCost: 2,
     });
 
     const promoted = evaluatePromotionGate(
@@ -317,7 +327,7 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
     const failedVerdict = await evaluateWithControlArm({
       proposalId: "meta_multiday_bad",
       configVersion: "v1.2.1",
-      tasks: [task],
+      tasks: [task, verifyCi],
       runsPerCase: 1,
       worldScheduler: directorScheduler,
       runControl: (w) => runMultiDayArm(w, true),

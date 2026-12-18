@@ -55,6 +55,28 @@ function render(goal: Goal) {
 }
 
 describe("measured goals", () => {
+  it("shows a contradicted prediction with units and keeps it out of sharing", () => {
+    const html = render({
+      ...draft,
+      state: "active",
+      lessons: [
+        {
+          kind: "hypothesis",
+          text: "Early review may help.",
+          seq: 10,
+          reading: 1,
+          learnedAt: 1000,
+          shared: false,
+          forecast: { metric: "correctionRate", value: 0 },
+          checked: { reading: 11, actual: 50 },
+        },
+      ],
+    });
+    expect(html).toContain("Contradicted");
+    expect(html).toContain("Forecast for Corrections 0% · Measured 50%");
+    expect(html).not.toContain("Share lesson");
+  });
+
   it("uses one objective and requires review before activation", () => {
     const html = renderToStaticMarkup(
       <NewGoal api={createControlPlane()} onCreated={() => {}} onCancel={() => {}} />,
@@ -161,6 +183,8 @@ describe("measured goals", () => {
     expect(html).toContain("Baseline 0.00455%");
     expect(html).toContain('aria-valuemax="0.00455"');
     expect(html).toContain("0.0022%");
+    expect(html).not.toContain("<polyline");
+    expect(html.match(/<circle[^>]+r="3"/g)).toHaveLength(2);
   });
 
   it("shows delegated questions and results without repeating the main finding", () => {

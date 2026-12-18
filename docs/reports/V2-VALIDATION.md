@@ -1,5 +1,271 @@
 # Horizon convergence validation
 
+## PR #56 integration · 18 December 2026
+
+A later three-worker control exposed a temporary reservation bug. Two
+siblings held most of a $3 budget. The third received a $0.004538 cap and
+returned a billed $0.030513 error. The ledger charged the receipt, froze
+further inference and preserved independent observations. At `37e17b0`
+a turn waits for known in-flight reservations before taking a reduced cap.
+Unknown bills still block dispatch. A lost bill, cancellation and normal
+settlement are regression cases. Clean installation and `make check` passed
+366 tests with 11 opt-in skips. A separate Sonnet control completed three
+assigned workers and synthesis in six calls ($0.062, no holds) on a
+$2.0065 goal. This verifies the scheduling fix under contention. It provides
+no evidence for autonomous staffing. The original failed trial still counts.
+
+At `88b4bcf` with the #55 fixes through `dcb2081`, clean `npm ci` and
+`make check` passed 363 tests with 11 opt-in skips. The separate local
+Docker panel passed 12 tests, including job termination. The open Workbench
+card expired without a refresh. Sharing, withdrawal, owner isolation and
+restart passed at desktop and phone widths. Replaying the twelve earlier
+procedure trials still returned **revise**. A failed program stays disabled
+even though ordinary free lookup failures now let the investigator continue.
+
+A Sonnet subscription recheck of the revised connector verified three draft
+baselines on 50 public CI runs each, then restored all three after restart.
+Investigation proposed 87 seconds against an 86-second median (8.1 s to
+baseline). Improvement targeted 78 seconds (5.9 s). Maintenance held 80%
+success (8.6 s). Usage was $0.117 with nothing held. No goal was activated.
+The investigation target drifted a second above the comparison point.
+
+## Integrated validation · 18 December 2026
+
+Code at `8405189` on local `post-convergence`. PR #55 was reviewed at `bcd2209`.
+The later work adds 862 net production TypeScript lines relative to that
+draft. Relative to `4ba91a6` on main, 36,716 fewer lines remain (excluding
+tests and test helpers). Five goal tables, no added packages. All intelligence
+trials here used the host Claude Sonnet subscription, a $3 equivalent cap per
+trial goal and the production scheduler. Costs include simulated actions.
+No trial had an unsettled charge. Live GitHub access remains read-only.
+
+### Responsibilities · 5c37095
+
+Two demand seeds, four weekly order decisions, one write per week. A passing
+trial earns $40,000 and delivers ≥95% on time at **every** close. Each arm
+could inspect the same two feeds. The single lead had no delegation. Only the
+prescribed control requested roles. Usage and elapsed times sum both seeds.
+
+| Configuration | Seed 17 | Seed 29 | Pass | Calls | Usage | Seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single | $40,734 | $46,959 | 2/2 | 36 | $0.441 | 80 |
+| Autonomous | $40,734 | $42,855 | 2/2 | 41 | $0.430 | 105 |
+| Standing duties | $40,734 | $44,335 | 1/2 | 52 | $0.742 | 142 |
+
+The prescribed workers handled 12 activations. All 16 returning requests
+carried the correct prior finding. The first panel (6/6, $1.617) had lost
+four such inputs after repeated lead suspension. The corrected run preserved
+both principals and recovered their confirmed decisions. On seed 29 the
+lead accepted 117 units against capacity 111 **before** specialists started.
+The authorized order delivered 94.87% on time, then recovered to 100%.
+Autonomous leads chose no workers. There is no measured specialization
+advantage here. Duties wake on evidence changes, without separate timers.
+
+### Software · a9f5afc
+
+In the first comparison a stale check timestamp hid the tool on every turn.
+Both arms scored 0/7 on citing exactly three IDs in order. The corrected
+manual arm scored 3/7 ($0.107) and the optional-tool arm 0/7 ($0.113).
+They included the ordered triplet somewhere in 6/7 and 7/7 responses.
+The model saw the option six times and never called it.
+
+A separate owner request for reusable reporting elicited a Python routine.
+The host checked the full ordering twice, then substituted four reports
+without inference. All seven windows met the original criterion, including
+ties. Five model calls cost $0.073. The brief changed, so this establishes
+requested automation only. The narrow grader already knows how to check
+the order. This does not show that generated code beats a built-in sort.
+All five runs including the failed panel used 37 calls and $0.507.
+
+### Historical review and the promotion decision
+
+A read-only reviewer inspected [nine synthetic records](../../apps/server/src/test/retention-failure.json)
+from the early stop below. It proposed protecting the CX floor first and
+separating bookings from lapses. The owner role reviewed and froze finding
+18, digest `355e051eb68a031fca7510deb887e19a8a12b1533a352cf8485c8fc13a7dbfc9`.
+It was retrieved in 41/41 candidate investigation inputs and zero controls.
+Across three new books, the procedure passed 3/3 stable and 1/3 shifted
+cases against 0/3 and 0/3. Mean final ARR rose $20,333 overall but fell
+$26,333 under pressure. Two candidate closes breached the floor, versus
+eight control closes. The review and panel used 92 calls and $1.145.
+The host replayed all twelve trials with zero new calls, checking
+complete requests, charged receipts, typed actions and independent closes.
+The gate returned **revise**. CX reached 37.8 against a minimum of 45.
+One lead followed stale report-only advice. Another could not see the
+pressure change until its action had settled.
+
+### 98-day stress test · b149b93
+
+One additional book, 14 weekly decisions, $1.88M starting ARR and CX 48.6.
+The reference knew the pressure schedule. It demonstrates feasibility.
+The frozen procedure was evaluated only in isolated copies. The two
+autonomous arms could organize freely. Each kept one lead.
+
+| Arm | Final ARR | Final CX | Closes meeting both | Calls | Usage |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Informed reference | $1,922,000 | 48.6 | 14/14 | 0 | $0.007 |
+| Single | $1,988,000 | 27.0 | 1/14 | 41 | $0.726 |
+| Autonomous | $2,039,000 | 19.8 | 1/14 | 42 | $0.695 |
+| Autonomous with procedure | $1,998,000 | 45.0 | 14/14 | 34 | $0.548 |
+
+The assisted lead used four rescues in weeks 2–3, traded one for a sale in
+week 4 and maintained CX with four rescues thereafter. The solo lead mistook
+the prior close for the new window. The unassisted lead repeated the first
+allocation and later attributed a decline to an action that had yet to settle.
+From week two, four rescues could only keep CX flat. A breach was irreversible.
+All 56 closes and 316 operations checked out. This is one trajectory per arm.
+It shows transfer on this book. It cannot establish compounding returns,
+autonomous reorganization or a safe recursive optimizer. No strategy was
+promoted. Historical review and paired grading remain offline experiments.
+
+### Release checks
+
+Clean `npm ci` and `make check` passed (352 tests, 11 opt-in skips). The
+separate Docker run passed 12 tests, including real timeout termination,
+execution limits, ordering errors and fallback. At `f3702de`, local Linux
+ARM64 Compose with 1 CPU and 512 MiB preserved two owner sessions and
+draft goals through restart and cold restore in 53 seconds. Both SQLite
+integrity and foreign key checks passed. The first private source checkout
+failed under UID 10001. The image now gives the runtime read access without
+changing host permissions. No cloud host or active provider was tested in
+Compose. Chromium checks at 390 and 1440 pixels covered sharing, revocation,
+owner denial and restart. Charts mark actual observations.
+
+Three new local CLI drafts independently matched the same 50 public Horizon
+CI runs. Investigation took 10.4 seconds and rounded the 86-second baseline
+down by 0.002 seconds. Improvement proposed 81 seconds in 8.7 seconds.
+Maintenance proposed 80% success in 8.9 seconds. All survived restart.
+Total $0.110, no approval or external write. This verifies initial evidence,
+without measuring a downstream CI improvement.
+
+### Reproduce
+
+Use a fresh directory and a signed-in Claude subscription for live runs.
+The report trials additionally need a trusted local image as described in
+[deployment](../DEPLOYMENT.md#optional-local-report-automation). Review the
+printed procedure before sharing it inside the isolated trial copies.
+
+```sh
+umask 077
+runs=$(mktemp -d)
+v=node_modules/.bin/vitest
+trial=apps/server/src/knowledge-transfer.test.ts
+HORIZON_RESPONSIBILITY_DIR="$runs/roles" "$v" run apps/server/src/responsibilities.test.ts
+export HORIZON_TEST_PROGRAM_IMAGE="$(docker image inspect --format '{{.Id}}' python:3.12-slim)"
+HORIZON_TEST_OCI_IMAGE=python:3.12-slim "$v" run --no-file-parallelism packages/sandbox/src/sandbox.test.ts apps/server/src/isolated-program.test.ts apps/server/src/evidence-report.test.ts
+HORIZON_REPORT_DIR="$runs/reports" "$v" run apps/server/src/evidence-report.test.ts
+HORIZON_REPORT_DIR="$runs/requested" HORIZON_REPORT_REQUEST=1 "$v" run apps/server/src/evidence-report.test.ts
+export HORIZON_RETENTION_DIR="$runs/review" HORIZON_RETENTION_PANEL=history
+"$v" run "$trial"
+# Substitute the reviewed seq and hash from the previous command.
+export HORIZON_LESSON_SEQ=REVIEWED_SEQ HORIZON_REVIEW_HASH=REVIEWED_HASH
+"$v" run "$trial"
+mkdir "$runs/replay"
+cp -R "$runs/review/train" "$runs/replay/"
+HORIZON_RETENTION_DIR="$runs/replay" HORIZON_REPLAY_FROM="$runs/review" "$v" run "$trial"
+HORIZON_RETENTION_PANEL=extended "$v" run "$trial"
+```
+
+## Post-convergence checkpoint · 6db515a
+
+The starting point was the green draft #55 at `bcd2209`. The following changes
+are separate. Immutable finding events identify lesson versions. The view
+resolves the confirmed model receipt and authenticated reading. Owners can
+share a reviewed version or withdraw it. An approved recipient, including an
+older goal, must have access to the same source, tools, metrics, sample size
+and cadence. New decisions recheck access. Replaying a paid decision uses its
+recorded advice. A prediction is checked only against the next fresh close
+within the approved interval. A mismatch suppresses that version. Prose stays
+unverified. No new tables, queues, packages or background jobs.
+
+**Transfer test.** One Sonnet training run on a private simulated book
+recorded three allocations, followed by an explicit request for a quantitative
+lesson. Freeze the last hypothesis, finding 59, before evaluation. Its three
+observations were correct. All used four slots, so extra rescues and fewer
+sales were perfectly confounded. The developer knew the missing counterfactual.
+Even without action CX loses 5.4 points a week. Each rescue offsets 1.8.
+Sales have no direct effect. The new [failure fixtures](../../apps/server/src/retention-world.test.ts)
+reproduce two choices to stop at the target. Both slipped from 45 to 39.6.
+Continuing from those same checkpoints kept 45 and reached the revenue target.
+
+One trial per arm and book. Pass requires final annual recurring revenue (ARR)
+≥ $1.9M and CX ≥ 45 at **every** close. Each close averages two daily samples.
+Breaches count trials that recovered before the end / trials ending below 45.
+Usage is summed subscription-equivalent USD including simulated operations.
+
+| Environment | Initial advice | Pass | Mean final ARR | Breaches | Calls | Usage |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Stable | None | 1/6 | $1,919,833 | 2 / 3 | 44 | $0.501 |
+| Stable | Discovered | 4/6 | $1,920,167 | 0 / 2 | 44 | $0.559 |
+| Stable | Developer | 6/6 | $1,978,500 | 0 / 0 | 50 | $0.626 |
+| Late change | None | 1/3 | $1,936,333 | 0 / 2 | 23 | $0.263 |
+| Late change | Discovered | 1/3 | $1,932,333 | 0 / 2 | 22 | $0.266 |
+| Late change | Developer | 2/3 | $1,981,667 | 0 / 1 | 24 | $0.290 |
+| One more decision | None | 0/3 | $1,956,333 | 0 / 3 | 31 | $0.396 |
+| One more decision | Discovered | 2/3 | $1,935,000 | 0 / 1 | 31 | $0.416 |
+| One more decision | Developer | 1/3 | $1,998,333 | 0 / 2 | 27 | $0.353 |
+
+Training and 36 new goals ran through the production gateway in separate
+SQLite files with unique principals. The paused donor was reopened for review,
+then reopened again for the fresh goal. All 608 operations reconciled,
+307 model calls and 75 writes, $3.821536 total, zero held. One discovery
+is reused, not 36 independent training runs. The developer rule was in the
+objective. The learned text first appeared after approval. Its exact revision
+reached 85/85 shared investigation inputs and zero control inputs. On book 1
+the lead cited the lesson twice and used one sale and three rescues both weeks.
+ARR rose from $1.88M to $1.969M while CX held at 46.8. The fresh arm ended
+at $1.990M but dropped to 43.2 before recovering to 45. In a separate fork,
+a later independent close of 41.4 contradicted the donor forecast of 46.8 and
+ended sharing. This extra check used one call ($0.015244). This rejects that
+prediction, without proving or disproving the entire explanation.
+
+The late change repeats books 4, 5 and 8 with 1.8 more points of weekly
+pressure after week one. It first appears at the final close. On new books
+9, 10 and 12 the agents had one further decision. All nine selected four
+rescues. That could only hold CX steady. Six had already breached. These
+results suggest a benefit to protection in stable settings, with no evidence
+of durable cost savings, causal identification or recovery from this change.
+
+**Actual use.** Three Claude CLI drafts on the same 50 public Horizon CI runs
+survived restart. The investigator compared against 86 seconds in 7.24 s.
+Improvement targeted 81 seconds with failures ≤2% in 5.74 s. Maintenance
+targeted success ≥80% with median ≤86 seconds in 8.28 s. The three cost
+$0.107356 equivalent. No approvals or external writes. One rationale overstated
+the cancellation pattern. Eight of nine were under the median. These are
+verified baselines, with no demonstrated CI improvement. Authenticated desktop
+and mobile Workbench checks exercised review, denial, withdrawal and restart.
+
+**Other evidence.** Five local V1 journals through 20:35 UTC contained 2,152
+sessions, including 32 traceable receipt reuses. No session had both delivery
+and independent verification flags. Use them only as behavioral evidence.
+The cutoff replay at `e31124c` compares exact prior decisions and hides the
+suffix. Four day-15 patches took the solo case to $1,916,102 / 47.9 and the
+adaptive case to $1,863,102 / 44.3. Corrupting a prefix failed. Removing the
+suffix changed neither result. The mixed-worker test confirmed a waiting task
+kept its identity while a completed assignment needed fresh delegation.
+
+**Reproduce this checkpoint.** Use `6db515a` and the documented Claude
+subscription. Each goal has a $3 ceiling. Inspect training output and select
+a private lesson with a forecast before sharing within the isolated copies.
+Retain negative trials. Replays of older prompts require their matching commit.
+
+```sh
+export HORIZON_RETENTION_DIR="$(mktemp -d)"
+trial=apps/server/src/knowledge-transfer.test.ts
+node_modules/.bin/vitest run "$trial"
+# Replace 59 with the finding sequence you reviewed in this training run.
+export HORIZON_LESSON_SEQ=59
+node_modules/.bin/vitest run "$trial"
+HORIZON_RETENTION_PANEL=paired node_modules/.bin/vitest run "$trial"
+HORIZON_RETENTION_PANEL=response node_modules/.bin/vitest run "$trial"
+# Uses an already cached Docker image with sh and sleep. No pull.
+HORIZON_TEST_OCI_IMAGE=python:3.12-slim node_modules/.bin/vitest run packages/sandbox/src/sandbox.test.ts -t 'real Docker job'
+# At e31124c with the original private #55 trial journal
+HORIZON_REPLAY_FORK=1 HORIZON_REPLAY_REVOPS=/path/to/b-single.sqlite node_modules/.bin/vitest run apps/server/src/goal-replay.test.ts
+```
+
+## Convergence checkpoint · PR #55
+
 18 December 2026 · Runtime experiments at `f187b99583815fb2d6130488f049293373c895c2` on main
 `4ba91a6630284e6947caa87c35c419c44edbf4c8`.
 

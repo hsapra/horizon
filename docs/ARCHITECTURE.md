@@ -56,6 +56,26 @@ flowchart TD
    missing cost holds the reservation. A pause or cancellation invalidates the
    continuation while accepted costs can still settle.
 
+## What carries over
+
+A lead finding can retain a worker principal and an objective across observation
+windows. A change to the primary metric, the guard or the evidence wakes matching
+duties as ordinary read-only assignments. The latest roster event is authoritative.
+A suspended graph retains its identities. Prior findings resolve through the
+original decision receipt even after the task row has moved.
+
+[Lessons](../packages/runtime/src/lessons.ts) refer to a confirmed finding and
+its measured reading. New decisions can use private lessons and exact versions
+shared by the owner. Sharing requires matching source, tools, metrics, sample
+size and cadence. A contradictory next observation suppresses a prediction.
+The host never treats a successful prediction as proof of a causal claim.
+
+[Report versions](../packages/runtime/src/goal-tools.ts) bind code to the
+approved tool, grader and image. The host derives eligibility from confirmed
+tool receipts. No second deployment registry is needed. The [paired gate](../packages/core/src/replay.ts)
+checks candidate and control results offline. It has no authority to modify
+running goals, grant access or share advice.
+
 ## Authoritative state
 
 | Fact | Writer and location |

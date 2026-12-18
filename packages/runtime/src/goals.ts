@@ -6,6 +6,7 @@ import {
   type GoalSample,
   type GoalSource,
   type GoalState,
+  TURN_BUDGET_MICRO_USD,
   canTransitionGoal,
   evaluateGoal,
   extractFirstJsonObject,
@@ -20,7 +21,8 @@ import { type Activation, GoalConflict, GoalStore, contractHash, digest } from "
 
 export type { GoalTool } from "./goal-tools.js";
 import { RuntimeStopping, investigate } from "./crew.js";
-import { type GoalTool, describe, invokeTool } from "./goal-tools.js";
+import { type GoalTool, describe, invokeTool, reportInterrupted } from "./goal-tools.js";
+import { lessons, recall, reviewLesson } from "./lessons.js";
 import { EntityMailbox } from "./mailbox.js";
 
 export { GoalConflict };
@@ -51,7 +53,12 @@ This is measurement setup only. Defer execution, tool use and delegation until o
 Return JSON with metric, target (number), guard (another metric), guardTarget (number),
 sampleSize (integer 2 to the available sample count), intervalHours (integer 1 to 168), rationale.
 Use exact metric keys. Pick the primary measure from the objective and the guard from the
-constraint before considering which numbers look bad. If already ideal, propose maintaining it.
+constraint before considering which numbers look bad. Honor explicit targets and limits.
+For improvement, propose a strictly better achievable target than the baseline for the same
+window. If already at the best possible value, ask whether to maintain it instead.
+For maintenance, preserve the requested limit or baseline. For investigation, use the requested
+comparison point, identify a testable question and explain what the observations cannot establish.
+A comparison point alone never proves a diagnosis. Never relax a guard to manufacture progress.
 The host independently computes the latest N observations. Use fullWindowMetrics unless
 a shorter window is justified. Propose a cadence appropriate for this source. Evidence
 expires one interval after its newest sample. Timestamps are Unix milliseconds.
@@ -107,13 +114,25 @@ export function openGoalRuntime(options: Options) {
     task: Activation,
     key: string,
     system: string,
-    context: unknown,
+    context: Record<string, unknown>,
     assignment?: number,
   ) {
+    // A sibling's reservation is temporary. Wait for settlement before
+    // offering a smaller cap, without waiting on an unknown provider bill.
+    function waitingOnCharge() {
+      if (store.inferenceReserve(task, key) >= TURN_BUDGET_MICRO_USD) return false;
+      const { heldMicroUsd, unresolved } = store.balance(task.id);
+      return heldMicroUsd > 0 && !unresolved;
+    }
     return limited(async () => {
-      const selection = options.model(task.owner, store.source(task));
+      const source = store.source(task);
+      const selection = options.model(task.owner, source);
       if (!selection)
         throw new GoalConflict("Configure a supported Claude CLI subscription for measured goals.");
+      if (assignment && source) {
+        const advice = recall(store, task, key, source, Number(context.reading), options.model);
+        if (advice.length) context.lessons = advice;
+      }
       const request: LlmChatRequest = {
         ...selection,
         estimatedMaxCostUsd: store.inferenceReserve(task, key) / 1_000_000,
@@ -135,7 +154,7 @@ export function openGoalRuntime(options: Options) {
         assignment,
       );
       return response.toolError ? "" : response.content.trim();
-    });
+    }, waitingOnCharge);
   }
 
   function corrections(task: Activation) {
@@ -166,6 +185,12 @@ export function openGoalRuntime(options: Options) {
     if (tools?.length) source = { ...source, tools };
     store.record(task, "source", source);
     return source;
+  }
+
+  function inspect(task: Activation) {
+    const goal = store.view(task);
+    const items = lessons(store, goal);
+    return items.length ? { ...goal, lessons: items } : goal;
   }
 
   async function work(task: Activation): Promise<Goal> {
@@ -245,7 +270,8 @@ export function openGoalRuntime(options: Options) {
       } else {
         readingId = last.seq;
       }
-      if (goalHealth(source, proposal, reading, at, now()) === "unknown") {
+      const health = goalHealth(source, proposal, reading, at, now());
+      if (health === "unknown") {
         throw new GoalConflict(
           "Evidence is older than one check interval. Waiting for a new observation.",
         );
@@ -275,12 +301,16 @@ export function openGoalRuntime(options: Options) {
           current: summary(reading),
         };
         const catalog = options.tools?.(task.owner, source) ?? [];
-        const available = tools?.filter((grant) =>
-          catalog.some((def) => digest(describe(def)) === digest(grant)),
+        const available = tools?.filter(
+          (grant) =>
+            (!grant.reportVersion ||
+              (health === "on_track" && !reportInterrupted(store, task, grant.tool))) &&
+            catalog.some((def) => digest(describe(def)) === digest(grant)),
         );
         await investigate(
           store,
           task,
+          proposal,
           readingId,
           maxTasks,
           prior?.seq,
@@ -333,22 +363,22 @@ export function openGoalRuntime(options: Options) {
           task.id,
         );
       });
-    return store.view(store.task(task.id));
+    return inspect(store.task(task.id));
   }
 
-  // Keep the queue FIFO and release each slot as soon as its own work finishes.
+  // Recheck eligibility in arrival order after a slot or reservation is released.
   const waiting: Array<() => void> = [];
   let slots = 3;
-  async function limited<T>(fn: () => Promise<T>) {
-    if (slots) slots--;
-    else await new Promise<void>((resolve) => waiting.push(resolve));
+  async function limited<T>(fn: () => Promise<T>, blocked?: () => boolean) {
+    while (!stopping && (!slots || blocked?.()))
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    if (stopping) throw new RuntimeStopping("Runtime is shutting down");
+    slots--;
     try {
-      if (stopping) throw new RuntimeStopping("Runtime is shutting down");
       return await fn();
     } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else slots++;
+      slots++;
+      for (const wake of waiting.splice(0)) wake();
     }
   }
 
@@ -459,7 +489,7 @@ export function openGoalRuntime(options: Options) {
     if (!stop) return run(next);
     options.changed(owner);
     schedule();
-    return store.view(next);
+    return inspect(next);
   }
 
   async function runDue() {
@@ -480,11 +510,21 @@ export function openGoalRuntime(options: Options) {
     create,
     command,
     runDue,
+    review(owner: string, id: string, revision: number, seq: number, action: "share" | "withdraw") {
+      const task = store.task(id);
+      if (stopping || owner !== task.owner || task.revision !== revision)
+        throw new GoalConflict("Unknown goal or stale revision");
+      if (action === "share" && !options.model(owner, store.source(task)))
+        throw new GoalConflict("Source access is required.");
+      store.atomic(() => reviewLesson(store, task, seq, action));
+      options.changed(owner);
+      return inspect(task);
+    },
     list(owner: string) {
       return db
         .prepare("SELECT * FROM goals WHERE owner=? ORDER BY rowid DESC")
         .all(owner)
-        .map((row) => store.view(row as Activation));
+        .map((row) => inspect(row as Activation));
     },
     async start() {
       if (started || stopping) return;

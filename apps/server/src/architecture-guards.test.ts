@@ -54,6 +54,7 @@ describe("Horizon Engineering Contract — Static Anti-Hardcoding Guards", () =>
       "runtime/src/goal-store",
       "runtime/src/goals",
       "runtime/src/crew",
+      "runtime/src/lessons",
       "runtime/src/goal-tools",
       "runtime/src/runner",
     ];

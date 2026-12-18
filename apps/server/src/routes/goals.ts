@@ -65,6 +65,21 @@ export function createGoalRoutes(ctx: RouteContext) {
         return sendJson(res, 201, await runtime.create(owner, objective));
       }
       const match = /^\/api\/goals\/([0-9a-f-]+)\/([a-z]+)$/.exec(path);
+      const review = match?.[2];
+      if (match?.[1] && (review === "share" || review === "withdraw")) {
+        const { revision, lesson } = body;
+        if (
+          typeof revision !== "number" ||
+          !Number.isSafeInteger(revision) ||
+          revision < 1 ||
+          typeof lesson !== "number" ||
+          !Number.isSafeInteger(lesson) ||
+          lesson < 1 ||
+          Object.keys(body).some((k) => k !== "revision" && k !== "lesson")
+        )
+          return sendJson(res, 400, { error: "invalid_command" });
+        return sendJson(res, 200, runtime.review(owner, match[1], revision, lesson, review));
+      }
       const action = goalActions.find((a) => a === match?.[2]);
       if (!match?.[1] || !action) return sendJson(res, 404, { error: "not_found" });
       const { revision, feedback, budgetMicroUsd } = body;

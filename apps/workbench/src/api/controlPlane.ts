@@ -421,6 +421,11 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     getState: () => call<HorizonWorkbenchState>("/api/state"),
     listGoals: () => call<readonly Goal[]>("/api/goals"),
     createGoal: (objective: string) => post<Goal>("/api/goals", { objective }),
+    reviewLesson: (
+      { id, revision }: Pick<Goal, "id" | "revision">,
+      lesson: number,
+      action: "share" | "withdraw",
+    ) => post<Goal>(`/api/goals/${encodeURIComponent(id)}/${action}`, { revision, lesson }),
     updateGoal: (
       { id, revision }: Pick<Goal, "id" | "revision">,
       action: GoalAction,

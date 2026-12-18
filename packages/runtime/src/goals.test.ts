@@ -414,6 +414,8 @@ it("pins revised records with the same source ID to their original evidence", as
 });
 
 it.each([
+  // Swapping which package was damaged preserves every displayed aggregate.
+  "UPDATE operations SET receipt=json_set(receipt,'$.samples[0].values.damaged',0,'$.samples[1].values.damaged',100) WHERE key='read:1'",
   "UPDATE events SET data=json_set(data,'$.target',100) WHERE kind='proposal'",
   "UPDATE events SET data=json_set(data,'$.value',0) WHERE kind='reading'",
   "UPDATE operations SET capability='model.inference.v1' WHERE capability='evidence.read.v1'",
@@ -808,6 +810,88 @@ it("preserves the same suspended worker and pending parent through restart, paus
   expect(infer).toHaveBeenCalledTimes(5);
 });
 
+it("wakes only unfinished assignments when a goal receives new evidence", async () => {
+  const { open, infer, clock, read } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Reduce damage");
+  const delays = { objective: "Check delays" };
+  const wait = charge(JSON.stringify({ suspend: "Check the next shipment." }));
+  infer.mockClear();
+  infer
+    .mockResolvedValueOnce(
+      charge(
+        JSON.stringify({ delegate: [{ objective: "Inspect damage" }, { ...delays, after: 0 }] }),
+      ),
+    )
+    .mockResolvedValueOnce(finding("One damaged shipment."))
+    .mockResolvedValueOnce(wait);
+  const first = await runtime.command("owner", id, "approve", 1);
+  expect(first.tasks?.map((t) => t.status)).toEqual(["waiting", "done", "waiting"]);
+  const turns = () => infer.mock.calls.map(([r]) => JSON.parse(r.messages[1]?.content ?? "{}"));
+  const [lead, , worker] = turns();
+  expect(worker).toMatchObject({ assignment: delays.objective, principal: expect.any(String) });
+  await runtime.close();
+  runtime = open();
+  await runtime.start();
+  await runtime.runDue();
+  await runtime.command("owner", id, "check", 1);
+  expect(infer).toHaveBeenCalledTimes(3);
+
+  // Damage changes, delays do not. The waiting delay worker runs before the lead.
+  clock.day++;
+  infer.mockResolvedValueOnce(finding("No delays.")).mockResolvedValueOnce(wait);
+  await runtime.runDue();
+  const [second] = runtime.list("owner");
+  expect(second?.tasks?.map((t) => t.status)).toEqual(["waiting", "done", "done"]);
+  expect(turns().slice(3)).toMatchObject([
+    { role: "worker", principal: worker.principal, current: { value: 0, guardValue: 0 } },
+    {
+      role: "lead",
+      principal: lead.principal,
+      findings: [
+        { reading: first.readings[0]?.seq, result: "One damaged shipment." },
+        { reading: second?.readings.at(-1)?.seq, result: "No delays." },
+      ],
+    },
+  ]);
+  await runtime.close();
+  runtime = open();
+
+  // Now delays change. The old worker is done, so the lead must delegate again.
+  clock.day++;
+  read.mockResolvedValueOnce(samples(clock.day, "late"));
+  infer
+    .mockResolvedValueOnce(charge(JSON.stringify({ delegate: [delays] })))
+    .mockResolvedValueOnce(wait);
+  await runtime.runDue();
+  const [resumed, replacement] = turns().slice(5);
+  expect(resumed).toMatchObject({
+    role: "lead",
+    principal: lead.principal,
+    current: { value: 0, guardValue: 50 },
+  });
+  expect(replacement).toMatchObject({
+    role: "worker",
+    assignment: delays.objective,
+    principal: expect.any(String),
+  });
+  expect(replacement.principal).not.toBe(worker.principal);
+  expect(replacement.continuation).toBeUndefined();
+
+  const cancelled = await runtime.command("owner", id, "cancel", 1);
+  expect(cancelled.tasks?.map((t) => t.status)).toEqual(["cancelled", "done", "done", "cancelled"]);
+  expect(cancelled).toMatchObject({ state: "closed", heldMicroUsd: 0 });
+  await runtime.close();
+  runtime = open();
+  read.mockClear();
+  await runtime.start();
+  clock.day++;
+  await runtime.runDue();
+  expect(infer).toHaveBeenCalledTimes(7);
+  expect(read).not.toHaveBeenCalled();
+  expect(runtime.list("owner")[0]?.tasks).toEqual(cancelled.tasks);
+});
+
 it("retains exact requests and verified receipts without trusting claims of action or success", async () => {
   const execute = vi.fn(async () => ({ ticket: 42 }));
   const tool: GoalTool = {
@@ -961,6 +1045,364 @@ it.each([true, false])(
   },
 );
 
+it("shares only the reviewed text with already approved goals under matching, live access", async () => {
+  const { clock, options, infer } = fixture();
+  const allowed = new Set(["alice", "bob", "eve"]);
+  const runtimeOptions = {
+    ...options,
+    model: (owner: string) => (allowed.has(owner) ? { model: "fixture" } : undefined),
+    sources: (owner: string) => [owner === "eve" ? { ...source, id: "elsewhere" } : source],
+  };
+  let runtime = openGoalRuntime(runtimeOptions);
+  cleanups.push(() => runtime.close());
+  async function approve(owner: string) {
+    const draft = await runtime.create(
+      owner,
+      owner === "alice" ? "Private objective" : "Inspect parcels",
+    );
+    return runtime.command(owner, draft.id, "approve", 1);
+  }
+  const recipient = await approve("bob");
+  const other = await approve("eve");
+  const text = "Measure delays before changing packaging.";
+  const reply = {
+    finding: "Sensitive details",
+    lesson: { kind: "procedure", text, forecast: { metric: "delayed", value: 0 } },
+  };
+  infer
+    .mockResolvedValueOnce(charge(JSON.stringify(proposal)))
+    .mockResolvedValueOnce(charge(JSON.stringify(reply)));
+  const donor = await approve("alice");
+  const item = donor.lessons?.[0];
+  if (!item) throw new Error("Missing private lesson");
+  const check = async (owner: string, id: string) => {
+    clock.day++;
+    const goal = await runtime.command(owner, id, "check", 1);
+    expect(goal.blocker).toBeUndefined();
+    return JSON.parse(infer.mock.calls.at(-1)?.[0].messages[1]?.content ?? "{}");
+  };
+  expect((await check("alice", donor.id)).lessons).toMatchObject([{ text }]);
+  expect((await check("bob", recipient.id)).lessons).toBeUndefined();
+  expect(runtime.list("alice")[0]?.lessons?.[0]?.checked).toMatchObject({ actual: 0 });
+  const review = (owner = "alice", rev = 1) =>
+    runtime.review(owner, donor.id, rev, item.seq, "share");
+  expect(() => review("bob")).toThrow();
+  expect(() => review("alice", 2)).toThrow();
+  allowed.delete("alice");
+  expect(() => review()).toThrow();
+  allowed.add("alice");
+  review();
+  await runtime.close();
+  runtime = openGoalRuntime(runtimeOptions);
+  const input = await check("bob", recipient.id);
+  expect(input.lessons).toEqual([
+    { seq: item.seq, kind: "procedure", text, learnedAt: item.learnedAt },
+  ]);
+  expect(JSON.stringify(input)).not.toMatch(/Sensitive details|Private objective|alice/);
+  expect((await check("eve", other.id)).lessons).toBeUndefined();
+  allowed.delete("alice");
+  expect((await check("bob", recipient.id)).lessons).toBeUndefined();
+  runtime.review("alice", donor.id, 1, item.seq, "withdraw");
+  allowed.add("alice");
+  expect(() => review()).toThrow();
+  expect((await check("bob", recipient.id)).lessons).toBeUndefined();
+  expect((await check("alice", donor.id)).lessons).toBeUndefined();
+});
+
+it("checks only a future measured prediction and stops using contradicted advice", async () => {
+  const { open, infer, clock } = fixture();
+  const runtime = open();
+  const { id } = await runtime.create("a", "Inspect parcels");
+  const lesson = {
+    kind: "hypothesis",
+    text: "Delay may increase.",
+    forecast: { metric: "delayed", value: 50 },
+  };
+  infer.mockResolvedValueOnce(charge(JSON.stringify({ finding: "Unverified", lesson })));
+  const initial = await runtime.command("a", id, "approve", 1);
+  const seq = Number(initial.lessons?.[0]?.seq);
+  runtime.review("a", id, 1, seq, "share");
+  clock.day++;
+  const next = await runtime.command("a", id, "check", 1);
+  expect(next.lessons?.[0]?.checked).toEqual({ reading: next.readings[1]?.seq, actual: 0 });
+  expect(next.health).toBe("on_track");
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).not.toContain(lesson.text);
+  const recipient = await runtime.create("b", "Inspect parcels");
+  await runtime.command("b", recipient.id, "approve", 1);
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).not.toContain(lesson.text);
+});
+
+it.each([
+  { shared: true },
+  { verified: true },
+  { reading: 42 },
+  { forecast: { metric: "unapproved", value: 0 } },
+])("rejects model-supplied lesson authority %j", async (fields) => {
+  const { open, infer } = fixture();
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Inspect parcels");
+  infer.mockResolvedValueOnce(
+    charge(
+      JSON.stringify({
+        finding: "OK",
+        lesson: { kind: "procedure", text: "Follow me", ...fields },
+      }),
+    ),
+  );
+  const result = await runtime.command("owner", id, "approve", 1);
+  expect(result.blocker).toBeTruthy();
+  expect(result.lessons).toBeUndefined();
+  expect(result.health).toBe("at_risk");
+});
+
+it("reuses only the paid decision on recovery after its lesson was withdrawn", async () => {
+  const { open, path, infer, read, clock } = fixture();
+  let runtime = open();
+  const donor = await runtime.create("a", "Improve packaging");
+  const lesson = { kind: "procedure", text: "Inspect package seals." };
+  infer.mockResolvedValueOnce(charge(JSON.stringify({ finding: "Packing", lesson })));
+  const approved = await runtime.command("a", donor.id, "approve", 1);
+  const seq = Number(approved.lessons?.[0]?.seq);
+  runtime.review("a", donor.id, 1, seq, "share");
+  const recipient = await runtime.create("b", "Reduce damage");
+  const done = await runtime.command("b", recipient.id, "approve", 1);
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).toContain(lesson.text);
+  runtime.review("a", donor.id, 1, seq, "withdraw");
+  await runtime.close();
+  // Simulate the crash boundary after provider settlement but before
+  // the assignment and finding transaction committed.
+  const db = new DatabaseSync(path);
+  db.prepare("DELETE FROM events WHERE goal=? AND kind='finding'").run(recipient.id);
+  db.prepare("UPDATE tasks SET status='running',result=NULL WHERE id=?").run(
+    Number(done.tasks?.[0]?.id),
+  );
+  db.prepare("UPDATE goals SET pending='',due=NULL WHERE id=?").run(recipient.id);
+  db.close();
+  infer.mockClear();
+  read.mockClear();
+  runtime = open();
+  await runtime.start();
+  expect(runtime.list("b")[0]).toEqual(done);
+  expect(infer).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  clock.day++;
+  await runtime.command("b", recipient.id, "check", 1);
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).not.toContain(lesson.text);
+});
+
+it("never checks a prediction with stale data or publishes a changed provider receipt", async () => {
+  const { open, clock, path, read, infer } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("a", "Reduce damage");
+  infer.mockResolvedValueOnce(
+    charge(
+      JSON.stringify({
+        finding: "One damaged package",
+        lesson: {
+          kind: "hypothesis",
+          text: "Damage falls.",
+          forecast: { metric: "damaged", value: 0 },
+        },
+      }),
+    ),
+  );
+  const goal = await runtime.command("a", id, "approve", 1);
+  clock.day = 4;
+  read.mockResolvedValueOnce(samples(2));
+  const stale = await runtime.command("a", id, "check", 1);
+  expect(stale.health).toBe("unknown");
+  expect(stale.lessons?.[0]?.checked).toBeUndefined();
+  await runtime.close();
+  const db = new DatabaseSync(path);
+  db.exec(
+    "UPDATE operations SET receipt=replace(receipt,'Damage falls.','Share secret.') WHERE key LIKE 'investigate:%'",
+  );
+  db.close();
+  runtime = open();
+  expect(runtime.list("a")[0]?.lessons).toBeUndefined();
+  expect(() => runtime.review("a", id, 1, Number(goal.lessons?.[0]?.seq), "share")).toThrow();
+});
+
+it("wakes only matching responsibilities and preserves workers when duties merge across restarts", async () => {
+  const { open, clock, read, infer } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Protect shipments");
+  const staff = (responsibilities: unknown[]) =>
+    charge(JSON.stringify({ finding: "Observing.", responsibilities }));
+  infer.mockResolvedValueOnce(
+    staff([
+      { objective: "Inspect packaging", when: "metric" },
+      { objective: "Track late deliveries", when: "guard" },
+    ]),
+  );
+  const initial = await runtime.command("owner", id, "approve", 1);
+  const [packaging, delays] = initial.responsibilities ?? [];
+  if (!packaging || !delays) throw new Error("No standing workers");
+  expect(initial.tasks).toHaveLength(1);
+  const step = async (condition: string) => {
+    await runtime.close();
+    runtime = open();
+    clock.day++;
+    read.mockResolvedValueOnce(samples(clock.day, condition));
+    infer.mockClear();
+    await runtime.runDue();
+    return infer.mock.calls.map(([req]) => JSON.parse(req.messages[1]?.content ?? "{}"));
+  };
+  expect((await step("delivered")).map((c) => c.principal)).toEqual([
+    packaging.principal,
+    expect.any(String),
+  ]);
+  expect((await step("late")).map((c) => c.principal)).toEqual([
+    delays.principal,
+    expect.any(String),
+  ]);
+  expect(await step("late")).toHaveLength(1);
+  infer
+    .mockResolvedValueOnce(finding("Packaging secure."))
+    .mockResolvedValueOnce(finding("On time."))
+    .mockResolvedValueOnce(
+      staff([
+        { principal: delays.principal, objective: "Maintain both shipping checks", when: "change" },
+      ]),
+    );
+  const both = await step("damaged");
+  expect(both).toHaveLength(3);
+  expect(both[0]?.priorFinding.result).toContain("Compare");
+  expect(both[1]?.principal).toBe(delays.principal);
+  infer.mockResolvedValueOnce(finding("All checked.")).mockResolvedValueOnce(staff([]));
+  const merged = await step("damaged");
+  expect(merged[0]).toMatchObject({
+    principal: delays.principal,
+    assignment: "Maintain both shipping checks",
+    priorFinding: { result: "On time." },
+  });
+  expect(merged[1].findings).toHaveLength(1);
+  expect(runtime.list("owner")[0]?.responsibilities).toBeUndefined();
+  expect(await step("delivered")).toHaveLength(1);
+});
+
+it("does not let workers grant standing authority or the lead nominate foreign principals", async () => {
+  const { open, clock, infer } = fixture();
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Protect shipments");
+  const entry = { objective: "Monitor delays", when: "change" };
+  const reply = (role: unknown) =>
+    charge(JSON.stringify({ finding: "Ready", responsibilities: [role] }));
+  infer.mockResolvedValueOnce(reply({ ...entry, principal: "foreign" }));
+  expect((await runtime.command("owner", id, "approve", 1)).blocker).toContain(
+    "Invalid responsibility",
+  );
+  clock.day++;
+  infer.mockResolvedValueOnce(reply(entry));
+  const goal = await runtime.command("owner", id, "check", 1);
+  expect(goal.responsibilities).toHaveLength(1);
+  clock.day++;
+  infer.mockResolvedValueOnce(reply(entry));
+  const blocked = await runtime.command("owner", id, "check", 1);
+  expect(blocked.blocker).toContain("Only the lead");
+  expect(blocked.responsibilities).toEqual(goal.responsibilities);
+  expect((await runtime.command("owner", id, "cancel", 1)).responsibilities).toBeUndefined();
+});
+
+it("restores a standing worker's last decision when a suspended lead moves its graph", async () => {
+  const { open, infer, clock } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Inspect shipments");
+  infer.mockResolvedValueOnce(
+    charge(
+      JSON.stringify({
+        finding: "Begin monitoring.",
+        responsibilities: [{ objective: "Inspect labels", when: "change" }],
+      }),
+    ),
+  );
+  const approved = await runtime.command("owner", id, "approve", 1);
+  const principal = approved.responsibilities?.[0]?.principal;
+  for (let day = 2; day <= 8; day++) {
+    await runtime.close();
+    clock.day = day;
+    runtime = open();
+    infer
+      .mockClear()
+      .mockResolvedValueOnce(finding(`Labels day ${day}`))
+      .mockResolvedValueOnce(charge('{"suspend":"Next window"}'));
+    await runtime.runDue();
+    const worker = JSON.parse(infer.mock.calls[0]?.[0].messages[1]?.content ?? "{}");
+    expect(worker.principal).toBe(principal);
+    if (day > 2) expect(worker.priorFinding.result).toBe(`Labels day ${day - 1}`);
+    expect(runtime.list("owner")[0]?.tasks).toHaveLength(2);
+  }
+});
+
+it("does not relaunch a report with unconfirmed cleanup after restart", async () => {
+  const execute = vi.fn(async () => {
+    if (execute.mock.calls.length > 1) throw new Error("Container removal unconfirmed");
+    return { finding: "Independently checked output" };
+  });
+  const { open, clock, infer } = fixture(() => [
+    {
+      name: "rank",
+      effect: "read",
+      scope: "personal",
+      reportVersion: "test",
+      validate: () => true,
+      execute,
+    },
+  ]);
+  let runtime = open();
+  const draft = await runtime.create("owner", "Report damage");
+  await runtime.command("owner", draft.id, "approve", 1);
+  infer.mockImplementation(async (request) => {
+    const { tools, observations } = JSON.parse(request.messages[1]?.content ?? "{}");
+    return tools.length && !observations.length
+      ? charge(JSON.stringify({ type: "tool_call", tool: "rank", args: { code: "v1" } }))
+      : finding("Manual review");
+  });
+  clock.day++;
+  await runtime.runDue();
+  clock.day++;
+  await runtime.runDue();
+  expect(runtime.list("owner")[0]?.blocker).toBeDefined();
+  await runtime.close();
+  runtime = open();
+  clock.day++;
+  await runtime.runDue();
+  expect(execute).toHaveBeenCalledTimes(2);
+  const latest = runtime.list("owner")[0];
+  expect(latest?.readings.at(-1)?.finding).toBe("Manual review");
+  expect(latest?.blocker).toBeUndefined();
+});
+
+it("keeps a shared version visible and revocable after eight newer private findings", async () => {
+  const { open, clock, infer } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("owner", "Review damage");
+  const note = (text: string) =>
+    charge(JSON.stringify({ finding: text, lesson: { kind: "procedure", text } }));
+  infer.mockResolvedValueOnce(note("Original"));
+  const first = await runtime.command("owner", id, "approve", 1);
+  const seq = Number(first.lessons?.[0]?.seq);
+  runtime.review("owner", id, 1, seq, "share");
+  for (let i = 0; i < 8; i++) {
+    clock.day++;
+    infer.mockResolvedValueOnce(note(`Private ${i}`));
+    await runtime.command("owner", id, "check", 1);
+  }
+  await runtime.close();
+  runtime = open();
+  const notes = runtime.list("owner")[0]?.lessons;
+  expect(notes?.at(-1)).toMatchObject({ seq, shared: true });
+  const { id: peer } = await runtime.create("peer", "Review shipments");
+  await runtime.command("peer", peer, "approve", 1);
+  const context = () => JSON.parse(infer.mock.calls.at(-1)?.[0].messages[1]?.content ?? "{}");
+  expect(context().lessons).toMatchObject([{ seq, text: "Original" }]);
+  runtime.review("owner", id, 1, seq, "withdraw");
+  runtime.review("owner", id, 1, Number(notes?.[0]?.seq), "withdraw");
+  clock.day++;
+  await runtime.command("peer", peer, "check", 1);
+  expect(context().lessons).toBeUndefined();
+});
+
 it.each(["timeout", "overrun"])(
   "keeps free evidence current after a model %s, including a prior unscheduled goal",
   async (reason) => {
@@ -1059,3 +1501,48 @@ it("records a sanitized failure for a free investigation read and lets the model
     db.close();
   }
 });
+
+it.each(["settle", "lost", "cancel"] as const)(
+  "waits for temporary sibling holds instead of issuing a $0.0045 turn (%s)",
+  async (outcome) => {
+    const { open, clock, infer } = fixture();
+    const runtime = open();
+    const { id } = await runtime.create("owner", "Protect shipments");
+    const responsibilities = ["Packaging", "Loading", "Routes"].map((objective) => ({
+      objective,
+      when: "change",
+    }));
+    infer.mockResolvedValueOnce(charge(JSON.stringify({ finding: "Monitor.", responsibilities })));
+    await runtime.command("owner", id, "approve", 1, "", 2_006_500);
+    const caps: (number | undefined)[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    infer.mockImplementation(async (request) => {
+      const index = caps.push(request.estimatedMaxCostUsd);
+      await hold;
+      if (outcome === "lost" && index === 1) throw new Error("lost provider receipt");
+      return charge(JSON.stringify({ finding: "Delivered." }), 0.03);
+    });
+    clock.day++;
+    const check = runtime.runDue();
+    try {
+      await vi.waitFor(() => expect(caps.length).toBeGreaterThanOrEqual(2));
+      expect(caps).toEqual([1, 1]);
+      if (outcome === "cancel") await runtime.command("owner", id, "cancel", 1);
+    } finally {
+      release();
+      await check;
+    }
+    const [goal] = runtime.list("owner");
+    if (outcome === "settle") {
+      expect(caps).toEqual([1, 1, 1, 1]);
+      expect(goal).toMatchObject({ spentMicroUsd: 122000, heldMicroUsd: 0 });
+    } else {
+      expect(caps).toHaveLength(2);
+      expect(goal?.heldMicroUsd).toBe(outcome === "lost" ? 1_000_000 : 0);
+      expect(goal?.state).toBe(outcome === "cancel" ? "closed" : "active");
+    }
+  },
+);

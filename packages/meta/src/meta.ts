@@ -1,3 +1,4 @@
+import { summarizeReplayCases } from "@horizon/core";
 import type {
   CaseRunSummary,
   MockHoldoutReport,
@@ -76,19 +77,10 @@ export async function evaluateWithControlArm(
   const n = Math.max(1, options.runsPerCase ?? 3);
   const cases: CaseRunSummary[] = [];
 
-  let targetPassSum = 0;
-  let targetTotal = 0;
-  let guardPassSum = 0;
-  let guardTotal = 0;
-  let ctrlGuardPassSum = 0;
-  let ctrlGuardTotal = 0;
-
   let candPrimarySum = 0;
   let ctrlPrimarySum = 0;
   let candCostSum = 0;
   let ctrlCostSum = 0;
-  let maxCounterMetric = 0;
-  let inferredSum = 0;
   let maxSimulatedDays = 0;
   let totalCyclesSum = 0;
   let clockJumpsSum = 0;
@@ -146,9 +138,7 @@ export async function evaluateWithControlArm(
       candPrimarySum += candGrade.primaryScore;
       candCostSum += candRes.costUsd;
       caseCounterMax = Math.max(caseCounterMax, candGrade.negativeCounterMetric);
-      maxCounterMetric = Math.max(maxCounterMetric, candGrade.negativeCounterMetric);
       caseInferredSum += candSnap.inferredFieldRatio;
-      inferredSum += candSnap.inferredFieldRatio;
       sampleSessionIds.push(candSnap.session.sessionId);
 
       const trialSimDays = Math.max(0, candSnap.nowMs - task.startMs) / DAY_MS;
@@ -159,16 +149,6 @@ export async function evaluateWithControlArm(
         (e) => e.kind === "inbound_trigger",
       ).length;
       programRunsAtZeroCostSum += candRes.programRunsAtZeroCost ?? 0;
-    }
-
-    if (role === "target") {
-      targetPassSum += candPassed;
-      targetTotal += n;
-    } else {
-      guardPassSum += candPassed;
-      guardTotal += n;
-      ctrlGuardPassSum += ctrlPassed;
-      ctrlGuardTotal += n;
     }
 
     cases.push({
@@ -200,15 +180,11 @@ export async function evaluateWithControlArm(
     configVersion: options.configVersion,
     runsPerCase: n,
     cases,
-    targetPassRate: targetTotal > 0 ? targetPassSum / targetTotal : 1,
-    guardPassRate: guardTotal > 0 ? guardPassSum / guardTotal : 1,
-    controlGuardPassRate: ctrlGuardTotal > 0 ? ctrlGuardPassSum / ctrlGuardTotal : 1,
+    ...summarizeReplayCases(cases),
     avgPrimaryScore: candPrimarySum / totalTrials,
     controlAvgPrimaryScore: ctrlPrimarySum / totalTrials,
     avgCostUsd: candCostSum / totalTrials,
     controlAvgCostUsd: ctrlCostSum / totalTrials,
-    maxCounterMetric,
-    inferredFieldRatio: inferredSum / totalTrials,
     ...(options.holdout ? { holdout: options.holdout } : {}),
     ...(trajectorySummary ? { trajectorySummary } : {}),
   };

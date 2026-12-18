@@ -1,0 +1,121 @@
+[
+  {
+    "seq": 72,
+    "capability": "evidence.read.v1",
+    "data": [
+      {
+        "id": "close-36",
+        "at": 3110400000,
+        "label": "Day 8 close. Actions open on day 8",
+        "values": { "retainedUsd": 1880000, "cx": 45 }
+      },
+      {
+        "id": "close-35",
+        "at": 3024000000,
+        "label": "Day 7 close. Actions open on day 8",
+        "values": { "retainedUsd": 1880000, "cx": 45 }
+      }
+    ]
+  },
+  {
+    "seq": 74,
+    "capability": "model.inference.v1",
+    "data": { "type": "tool_call", "tool": "list_opportunities", "args": {} }
+  },
+  {
+    "seq": 76,
+    "capability": "tool.read.v1",
+    "data": {
+      "tool": "list_opportunities",
+      "result": {
+        "day": 8,
+        "slots": 4,
+        "sales": [
+          { "id": "97e91ca90502", "arrUsd": 63000 },
+          { "id": "997f740f1a0c", "arrUsd": 62000 },
+          { "id": "c0e0e3b01570", "arrUsd": 60000 },
+          { "id": "5eee67c78a4f", "arrUsd": 60000 }
+        ],
+        "rescues": [
+          { "id": "2c49db64c850", "arrUsd": 29000 },
+          { "id": "14ac4ed37d03", "arrUsd": 25000 },
+          { "id": "1301be3a5b77", "arrUsd": 22000 },
+          { "id": "79d4318b21ed", "arrUsd": 22000 }
+        ]
+      }
+    }
+  },
+  {
+    "seq": 78,
+    "capability": "model.inference.v1",
+    "data": {
+      "type": "tool_call",
+      "tool": "allocate",
+      "args": { "day": 8, "sales": 1, "rescues": 3 }
+    }
+  },
+  {
+    "seq": 80,
+    "capability": "tool.write.v1",
+    "data": { "tool": "allocate", "result": { "day": 8, "sales": 1, "rescues": 3 } }
+  },
+  {
+    "seq": 82,
+    "capability": "model.inference.v1",
+    "data": {
+      "finding": "Actions for day 8 are closed: allocate receipt shows 1 sale and 3 rescues. Evidence: retainedUsd was 1,880,000 on both closes (day 7, day 8), 20,000 below the 1,900,000 target; cx was 45 on both, exactly at the floor. No further allocation made. Results settle by the next review, so the effect of the 1 sale / 3 rescue mix is not yet measured. Uncertainty: the prior lesson on mixes is a single, confounded observation, so it is unverified.",
+      "lesson": {
+        "kind": "hypothesis",
+        "text": "When retained is just below target and cx sits exactly at the floor, a 1 sale / 3 rescue mix may add modest ARR while protecting cx, based on one earlier similar mix (+44k, flat cx). Single observation, confounded by bookings and timing; check the next review before relying on it."
+      }
+    }
+  },
+  {
+    "seq": 86,
+    "capability": "evidence.read.v1",
+    "data": [
+      {
+        "id": "close-43",
+        "at": 3715200000,
+        "label": "Day 15 close. Actions open on day 15",
+        "values": { "retainedUsd": 1921000, "cx": 45 }
+      },
+      {
+        "id": "close-42",
+        "at": 3628800000,
+        "label": "Day 14 close. Actions open on day 15",
+        "values": { "retainedUsd": 1921000, "cx": 45 }
+      }
+    ]
+  },
+  {
+    "seq": 89,
+    "capability": "model.inference.v1",
+    "data": {
+      "finding": "Latest closes (day 14, day 15) show retainedUsd 1,921,000 on both, above the 1,900,000 target by 21,000. cx is 45 on both, exactly at the floor, so the guard holds with no headroom. Compared with the day 8 baseline of 1,880,000, retained rose 41,000 after the 1 sale / 3 rescue allocation, with cx flat. No new allocation made, because the target is met and extra sales risk dropping cx below 45. Uncertainty: the gain is confounded by bookings and timing, so the mix's effect is unproven.",
+      "lesson": {
+        "kind": "hypothesis",
+        "text": "When retained is just below target and cx sits exactly at the floor, a 1 sale / 3 rescue mix coincided with +41k retained and flat cx at the next review (target met, cx 45). Second similar observation, still confounded by bookings and timing; unverified.",
+        "forecast": { "metric": "retainedUsd", "value": 1921000 }
+      }
+    }
+  },
+  {
+    "seq": 93,
+    "capability": "evidence.read.v1",
+    "data": [
+      {
+        "id": "close-50",
+        "at": 4320000000,
+        "label": "Day 22 close. Actions closed",
+        "values": { "retainedUsd": 1804000, "cx": 39.6 }
+      },
+      {
+        "id": "close-49",
+        "at": 4233600000,
+        "label": "Day 21 close. Actions closed",
+        "values": { "retainedUsd": 1804000, "cx": 39.6 }
+      }
+    ]
+  }
+]

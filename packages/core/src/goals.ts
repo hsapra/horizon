@@ -9,6 +9,8 @@ export interface GoalSource {
     readonly description?: string;
     readonly inputSchema?: string;
     readonly costMicroUsd?: number;
+    /** Host-verified read-only report. Pins the grader and execution environment. */
+    readonly reportVersion?: string;
   })[];
   readonly metrics: Readonly<
     Record<
@@ -60,7 +62,26 @@ export interface GoalTask {
   readonly status: "ready" | "waiting" | "running" | "done" | "blocked" | "cancelled";
 }
 
+// A reading is an observation. Prose is advice. Only the numeric prediction
+// can be checked by a later, independently measured reading.
+export interface GoalLesson {
+  readonly seq: number;
+  readonly reading: number;
+  readonly learnedAt: number;
+  readonly kind: "hypothesis" | "procedure";
+  readonly text: string;
+  readonly forecast?: { readonly metric: string; readonly value: number };
+  readonly checked?: { readonly reading: number; readonly actual: number };
+  readonly shared: boolean;
+}
+
 export interface Goal {
+  readonly responsibilities?: readonly {
+    readonly principal: string;
+    readonly objective: string;
+    readonly when: "metric" | "guard" | "change";
+  }[];
+  readonly lessons?: readonly GoalLesson[];
   readonly tasks?: readonly GoalTask[];
   readonly id: string;
   readonly objective: string;

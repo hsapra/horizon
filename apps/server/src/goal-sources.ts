@@ -13,7 +13,8 @@ const duration = {
   direction: "lower",
   aggregate: "median",
 } as const;
-const github = "github.actions.v1:";
+const github = "github.actions.v2:";
+const githubV1 = "github.actions.v1:";
 const actions: GoalSource["metrics"] = {
   failureRate: { label: "Failed runs", unit: "%", direction: "lower", aggregate: "mean" },
   successRate: { label: "Successful runs", unit: "%", direction: "higher", aggregate: "mean" },
@@ -43,7 +44,8 @@ export function goalSources(ctx: SourceContext, owner: string, context: string):
     const repo = path
       ?.replace(/[.,;!?]$/, "")
       .replace(/\/$/, "")
-      .toLowerCase();
+      .match(/^([^/]+\/[^/]+)(?:\/(?:actions|pull\/[1-9]\d*))?$/i)?.[1]
+      ?.toLowerCase();
     if (repo && isRepo(repo)) repos.add(repo);
   }
   if (repos.size && !resolveScopedConnectorSecret(ctx.secretVault, "github", owner)) {
@@ -52,7 +54,7 @@ export function goalSources(ctx: SourceContext, owner: string, context: string):
   for (const repo of repos) {
     choices.push({
       id: github + repo,
-      label: `GitHub Actions · ${repo} · All branches`,
+      label: `GitHub Actions · ${repo} · All branches · Excludes skipped and action-required runs`,
       metrics: actions,
     });
   }
@@ -61,12 +63,12 @@ export function goalSources(ctx: SourceContext, owner: string, context: string):
 
 function authorize(ctx: SourceContext, owner: string, source: GoalSource) {
   checkOwner(ctx, owner);
-  const repo = source.id.slice(github.length);
-  if (!source.id.startsWith(github) || !isRepo(repo))
-    throw new GoalConflict("Unknown measurement source.");
+  const prefix = [github, githubV1].find((id) => source.id.startsWith(id));
+  const repo = prefix && source.id.slice(prefix.length);
+  if (!repo || !isRepo(repo)) throw new GoalConflict("Unknown measurement source.");
   const token = resolveScopedConnectorSecret(ctx.secretVault, "github", owner);
   if (!token) throw new GoalConflict("Connect your GitHub account in Settings and retry.");
-  return { repo, token };
+  return { repo, token, legacy: prefix === githubV1 };
 }
 
 export function checkGoalSource(
@@ -83,7 +85,7 @@ export async function readGoalEvidence(
   owner: string,
   source: GoalSource,
 ): Promise<readonly GoalSample[]> {
-  const { repo, token } = authorize(ctx, owner, source);
+  const { repo, token, legacy } = authorize(ctx, owner, source);
   const samples: GoalSample[] = [];
   const runs = await readWorkflowRuns(repo, token, ctx.fetchImpl).catch(() => {
     throw new GoalConflict(
@@ -91,6 +93,8 @@ export async function readGoalEvidence(
     );
   });
   for (const { id, attempt, workflow, conclusion, startedAt, updatedAt } of runs) {
+    // Approved v1 windows counted these rows in every metric and the sample size.
+    if (!legacy && (conclusion === "skipped" || conclusion === "action_required")) continue;
     samples.push({
       id: `${id}:${attempt}`,
       label: `#${id} · attempt ${attempt} · ${workflow ? `${workflow} · ` : ""}${conclusion}`,

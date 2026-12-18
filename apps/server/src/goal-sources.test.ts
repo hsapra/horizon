@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { Goal } from "@horizon/core";
+import { type Goal, measure } from "@horizon/core";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { checkGoalSource, goalSources, goalTools, readGoalEvidence } from "./goal-sources.js";
 import * as models from "./llm-adapter.js";
@@ -42,8 +42,17 @@ it("only offers explicit HTTPS repository links and rechecks membership and pers
       "CI/CD acme/app http://github.com/me/app https://example.com/a/b https://github.com/a/.. https://github.com.evil.test/a/b",
     ),
   ).toEqual([]);
+  expect(
+    goalSources(
+      ctx,
+      owner,
+      `${url}/pull/0 ${url}/pull/5/files ${url}/actions/../other ${url}/actions/runs/2 ${url}/pull/5?repo=other/app https://github.com/Acme/../actions`,
+    ),
+  ).toEqual([]);
   const choices = goalSources(ctx, owner, `Inspect [CI](${url})\n${url}/`);
-  expect(choices.map((s) => s.id)).toEqual(["github.actions.v1:acme/app"]);
+  expect(choices.map((s) => s.id)).toEqual(["github.actions.v2:acme/app"]);
+  expect(goalSources(ctx, owner, `[checks](${url}/actions/)`)).toEqual(choices);
+  expect(goalSources(ctx, owner, `${url}/pull/5.`)).toEqual(choices);
   expect(ctx.fetchImpl).not.toHaveBeenCalled();
   const source = choices[0];
   if (!source) throw new Error("No source");
@@ -83,6 +92,50 @@ it("only offers explicit HTTPS repository links and rechecks membership and pers
   expect(() => checkGoalSource(ctx, owner, null)).toThrow("no longer");
   expect(() => goalSources(ctx, owner, url)).toThrow("no longer");
   expect(ctx.fetchImpl).toHaveBeenCalledTimes(1);
+});
+
+it("excludes unstarted runs from every new metric while preserving approved v1 windows", async () => {
+  const { ctx } = fixture();
+  ctx.secretVault.setNamed(`personal:${owner}:github`, "personal");
+  const [source] = goalSources(ctx, owner, url);
+  if (!source) throw new Error("Missing source");
+  const rows = ["success", "failure", "cancelled", "success", "skipped", "action_required"].map(
+    (conclusion, i) => {
+      const end = Date.UTC(2026, 0, i + 1);
+      const minutes = i < 4 ? 2 * i + 1 : 0;
+      return {
+        id: i + 1,
+        run_attempt: 1,
+        repository: { full_name: "acme/app" },
+        status: "completed",
+        conclusion,
+        run_started_at: new Date(end - minutes * 60_000).toISOString(),
+        updated_at: new Date(end).toISOString(),
+      };
+    },
+  );
+  ctx.fetchImpl.mockImplementation(async () => Response.json({ workflow_runs: rows }));
+  const current = await readGoalEvidence(ctx, owner, source);
+  expect(current.map((r) => r.id)).toEqual(["4:1", "3:1", "2:1", "1:1"]);
+  expect(measure(source, "successRate", current)).toBe(50);
+  expect(measure(source, "failureRate", current)).toBe(25);
+  expect(measure(source, "cancellationRate", current)).toBe(25);
+  expect(measure(source, "medianMinutes", current)).toBe(4);
+
+  const pinned = {
+    ...source,
+    id: "github.actions.v1:acme/app",
+    label: "GitHub Actions · acme/app · All branches",
+  };
+  const old = await readGoalEvidence(ctx, owner, pinned);
+  expect(old.map((r) => r.id)).toEqual(["6:1", "5:1", "4:1", "3:1", "2:1", "1:1"]);
+  expect(measure(pinned, "successRate", old)).toBeCloseTo(100 / 3);
+  expect(measure(pinned, "medianMinutes", old)).toBe(2);
+  ctx.fetchImpl.mockResolvedValueOnce(Response.json({ workflow_runs: rows.slice(4) }));
+  expect(await readGoalEvidence(ctx, owner, source)).toEqual([]);
+  expect(() =>
+    checkGoalSource(ctx, owner, { ...source, id: "github.actions.v3:acme/app" }),
+  ).toThrow("Unknown");
 });
 
 it("runs horizon create through approval and resumes overdue work after a restart", async () => {
@@ -169,7 +222,7 @@ it("runs horizon create through approval and resumes overdue work after a restar
   const draft = await cli<Goal>(
     cp.adminToken,
     "create",
-    `Reduce failures in ${url} without increasing duration.`,
+    `Reduce failures in ${url}/pull/5 without increasing duration.`,
   );
   expect(draft).toMatchObject({
     state: "draft",

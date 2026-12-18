@@ -25,6 +25,10 @@ function stableStringify(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
 }
 
+export function decisionJson(text: string): unknown {
+  return JSON.parse(text.trim().replace(/^```(?:json)?\s*([\s\S]+?)\s*```$/i, "$1"));
+}
+
 export const toolProtocol =
   "Tools run on the Horizon host. Return exactly ONE raw JSON object per turn. No XML, <invoke> tags, markdown fences or prose. Horizon executes a valid tool_call and returns the observation next turn.";
 

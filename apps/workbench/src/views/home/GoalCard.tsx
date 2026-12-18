@@ -63,7 +63,7 @@ export function GoalCard({
   const budgetMicroUsd = parseGoalBudgetUsd(budget);
   const minimumBudget = Math.max(TURN_BUDGET_MICRO_USD, goal.spentMicroUsd + goal.heldMicroUsd);
   const invalidBudget = budgetMicroUsd === undefined || budgetMicroUsd < minimumBudget;
-  const [pending, setPending] = useState<GoalAction | null>(null);
+  const [pending, setPending] = useState<GoalAction | "share" | "withdraw" | null>(null);
   const [error, setError] = useState("");
   const { state, source, proposal, readings, tasks = [] } = goal;
   const metric = proposal && source?.metrics[proposal.metric];
@@ -77,6 +77,23 @@ export function GoalCard({
     latest.guardValue !== null &&
     !goal.blocker &&
     !invalidBudget;
+
+  async function review(seq: number, action: "share" | "withdraw") {
+    if (
+      !window.confirm(
+        action === "share"
+          ? `Share this lesson with other approved goals that have access to ${source?.label}? Check the text for private information first.`
+          : "Withdraw this lesson from future decisions? Its history will be kept.",
+      )
+    )
+      return;
+    setError("");
+    setPending(action);
+    const result = await api.reviewLesson(goal, seq, action);
+    setPending(null);
+    if (!result.ok) setError(result.message ?? "Couldn’t update this lesson.");
+    onRefresh();
+  }
 
   async function act(action: GoalAction) {
     if (
@@ -147,6 +164,57 @@ export function GoalCard({
           </div>
           <ObservationHistory key={goal.revision} goal={goal} metric={metric} guard={guard} />
         </>
+      )}
+      {!!goal.lessons?.length && (
+        <details>
+          <summary className="cursor-pointer font-medium">Lessons · {goal.lessons.length}</summary>
+          <ul className="mt-2 space-y-3">
+            {goal.lessons.map(
+              ({ seq, reading, kind, text, learnedAt, forecast, checked, shared }) => {
+                const predicted = forecast && source?.metrics[forecast.metric];
+                const contradicted = checked && checked.actual !== forecast?.value;
+                const point = readings.find((r) => r.seq === reading);
+                return (
+                  <li key={seq} className="space-y-1">
+                    <p className="text-[var(--muted)]">
+                      {kind === "procedure" ? "Procedure" : "Hypothesis"} · {date.format(learnedAt)}{" "}
+                      · {contradicted ? "Contradicted" : shared ? "Shared" : "Private"}
+                    </p>
+                    <p>{text}</p>
+                    {point && metric && guard && (
+                      <p>
+                        {metric.label} {measure(metric, point.value)} · {guard.label}{" "}
+                        {measure(guard, point.guardValue)}
+                      </p>
+                    )}
+                    {forecast && predicted && (
+                      <p>
+                        Forecast for {predicted.label} {measure(predicted, forecast.value)} ·{" "}
+                        {checked ? `Measured ${measure(predicted, checked.actual)}` : "Unverified"}
+                      </p>
+                    )}
+                    {(state === "active" || state === "paused") && (
+                      <div className="flex flex-wrap gap-2">
+                        {!shared && !contradicted && (
+                          <Button disabled={!!pending} onClick={() => review(seq, "share")}>
+                            Share lesson
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          disabled={!!pending}
+                          onClick={() => review(seq, "withdraw")}
+                        >
+                          Withdraw
+                        </Button>
+                      </div>
+                    )}
+                  </li>
+                );
+              },
+            )}
+          </ul>
+        </details>
       )}
       {tasks.length > 1 && (
         <details>

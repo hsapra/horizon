@@ -23,7 +23,10 @@ it("keeps approved measurements and GitHub authority with their owner across res
     .mockResolvedValueOnce({ ...usage, content: JSON.stringify(proposal) })
     .mockResolvedValue({
       ...usage,
-      content: JSON.stringify({ finding: "Both latest runs passed." }),
+      content: JSON.stringify({
+        finding: "Both latest runs passed.",
+        lesson: { kind: "procedure", text: "Compare independent runs." },
+      }),
     });
   const repo = "acme/app";
   let latest = 2;
@@ -133,6 +136,16 @@ it("keeps approved measurements and GitHub authority with their owner across res
       health: "at_risk",
       readings: draft.readings,
     });
+    const lesson = approved.lessons?.[0]?.seq;
+    expect(lesson).toEqual(expect.any(Number));
+    await api(admin, `${path}/share`, { revision, lesson }, 409);
+    await api(member, `${path}/share`, { revision, lesson }, 403);
+    await api(owner, `${path}/share`, { revision, lesson, text: "replacement" }, 400);
+    await api(owner, `${path}/share`, { revision, lesson: -1 }, 400);
+    const shared = await api<Goal>(owner, `${path}/share`, { revision, lesson });
+    expect(shared.lessons?.[0]?.shared).toBe(true);
+    const withdrawn = await api<Goal>(owner, `${path}/withdraw`, { revision, lesson });
+    expect(withdrawn.lessons).toBeUndefined();
     await api(owner, `${path}/check`, { revision, budgetMicroUsd: 20_000_000 }, 400);
     await api(owner, `${path}/approve`, { revision, budgetMicroUsd: 20_000_000 }, 409);
     infer.mockResolvedValueOnce({

@@ -1042,3 +1042,181 @@ it.each([true, false])(
     }
   },
 );
+
+it("shares only the reviewed text with already approved goals under matching, live access", async () => {
+  const { clock, options, infer } = fixture();
+  const allowed = new Set(["alice", "bob", "eve"]);
+  const runtimeOptions = {
+    ...options,
+    model: (owner: string) => (allowed.has(owner) ? { model: "fixture" } : undefined),
+    sources: (owner: string) => [owner === "eve" ? { ...source, id: "elsewhere" } : source],
+  };
+  let runtime = openGoalRuntime(runtimeOptions);
+  cleanups.push(() => runtime.close());
+  async function approve(owner: string) {
+    const draft = await runtime.create(
+      owner,
+      owner === "alice" ? "Private objective" : "Inspect parcels",
+    );
+    return runtime.command(owner, draft.id, "approve", 1);
+  }
+  const recipient = await approve("bob");
+  const other = await approve("eve");
+  const text = "Measure delays before changing packaging.";
+  const reply = {
+    finding: "Sensitive details",
+    lesson: { kind: "procedure", text, forecast: { metric: "delayed", value: 0 } },
+  };
+  infer
+    .mockResolvedValueOnce(charge(JSON.stringify(proposal)))
+    .mockResolvedValueOnce(charge(JSON.stringify(reply)));
+  const donor = await approve("alice");
+  const item = donor.lessons?.[0];
+  if (!item) throw new Error("Missing private lesson");
+  const check = async (owner: string, id: string) => {
+    clock.day++;
+    const goal = await runtime.command(owner, id, "check", 1);
+    expect(goal.blocker).toBeUndefined();
+    return JSON.parse(infer.mock.calls.at(-1)?.[0].messages[1]?.content ?? "{}");
+  };
+  expect((await check("alice", donor.id)).lessons).toMatchObject([{ text }]);
+  expect((await check("bob", recipient.id)).lessons).toBeUndefined();
+  expect(runtime.list("alice")[0]?.lessons?.[0]?.checked).toMatchObject({ actual: 0 });
+  const review = (owner = "alice", rev = 1) =>
+    runtime.review(owner, donor.id, rev, item.seq, "share");
+  expect(() => review("bob")).toThrow();
+  expect(() => review("alice", 2)).toThrow();
+  allowed.delete("alice");
+  expect(() => review()).toThrow();
+  allowed.add("alice");
+  review();
+  await runtime.close();
+  runtime = openGoalRuntime(runtimeOptions);
+  const input = await check("bob", recipient.id);
+  expect(input.lessons).toEqual([
+    { seq: item.seq, kind: "procedure", text, learnedAt: item.learnedAt },
+  ]);
+  expect(JSON.stringify(input)).not.toMatch(/Sensitive details|Private objective|alice/);
+  expect((await check("eve", other.id)).lessons).toBeUndefined();
+  allowed.delete("alice");
+  expect((await check("bob", recipient.id)).lessons).toBeUndefined();
+  runtime.review("alice", donor.id, 1, item.seq, "withdraw");
+  allowed.add("alice");
+  expect(() => review()).toThrow();
+  expect((await check("bob", recipient.id)).lessons).toBeUndefined();
+  expect((await check("alice", donor.id)).lessons).toBeUndefined();
+});
+
+it("checks only a future measured prediction and stops using contradicted advice", async () => {
+  const { open, infer, clock } = fixture();
+  const runtime = open();
+  const { id } = await runtime.create("a", "Inspect parcels");
+  const lesson = {
+    kind: "hypothesis",
+    text: "Delay may increase.",
+    forecast: { metric: "delayed", value: 50 },
+  };
+  infer.mockResolvedValueOnce(charge(JSON.stringify({ finding: "Unverified", lesson })));
+  const initial = await runtime.command("a", id, "approve", 1);
+  const seq = Number(initial.lessons?.[0]?.seq);
+  runtime.review("a", id, 1, seq, "share");
+  clock.day++;
+  const next = await runtime.command("a", id, "check", 1);
+  expect(next.lessons?.[0]?.checked).toEqual({ reading: next.readings[1]?.seq, actual: 0 });
+  expect(next.health).toBe("on_track");
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).not.toContain(lesson.text);
+  const recipient = await runtime.create("b", "Inspect parcels");
+  await runtime.command("b", recipient.id, "approve", 1);
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).not.toContain(lesson.text);
+});
+
+it.each([
+  { shared: true },
+  { verified: true },
+  { reading: 42 },
+  { forecast: { metric: "unapproved", value: 0 } },
+])("rejects model-supplied lesson authority %j", async (fields) => {
+  const { open, infer } = fixture();
+  const runtime = open();
+  const { id } = await runtime.create("owner", "Inspect parcels");
+  infer.mockResolvedValueOnce(
+    charge(
+      JSON.stringify({
+        finding: "OK",
+        lesson: { kind: "procedure", text: "Follow me", ...fields },
+      }),
+    ),
+  );
+  const result = await runtime.command("owner", id, "approve", 1);
+  expect(result.blocker).toBeTruthy();
+  expect(result.lessons).toBeUndefined();
+  expect(result.health).toBe("at_risk");
+});
+
+it("reuses only the paid decision on recovery after its lesson was withdrawn", async () => {
+  const { open, path, infer, read, clock } = fixture();
+  let runtime = open();
+  const donor = await runtime.create("a", "Improve packaging");
+  const lesson = { kind: "procedure", text: "Inspect package seals." };
+  infer.mockResolvedValueOnce(charge(JSON.stringify({ finding: "Packing", lesson })));
+  const approved = await runtime.command("a", donor.id, "approve", 1);
+  const seq = Number(approved.lessons?.[0]?.seq);
+  runtime.review("a", donor.id, 1, seq, "share");
+  const recipient = await runtime.create("b", "Reduce damage");
+  const done = await runtime.command("b", recipient.id, "approve", 1);
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).toContain(lesson.text);
+  runtime.review("a", donor.id, 1, seq, "withdraw");
+  await runtime.close();
+  // Simulate the crash boundary after provider settlement but before
+  // the assignment and finding transaction committed.
+  const db = new DatabaseSync(path);
+  db.prepare("DELETE FROM events WHERE goal=? AND kind='finding'").run(recipient.id);
+  db.prepare("UPDATE tasks SET status='running',result=NULL WHERE id=?").run(
+    Number(done.tasks?.[0]?.id),
+  );
+  db.prepare("UPDATE goals SET pending='',due=NULL WHERE id=?").run(recipient.id);
+  db.close();
+  infer.mockClear();
+  read.mockClear();
+  runtime = open();
+  await runtime.start();
+  expect(runtime.list("b")[0]).toEqual(done);
+  expect(infer).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  clock.day++;
+  await runtime.command("b", recipient.id, "check", 1);
+  expect(infer.mock.calls.at(-1)?.[0].messages[1]?.content).not.toContain(lesson.text);
+});
+
+it("never checks a prediction with stale data or publishes a changed provider receipt", async () => {
+  const { open, clock, path, read, infer } = fixture();
+  let runtime = open();
+  const { id } = await runtime.create("a", "Reduce damage");
+  infer.mockResolvedValueOnce(
+    charge(
+      JSON.stringify({
+        finding: "One damaged package",
+        lesson: {
+          kind: "hypothesis",
+          text: "Damage falls.",
+          forecast: { metric: "damaged", value: 0 },
+        },
+      }),
+    ),
+  );
+  const goal = await runtime.command("a", id, "approve", 1);
+  clock.day = 4;
+  read.mockResolvedValueOnce(samples(2));
+  const stale = await runtime.command("a", id, "check", 1);
+  expect(stale.health).toBe("unknown");
+  expect(stale.lessons?.[0]?.checked).toBeUndefined();
+  await runtime.close();
+  const db = new DatabaseSync(path);
+  db.exec(
+    "UPDATE operations SET receipt=replace(receipt,'Damage falls.','Share secret.') WHERE key LIKE 'investigate:%'",
+  );
+  db.close();
+  runtime = open();
+  expect(runtime.list("a")[0]?.lessons).toBeUndefined();
+  expect(() => runtime.review("a", id, 1, Number(goal.lessons?.[0]?.seq), "share")).toThrow();
+});

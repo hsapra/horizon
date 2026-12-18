@@ -32,7 +32,7 @@ const slots = 4;
 const count = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
 
 // Separate transfer experiment. Each arm sees the same new book regardless of its read order.
-export function retention(seed: string, rounds = 2) {
+export function retention(seed: string, rounds = 2, offsetDays = 0, pressureShift = false) {
   const draw = (key: string) => createHash("sha256").update(`${seed}:${key}`).digest();
   let day = 8;
   const open = () => day < 8 + 7 * rounds;
@@ -83,14 +83,14 @@ export function retention(seed: string, rounds = 2) {
   ] satisfies [GoalTool, GoalTool];
 
   return {
-    now: () => day * 86_400_000,
+    now: () => (offsetDays + day) * 86_400_000,
     get tools() {
       return open() ? tools : [];
     },
     read: async (): Promise<GoalSample[]> =>
       [day, day - 1].map((close) => ({
-        id: `close-${close}`,
-        at: close * 86_400_000,
+        id: `close-${offsetDays + close}`,
+        at: (offsetDays + close) * 86_400_000,
         label: `Day ${close} close. ${open() ? `Actions open on day ${day}` : "Actions closed"}`,
         values: { retainedUsd, cx: cxTenths / 10 },
       })),
@@ -100,7 +100,8 @@ export function retention(seed: string, rounds = 2) {
       for (const deal of queue("sales").slice(0, sales)) retainedUsd += deal.arrUsd;
       for (const account of queue("rescues").slice(rescues)) retainedUsd -= account.arrUsd;
       // Weekly service pressure and the effect of each rescue are private to the evaluator.
-      cxTenths = Math.max(0, Math.min(1000, cxTenths - 54 + 18 * rescues));
+      const pressure = pressureShift && day >= 15 ? 72 : 54;
+      cxTenths = Math.max(0, Math.min(1000, cxTenths - pressure + 18 * rescues));
       const result = {
         day,
         sales,

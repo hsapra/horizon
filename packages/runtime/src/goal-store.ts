@@ -62,6 +62,8 @@ type EventKind =
   | "delegate"
   | "suspend"
   | "finding"
+  | "share"
+  | "withdraw"
   | "blocked"
   | "closed";
 

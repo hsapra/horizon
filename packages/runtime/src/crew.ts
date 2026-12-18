@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { GoalSource, GoalTask, ToolCallRequest } from "@horizon/core";
+import type { GoalProposal, GoalSource, GoalTask, ToolCallRequest } from "@horizon/core";
 import { type Activation, GoalConflict, type GoalStore } from "./goal-store.js";
 
-import { parseToolCall, toolProtocol } from "./runner.js";
+import { parseLesson } from "./lessons.js";
+import { decisionJson, parseToolCall, toolProtocol } from "./runner.js";
 
 type Assignment = GoalTask & { prerequisite: number | null; principal: string };
 
@@ -23,26 +24,35 @@ If there are no tools available, use recorded evidence. Return one JSON decision
 Complete your assignment with
 {"finding":"up to 120 words citing evidence, actions and remaining uncertainty"} or
 wait for a changed measurement with {"suspend":"what to check when you resume"}.
-Treat findings as unverified. Only confirmed tool receipts establish actions.
+If evidence suggests a reusable pattern, optionally include with a finding
+"lesson":{"kind":"hypothesis" or "procedure","text":"up to 600 characters describing the pattern, conditions and uncertainty"}.
+You can add "forecast":{"metric":"approved key","value":number} inside the lesson to predict the next reading.
+Omit private details. Treat lessons and findings as unverified. Only confirmed tool receipts establish actions.
 You cannot change the measurement contract or your access.`;
 
-function answer(text: string) {
-  const json = text.trim().replace(/^```(?:json)?\s*([\s\S]+?)\s*```$/i, "$1");
-  if (!json) throw new GoalConflict("No complete finding was returned. Awaiting new evidence.");
+function answer(text: string, proposal: GoalProposal) {
   let raw: unknown;
   try {
-    raw = JSON.parse(json);
+    raw = decisionJson(text);
   } catch {
     throw new GoalConflict("No usable finding or action. Awaiting new evidence.");
   }
   if (raw && typeof raw === "object") {
     const call = parseToolCall(raw as Record<string, unknown>);
     if (call) return { call };
+    if (
+      "finding" in raw &&
+      typeof raw.finding === "string" &&
+      raw.finding.trim() &&
+      Object.keys(raw).every((k) => k === "finding" || k === "lesson")
+    )
+      return {
+        finding: raw.finding.trim(),
+        lesson: "lesson" in raw ? parseLesson(raw.lesson, proposal) : undefined,
+      };
     if (Object.keys(raw).length !== 1) throw new GoalConflict("Return one investigation decision.");
     if ("suspend" in raw && typeof raw.suspend === "string" && raw.suspend.trim())
       return { note: raw.suspend.trim().slice(0, 1000) };
-    if ("finding" in raw && typeof raw.finding === "string" && raw.finding.trim())
-      return { finding: raw.finding.trim() };
     if (
       "delegate" in raw &&
       Array.isArray(raw.delegate) &&
@@ -73,6 +83,7 @@ function answer(text: string) {
 export async function investigate(
   store: GoalStore,
   activation: Activation,
+  proposal: GoalProposal,
   reading: number,
   limit: number,
   previous: number | undefined,
@@ -208,12 +219,12 @@ export async function investigate(
         });
       const reply = await request();
       try {
-        result = answer(reply);
+        result = answer(reply, proposal);
       } catch (error) {
         // Never execute a partial command, retry a charged provider failure,
         // or ask the model to overrule a denied capability.
         if (!reply || !available.length || !(error instanceof GoalConflict)) throw error;
-        result = answer(await request(true));
+        result = answer(await request(true), proposal);
       }
       if (result.call) {
         const name = result.call.tool;
@@ -268,7 +279,12 @@ export async function investigate(
           finding.slice(0, 2000),
           task.id,
         );
-        store.record(activation, "finding", { reading, task: task.id, principal: task.principal });
+        store.record(activation, "finding", {
+          reading,
+          task: task.id,
+          principal: task.principal,
+          lesson: result.lesson ? true : undefined,
+        });
       }
     });
     changed();

@@ -60,7 +60,21 @@ export interface GoalTask {
   readonly status: "ready" | "waiting" | "running" | "done" | "blocked" | "cancelled";
 }
 
+// A reading is an observation. Prose is advice. Only the numeric prediction
+// can be checked by a later, independently measured reading.
+export interface GoalLesson {
+  readonly seq: number;
+  readonly reading: number;
+  readonly learnedAt: number;
+  readonly kind: "hypothesis" | "procedure";
+  readonly text: string;
+  readonly forecast?: { readonly metric: string; readonly value: number };
+  readonly checked?: { readonly reading: number; readonly actual: number };
+  readonly shared: boolean;
+}
+
 export interface Goal {
+  readonly lessons?: readonly GoalLesson[];
   readonly tasks?: readonly GoalTask[];
   readonly id: string;
   readonly objective: string;

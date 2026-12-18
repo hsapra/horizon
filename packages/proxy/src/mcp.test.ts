@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   MCP_PRESETS,
-  createHostSecretVault,
   discoverExecutorTools,
   discoverMcpTools,
   invokeExecutorReadTool,
@@ -46,13 +45,9 @@ describe("Streamable HTTP MCP & Executor discovery", () => {
       "hubspot",
     ]);
 
-    const vault = createHostSecretVault();
-    const secretId = vault.put("linear", "lin_api_secret_123");
-    expect(secretId.startsWith("sec_linear_")).toBe(true);
-
     const tools = await discoverMcpTools(
       "https://mcp.linear.app/mcp",
-      vault.get(secretId),
+      "lin_api_secret_123",
       fakeFetch,
     );
     expect(tools).toHaveLength(2);

@@ -171,6 +171,36 @@ export function requireRole(
   return session;
 }
 
+export function parseConnectionScope(
+  raw: unknown,
+  defaultScope: ConnectionScope,
+): ConnectionScope | null {
+  if (raw === undefined || raw === null || raw === "") return defaultScope;
+  return raw === "service" || raw === "personal" ? raw : null;
+}
+
+export function resolveScopedCaller(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  rawScope: unknown,
+  defaultScope: ConnectionScope,
+  requireAdminForService = true,
+): { readonly scope: ConnectionScope; readonly userId: string } | null {
+  const scope = parseConnectionScope(rawScope, defaultScope);
+  if (!scope) {
+    sendJson(res, 400, { error: "invalid_scope" });
+    return null;
+  }
+  const caller = requireRole(
+    ctx,
+    req,
+    res,
+    scope === "service" && requireAdminForService ? ["admin"] : ["admin", "builder", "member"],
+  );
+  return caller ? { scope, userId: caller.userId } : null;
+}
+
 export function applyCorsHeaders(
   req: IncomingMessage,
   res: ServerResponse,

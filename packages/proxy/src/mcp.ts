@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import type { ToolEffect } from "@horizon/core";
 
 export type ConnectionScope = "service" | "personal";
@@ -41,14 +40,9 @@ export interface ExecutorToolMetadata {
   readonly inputSchema: string;
 }
 
-export const EXECUTOR_META_TOOLS = new Set([
-  "execute",
-  "resume",
-  "call",
-  "skills",
-  "search",
-  "describe",
-]);
+const EXECUTOR_META_TOOLS = new Set(["execute", "resume", "call", "skills", "search", "describe"]);
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_TOOL_RE = /^[a-zA-Z0-9_.-]{1,128}$/;
 
 export const MCP_PRESETS: readonly McpPreset[] = [
   {
@@ -93,40 +87,8 @@ export const MCP_PRESETS: readonly McpPreset[] = [
   },
 ];
 
-export interface HostSecretVault {
-  put(label: string, value: string): string;
-  get(secretId: string): string | undefined;
-  listIds(): readonly string[];
-}
-
-export function createHostSecretVault(): HostSecretVault {
-  const secrets = new Map<string, string>();
-  return {
-    put(label, value) {
-      const slug =
-        label
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "_")
-          .slice(0, 16) || "key";
-      const id = `sec_${slug}_${randomBytes(6).toString("hex")}`;
-      secrets.set(id, value);
-      return id;
-    },
-    get: (id) => secrets.get(id),
-    listIds: () => [...secrets.keys()],
-  };
-}
-
-export function parseConnectionScope(
-  raw: unknown,
-  defaultScope: ConnectionScope,
-): ConnectionScope | null {
-  if (raw === undefined || raw === null || raw === "") return defaultScope;
-  return raw === "service" || raw === "personal" ? raw : null;
-}
-
 interface JsonRpcResponse {
-  readonly result?: Record<string, unknown>;
+  readonly result?: unknown;
   readonly error?: { readonly code?: number; readonly message?: string };
 }
 
@@ -136,24 +98,31 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const authHeader = (token: string | undefined): Record<string, string> =>
   token?.trim() ? { authorization: `Bearer ${token.trim()}` } : {};
 
-function parseMcpBody(rawText: string, contentType: string): JsonRpcResponse {
-  if (!rawText.trim()) return {};
+function isSafeToolName(name: string): boolean {
+  return (
+    SAFE_TOOL_RE.test(name) &&
+    !name.split(".").some((seg) => seg === "" || seg === "." || seg === "..")
+  );
+}
+
+function parseMcpBody(rawText: string, contentType: string): JsonRpcResponse | null {
+  if (!rawText.trim()) return null;
   if (!contentType.includes("text/event-stream")) {
-    return JSON.parse(rawText) as JsonRpcResponse;
+    const parsed: unknown = JSON.parse(rawText);
+    return isRecord(parsed) ? (parsed as JsonRpcResponse) : null;
   }
   for (const line of rawText.split(/\r?\n/)) {
-    const data = line.trim().startsWith("data:") ? line.trim().slice(5).trim() : "";
+    const trimmed = line.trim();
+    const data = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : "";
     if (!data || data === "[DONE]") continue;
     try {
       const parsed: unknown = JSON.parse(data);
       if (isRecord(parsed) && (parsed.result !== undefined || parsed.error !== undefined)) {
         return parsed as JsonRpcResponse;
       }
-    } catch {
-      // Ignore non-JSON SSE keepalives.
-    }
+    } catch {}
   }
-  return {};
+  return null;
 }
 
 async function sendMcpJsonRpc(
@@ -162,9 +131,11 @@ async function sendMcpJsonRpc(
   token: string | undefined,
   fetchImpl: typeof fetch,
   sessionId?: string,
+  expectBody = true,
 ) {
   const res = await fetchImpl(url, {
     method: "POST",
+    redirect: "error",
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
@@ -174,17 +145,31 @@ async function sendMcpJsonRpc(
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8_000),
   });
-  let body: JsonRpcResponse = {};
-  try {
-    body = parseMcpBody(await res.text(), res.headers.get("content-type") ?? "");
-  } catch {
-    body = {};
+  const rawText = await res.text();
+  const contentType = res.headers.get("content-type") ?? "";
+  let body: JsonRpcResponse | null = null;
+  if (expectBody && res.ok) {
+    if (res.status === 202 || res.status === 204) {
+      throw new Error("MCP server returned an empty response.");
+    }
+    try {
+      body = parseMcpBody(rawText, contentType);
+    } catch {
+      throw new Error("MCP server returned invalid JSON.");
+    }
+    if (!body) {
+      throw new Error("MCP server returned an invalid response.");
+    }
+  } else {
+    try {
+      body = parseMcpBody(rawText, contentType);
+    } catch {}
   }
   return {
     ok: res.ok,
     status: res.status,
     sessionId: res.headers.get("mcp-session-id") ?? undefined,
-    body,
+    body: body ?? {},
   };
 }
 
@@ -209,8 +194,10 @@ async function mcpRpcCall(
     },
     token,
     fetchImpl,
-  ).catch(() => undefined);
-  const sessionId = initRes?.ok ? initRes.sessionId : undefined;
+    undefined,
+    false,
+  );
+  const sessionId = initRes.ok ? initRes.sessionId : undefined;
   if (sessionId) {
     await sendMcpJsonRpc(
       url,
@@ -218,7 +205,8 @@ async function mcpRpcCall(
       token,
       fetchImpl,
       sessionId,
-    ).catch(() => undefined);
+      false,
+    );
   }
   const res = await sendMcpJsonRpc(
     url,
@@ -226,10 +214,12 @@ async function mcpRpcCall(
     token,
     fetchImpl,
     sessionId,
+    true,
   );
   if (!res.ok) throw new Error(`MCP server returned HTTP ${res.status}`);
   if (res.body.error) throw new Error(`MCP error: ${res.body.error.message ?? "unknown"}`);
-  return res.body.result ?? {};
+  if (!isRecord(res.body.result)) throw new Error("MCP server returned an invalid result.");
+  return res.body.result;
 }
 
 function formatInputSchema(raw: unknown): string {
@@ -251,9 +241,19 @@ export function parseOrgMcpUrl(
 ): { readonly origin: string; readonly orgSlug: string } | null {
   try {
     const parsed = new URL(urlStr);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
     const match = /^\/org\/([^/]+)\/mcp\/?$/.exec(parsed.pathname);
-    return match?.[1] ? { origin: parsed.origin, orgSlug: decodeURIComponent(match[1]) } : null;
+    if (!match?.[1]) return null;
+    const orgSlug = decodeURIComponent(match[1]);
+    return SAFE_ID_RE.test(orgSlug) ? { origin: parsed.origin, orgSlug } : null;
   } catch {
     return null;
   }
@@ -269,7 +269,9 @@ export function normalizeExecutorToolPath(
   if (dot <= 0 || dot >= body.length - 1) return null;
   const appSlug = body.slice(0, dot).trim();
   const toolName = body.slice(dot + 1).trim();
-  if (!appSlug || !toolName || EXECUTOR_META_TOOLS.has(appSlug)) return null;
+  if (!SAFE_ID_RE.test(appSlug) || !isSafeToolName(toolName) || EXECUTOR_META_TOOLS.has(appSlug)) {
+    return null;
+  }
   return { appSlug, toolName, canonical: `tools.${appSlug}.${toolName}` };
 }
 
@@ -293,7 +295,7 @@ async function fetchExecutorApps(
 ): Promise<readonly { readonly id: string; readonly slug: string }[]> {
   const res = await fetchImpl(
     `${orgUrl.origin}/api/organizations/${encodeURIComponent(orgUrl.orgSlug)}/apps`,
-    { headers: authHeader(token), signal: AbortSignal.timeout(timeoutMs) },
+    { headers: authHeader(token), redirect: "error", signal: AbortSignal.timeout(timeoutMs) },
   );
   if (!res.ok) throw new Error(`Executor apps endpoint returned HTTP ${res.status}`);
   const json: unknown = await res.json();
@@ -304,7 +306,7 @@ async function fetchExecutorApps(
     if (!isRecord(item) || typeof item.id !== "string" || typeof item.slug !== "string") continue;
     const id = item.id.trim();
     const slug = item.slug.trim();
-    if (id && slug) apps.push({ id, slug });
+    if (SAFE_ID_RE.test(id) && SAFE_ID_RE.test(slug)) apps.push({ id, slug });
   }
   return apps;
 }
@@ -345,10 +347,12 @@ export async function discoverExecutorTools(
   const base = `${orgUrl.origin}/api/organizations/${encodeURIComponent(orgUrl.orgSlug)}/apps`;
   for (const app of apps) {
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     for (let page = 0; page < 20; page += 1) {
       const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
       const res = await fetchImpl(`${base}/${encodeURIComponent(app.id)}/tools${qs}`, {
         headers,
+        redirect: "error",
         signal: AbortSignal.timeout(8_000),
       });
       if (res.status === 404 || res.status === 409) break;
@@ -368,7 +372,8 @@ export async function discoverExecutorTools(
         });
       }
       cursor = typeof pageJson.next === "string" && pageJson.next ? pageJson.next : undefined;
-      if (!cursor) break;
+      if (!cursor || seenCursors.has(cursor)) break;
+      seenCursors.add(cursor);
     }
   }
   return discovered;
@@ -391,9 +396,11 @@ export async function lookupExecutorToolMetadata(params: {
     if (!app) return null;
     const res = await fetchImpl(
       `${orgUrl.origin}/api/organizations/${encodeURIComponent(orgUrl.orgSlug)}/apps/${encodeURIComponent(app.id)}/tools/${encodeURIComponent(norm.toolName)}`,
-      { headers: authHeader(params.token), signal: AbortSignal.timeout(5_000) },
+      { headers: authHeader(params.token), redirect: "error", signal: AbortSignal.timeout(5_000) },
     );
-    return res.ok ? parseExecutorToolRecord(app.slug, await res.json()) : null;
+    if (!res.ok) return null;
+    const parsed = parseExecutorToolRecord(app.slug, await res.json());
+    return parsed && parsed.canonical === norm.canonical ? parsed : null;
   } catch {
     return null;
   }
@@ -408,16 +415,15 @@ function unwrapExecutorCallResult(result: Record<string, unknown>): unknown {
       try {
         const parsed: unknown = JSON.parse(text);
         if (isRecord(parsed)) payload = parsed;
-      } catch {
-        // Non-JSON text content.
-      }
+      } catch {}
     }
   }
-  if (!payload) return result;
+  if (!payload || !isRecord(payload.execution)) {
+    throw new Error("Executor returned an unexpected tool response.");
+  }
   if (typeof payload.status === "string" && payload.status !== "completed") {
     throw new Error(`Executor call did not complete (${payload.status}).`);
   }
-  if (!isRecord(payload.execution)) return result;
   const exec = payload.execution;
   if (exec.ok !== true) throw new Error("Executor execution failed.");
   if (
@@ -439,7 +445,7 @@ function unwrapExecutorCallResult(result: Record<string, unknown>): unknown {
     }
     return val.value ?? {};
   }
-  return result;
+  throw new Error("Executor returned an unexpected tool value.");
 }
 
 export async function invokeExecutorReadTool(params: {

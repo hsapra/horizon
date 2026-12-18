@@ -12,7 +12,6 @@ import {
   discoverMcpTools,
   lookupExecutorToolMetadata,
   normalizeExecutorToolPath,
-  parseConnectionScope,
   parseOrgMcpUrl,
 } from "@horizon/proxy";
 import { detectLocalSandboxDriver, generateRemoteRunnerPairing } from "@horizon/sandbox";
@@ -28,7 +27,15 @@ import type { OrgConnectorId } from "../persistence.js";
 import { companyConnectorVaultKey, personalConnectorVaultKey } from "../runner-connectors.js";
 import { roleFromLabel } from "../sessions.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
-import { type RouteContext, readJson, requireRole, sendJson, toStringMap } from "./context.js";
+import {
+  type RouteContext,
+  parseConnectionScope,
+  readJson,
+  requireRole,
+  resolveScopedCaller,
+  sendJson,
+  toStringMap,
+} from "./context.js";
 
 export const SETUP_ADMIN_ID = "usr_admin";
 
@@ -40,27 +47,6 @@ function connectorVaultKey(
   return scope === "service"
     ? companyConnectorVaultKey(connector)
     : personalConnectorVaultKey(userId, connector);
-}
-
-function resolveScopedCaller(
-  ctx: RouteContext,
-  req: IncomingMessage,
-  res: ServerResponse,
-  rawScope: unknown,
-  defaultScope: ConnectionScope,
-): { readonly scope: ConnectionScope; readonly userId: string } | null {
-  const scope = parseConnectionScope(rawScope, defaultScope);
-  if (!scope) {
-    sendJson(res, 400, { error: "invalid_scope" });
-    return null;
-  }
-  const caller = requireRole(
-    ctx,
-    req,
-    res,
-    scope === "service" ? ["admin"] : ["admin", "builder", "member"],
-  );
-  return caller ? { scope, userId: caller.userId } : null;
 }
 
 function resolveConnectorRequest(
@@ -100,8 +86,14 @@ function resolveConnectorRequest(
 
 function isHttpUrl(raw: string): boolean {
   try {
-    const { protocol } = new URL(raw);
-    return protocol === "http:" || protocol === "https:";
+    const parsed = new URL(raw);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username &&
+      !parsed.password &&
+      !parsed.search &&
+      !parsed.hash
+    );
   } catch {
     return false;
   }
@@ -800,7 +792,11 @@ export async function handleMutatingSetupRoutes(
     const result = await testOrgConnector(connector, token, ctx.fetchImpl);
     if (result.healthy) {
       // The owner may have been removed or signed out during the provider check.
-      if (hostLogin && !requireHostOwner()) return true;
+      if (hostLogin) {
+        if (!requireHostOwner()) return true;
+      } else if (!resolveScopedCaller(ctx, req, res, scope, scope)) {
+        return true;
+      }
       ctx.secretVault.setNamed(connectorVaultKey(connector, scope, userId), token);
       if (scope === "service") {
         ctx.setConnectorAccount(connector, result.account);
@@ -901,12 +897,17 @@ export async function handleMutatingSetupRoutes(
       sendJson(res, 400, { error: "invalid_url" });
       return true;
     }
-    if (kind === "executor" && !parseOrgMcpUrl(urlStr)) {
-      sendJson(res, 400, {
-        error: "invalid_executor_url",
-        detail: "Executor URL must end with /org/<slug>/mcp.",
-      });
-      return true;
+    let effectiveUrl = urlStr;
+    if (kind === "executor") {
+      const orgUrl = parseOrgMcpUrl(urlStr);
+      if (!orgUrl) {
+        sendJson(res, 400, {
+          error: "invalid_executor_url",
+          detail: "Executor URL must end with /org/<slug>/mcp.",
+        });
+        return true;
+      }
+      effectiveUrl = `${orgUrl.origin}/org/${encodeURIComponent(orgUrl.orgSlug)}/mcp`;
     }
     const cleanBodyId =
       typeof body.id === "string" ? body.id.trim().replace(/[^a-zA-Z0-9_-]/g, "") : "";
@@ -914,12 +915,11 @@ export async function handleMutatingSetupRoutes(
       preset?.id ??
       (cleanBodyId || (kind === "executor" ? "executor" : `mcp_${randomBytes(4).toString("hex")}`));
     const ownerId = scope === "personal" ? userId : undefined;
-    const existing = ctx.getMcpServers(scope, ownerId);
-    const existingServer = existing.find((s) => s.id === id);
+    const existingServer = ctx.getMcpServers(scope, ownerId).find((s) => s.id === id);
     let token: string | undefined;
     if (typeof body.token === "string") {
       token = body.token.trim() || undefined;
-    } else if (existingServer && existingServer.url === urlStr) {
+    } else if (existingServer && existingServer.url === effectiveUrl) {
       token = readMcpToken(ctx.secretVault, scope, id, ownerId);
     } else if (existingServer?.hasToken) {
       sendJson(res, 400, {
@@ -931,8 +931,9 @@ export async function handleMutatingSetupRoutes(
     try {
       const tools =
         kind === "executor"
-          ? await discoverExecutorTools(urlStr, token, ctx.fetchImpl)
-          : await discoverMcpTools(urlStr, token, ctx.fetchImpl);
+          ? await discoverExecutorTools(effectiveUrl, token, ctx.fetchImpl)
+          : await discoverMcpTools(effectiveUrl, token, ctx.fetchImpl);
+      if (!resolveScopedCaller(ctx, req, res, scope, scope)) return true;
       const vaultKey = mcpVaultKey(scope, id, ownerId);
       if (token) ctx.secretVault.setNamed(vaultKey, token);
       else ctx.secretVault.deleteNamed(vaultKey);
@@ -943,12 +944,13 @@ export async function handleMutatingSetupRoutes(
         scope,
         ...(ownerId ? { ownerUserId: ownerId } : {}),
         logoId: preset?.logoId ?? "mcp",
-        url: urlStr,
+        url: effectiveUrl,
         ...(token ? { hasToken: true } : {}),
         status: "connected",
         tools,
       };
-      ctx.setMcpServers(scope, [...existing.filter((s) => s.id !== id), serverEntry], ownerId);
+      const freshServers = ctx.getMcpServers(scope, ownerId);
+      ctx.setMcpServers(scope, [...freshServers.filter((s) => s.id !== id), serverEntry], ownerId);
       ctx.persist();
       sendJson(res, 201, { ok: true, server: serverEntry });
     } catch (err) {
@@ -1056,14 +1058,29 @@ export async function handleMutatingSetupRoutes(
         enabled: true,
         inputSchema: meta.inputSchema,
       };
+      if (!resolveScopedCaller(ctx, req, res, scope, scope)) return true;
+    }
+    const freshServers = ctx.getMcpServers(scope, ownerId);
+    const freshServer = freshServers.find((s) => s.id === serverId);
+    if (!freshServer) {
+      sendJson(res, 404, { error: "mcp_server_not_found" });
+      return true;
+    }
+    if (freshServer.kind !== "executor" || freshServer.url !== server.url) {
+      sendJson(res, 409, { error: "mcp_server_changed" });
+      return true;
+    }
+    if (!freshServer.tools.some((t) => t.name === norm.canonical)) {
+      sendJson(res, 404, { error: "mcp_tool_not_found" });
+      return true;
     }
     const updatedServer: ConnectedMcpServer = {
-      ...server,
-      tools: server.tools.map((t) => (t.name === norm.canonical ? nextTool : t)),
+      ...freshServer,
+      tools: freshServer.tools.map((t) => (t.name === norm.canonical ? nextTool : t)),
     };
     ctx.setMcpServers(
       scope,
-      servers.map((s) => (s.id === serverId ? updatedServer : s)),
+      freshServers.map((s) => (s.id === serverId ? updatedServer : s)),
       ownerId,
     );
     ctx.persist();
@@ -1077,14 +1094,7 @@ export async function handleMutatingSetupRoutes(
     }
     const body = await readJson(req);
     const raw = typeof body.url === "string" ? body.url.trim().replace(/\/+$/, "") : "";
-    let parsed: URL;
-    try {
-      parsed = new URL(raw);
-    } catch {
-      sendJson(res, 400, { error: "invalid_url" });
-      return true;
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    if (!isHttpUrl(raw)) {
       sendJson(res, 400, { error: "invalid_url" });
       return true;
     }

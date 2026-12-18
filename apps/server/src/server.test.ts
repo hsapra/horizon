@@ -402,7 +402,6 @@ describe("@horizon/server live control plane integration", () => {
     expect(defRes.status).toBe(200);
     expect(cp.getState().defaultSandboxPoolId).toBe(pool.id);
 
-    // Connect Linear MCP preset -> all tools start disabled; non-Executor toggle is rejected
     const mcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
       method: "POST",
       headers: authHeaders(cp.adminToken),

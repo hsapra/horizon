@@ -99,6 +99,7 @@ interface PendingOAuthFlow {
   readonly redirectUri: string;
   readonly scope: OAuthScope;
   readonly userId?: string;
+  readonly initiatedBy?: string;
   readonly teamId?: string;
   readonly label?: string;
   readonly createdAtMs: number;
@@ -139,6 +140,7 @@ export interface OAuthManager {
       readonly services?: readonly OrgConnectorId[];
       readonly scope?: OAuthScope;
       readonly userId?: string;
+      readonly initiatedBy?: string;
       readonly teamId?: string;
       readonly label?: string;
     },
@@ -150,7 +152,16 @@ export interface OAuthManager {
   };
   handleCallback(
     providerId: string,
-    params: { readonly code?: string; readonly state?: string; readonly error?: string },
+    params: {
+      readonly code?: string;
+      readonly state?: string;
+      readonly error?: string;
+      readonly authorize?: (flow: {
+        readonly scope: OAuthScope;
+        readonly userId?: string;
+        readonly initiatedBy?: string;
+      }) => boolean;
+    },
   ): Promise<OAuthCallbackResult>;
   getValidAccessToken(
     connectorId: OrgConnectorId,
@@ -598,6 +609,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
       const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
       const connectorIds = activeServices.map((s) => s.connectorId);
       const label = opts?.label?.trim().slice(0, 32) || undefined;
+      const initiatedBy = opts?.initiatedBy?.trim() || undefined;
       pendingFlows.set(state, {
         providerId: spec.id,
         connectorIds,
@@ -605,6 +617,7 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
         redirectUri,
         scope,
         ...(userId ? { userId } : {}),
+        ...(initiatedBy ? { initiatedBy } : {}),
         ...(teamId ? { teamId } : {}),
         ...(label ? { label } : {}),
         createdAtMs: nowMs(),
@@ -648,6 +661,20 @@ export function createOAuthManager(options: OAuthManagerOptions): OAuthManager {
           ok: false,
           providerId,
           error: "Invalid or expired OAuth state — please try again",
+        };
+      }
+      if (
+        params.authorize &&
+        !params.authorize({
+          scope: pending.scope,
+          ...(pending.userId ? { userId: pending.userId } : {}),
+          ...(pending.initiatedBy ? { initiatedBy: pending.initiatedBy } : {}),
+        })
+      ) {
+        return {
+          ok: false,
+          providerId,
+          error: "Authorization is no longer valid for this account.",
         };
       }
 

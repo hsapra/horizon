@@ -2,9 +2,8 @@ import type { GoalSample, GoalSource } from "@horizon/core";
 import { createGitHubConnectorTools, readWorkflowRuns } from "@horizon/proxy";
 import { GoalConflict, type GoalTool } from "@horizon/runtime";
 import { evidenceReport } from "./evidence-report.js";
-import { type ExecutorToolContext, executorGoalTools } from "./executor-tools.js";
+import { type ExecutorToolContext, checkGoalOwner, executorGoalTools } from "./executor-tools.js";
 import { invokeLiveTool, resolveScopedConnectorSecret } from "./runner-connectors.js";
-import { roleFromLabel } from "./sessions.js";
 
 type SourceContext = ExecutorToolContext;
 
@@ -29,13 +28,6 @@ function isRepo(value: string) {
   return repoName.test(value) && !value.endsWith("/.") && !value.endsWith("/..");
 }
 
-function checkOwner(ctx: SourceContext, owner: string) {
-  const state = ctx.getState();
-  const member = state.orgMembers.find((m) => m.id === owner);
-  if (!member || roleFromLabel(member.role) === "member")
-    throw new GoalConflict("Goal owner no longer has access.");
-}
-
 function missingGitHubError(isPrivate: boolean): GoalConflict {
   return new GoalConflict(
     isPrivate
@@ -50,7 +42,7 @@ export function goalSources(
   context: string,
   isPrivate: boolean,
 ): GoalSource[] {
-  checkOwner(ctx, owner);
+  checkGoalOwner(ctx, owner);
   const choices: GoalSource[] = [];
   const repos = new Set<string>();
   const links = /(?:^|[\s<("'\x60])https:\/\/github\.com\/([^\s>)"'\x60]+)/gi;
@@ -76,7 +68,7 @@ export function goalSources(
 }
 
 function authorize(ctx: SourceContext, owner: string, source: GoalSource, isPrivate: boolean) {
-  checkOwner(ctx, owner);
+  checkGoalOwner(ctx, owner);
   const prefix = [github, githubV1].find((id) => source.id.startsWith(id));
   const repo = prefix && source.id.slice(prefix.length);
   if (!repo || !isRepo(repo)) throw new GoalConflict("Unknown measurement source.");
@@ -92,7 +84,7 @@ export function checkGoalSource(
   isPrivate: boolean,
 ): void {
   if (source) authorize(ctx, owner, source, isPrivate);
-  else checkOwner(ctx, owner);
+  else checkGoalOwner(ctx, owner);
 }
 
 export async function readGoalEvidence(
@@ -174,7 +166,7 @@ export function goalTools(
         },
       };
     });
-  tools.push(...executorGoalTools(ctx, owner, isPrivate));
+  tools.push(...executorGoalTools(ctx, owner, isPrivate, source.tools));
   const image = process.env.HORIZON_REPORT_IMAGE;
   if (image && /^sha256:[a-f0-9]{64}$/.test(image)) tools.push(evidenceReport(source, image));
   return tools;

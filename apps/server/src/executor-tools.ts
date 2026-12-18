@@ -1,3 +1,4 @@
+import type { GoalSource } from "@horizon/core";
 import {
   type ConnectionScope,
   invokeExecutorReadTool,
@@ -48,7 +49,7 @@ function isValidExecutorInput(args: Record<string, unknown>): boolean {
   }
 }
 
-function checkGoalOwner(ctx: ExecutorToolContext, owner: string): void {
+export function checkGoalOwner(ctx: ExecutorToolContext, owner: string): void {
   const member = ctx.getState().orgMembers.find((m) => m.id === owner);
   if (!member || roleFromLabel(member.role) === "member") {
     throw new GoalConflict("Goal owner no longer has access.");
@@ -59,6 +60,7 @@ export function executorGoalTools(
   ctx: ExecutorToolContext,
   owner: string,
   isPrivate: boolean,
+  pinnedTools?: GoalSource["tools"],
 ): GoalTool[] {
   const getMcpServers = ctx.getMcpServers;
   if (!getMcpServers) return [];
@@ -78,7 +80,9 @@ export function executorGoalTools(
       if (!tool.enabled || tool.effect !== "read") continue;
       const norm = normalizeExecutorToolPath(tool.name);
       if (!norm) continue;
-      const goalToolName = `executor.${norm.appSlug}.${norm.toolName}`;
+      const goalToolName = `executor.${server.id}.${norm.appSlug}.${norm.toolName}`;
+      const pinnedScope = pinnedTools?.find((t) => t.tool === goalToolName)?.scope;
+      if (pinnedScope && pinnedScope !== server.scope) continue;
       if (seen.has(goalToolName)) continue;
       seen.add(goalToolName);
 
@@ -112,8 +116,12 @@ export function executorGoalTools(
           if (liveServer.hasToken && !liveToken) {
             throw new GoalConflict("Executor connection token is missing.");
           }
+          const deadline = AbortSignal.timeout(15_000);
           const boundedFetch: typeof fetch = (url, init) =>
-            ctx.fetchImpl(url, { ...init, redirect: "error", signal: AbortSignal.timeout(15_000) });
+            ctx.fetchImpl(url, {
+              ...init,
+              signal: init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline,
+            });
           const liveMeta = await lookupExecutorToolMetadata({
             url: liveServer.url,
             ...(liveToken ? { token: liveToken } : {}),

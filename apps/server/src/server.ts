@@ -8,6 +8,7 @@ import type { ConnectedMcpServer, ConnectionScope } from "@horizon/proxy";
 import { createSandboxProviderRegistry } from "@horizon/sandbox";
 import { type OrgWiki, createOrgWiki } from "@horizon/wiki";
 import { type HostDoctorReport, readGitHubCliToken, runHostDoctor } from "./doctor.js";
+import { readMcpToken } from "./executor-tools.js";
 import { DEFAULT_ORG_MODEL, type OrgModelConfig } from "./llm-adapter.js";
 import { type OAuthManager, createOAuthManager } from "./oauth.js";
 import {
@@ -132,15 +133,26 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
           ]),
         )
       : {};
+  const withLiveHasToken = (
+    servers: readonly ConnectedMcpServer[],
+    scope: ConnectionScope,
+    userId?: string,
+  ): readonly ConnectedMcpServer[] =>
+    servers.map((s) => {
+      const has = Boolean(readMcpToken(secretVault, scope, s.id, userId));
+      if (has === Boolean(s.hasToken)) return s;
+      const { hasToken: _dropped, ...rest } = s;
+      return has ? { ...rest, hasToken: true } : rest;
+    });
   const getMcpServers = (
     scope: ConnectionScope,
     userId?: string,
   ): readonly ConnectedMcpServer[] => {
     if (scope === "service") {
-      return serviceMcpServers;
+      return withLiveHasToken(serviceMcpServers, "service");
     }
     const clean = userId?.trim();
-    return clean ? (mcpServersByUser[clean] ?? []) : [];
+    return clean ? withLiveHasToken(mcpServersByUser[clean] ?? [], "personal", clean) : [];
   };
   const setMcpServers = (
     scope: ConnectionScope,

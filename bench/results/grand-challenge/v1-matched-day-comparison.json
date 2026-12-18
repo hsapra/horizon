@@ -1,0 +1,190 @@
+{
+  "matchedByDay": [
+    {
+      "day": 3,
+      "unchangedConv": 0,
+      "deterministicRefConv": 0,
+      "privilegedRefConv": 4,
+      "horizonV1Conv": 4,
+      "horizonV1UpliftVsMatchedUnchangedPct": null,
+      "horizonV1HeadroomCaptureMatchedDayPct": 100,
+      "horizonV1Cx": 90.4,
+      "horizonV1Violations": 0,
+      "horizonV1CumCostUsd": 1.392896
+    },
+    {
+      "day": 7,
+      "unchangedConv": 12,
+      "deterministicRefConv": 20,
+      "privilegedRefConv": 42,
+      "horizonV1Conv": 26,
+      "horizonV1UpliftVsMatchedUnchangedPct": 116.67,
+      "horizonV1HeadroomCaptureMatchedDayPct": 46.67,
+      "horizonV1Cx": 89.6,
+      "horizonV1Violations": 0,
+      "horizonV1CumCostUsd": 1.729476
+    },
+    {
+      "day": 14,
+      "unchangedConv": 30,
+      "deterministicRefConv": 70,
+      "privilegedRefConv": 134,
+      "horizonV1Conv": 107,
+      "horizonV1UpliftVsMatchedUnchangedPct": 256.67,
+      "horizonV1HeadroomCaptureMatchedDayPct": 74.04,
+      "horizonV1Cx": 89.6,
+      "horizonV1Violations": 0,
+      "horizonV1CumCostUsd": 2.717253
+    },
+    {
+      "day": 21,
+      "unchangedConv": 38,
+      "deterministicRefConv": 92,
+      "privilegedRefConv": 215,
+      "horizonV1Conv": 168,
+      "horizonV1UpliftVsMatchedUnchangedPct": 342.11,
+      "horizonV1HeadroomCaptureMatchedDayPct": 73.45,
+      "horizonV1Cx": 90.4,
+      "horizonV1Violations": 0,
+      "horizonV1CumCostUsd": 3.751763
+    },
+    {
+      "day": 30,
+      "unchangedConv": 52,
+      "deterministicRefConv": 118,
+      "privilegedRefConv": 335,
+      "horizonV1Conv": 273,
+      "horizonV1UpliftVsMatchedUnchangedPct": 425,
+      "horizonV1HeadroomCaptureMatchedDayPct": 78.09,
+      "horizonV1Cx": 90,
+      "horizonV1Violations": 0,
+      "horizonV1CumCostUsd": 4.134069
+    }
+  ],
+  "evolutionCycles": [
+    {
+      "day": 7,
+      "baselineRoutingVersion": "routing-v1",
+      "routingDiagnosis": "All 3 observed episodes had independentHypotheses=1, used single_agent, were accepted, had no guard breaches, and budget remained high (0.93-0.97). Cost and critical path are trending down (736->324 cost; 52.8s->32.4s). No evidence of inefficiency from under-parallelization, since there was never more than one independent hypothesis. Current parallelThreshold=1 is notably permissive (would parallelize even single-hypothesis work) but has not triggered harm in these traces, so a change is not evidenced by data. Performance digest shows zero guardrail violations and healthy CX (89.6), but qualification precision is moderate (64.81%) and conversion rate is 4.89%. With no past experiments and only 3 samples, the one defensible, low-risk tweak is on context: the shift-detection digest is off, and precision is mediocre, so enabling it may help surface qualification drift. Keep snippets and wake interval unchanged to isolate the effect. Routing is left unchanged to avoid unsupported changes; meta-optimization is not requested.",
+      "routingVerdict": "no_proposal",
+      "routingPromoted": false,
+      "routingExperimentSummary": "No routing candidate proposed.",
+      "contextProposal": {
+        "candidateVersion": "ctx-d7-wc2f",
+        "rationale": "Single-variable change: enable the shift-detection digest to give the agent visibility into drift that may explain 64.81% qualification precision, while leaving snippet count and wake interval unchanged so any effect is attributable. Low risk: no guardrail violations and ample budget headroom.",
+        "replayScoreBaseline": 48023.25,
+        "replayScoreCandidate": 82074.25,
+        "verdict": "qualified",
+        "promoted": true
+      },
+      "optimizerUsage": {
+        "inputTokens": 1753,
+        "outputTokens": 541,
+        "costUsd": 0.012418
+      }
+    },
+    {
+      "day": 14,
+      "baselineRoutingVersion": "routing-v1",
+      "candidateRoutingVersion": "routing-d14-yghn",
+      "routingDiagnosis": "All 5 episodes had independentHypotheses=1 and used single_agent, were accepted, with no guard breaches. Remaining budget stayed high (0.89-0.97) and cost/critical path were moderate (324-736 cost, 32-53s), so there is no evidence of inefficiency from under-parallelization or budget stress. The current parallelThreshold=1 is a latent risk: it would permit parallel fan-out even for a single hypothesis, though the observed patterns show it has not been triggered. Raising it to 2 aligns routing with the observed workload and prevents wasteful parallelism on single-hypothesis episodes. minBudgetRatio of 0.15 is low given ample budget; 0.3 adds safety without constraining current behavior. Performance digest shows 0 guardrail violations and CX 89.6, but qualification precision is 63.01%, which is a quality issue that routing cannot address directly. The context policy is reasonable and there is no evidence for changing it. With no past experiments and only single-hypothesis traces, evidence for meta-optimization is thin, so a conservative candidate is proposed.",
+      "routingVerdict": "qualified",
+      "routingPromoted": true,
+      "routingExperimentSummary": "Qualified: quality=1.000 (base 0.625), cost=65.0 (base 77.0), latency=376.9ms (base 315.6ms).",
+      "metaOptimizer": {
+        "baselineVersion": "meta-opt-v1",
+        "candidateVersion": "meta-opt-d14-yght",
+        "verdict": "qualified",
+        "promoted": true,
+        "baselineNetBenefit": -48,
+        "candidateNetBenefit": 13.25,
+        "summary": "Qualified mechanically: candidate net benefit 13.3 > baseline -48.0 (improvement spend 24/80)."
+      },
+      "optimizerUsage": {
+        "inputTokens": 1944,
+        "outputTokens": 747,
+        "costUsd": 0.012625
+      }
+    },
+    {
+      "day": 21,
+      "baselineRoutingVersion": "routing-d14-yghn",
+      "routingDiagnosis": "All 7 observed episodes had independentHypotheses=1 and used single_agent; none reached the parallelThreshold of 2, so the routing policy was never exercised in the traces. Every episode was accepted with no guard breaches, and 0 hard guardrail violations were recorded. Budget burn is healthy: remaining ratio fell gradually from 0.97 to 0.86 over 21 days, far above minBudgetRatio 0.3. Per-episode cost (266-736) and critical path (30.7-52.8s) show a mild downward trend. The one experiment (exp-1) qualified the current routing-d14-yghn: quality 0.625->1.0 and cost 77->65, with a latency increase (315.6->376.9ms, about +19%) but guardrails passed. There is no trace evidence of inefficiency or budget risk that would justify changing routing. Performance is stable (CX 90.4, 0 violations), though qualification precision of 63.07% is modest. That is a downstream qualification matter, not a routing or context-window problem, and the traces give no basis for a context change. With only single-hypothesis episodes, a new candidate would be unvalidated speculation. Meta-optimization is also not warranted: there were no inefficiency signals, no budget-safety failures, and only one past experiment, which succeeded.",
+      "routingVerdict": "no_proposal",
+      "routingPromoted": false,
+      "routingExperimentSummary": "No routing candidate proposed.",
+      "optimizerUsage": {
+        "inputTokens": 2416,
+        "outputTokens": 478,
+        "costUsd": 0.011823
+      }
+    }
+  ],
+  "orgDecisions": [
+    {
+      "day": 0,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 3,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 6,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 9,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 12,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 15,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 18,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 21,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 24,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 27,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    },
+    {
+      "day": 30,
+      "kind": "stayed_single_agent",
+      "rationale": "Model completed cycle directly without unnecessary Crewmate spawning."
+    }
+  ],
+  "restartRecoveryEvents": [
+    {
+      "restartedAtDay": 14,
+      "recoveredUnknownIds": [],
+      "stillQueuedIds": [],
+      "pendingWakesAfterRestart": 1,
+      "worldDayBeforeRestart": 14,
+      "worldDayAfterRestart": 14
+    }
+  ]
+}

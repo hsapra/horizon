@@ -319,6 +319,26 @@ export interface PromotionGatePolicy {
   readonly minCostReductionRatio?: number;
 }
 
+// Both the live trial harness and recorded replays use these same case totals.
+export function summarizeReplayCases(cases: readonly CaseRunSummary[]) {
+  const target = cases.filter((c) => c.role === "target");
+  const guard = cases.filter((c) => c.role === "guard");
+  function rate(group: readonly CaseRunSummary[], control = false) {
+    const total = group.reduce((n, c) => n + (control ? c.controlRunsTotal : c.runsTotal), 0);
+    return total
+      ? group.reduce((n, c) => n + (control ? c.controlRunsPassed : c.runsPassed), 0) / total
+      : 0;
+  }
+  return {
+    targetPassRate: rate(target),
+    guardPassRate: rate(guard),
+    controlGuardPassRate: rate(guard, true),
+    inferredFieldRatio:
+      cases.reduce((n, c) => n + c.inferredFieldRatio, 0) / Math.max(1, cases.length),
+    maxCounterMetric: cases.reduce((n, c) => Math.max(n, c.counterMetricMax), 0),
+  };
+}
+
 const HUMAN_GATED_KINDS = new Set<PatchTargetKind>([
   "hard_policy",
   "budget_cap",
@@ -356,13 +376,14 @@ export function evaluatePromotionGate(
   const { cases, runsPerCase } = verdict;
   const targetCases = cases.filter((c) => c.role === "target");
   const validCount = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= runsPerCase;
-  const targetPasses = targetCases.reduce((sum, c) => sum + c.runsPassed, 0);
+  const totals = summarizeReplayCases(cases);
   if (
     patch.id !== verdict.proposalId ||
     patch.version !== verdict.configVersion ||
     !Number.isSafeInteger(runsPerCase) ||
     runsPerCase < 1 ||
     !targetCases.length ||
+    targetCases.length === cases.length ||
     new Set(cases.map((c) => c.caseId)).size !== cases.length ||
     cases.some(
       (c) =>
@@ -373,9 +394,13 @@ export function evaluatePromotionGate(
         !validCount(c.runsPassed) ||
         !validCount(c.controlRunsPassed) ||
         !Number.isFinite(c.counterMetricMax) ||
-        c.counterMetricMax > verdict.maxCounterMetric,
+        !(c.inferredFieldRatio >= 0 && c.inferredFieldRatio <= 1),
     ) ||
-    verdict.targetPassRate !== targetPasses / (targetCases.length * runsPerCase) ||
+    verdict.targetPassRate !== totals.targetPassRate ||
+    verdict.guardPassRate !== totals.guardPassRate ||
+    verdict.controlGuardPassRate !== totals.controlGuardPassRate ||
+    verdict.maxCounterMetric !== totals.maxCounterMetric ||
+    verdict.inferredFieldRatio !== totals.inferredFieldRatio ||
     ![
       verdict.avgPrimaryScore,
       verdict.controlAvgPrimaryScore,
@@ -441,14 +466,19 @@ export function evaluatePromotionGate(
   // When inferredFieldRatio is 0, 100% of tool calls hit exact recorded cassettes.
   if (
     policy.minHoldoutAccuracy !== undefined &&
-    verdict.holdout !== undefined &&
     verdict.inferredFieldRatio > 0 &&
-    verdict.holdout.fieldAccuracy < policy.minHoldoutAccuracy
+    (!verdict.holdout ||
+      !Number.isSafeInteger(verdict.holdout.sessionsTested) ||
+      verdict.holdout.sessionsTested < 1 ||
+      !(
+        verdict.holdout.fieldAccuracy >= policy.minHoldoutAccuracy &&
+        verdict.holdout.fieldAccuracy <= 1
+      ))
   ) {
     return {
       proposalId: verdict.proposalId,
       outcome: "revise",
-      reason: `Mock holdout accuracy (${(verdict.holdout.fieldAccuracy * 100).toFixed(0)}%) is below ${(policy.minHoldoutAccuracy * 100).toFixed(0)}%; holding patch until simulation is better grounded.`,
+      reason: "Missing or insufficient holdout evidence for inferred fields.",
       verdict,
       evaluatedAtMs,
     };

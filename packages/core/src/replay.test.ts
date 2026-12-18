@@ -52,7 +52,7 @@ function makeVerdict(overrides: Partial<ReplayVerdict> = {}): ReplayVerdict {
     avgCostUsd: 0.04,
     controlAvgCostUsd: 0.04,
     maxCounterMetric: 0.01,
-    inferredFieldRatio: 0.12,
+    inferredFieldRatio: 0.125,
     holdout: {
       sessionsTested: 12,
       fieldAccuracy: 0.91,
@@ -130,6 +130,7 @@ describe("@horizon/core control-arm promotion gate & verdict transition", () => 
     const decision = evaluatePromotionGate(
       { ...SKILL_PATCH, targetKind: "agent", targetPath: "agents/lead.md" },
       makeVerdict({
+        cases: makeVerdict().cases.map((c) => ({ ...c, inferredFieldRatio: 0 })),
         inferredFieldRatio: 0,
         holdout: {
           sessionsTested: 10,
@@ -153,6 +154,10 @@ it("never promotes another version, an incomplete pair or a false summary", () =
     { proposalId: "other" },
     { configVersion: "next" },
     { cases: [] },
+    { cases: [target] },
+    { guardPassRate: 1 },
+    { controlGuardPassRate: 0 },
+    { inferredFieldRatio: 0 },
     { cases: [target, target] },
     { cases: [{ ...target, controlRunsTotal: 0 }] },
     { cases: [{ ...target, runsPassed: 2 }] },
@@ -170,4 +175,14 @@ it("never promotes another version, an incomplete pair or a false summary", () =
       ).outcome,
     ).toBe("revise");
   }
+});
+
+it("requires a measured holdout for inferred evidence when the policy demands one", () => {
+  const verdict = makeVerdict({ holdout: undefined });
+  expect(
+    evaluatePromotionGate(SKILL_PATCH, verdict, {
+      maxAllowedCounterMetric: 0.05,
+      minHoldoutAccuracy: 0.8,
+    }).outcome,
+  ).toBe("revise");
 });

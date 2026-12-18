@@ -1,4 +1,6 @@
 import type {
+  ChatMessage,
+  ChatReply,
   CrewAudience,
   Goal,
   GoalAction,
@@ -473,6 +475,16 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
         revision,
         feedback,
         budgetMicroUsd,
+      }),
+    chat: (input: {
+      readonly message: string;
+      readonly goalId?: string;
+      readonly history: readonly ChatMessage[];
+    }) =>
+      post<ChatReply>("/api/chat", {
+        message: input.message,
+        ...(input.goalId ? { goalId: input.goalId } : {}),
+        history: input.history,
       }),
     setDefaultSandbox: (poolId: string) =>
       post<{ ok: true; defaultSandboxPoolId: string }>("/api/settings/default-sandbox", { poolId }),

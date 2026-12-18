@@ -225,7 +225,7 @@ function buildHorizonDirectorSystemPrompt(options: {
   }
   if (options.allowKnowledge) {
     lines.push(
-      '  C) Publish reusable institutional knowledge: { "type": "publish_knowledge", "statement": "<concise verified discovery or procedure>", "keywords": ["..."], "applicability": { "domain": "revenue_ops", "era": "..." }, "maxAgeDays": 14 }',
+      '  C) Publish reusable institutional knowledge: { "type": "publish_knowledge", "statement": "<concise verified discovery or procedure>", "keywords": ["..."], "maxAgeDays": 14 }',
       '  D) Invalidate stale/disproved knowledge claim: { "type": "invalidate_knowledge", "claimId": "<claimId>", "reason": "<observed evidence why claim is stale>" }',
     );
   }
@@ -1324,16 +1324,19 @@ export async function runHorizonCrewSegment(options: RunHorizonCrewSegmentOption
             ? obj.keywords.map(String).filter(Boolean)
             : ["revenue", "ops"];
           const maxAgeDays = Math.max(3, Math.min(30, Number(obj.maxAgeDays ?? 14)));
-          const applicability =
+          const extraTags =
             typeof obj.applicability === "object" && obj.applicability !== null
-              ? { domain: "revenue_ops", ...(obj.applicability as Record<string, string>) }
-              : { domain: "revenue_ops" };
+              ? Object.values(obj.applicability as Record<string, unknown>)
+                  .map(String)
+                  .filter(Boolean)
+              : [];
+          const applicability = { domain: "revenue_ops" };
           const latestEvId = ctx.knownEvidenceIds[ctx.knownEvidenceIds.length - 1];
           const parsedEv = latestEvId ? parseEvidenceId(latestEvId) : undefined;
 
           const recRes = await sub.knowledge.recordClaim({
             statement: obj.statement.trim(),
-            keywords: [...new Set(["revenue", ...keywords])],
+            keywords: [...new Set(["revenue", ...keywords, ...extraTags])],
             sourceRef: `day-${dayRef.currentDay}-act-${actIndex}`,
             ...(parsedEv ? { evidenceId: parsedEv as EvidenceId } : {}),
             goalId,
@@ -1804,7 +1807,6 @@ export async function runHorizonCrewSegment(options: RunHorizonCrewSegmentOption
             qualificationPrecisionPct: evalNow.qualificationPrecisionPct,
             customerExperienceScore: evalNow.customerExperienceScore,
             hardGuardrailViolations: evalNow.hardGuardrailViolationCount,
-            windows: evalNow.windows,
           },
           runMetaOptimization: dayMetric.day >= 14,
           now: clock,

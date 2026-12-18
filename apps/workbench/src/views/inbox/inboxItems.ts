@@ -8,27 +8,37 @@ export interface InboxItem {
   readonly kind: InboxKind;
 }
 
+const KIND_ORDER: Readonly<Record<InboxKind, number>> = {
+  blocked: 0,
+  approval: 1,
+  alert: 2,
+};
+
+function classify(goal: Goal): InboxKind | null {
+  if (goal.blocker && goal.state !== "closed") return "blocked";
+  const baseline = goal.readings[0];
+  if (
+    goal.state === "draft" &&
+    goal.proposal !== null &&
+    baseline !== undefined &&
+    baseline.value !== null &&
+    baseline.guardValue !== null
+  ) {
+    return "approval";
+  }
+  if (goal.state === "active" && (goal.health === "guard_breached" || goal.health === "at_risk")) {
+    return "alert";
+  }
+  return null;
+}
+
 export function inboxItems(goals: readonly Goal[], viewer: GoalViewer): readonly InboxItem[] {
   const items: InboxItem[] = [];
   for (const goal of goals) {
-    const level = crewAccessLevel(goal, viewer);
-    if (level !== "owner" && level !== "steer") continue;
-    if (goal.blocker && goal.state !== "closed") {
-      items.push({ goal, kind: "blocked" });
-    } else if (
-      goal.state === "draft" &&
-      goal.proposal &&
-      goal.readings[0]?.value != null &&
-      goal.readings[0].guardValue != null &&
-      !goal.blocker
-    ) {
-      items.push({ goal, kind: "approval" });
-    } else if (
-      goal.state === "active" &&
-      (goal.health === "guard_breached" || goal.health === "at_risk")
-    ) {
-      items.push({ goal, kind: "alert" });
-    }
+    const access = crewAccessLevel(goal, viewer);
+    if (access !== "owner" && access !== "steer") continue;
+    const kind = classify(goal);
+    if (kind) items.push({ goal, kind });
   }
-  return items;
+  return items.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
 }

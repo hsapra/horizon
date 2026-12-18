@@ -17,14 +17,14 @@ import { LineChart } from "../../components/LineChart";
 import { INPUT, SelectField } from "../shared/Rows";
 import { CrewAccessPicker } from "./CrewAccessPicker";
 
-const states = {
+export const states = {
   draft: "Draft",
   active: "Active",
   paused: "Paused",
   cancelling: "Stopping",
   closed: "Closed",
 };
-const health = {
+export const health = {
   unknown: "Unverified",
   on_track: "On track",
   at_risk: "At risk",
@@ -36,22 +36,22 @@ const dateOptions = {
   hour: "numeric",
   minute: "2-digit",
 } as const;
-const date = new Intl.DateTimeFormat(undefined, dateOptions);
+export const date = new Intl.DateTimeFormat(undefined, dateOptions);
 const observationTime = new Intl.DateTimeFormat(undefined, { ...dateOptions, second: "2-digit" });
-function usd(amount: number) {
+export function usd(amount: number) {
   const digits = String(amount).padStart(7, "0");
   const fraction = digits.slice(-6).replace(/0+$/, "");
   return `$${digits.slice(0, -6)}${fraction ? `.${fraction}` : ""}`;
 }
-type Metric = GoalSource["metrics"][string];
+export type Metric = GoalSource["metrics"][string];
 const unitSuffix = ({ unit }: Metric) => (unit && unit !== "%" ? ` ${unit}` : unit);
 
-function measure(metric: Metric, value: number | null | undefined) {
+export function measure(metric: Metric, value: number | null | undefined) {
   if (value == null) return "Unknown";
   return `${Number(value.toPrecision(5))}${unitSuffix(metric)}`;
 }
 
-function threshold(metric: Metric, value: number) {
+export function threshold(metric: Metric, value: number) {
   return `${metric.direction === "higher" ? "≥" : "≤"} ${value}${unitSuffix(metric)}`;
 }
 
@@ -529,7 +529,7 @@ export function GoalCard({
   );
 }
 
-function ObservationHistory({
+export function ObservationHistory({
   goal,
   metric,
   guard,

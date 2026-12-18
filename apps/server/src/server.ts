@@ -3,7 +3,11 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { type GlobalEventBus, createGlobalEventBus } from "@horizon/bus";
-import { type HorizonWorkbenchState, createInitialWorkbenchState } from "@horizon/core";
+import {
+  type HorizonWorkbenchState,
+  createInitialWorkbenchState,
+  normalizeTriggerList,
+} from "@horizon/core";
 import {
   type ConnectedMcpServer,
   DEFAULT_CONNECTOR_REGISTRY,
@@ -104,9 +108,31 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
   const fetchImpl = options.fetchImpl ?? fetch;
   const persisted = loadPersistedData(options.dataDir);
 
-  // Clear any stale in-flight workingNow rows left behind by a prior crashed/restarted process.
   let state: HorizonWorkbenchState = persisted?.state
-    ? { ...persisted.state, workingNow: [] }
+    ? {
+        ...persisted.state,
+        workingNow: [],
+        crews: persisted.state.crews.map((crew) =>
+          crew.fleet
+            ? {
+                ...crew,
+                fleet: {
+                  ...crew.fleet,
+                  triggers: normalizeTriggerList(crew.fleet.triggers),
+                  scripts: crew.fleet.scripts.map((s) => ({
+                    ...s,
+                    triggers: normalizeTriggerList(s.triggers),
+                  })),
+                },
+              }
+            : crew,
+        ),
+        metaProposals: persisted.state.metaProposals.map((p) =>
+          p.programTriggers
+            ? { ...p, programTriggers: normalizeTriggerList(p.programTriggers) }
+            : p,
+        ),
+      }
     : createInitialWorkbenchState();
   let orgMeta: PersistedOrgMeta = persisted?.org ?? {
     initialized: false,

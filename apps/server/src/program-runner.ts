@@ -10,6 +10,7 @@ import type {
   WorkItem,
 } from "@horizon/core";
 import {
+  MANUAL_TRIGGER,
   computeNextTriggerFireMs,
   matchEventTrigger,
   normalizeTriggerList,
@@ -41,10 +42,6 @@ export function verifyProgramVersionHash(
   return { ok: true, hash: actualHash };
 }
 
-/**
- * Selects crew-authored FleetPrograms that are due to run right now based on
- * structured schedule intervals/crons, inbound typed events, or active WorkItem stages.
- */
 export function selectDuePrograms(input: {
   readonly crew: Crew;
   readonly nowMs: number;
@@ -389,5 +386,5 @@ export async function executeFleetProgram(input: {
 
 export function normalizeProgramTriggers(raw: unknown): readonly FleetProgramTrigger[] {
   const out = normalizeTriggerList(raw);
-  return out.length > 0 ? out : [{ kind: "event", source: "operator", topic: "manual" }];
+  return out.length > 0 ? out : [MANUAL_TRIGGER];
 }

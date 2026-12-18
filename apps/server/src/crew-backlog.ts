@@ -12,6 +12,7 @@ import {
   type WorkItemStatus,
   type WorkTransitionErrorCode,
   type WorkVerificationReceipt,
+  ensureWaitTriggerIds,
   formatTriggerPlainEnglish,
   isValidWorkItemStatus,
   normalizeTriggerList,
@@ -339,6 +340,9 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
         typeof r.priority === "number" && Number.isFinite(r.priority)
           ? Math.max(1, Math.min(5, Math.round(r.priority)))
           : undefined;
+      const waitTriggers = Array.isArray(r.waitTriggers)
+        ? ensureWaitTriggerIds(id, normalizeTriggerList(r.waitTriggers))
+        : [];
       items.push({
         id,
         title,
@@ -373,9 +377,7 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
         ...(typeof r.waitingOn === "string" && r.waitingOn.trim()
           ? { waitingOn: r.waitingOn.trim() }
           : {}),
-        ...(Array.isArray(r.waitTriggers) && normalizeTriggerList(r.waitTriggers).length > 0
-          ? { waitTriggers: normalizeTriggerList(r.waitTriggers) }
-          : {}),
+        ...(waitTriggers.length > 0 ? { waitTriggers } : {}),
         ...(typeof r.nextAction === "string" && r.nextAction.trim()
           ? { nextAction: r.nextAction.trim() }
           : {}),
@@ -614,10 +616,11 @@ export function upsertBacklogItem(
     input.blocker !== undefined ? input.blocker.trim() || undefined : existing?.blocker;
   const nextWaitingOn =
     input.waitingOn !== undefined ? input.waitingOn.trim() || undefined : existing?.waitingOn;
+  const nextId = existing?.id ?? (input.id?.trim() || makeItemId(title, existingIds));
   const nextWaitTriggers = CLOSED_WORK_ITEM_STATUSES.has(normalizedStatus)
     ? undefined
     : input.waitTriggers !== undefined
-      ? normalizeTriggerList(input.waitTriggers)
+      ? ensureWaitTriggerIds(nextId, normalizeTriggerList(input.waitTriggers))
       : existing?.waitTriggers;
   const nextAction =
     input.nextAction !== undefined ? input.nextAction.trim() || undefined : existing?.nextAction;
@@ -633,7 +636,7 @@ export function upsertBacklogItem(
       : existing?.priority;
 
   const nextItem: WorkItem = {
-    id: existing?.id ?? (input.id?.trim() || makeItemId(title, existingIds)),
+    id: nextId,
     title: existing ? title || existing.title : title,
     status: normalizedStatus,
     ...(nextObjective ? { objective: nextObjective.slice(0, 600) } : {}),

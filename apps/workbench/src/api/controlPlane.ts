@@ -14,7 +14,7 @@ import type {
   RefiningScenario,
   Responsibility,
   SandboxPool,
-  ScheduleTrigger,
+  SavedTimerEntry,
   SessionRecord,
   SessionThread,
   ThreadMessage,
@@ -52,20 +52,9 @@ export type ApiResult<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: ApiError; readonly message?: string };
 
-export interface CrewTimerEntry {
-  readonly crewId: string;
-  readonly workItemId?: string;
-  readonly programId?: string;
-  readonly triggerId: string;
-  readonly trigger: ScheduleTrigger;
-  readonly dueAt: number;
-  readonly runCount?: number;
-  readonly label?: string;
-}
-
 export interface CrewTasksResponse {
   readonly workItems: readonly WorkItem[];
-  readonly timers: readonly CrewTimerEntry[];
+  readonly timers: readonly SavedTimerEntry[];
 }
 
 export interface Health {

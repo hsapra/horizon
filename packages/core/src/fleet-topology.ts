@@ -558,7 +558,6 @@ export function resolveFleetRoute(
     ? input.activeWorkItems.find((item) => item.id === input.focusWorkItemId)
     : undefined;
 
-  // 1. Explicit agent override or focused WorkItem owner
   const targetOwnerId = input.preferredAgentId ?? explicitWorkItem?.ownerRole;
   if (targetOwnerId) {
     const hit =

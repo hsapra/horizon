@@ -23,6 +23,7 @@ import {
   type ToolTransport,
   type TraceEvent,
   evaluatePromotionGate,
+  isManualTrigger,
   memberTeams,
   promoteMetaPatch,
   recordReplayVerdict,
@@ -866,13 +867,7 @@ export async function runTraceReplayedMetaLoop(
   const isAutonomousPythonProgram =
     synth.targetKind === "script" &&
     synth.targetPath.endsWith(".py") &&
-    Boolean(
-      synth.programTriggers?.some(
-        (t) =>
-          t.kind === "schedule" ||
-          (t.kind === "event" && !(t.source === "operator" && t.topic === "manual")),
-      ),
-    );
+    Boolean(synth.programTriggers?.some((t) => t.kind === "schedule" || !isManualTrigger(t)));
   const scheduleProgramTrigger = isAutonomousPythonProgram
     ? synth.programTriggers?.find((t) => t.kind === "schedule")
     : undefined;

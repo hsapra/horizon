@@ -1,7 +1,12 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
-import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
+import {
+  type Crew,
+  type HorizonWorkbenchState,
+  crewStatus,
+  isInternalTriggerSource,
+} from "@horizon/core";
 import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
 import { crewSlug } from "../daemon-helpers.js";
 import { type RouteContext, readJson, readRawBody, requireRole, sendJson } from "./context.js";
@@ -191,6 +196,7 @@ export async function handleWebhookRoutes(
             now,
             { status: "completed", ...(prUrl ? { prUrl } : {}) },
           );
+          ctx.daemon.syncCrewTimers(crew.id);
         } else if (event === "pull_request" && action === "closed" && !prMerged) {
           const summary = `Closed PR without merge${prNumber !== undefined ? ` #${prNumber}` : ""}${repo ? ` (${repo})` : ""}${prTitle ? `: ${prTitle}` : ""}`;
           recordOutcomeEntry(crewDir, {
@@ -510,6 +516,10 @@ export async function handleWebhookRoutes(
       typeof payload.source === "string" && payload.source.trim()
         ? payload.source.trim().toLowerCase()
         : "webhook";
+    if (isInternalTriggerSource(source)) {
+      sendJson(res, 400, { error: "invalid_webhook_source" });
+      return true;
+    }
     const secret =
       ctx.secretVault.getNamed(`webhook:${source}`) ?? ctx.secretVault.getNamed("webhook:generic");
     if (!secret && ctx.getRequireSignedWebhooks()) {

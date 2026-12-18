@@ -108,9 +108,8 @@ export interface EventTrigger {
   readonly source: TriggerSource;
   readonly topic: string;
   readonly entityKey?: string;
-  /** Optional typed payload field filter (exact match or membership in array). */
+  /** Matches payload fields by equality, or by membership when the filter value is an array. */
   readonly filter?: Readonly<Record<string, TriggerFilterValue>>;
-  /** Optional burst-coalescing window in seconds. */
   readonly debounceSec?: number;
 }
 
@@ -124,17 +123,16 @@ export interface ScheduleTriggerBase {
   readonly missedPolicy?: MissedRunPolicy;
   /** Optional ISO-8601 end timestamp; schedule stops firing after this instant. */
   readonly until?: string;
-  /** Optional maximum number of fires before auto-disarming. */
   readonly maxRuns?: number;
 }
 
 export type ScheduleTrigger =
   | (ScheduleTriggerBase & {
-      /** One-off relative delay in seconds (deadlines, retries, follow-ups). */
+      /** One-off relative delay in seconds. */
       readonly after: number;
     })
   | (ScheduleTriggerBase & {
-      /** Fixed recurring interval in seconds (e.g. every 3 days = 259200). */
+      /** Fixed recurring interval in seconds. */
       readonly every: number;
     })
   | (ScheduleTriggerBase & {
@@ -144,8 +142,20 @@ export type ScheduleTrigger =
       readonly tz: string;
     });
 
-/** Single unified trigger union across crews, WorkItems, FleetPrograms, and inbound events. */
 export type FleetProgramTrigger = EventTrigger | ScheduleTrigger;
+
+export interface SavedTimerEntry {
+  readonly crewId: string;
+  readonly workItemId?: string;
+  readonly programId?: string;
+  readonly triggerId: string;
+  readonly trigger: ScheduleTrigger;
+  readonly dueAt: number;
+  readonly runCount?: number;
+  readonly exhausted?: boolean;
+  readonly label?: string;
+  readonly payload?: Readonly<Record<string, unknown>>;
+}
 
 export interface WorkItemWaitSpec {
   readonly workItemId?: string;

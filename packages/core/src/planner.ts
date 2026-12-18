@@ -7,7 +7,7 @@ import {
 import { createCrew } from "./engine.js";
 import { type PersistentAgentMode, buildStarterFleetTopology } from "./fleet-topology.js";
 import type { AgentTier } from "./replay.js";
-import { formatTriggerPlainEnglish } from "./triggers.js";
+import { formatTriggerPlainEnglish, withTriggerLabel } from "./triggers.js";
 import type {
   Crew,
   CrewDomain,
@@ -455,11 +455,11 @@ export function launchCrew(
     },
     fleet: {
       triggers: (plan.triggers && plan.triggers.length > 0 ? plan.triggers : [plan.trigger]).map(
-        (trig, i) => ({
-          ...trig,
-          id: trig.id ?? `${crew.id}/t-${i + 1}`,
-          label: trig.label ?? formatTriggerPlainEnglish(trig),
-        }),
+        (trig, i) =>
+          withTriggerLabel({
+            ...trig,
+            id: trig.id ?? `${crew.id}/t-${i + 1}`,
+          }),
       ),
       scripts: [],
       agents: plan.agents.map((a, i) => ({

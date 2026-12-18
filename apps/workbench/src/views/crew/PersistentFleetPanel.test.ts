@@ -1,10 +1,6 @@
-import { createInitialWorkbenchState } from "@horizon/core";
+import { createInitialWorkbenchState, formatTriggerPlainEnglish } from "@horizon/core";
 import { describe, expect, it } from "vitest";
-import {
-  buildPersistentFleetViewModel,
-  formatProgramTrigger,
-  formatRouteTrigger,
-} from "./PersistentFleetPanel";
+import { buildPersistentFleetViewModel, formatRouteTrigger } from "./PersistentFleetPanel";
 
 describe("PersistentFleetPanel view model", () => {
   it("projects arbitrary-sized persistent fleet topology without clamping agents and attaches routes", () => {
@@ -150,9 +146,9 @@ describe("PersistentFleetPanel view model", () => {
         targetId: "a1",
       }),
     ).toBe("Stage: Measuring outcome");
-    expect(formatProgramTrigger({ kind: "schedule", every: 45 })).toBe("Every 45 seconds");
-    expect(formatProgramTrigger({ kind: "schedule", every: 7200 })).toBe("Every 2 hours");
-    expect(formatProgramTrigger({ kind: "event", source: "operator", topic: "manual" })).toBe(
+    expect(formatTriggerPlainEnglish({ kind: "schedule", every: 45 })).toBe("Every 45 seconds");
+    expect(formatTriggerPlainEnglish({ kind: "schedule", every: 7200 })).toBe("Every 2 hours");
+    expect(formatTriggerPlainEnglish({ kind: "event", source: "operator", topic: "manual" })).toBe(
       "Run manually",
     );
   });

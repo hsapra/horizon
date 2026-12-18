@@ -22,6 +22,7 @@ import {
   deriveCrewSharedTeams,
   normalizeChannelList,
   normalizeCollaboratorIds,
+  normalizeTriggerList,
   removeNudge,
   updateCrewSettings,
 } from "@horizon/core";
@@ -340,9 +341,19 @@ export async function handlePublicCrewRoutes(
   if (method === "GET" && tasksMatch?.[1]) {
     const crewId = decodeURIComponent(tasksMatch[1]);
     const crewDir = join(ctx.dataDir, "crews", crewSlug(crewId));
+    const timers = ctx.daemon
+      .listTimers(crewId)
+      .filter(
+        (t) =>
+          !t.exhausted &&
+          t.triggerId !== "initial_wake" &&
+          !t.triggerId.startsWith("continue:") &&
+          !t.triggerId.startsWith("debounce:") &&
+          !t.triggerId.startsWith("backoff:"),
+      );
     sendJson(res, 200, {
       workItems: readBacklog(crewDir),
-      timers: ctx.daemon.listTimers(crewId),
+      timers,
     });
     return true;
   }
@@ -484,6 +495,18 @@ export async function handleMutatingCrewRoutes(
         : rawCrew.access.surfaces;
     const baseCrew: Crew = {
       ...rawCrew,
+      ...(rawCrew.fleet
+        ? {
+            fleet: {
+              ...rawCrew.fleet,
+              triggers: normalizeTriggerList(rawCrew.fleet.triggers),
+              scripts: rawCrew.fleet.scripts.map((s) => ({
+                ...s,
+                triggers: normalizeTriggerList(s.triggers),
+              })),
+            },
+          }
+        : {}),
       sandboxPoolId: validPoolId,
       ...(ownerId !== undefined ? { ownerId } : {}),
       ...(collaboratorIds !== undefined ? { collaboratorIds } : {}),
@@ -538,9 +561,10 @@ export async function handleMutatingCrewRoutes(
       targetScope: crew.id,
       payload: { name: crew.name, status: crew.status ?? "active" },
     });
-    ctx.daemon.syncCrewTimers(crew.id);
     if (!exists && crew.status !== "paused") {
       ctx.daemon.seedInitialWake(crew.id);
+    } else {
+      ctx.daemon.syncCrewTimers(crew.id);
     }
     sendJson(res, 201, { ok: true, crew });
     return true;
@@ -732,16 +756,7 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const crewId = decodeURIComponent(tickMatch[1]);
-    const session = await ctx.daemon.tickCrew(
-      crewId,
-      {
-        trigger: { kind: "event", source: "operator", topic: "run_now", label: "Run now" },
-        actor: "operator",
-        topic: "operator.run_now",
-        payload: { forced: true },
-      },
-      { force: true },
-    );
+    const session = await ctx.daemon.tickCrew(crewId, undefined, { force: true });
     if (!session) {
       const current = ctx.getState().crews.find((c) => c.id === crewId);
       const dailyCap = current?.dailyBudgetUsd ?? 25;
@@ -792,6 +807,7 @@ export async function handleMutatingCrewRoutes(
     }
     ctx.setState(updateCrewSettings(ctx.getState(), crewId, { status }));
     ctx.persist();
+    ctx.daemon.syncCrewTimers(crewId);
     const revokedCount = status === "paused" ? revokeCrewRuns(ctx, crewId) : 0;
     await ctx.bus.publish({
       topic: "crew.status.changed",

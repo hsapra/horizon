@@ -11,12 +11,12 @@ import {
   draftCrewPlan,
   extractChannels,
   extractDailyBudgetUsd,
-  formatTriggerPlainEnglish,
   normalizeChannelList,
   normalizeCollaboratorIds,
   normalizeTrigger,
   normalizeTriggerList,
   setPlanOwner,
+  withTriggerLabel,
 } from "@horizon/core";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 
@@ -221,16 +221,11 @@ function normalizePlan(
 
   const normalizedTrigger = normalizeTrigger(raw.trigger);
   const normalizedTriggers = normalizeTriggerList(raw.triggers);
-  const effectiveTrigger: FleetProgramTrigger =
-    normalizedTrigger ?? normalizedTriggers[0] ?? fallback.trigger;
-  const triggerWithLabel: FleetProgramTrigger = {
-    ...effectiveTrigger,
-    label: effectiveTrigger.label ?? formatTriggerPlainEnglish(effectiveTrigger),
-  };
+  const triggerWithLabel = withTriggerLabel(
+    normalizedTrigger ?? normalizedTriggers[0] ?? fallback.trigger,
+  );
   const effectiveTriggers: readonly FleetProgramTrigger[] =
-    normalizedTriggers.length > 0
-      ? normalizedTriggers.map((t) => ({ ...t, label: t.label ?? formatTriggerPlainEnglish(t) }))
-      : [triggerWithLabel];
+    normalizedTriggers.length > 0 ? normalizedTriggers.map(withTriggerLabel) : [triggerWithLabel];
 
   const rawScripts = Array.isArray(raw.scripts) ? raw.scripts : [];
   const scripts = rawScripts.flatMap((s) => {
@@ -656,10 +651,7 @@ export async function refineCrewPlanWithModel(
     if (parsed.trigger !== undefined) {
       const nextTrig = normalizeTrigger(parsed.trigger);
       if (nextTrig) {
-        const labeled: FleetProgramTrigger = {
-          ...nextTrig,
-          label: nextTrig.label ?? formatTriggerPlainEnglish(nextTrig),
-        };
+        const labeled = withTriggerLabel(nextTrig);
         next = {
           ...next,
           trigger: labeled,
@@ -668,10 +660,7 @@ export async function refineCrewPlanWithModel(
       }
     }
     if (Array.isArray(parsed.triggers)) {
-      const nextList = normalizeTriggerList(parsed.triggers).map((t) => ({
-        ...t,
-        label: t.label ?? formatTriggerPlainEnglish(t),
-      }));
+      const nextList = normalizeTriggerList(parsed.triggers).map(withTriggerLabel);
       if (nextList.length > 0 && nextList[0]) {
         next = {
           ...next,

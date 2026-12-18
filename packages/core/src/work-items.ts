@@ -113,7 +113,6 @@ export interface WorkItem {
   /** What is preventing progress? */
   readonly blocker?: string;
   readonly waitingOn?: string;
-  /** Typed triggers that wake this task's owner while waiting or blocked. */
   readonly waitTriggers?: readonly FleetProgramTrigger[];
   /** What should happen next? */
   readonly nextAction?: string;

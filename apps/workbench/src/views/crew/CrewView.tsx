@@ -2,6 +2,7 @@ import {
   type Crew,
   type CrewStatus,
   type HorizonWorkbenchState,
+  type SavedTimerEntry,
   type SessionRecord,
   type SessionThread,
   type WorkItem,
@@ -9,7 +10,7 @@ import {
   crewStatus,
 } from "@horizon/core";
 import { useEffect, useState } from "react";
-import type { ControlPlane, CrewTimerEntry } from "../../api/controlPlane";
+import type { ControlPlane } from "../../api/controlPlane";
 import { CrewEmblem, MODE_LABEL } from "../../components/CrewEmblem";
 import { Tabs } from "../../components/Tabs";
 import { CREW_TAB_LABEL, type CrewTab } from "../../shell/route";
@@ -60,12 +61,11 @@ export function CrewView({
 }: CrewViewProps) {
   const [focusSessionId, setFocusSessionId] = useState<string | null>(null);
   const [workItems, setWorkItems] = useState<readonly WorkItem[]>([]);
-  const [timers, setTimers] = useState<readonly CrewTimerEntry[]>([]);
+  const [timers, setTimers] = useState<readonly SavedTimerEntry[]>([]);
   const status = crewStatus(crew);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reload live tasks & timers on crew switch or live SSE updates
   useEffect(() => {
-    if (!api || offline) {
+    if (traceRevision < 0 || !api || offline) {
       setWorkItems([]);
       setTimers([]);
       return;

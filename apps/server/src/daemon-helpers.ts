@@ -907,17 +907,7 @@ export function rollbackMaterializedHarnessPatch(options: {
 }
 
 function uniqueNonEmptyStrings(values: readonly (string | undefined)[]): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const val of values) {
-    const clean = typeof val === "string" ? val.trim() : "";
-    if (!clean || seen.has(clean)) {
-      continue;
-    }
-    seen.add(clean);
-    out.push(clean);
-  }
-  return out;
+  return [...new Set(values.map((v) => v?.trim()).filter((v): v is string => Boolean(v)))];
 }
 
 export function normalizeCrewNudges(nudges: readonly string[] | undefined): readonly string[] {

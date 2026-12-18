@@ -276,7 +276,6 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
     cleanups.push(() => daemon.stop());
 
     await firstRunEntered;
-    // Trigger multiple wakes while Run 1 is still active; coalescing must prevent burst stampedes!
     for (let i = 0; i < 6; i += 1) {
       daemon.wake(crew.id, { force: true });
     }

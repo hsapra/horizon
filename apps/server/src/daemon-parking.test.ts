@@ -476,7 +476,6 @@ describe("Per-WorkItem Waits & Event-Driven Resume Semantics", () => {
         entityKey: questionId,
       }),
     ]);
-    // No retry timer armed while waiting on Inbox
     expect(cp1.daemon.listTimers(targetCrew.id)).toHaveLength(0);
 
     clock += 600_000;
@@ -591,7 +590,6 @@ describe("Per-WorkItem Waits & Event-Driven Resume Semantics", () => {
     expect(bRun).not.toBeNull();
     expect(executed.filter((e) => e.crewId === crewB.id)).toHaveLength(1);
 
-    // Unrelated event does not match wi_a1 waitTriggers -> $0 and no run
     const noMatch = await env.daemon.dispatchEvent({
       source: "github",
       topic: "pull_request",
@@ -602,7 +600,6 @@ describe("Per-WorkItem Waits & Event-Driven Resume Semantics", () => {
     });
     expect(noMatch.wokenCrews).toHaveLength(0);
 
-    // Adding a new actionable task proceeds even though wi_a1 is still waiting
     env.setClock(env.getClock() + 10_000);
     upsertBacklogItem(
       crewADir,
@@ -618,7 +615,6 @@ describe("Per-WorkItem Waits & Event-Driven Resume Semantics", () => {
     const wi2Run = await env.daemon.tickCrew(crewA.id);
     expect(wi2Run).not.toBeNull();
 
-    // Matching event wakes wi_a1 specifically
     const matched = await env.daemon.dispatchEvent({
       source: "github",
       topic: "push",
@@ -896,7 +892,6 @@ describe("Per-WorkItem Waits & Event-Driven Resume Semantics", () => {
     expect(unrelatedRes).toBeNull();
     expect(runs).toBe(2);
     expect(env.daemon.listTimers(crew.id).some((t) => t.triggerId === "backoff:crew")).toBe(true);
-    // wi_b1's Inbox wait trigger remains untouched!
     expect(readBacklog(crewDir).find((i) => i.id === "wi_b1")?.waitTriggers?.[0]).toMatchObject({
       kind: "event",
       source: "inbox",

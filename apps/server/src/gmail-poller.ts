@@ -42,13 +42,31 @@ export interface GmailEventPoller {
   status(): GmailPollerStatus;
 }
 
+function crewAcceptsGmail(crew: HorizonWorkbenchState["crews"][number]): boolean {
+  if (crewStatus(crew) === "paused") {
+    return false;
+  }
+  const hasGmailSurface = crew.access.surfaces.some(
+    (s) => s.toLowerCase().includes("gmail") || s.toLowerCase().includes("email"),
+  );
+  if (hasGmailSurface) {
+    return true;
+  }
+  const hasGmailTrigger = (crew.fleet?.triggers ?? []).some(
+    (t) => t.kind === "event" && t.source === "gmail",
+  );
+  const hasGmailScript = (crew.fleet?.scripts ?? []).some((s) =>
+    (s.triggers ?? []).some((t) => t.kind === "event" && t.source === "gmail"),
+  );
+  return hasGmailTrigger || hasGmailScript;
+}
+
 function matchTeamCrewIds(state: HorizonWorkbenchState, teamId: string): readonly string[] {
   const targetSlug = teamSlug(teamId);
   return state.crews
     .filter(
       (crew) =>
-        crewStatus(crew) !== "paused" &&
-        crew.access.sharedTeams.some((t) => teamSlug(t) === targetSlug),
+        crewAcceptsGmail(crew) && crew.access.sharedTeams.some((t) => teamSlug(t) === targetSlug),
     )
     .map((c) => c.id);
 }
@@ -180,8 +198,6 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
       return { newMessages: 0, historyId: nextHid };
     }
 
-    // Shared org accounts dispatch to any matching crew triggers; team accounts stay scoped to crews in that team;
-    // personal accounts stay scoped to their owner (never waking shared org crews).
     const teamCrewIds =
       acct.scope === "team" && acct.teamId
         ? matchTeamCrewIds(options.getState(), acct.teamId)

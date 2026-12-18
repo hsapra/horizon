@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "ignore": ["node_modules", "dist", "coverage", ".horizon", ".horizon-v2"]
+    "ignore": ["node_modules", "dist", "coverage", ".horizon", ".horizon-v2", "bench/results"]
   },
   "formatter": {
     "enabled": true,

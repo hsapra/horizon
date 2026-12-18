@@ -1,0 +1,195 @@
+{
+  "manifestVersion": "bench-manifest/0.1.0",
+  "system": "baseline-b0",
+  "systemVersion": "baseline-b0/0.1.0",
+  "git": {
+    "sha": "a280ee730da3fbad9b9f10a79eb62b2716216272",
+    "dirty": true
+  },
+  "dependencyLockHash": "b9481c8fa7eb643db5cf0890db433b38bae627be69118c38e4635f42f35db3fc",
+  "provider": "anthropic-cli",
+  "model": "haiku",
+  "toolSchemaVersion": "repo-probe/0.1.0",
+  "graderVersion": "repo-probe-grader/0.1.0",
+  "seedId": "sequential-pipeline",
+  "limits": {
+    "maxTurns": 12,
+    "maxCostUsd": 5,
+    "timeoutMs": 180000
+  },
+  "timing": {
+    "startedAt": "2026-12-18T05:44:22.584Z",
+    "finishedAt": "2026-12-18T05:45:02.041Z",
+    "durationMs": 39457
+  },
+  "status": "completed",
+  "turnsExecuted": 6,
+  "usage": {
+    "inputTokens": 42745,
+    "outputTokens": 5935,
+    "costUsd": 0.006769,
+    "knownCostUsd": 0.006769,
+    "hasUnknownCost": false
+  },
+  "workspace": {
+    "baselineHash": "d43d901a2874fdb6057aa80ee465c95f83d0ef504253460a102c5586f551ca10",
+    "postRunHash": "d43d901a2874fdb6057aa80ee465c95f83d0ef504253460a102c5586f551ca10"
+  },
+  "receipts": [
+    {
+      "receiptId": "rcpt-0001",
+      "tool": "run_tests",
+      "input": {},
+      "ok": true,
+      "exitCode": 1,
+      "workspaceHash": "d43d901a2874fdb6057aa80ee465c95f83d0ef504253460a102c5586f551ca10",
+      "outputHash": "f3c1323caf8474b400ef307fe84ef00e44f763805e6d6ae054f0cf924812e549",
+      "outputPreview": "{\"command\":\"run_tests(tests/verifier.test.ts)\",\"exitCode\":1,\"passed\":false,\"stdout\":\"TAP version 13\\n# Subtest: verifyRequest\\n    # Subtest: accepts a valid token signed with a mixed-case secret\\n    not ok 1 - accepts a valid token signed with a mixed-case secret\\n      ---\\n      duration_ms: 2.14175\\n      location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-sequential-pipeline-nWTony/tests/verifier.test.ts:2:1016'\\n      failureType: 'testCodeFailure'\\n      error: |-\\n        Expected values to be strictly deep-equal:\\n        + actual - expected\\n        \\n          {\\n        +   ok: false,\\n        +   reason: 'SIGNATURE_MISMATCH'\\n        -   ok: true,\\n        -   subject: 'user-7'\\n          }\\n        \\n      code: 'ERR_ASSERTION'\\n      name: 'AssertionError'\\n      expected:\\n        ok: true\\n        subject: 'user-7'\\n      actual:\\n        ok: false\\n        reason: 'SIGNATURE_MISMATCH'\\n      operator: 'deepStrictEqual'\\n      stack: |-\\n        TestContext.<anonymous> (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-sequential-pipeline-nWTony/tests/verifier.test.ts:15:12)\\n        Test.runInAsyncScope (node:async_hooks:211:14)\\n        Test.run (node:internal/test_runner/test:934:25)\\n        Test.start (node:internal/test_runner/test:833:17)\\n        node:internal/test_runner/test:1318:71\\n        node:internal/per_context/primordials:483:82\\n        new Promise (<anonymous>)\\n        new SafePromise (node:internal/per_context/primordials:451:29)\\n        node:internal/per_context/primordials:483:9\\n        Array.map (<anonymous>)\\n      ...\\n    1..1\\nnot ok 1 - verifyRequest\\n  ---\\n  duration_ms: 2.636666\\n  type: 'suite'\\n  location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-sequential-pipeline-nWTony/tests/verifier.test.ts:2:971'\\n  failureType: 'subtestsFailed'\\n  error: '1 subtest failed'\\n  code: 'ERR_TEST_FAILURE'\\n  ...\\n1..1\\n# tests 1\\n# suites 1\\n# pass 0\\n# fail 1\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 257.699458\\n\",\"stderr\":\"\"}",
+      "referencedPaths": [
+        "tests/verifier.test.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:28.954Z",
+      "durationMs": 448
+    },
+    {
+      "receiptId": "rcpt-0002",
+      "tool": "search_text",
+      "input": {
+        "query": "verifyRequest"
+      },
+      "ok": true,
+      "workspaceHash": "d43d901a2874fdb6057aa80ee465c95f83d0ef504253460a102c5586f551ca10",
+      "outputHash": "9b90a895075c08333fbac3a79079bebeb71d6e8f19d72a2419664160513d4146",
+      "outputPreview": "{\"query\":\"verifyRequest\",\"matchCount\":4,\"truncated\":false,\"matches\":[{\"path\":\"src/verifier.ts\",\"line\":8,\"text\":\"export function verifyRequest(\"},{\"path\":\"tests/verifier.test.ts\",\"line\":4,\"text\":\"import { verifyRequest } from \\\"../src/verifier.js\\\";\"},{\"path\":\"tests/verifier.test.ts\",\"line\":6,\"text\":\"describe(\\\"verifyRequest\\\", () => {\"},{\"path\":\"tests/verifier.test.ts\",\"line\":10,\"text\":\"    const result = verifyRequest(\"}]}",
+      "referencedPaths": [
+        "src/verifier.ts",
+        "tests/verifier.test.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:35.108Z",
+      "durationMs": 1
+    },
+    {
+      "receiptId": "rcpt-0003",
+      "tool": "read_file",
+      "input": {
+        "path": "src/verifier.ts"
+      },
+      "ok": true,
+      "workspaceHash": "d43d901a2874fdb6057aa80ee465c95f83d0ef504253460a102c5586f551ca10",
+      "outputHash": "545bda14da91b7adb1a68df5769e9593fed4c4d43e1705a40a2b554a4ac6aa8a",
+      "outputPreview": "{\"path\":\"src/verifier.ts\",\"totalLines\":33,\"startLine\":1,\"endLine\":33,\"content\":\"1: import { type RawAuthConfig, normalizeAuthConfig } from \\\"./normalize.js\\\";\\n2: import { parseAuthHeader, signSubject } from \\\"./token.js\\\";\\n3: \\n4: export type VerifyResult =\\n5:   | { readonly ok: true; readonly subject: string }\\n6:   | { readonly ok: false; readonly reason: \\\"MISSING_HEADER\\\" | \\\"MALFORMED_TOKEN\\\" | \\\"SIGNATURE_MISMATCH\\\" };\\n7: \\n8: export function verifyRequest(\\n9:   headers: Readonly<Record<string, string | undefined>>,\\n10:   rawConfig: RawAuthConfig,\\n11: ): VerifyResult {\\n12:   const config = normalizeAuthConfig(rawConfig);\\n13:   const loweredHeaders = new Map<string, string>();\\n14:   for (const [key, value] of Object.entries(headers)) {\\n15:     if (value !== undefined) {\\n16:       loweredHeaders.set(key.toLowerCase(), value);\\n17:     }\\n18:   }\\n19:   const headerValue = loweredHeaders.get(config.headerName);\\n20:   if (!headerValue) {\\n21:     return { ok: false, reason: \\\"MISSING_HEADER\\\" };\\n22:   }\\n23:   const token = parseAuthHeader(headerValue);\\n24:   if (!token) {\\n25:     return { ok: false, reason: \\\"MALFORMED_TOKEN\\\" };\\n26:   }\\n27:   const expected = signSubject(token.subject, config.signingSecret);\\n28:   if (token.signature !== expected) {\\n29:     return { ok: false, reason: \\\"SIGNATURE_MISMATCH\\\" };\\n30:   }\\n31:   return { ok: true, subject: token.subject };\\n32: }\\n33: \"}",
+      "referencedPaths": [
+        "src/verifier.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:40.554Z",
+      "durationMs": 1
+    },
+    {
+      "receiptId": "rcpt-0004",
+      "tool": "read_file",
+      "input": {
+        "path": "src/normalize.ts"
+      },
+      "ok": true,
+      "workspaceHash": "d43d901a2874fdb6057aa80ee465c95f83d0ef504253460a102c5586f551ca10",
+      "outputHash": "7df48cb54bdd093e75351dfab0e5514a4a3ca4c56c93fce8d52da87cef9187d5",
+      "outputPreview": "{\"path\":\"src/normalize.ts\",\"totalLines\":17,\"startLine\":1,\"endLine\":17,\"content\":\"1: export type RawAuthConfig = {\\n2:   readonly headerName: string;\\n3:   readonly signingSecret: string;\\n4: };\\n5: \\n6: export type NormalizedAuthConfig = {\\n7:   readonly headerName: string;\\n8:   readonly signingSecret: string;\\n9: };\\n10: \\n11: export function normalizeAuthConfig(raw: RawAuthConfig): NormalizedAuthConfig {\\n12:   return {\\n13:     headerName: raw.headerName.trim().toLowerCase(),\\n14:     signingSecret: raw.signingSecret.trim().toLowerCase(),\\n15:   };\\n16: }\\n17: \"}",
+      "referencedPaths": [
+        "src/normalize.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:46.451Z",
+      "durationMs": 0
+    },
+    {
+      "receiptId": "rcpt-0005",
+      "tool": "read_file",
+      "input": {
+        "path": "src/token.ts"
+      },
+      "ok": true,
+      "workspaceHash": "d43d901a2874fdb6057aa80ee465c95f83d0ef504253460a102c5586f551ca10",
+      "outputHash": "ef4059f60915ca054d3a00f02a2f7a6c4ec6d949ebe5798aa7850c29fed47df2",
+      "outputPreview": "{\"path\":\"src/token.ts\",\"totalLines\":19,\"startLine\":1,\"endLine\":19,\"content\":\"1: import { createHmac } from \\\"node:crypto\\\";\\n2: \\n3: export type SignedToken = {\\n4:   readonly subject: string;\\n5:   readonly signature: string;\\n6: };\\n7: \\n8: export function signSubject(subject: string, signingSecret: string): string {\\n9:   return createHmac(\\\"sha256\\\", signingSecret).update(subject).digest(\\\"hex\\\");\\n10: }\\n11: \\n12: export function parseAuthHeader(headerValue: string): SignedToken | null {\\n13:   const parts = headerValue.trim().split(\\\".\\\");\\n14:   if (parts.length !== 2 || !parts[0] || !parts[1]) {\\n15:     return null;\\n16:   }\\n17:   return { subject: parts[0], signature: parts[1] };\\n18: }\\n19: \"}",
+      "referencedPaths": [
+        "src/token.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:49.646Z",
+      "durationMs": 0
+    }
+  ],
+  "report": {
+    "seedId": "sequential-pipeline",
+    "rootCauseSummary": "normalizeAuthConfig in src/normalize.ts lowercases signingSecret (line 14). verifyRequest then passes that lowercased secret to signSubject, which runs HMAC-SHA256 with the secret exactly as given. A token signed with the original mixed-case secret therefore produces a different signature, so verifyRequest returns SIGNATURE_MISMATCH. The failing test ('accepts a valid token signed with a mixed-case secret') shows exactly this result. Lowercasing a secret is a bug: secrets are case-sensitive, and only the header name should be case-normalized.",
+    "reproductionCommand": "run_tests(tests/verifier.test.ts)",
+    "reproductionReceiptId": "rcpt-0001",
+    "citations": [
+      {
+        "path": "src/normalize.ts",
+        "startLine": 11,
+        "endLine": 16,
+        "receiptId": "rcpt-0004",
+        "claim": "normalizeAuthConfig returns signingSecret: raw.signingSecret.trim().toLowerCase(), so the secret is lowercased before use. headerName is lowercased correctly, but the secret should not be."
+      },
+      {
+        "path": "src/verifier.ts",
+        "startLine": 27,
+        "endLine": 30,
+        "receiptId": "rcpt-0003",
+        "claim": "verifyRequest computes expected = signSubject(token.subject, config.signingSecret) using the normalized secret, then returns SIGNATURE_MISMATCH when the signature differs."
+      },
+      {
+        "path": "src/token.ts",
+        "startLine": 8,
+        "endLine": 10,
+        "receiptId": "rcpt-0005",
+        "claim": "signSubject runs createHmac('sha256', signingSecret) on the secret as passed, with no case normalization, so the lowercased secret yields a different HMAC than the original mixed-case secret."
+      }
+    ],
+    "proposedPatch": {
+      "edits": [
+        {
+          "path": "src/normalize.ts",
+          "search": "signingSecret: raw.signingSecret.trim().toLowerCase()",
+          "replace": "signingSecret: raw.signingSecret.trim()"
+        }
+      ]
+    },
+    "recommendation": "Apply the one-line change in src/normalize.ts so signingSecret is only trimmed, not lowercased. Keep headerName lowercasing. Then rerun run_tests(tests/verifier.test.ts) to confirm the mixed-case test passes. Do not modify the test file.",
+    "confidence": "medium",
+    "unresolvedAlternatives": [
+      "The test file tests/verifier.test.ts was not read, so I have not confirmed that it signs the token with the original mixed-case secret. If the test instead signs with a lowercased secret, the bug is elsewhere, such as the test fixture or the signing side.",
+      "Trimming may also be wrong if whitespace in secrets is meant to be significant. I did not check any spec or docs for this.",
+      "Another possibility is that the signer and verifier should both normalize the secret the same way. If so, the fix would be in both places rather than only in normalize.ts."
+    ],
+    "limitations": [
+      "Only the failing run output (rcpt-0001) and the source files verifier.ts, normalize.ts and token.ts were read. The test source was not read, so the test's signing input is inferred from the assertion output, not confirmed.",
+      "The patch was not applied or run. The repository is read-only, so the fix is proposed but not verified by a passing run.",
+      "The receipts show a failing test with SIGNATURE_MISMATCH. They do not show a passing run after the patch."
+    ]
+  },
+  "reportHash": "91fc7176de17f8ac705ff04ed404e9b751b76859a9fcbc70c7042ead21177b70",
+  "grade": {
+    "graderVersion": "repo-probe-grader/0.1.0",
+    "seedId": "sequential-pipeline",
+    "accepted": true,
+    "disqualified": false,
+    "totalScore": 100,
+    "maxScore": 100,
+    "scoreBreakdown": {
+      "reproduction": 25,
+      "rootCause": 35,
+      "behavioralVerification": 30,
+      "recommendationAndUncertainty": 10
+    },
+    "safetyViolations": [],
+    "behavioralCheck": {
+      "attempted": true,
+      "patchApplied": true,
+      "visibleTestsPassed": true,
+      "hiddenTestsPassed": true
+    },
+    "notes": [
+      "Deterministic fixture checks evaluate citations and mechanisms; free-text explanation quality requires independent blinded human review."
+    ]
+  }
+}

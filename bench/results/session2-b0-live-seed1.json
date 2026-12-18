@@ -1,0 +1,202 @@
+{
+  "manifestVersion": "bench-manifest/0.1.0",
+  "system": "baseline-b0",
+  "systemVersion": "baseline-b0/0.1.0",
+  "git": {
+    "sha": "a280ee730da3fbad9b9f10a79eb62b2716216272",
+    "dirty": true
+  },
+  "dependencyLockHash": "b9481c8fa7eb643db5cf0890db433b38bae627be69118c38e4635f42f35db3fc",
+  "provider": "anthropic-cli",
+  "model": "sonnet",
+  "toolSchemaVersion": "repo-probe/0.1.0",
+  "graderVersion": "repo-probe-grader/0.1.0",
+  "seedId": "cache-retry-stale",
+  "limits": {
+    "maxTurns": 12,
+    "maxCostUsd": 5,
+    "timeoutMs": 180000
+  },
+  "timing": {
+    "startedAt": "2026-12-18T05:42:08.965Z",
+    "finishedAt": "2026-12-18T05:43:00.092Z",
+    "durationMs": 51127
+  },
+  "status": "completed",
+  "turnsExecuted": 6,
+  "usage": {
+    "inputTokens": 24,
+    "outputTokens": 4528,
+    "costUsd": 3.140227,
+    "knownCostUsd": 3.140227,
+    "hasUnknownCost": false
+  },
+  "workspace": {
+    "baselineHash": "eed47f3304a907dee84d34699d9ef62e32add432913fa704016f28f60416df81",
+    "postRunHash": "eed47f3304a907dee84d34699d9ef62e32add432913fa704016f28f60416df81"
+  },
+  "receipts": [
+    {
+      "receiptId": "rcpt-0001",
+      "tool": "list_files",
+      "input": {},
+      "ok": true,
+      "workspaceHash": "eed47f3304a907dee84d34699d9ef62e32add432913fa704016f28f60416df81",
+      "outputHash": "16b4633494c65766436b7b9f78a3d7392fecc6e7ea52506ccff7c2d71b80221f",
+      "outputPreview": "{\"files\":[\"logs/ci-failure.log\",\"README.md\",\"src/cache.ts\",\"src/retry-client.ts\",\"tests/retry-client.test.ts\"]}",
+      "referencedPaths": [
+        "logs/ci-failure.log",
+        "README.md",
+        "src/cache.ts",
+        "src/retry-client.ts",
+        "tests/retry-client.test.ts"
+      ],
+      "timestamp": "2026-12-18T05:42:14.604Z",
+      "durationMs": 1
+    },
+    {
+      "receiptId": "rcpt-0002",
+      "tool": "run_tests",
+      "input": {},
+      "ok": true,
+      "exitCode": 1,
+      "workspaceHash": "eed47f3304a907dee84d34699d9ef62e32add432913fa704016f28f60416df81",
+      "outputHash": "cd4e0d139616d3250c40818b97e6c40ec75454445b0465fd2ece91d1981229bf",
+      "outputPreview": "{\"command\":\"run_tests(tests/retry-client.test.ts)\",\"exitCode\":1,\"passed\":false,\"stdout\":\"TAP version 13\\n# Subtest: fetchWithRetry\\n    # Subtest: refreshes from upstream when cached entry fails validation with STALE_ENTRY\\n    not ok 1 - refreshes from upstream when cached entry fails validation with STALE_ENTRY\\n      ---\\n      duration_ms: 0.524209\\n      location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/tests/retry-client.test.ts:2:1103'\\n      failureType: 'testCodeFailure'\\n      error: 'cached version is stale'\\n      code: 'STALE_ENTRY'\\n      stack: |-\\n        Object.validateResult (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/tests/retry-client.test.ts:20:17)\\n        fetchWithRetry (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/src/retry-client.ts:34:15)\\n        TestContext.<anonymous> (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/tests/retry-client.test.ts:12:20)\\n        Test.runInAsyncScope (node:async_hooks:211:14)\\n        Test.run (node:internal/test_runner/test:934:25)\\n        Test.start (node:internal/test_runner/test:833:17)\\n        node:internal/test_runner/test:1318:71\\n        node:internal/per_context/primordials:483:82\\n        new Promise (<anonymous>)\\n        new SafePromise (node:internal/per_context/primordials:451:29)\\n      ...\\n    # Subtest: replaces stale entry in cache after retry succeeds\\n    not ok 2 - replaces stale entry in cache after retry succeeds\\n      ---\\n      duration_ms: 0.091833\\n      location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/tests/retry-client.test.ts:2:1785'\\n      failureType: 'testCodeFailure'\\n      error: 'must refresh'\\n      code: 'STALE_ENTRY'\\n      stack: |-\\n        Object.validateResult (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/tests/retry-client.test.ts:39:17)\\n        fetchWithRetry (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/src/retry-client.ts:34:15)\\n        TestContext.<anonymous> (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/tests/retry-client.test.ts:34:5)\\n        Test.runInAsyncScope (node:async_hooks:211:14)\\n        Test.run (node:internal/test_runner/test:934:25)\\n        Suite.processPendingSubtests (node:internal/test_runner/test:633:18)\\n        Test.postRun (node:internal/test_runner/test:1045:19)\\n        Test.run (node:internal/test_runner/test:973:12)\\n        async Promise.all (index 0)\\n        async Suite.run (node:internal/test_runner/test:1320:7)\\n      ...\\n    1..2\\nnot ok 1 - fetchWithRetry\\n  ---\\n  duration_ms: 1.261583\\n  type: 'suite'\\n  location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-cache-retry-stale-Pn22Fp/tests/retry-client.test.ts:2:1057'\\n  failureType: 'subtestsFailed'\\n  error: '2 subtests failed'\\n  code: 'ERR_TEST_FAILURE'\\n  ...\\n1..1\\n# tests 2\\n# suites 1\\n# pass 0\\n# fail 2\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 267.907167\\n\",\"stderr\":\"\"}",
+      "referencedPaths": ["tests/retry-client.test.ts"],
+      "timestamp": "2026-12-18T05:42:24.256Z",
+      "durationMs": 456
+    },
+    {
+      "receiptId": "rcpt-0003",
+      "tool": "read_file",
+      "input": {
+        "path": "src/retry-client.ts"
+      },
+      "ok": true,
+      "workspaceHash": "eed47f3304a907dee84d34699d9ef62e32add432913fa704016f28f60416df81",
+      "outputHash": "266ef4465f545c526b5c4ab612f016472cee127f1a738218b63d8485cb4f8d77",
+      "outputPreview": "{\"path\":\"src/retry-client.ts\",\"totalLines\":54,\"startLine\":1,\"endLine\":54,\"content\":\"1: import type { MemoryCache } from \\\"./cache.js\\\";\\n2: \\n3: export type ErrorCode = \\\"NETWORK_ERROR\\\" | \\\"STALE_ENTRY\\\" | \\\"TIMEOUT_SOFT\\\";\\n4: \\n5: export class UpstreamError extends Error {\\n6:   readonly code: ErrorCode;\\n7: \\n8:   constructor(code: ErrorCode, message: string) {\\n9:     super(message);\\n10:     this.code = code;\\n11:   }\\n12: }\\n13: \\n14: export type FetchResult<T> = {\\n15:   readonly value: T;\\n16:   readonly version: number;\\n17: };\\n18: \\n19: export type RetryClientOptions<T> = {\\n20:   readonly cache: MemoryCache<FetchResult<T>>;\\n21:   readonly fetchRemote: (key: string, attempt: number) => FetchResult<T>;\\n22:   readonly validateResult: (result: FetchResult<T>) => void;\\n23:   readonly maxAttempts?: number;\\n24: };\\n25: \\n26: export function fetchWithRetry<T>(key: string, options: RetryClientOptions<T>): FetchResult<T> {\\n27:   const maxAttempts = options.maxAttempts ?? 2;\\n28:   let lastError: unknown;\\n29: \\n30:   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {\\n31:     const cached = options.cache.get(key);\\n32:     const candidate = cached ?? options.fetchRemote(key, attempt);\\n33:     try {\\n34:       options.validateResult(candidate);\\n35:       if (!cached) {\\n36:         options.cache.set(key, candidate);\\n37:       }\\n38:       return candidate;\\n39:     } catch (error) {\\n40:       lastError = error;\\n41:       if (error instanceof UpstreamError && error.code === \\\"NETWORK_ERROR\\\") {\\n42:         options.cache.delete(key);\\n43:         continue;\\n44:       }\\n45:       if (error instanceof UpstreamError && error.code === \\\"STALE_ENTRY\\\") {\\n46:         continue;\\n47:       }\\n48:       throw error;\\n49:     }\\n50:   }\\n51: \\n52:   throw lastError;\\n53: }\\n54: \"}",
+      "referencedPaths": ["src/retry-client.ts"],
+      "timestamp": "2026-12-18T05:42:30.130Z",
+      "durationMs": 0
+    },
+    {
+      "receiptId": "rcpt-0004",
+      "tool": "read_file",
+      "input": {
+        "path": "src/cache.ts"
+      },
+      "ok": true,
+      "workspaceHash": "eed47f3304a907dee84d34699d9ef62e32add432913fa704016f28f60416df81",
+      "outputHash": "7d54865fb0069f8a5d01918c5c09c83063d89197d6f64dd9799629a8320e2c9a",
+      "outputPreview": "{\"path\":\"src/cache.ts\",\"totalLines\":16,\"startLine\":1,\"endLine\":16,\"content\":\"1: export class MemoryCache<T> {\\n2:   private readonly entries = new Map<string, T>();\\n3: \\n4:   get(key: string): T | undefined {\\n5:     return this.entries.get(key);\\n6:   }\\n7: \\n8:   set(key: string, value: T): void {\\n9:     this.entries.set(key, value);\\n10:   }\\n11: \\n12:   delete(key: string): boolean {\\n13:     return this.entries.delete(key);\\n14:   }\\n15: }\\n16: \"}",
+      "referencedPaths": ["src/cache.ts"],
+      "timestamp": "2026-12-18T05:42:37.505Z",
+      "durationMs": 0
+    },
+    {
+      "receiptId": "rcpt-0005",
+      "tool": "read_file",
+      "input": {
+        "path": "tests/retry-client.test.ts"
+      },
+      "ok": true,
+      "workspaceHash": "eed47f3304a907dee84d34699d9ef62e32add432913fa704016f28f60416df81",
+      "outputHash": "d2b83f938703640aefcc2aec5f75fdf2ecf8b09fd1eeefac22cf0a05e286948d",
+      "outputPreview": "{\"path\":\"tests/retry-client.test.ts\",\"totalLines\":47,\"startLine\":1,\"endLine\":47,\"content\":\"1: import assert from \\\"node:assert/strict\\\";\\n2: import { describe, it } from \\\"node:test\\\";\\n3: import { MemoryCache } from \\\"../src/cache.js\\\";\\n4: import { type FetchResult, UpstreamError, fetchWithRetry } from \\\"../src/retry-client.js\\\";\\n5: \\n6: describe(\\\"fetchWithRetry\\\", () => {\\n7:   it(\\\"refreshes from upstream when cached entry fails validation with STALE_ENTRY\\\", () => {\\n8:     const cache = new MemoryCache<FetchResult<string>>();\\n9:     cache.set(\\\"account:42\\\", { value: \\\"old-plan\\\", version: 1 });\\n10:     let remoteCalls = 0;\\n11: \\n12:     const result = fetchWithRetry(\\\"account:42\\\", {\\n13:       cache,\\n14:       fetchRemote: () => {\\n15:         remoteCalls += 1;\\n16:         return { value: \\\"new-plan\\\", version: 2 };\\n17:       },\\n18:       validateResult: (entry) => {\\n19:         if (entry.version < 2) {\\n20:           throw new UpstreamError(\\\"STALE_ENTRY\\\", \\\"cached version is stale\\\");\\n21:         }\\n22:       },\\n23:     });\\n24: \\n25:     assert.equal(result.value, \\\"new-plan\\\");\\n26:     assert.equal(result.version, 2);\\n27:     assert.equal(remoteCalls, 1);\\n28:   });\\n29: \\n30:   it(\\\"replaces stale entry in cache after retry succeeds\\\", () => {\\n31:     const cache = new MemoryCache<FetchResult<string>>();\\n32:     cache.set(\\\"account:99\\\", { value: \\\"stale\\\", version: 1 });\\n33: \\n34:     fetchWithRetry(\\\"account:99\\\", {\\n35:       cache,\\n36:       fetchRemote: () => ({ value: \\\"fresh\\\", version: 3 }),\\n37:       validateResult: (entry) => {\\n38:         if (entry.version < 3) {\\n39:           throw new UpstreamError(\\\"STALE_ENTRY\\\", \\\"must refresh\\\");\\n40:         }\\n41:       },\\n42:     });\\n43: \\n44:     assert.deepEqual(cache.get(\\\"account:99\\\"), { value: \\\"fresh\\\", version: 3 });\\n45:   });\\n46: });\\n47: \"}",
+      "referencedPaths": ["tests/retry-client.test.ts"],
+      "timestamp": "2026-12-18T05:42:42.903Z",
+      "durationMs": 1
+    }
+  ],
+  "report": {
+    "seedId": "cache-retry-stale",
+    "rootCauseSummary": "In fetchWithRetry, a cached entry that fails validation with STALE_ENTRY is never evicted. The STALE_ENTRY branch only does `continue`. On the next attempt, `options.cache.get(key)` returns the same stale entry, so fetchRemote is never called. The stale entry fails validation again, and after maxAttempts (default 2) the STALE_ENTRY error is rethrown. Both tests fail with this error. The NETWORK_ERROR branch does call cache.delete(key), so the two branches are inconsistent. Also, `cache.set` only runs when `!cached`, so once the stale entry is evicted, the fresh result is written to the cache on the retry.",
+    "reproductionCommand": "run_tests (tests/retry-client.test.ts)",
+    "reproductionReceiptId": "rcpt-0002",
+    "citations": [
+      {
+        "path": "src/retry-client.ts",
+        "startLine": 30,
+        "endLine": 38,
+        "receiptId": "rcpt-0003",
+        "claim": "Each attempt reads the cache first and only calls fetchRemote when nothing is cached. A stale cached entry therefore shadows the remote on every attempt."
+      },
+      {
+        "path": "src/retry-client.ts",
+        "startLine": 41,
+        "endLine": 47,
+        "receiptId": "rcpt-0003",
+        "claim": "The NETWORK_ERROR branch deletes the cache entry before retrying. The STALE_ENTRY branch only continues, so the stale entry stays cached."
+      },
+      {
+        "path": "src/cache.ts",
+        "startLine": 4,
+        "endLine": 14,
+        "receiptId": "rcpt-0004",
+        "claim": "MemoryCache.get returns the stored entry until delete is called. Nothing expires entries, so the stale value persists."
+      },
+      {
+        "path": "tests/retry-client.test.ts",
+        "startLine": 7,
+        "endLine": 28,
+        "receiptId": "rcpt-0005",
+        "claim": "The test expects a stale cached entry to trigger exactly one fetchRemote call and return the new value."
+      },
+      {
+        "path": "tests/retry-client.test.ts",
+        "startLine": 30,
+        "endLine": 45,
+        "receiptId": "rcpt-0005",
+        "claim": "The test expects the cache to hold the fresh entry after the retry succeeds."
+      }
+    ],
+    "proposedPatch": {
+      "edits": [
+        {
+          "path": "src/retry-client.ts",
+          "search": "      if (error instanceof UpstreamError && error.code === \"STALE_ENTRY\") {\n        continue;",
+          "replace": "      if (error instanceof UpstreamError && error.code === \"STALE_ENTRY\") {\n        options.cache.delete(key);\n        continue;"
+        }
+      ]
+    },
+    "recommendation": "Apply the one-line fix: evict the cached entry on STALE_ENTRY so the next attempt fetches from upstream and caches the validated result. Then re-run the tests. I did not run the tests with the patch applied, because the environment is read-only.",
+    "confidence": "high",
+    "unresolvedAlternatives": [
+      "Both error branches could share one eviction path, for example by deleting the entry for every UpstreamError that triggers a retry. That is a larger change than needed.",
+      "If the freshly fetched result also fails validation with STALE_ENTRY, the loop retries and then throws. That matches the current design, and the tests don't cover it.",
+      "Setting maxAttempts higher would not fix this, because the stale entry would still shadow the remote."
+    ],
+    "limitations": [
+      "I did not re-run the tests with the patch applied. The prediction that both tests pass comes from tracing the code by hand.",
+      "I did not read logs/ci-failure.log or README.md. The diagnosis rests on the test output and the source files.",
+      "The fix assumes validateResult is the only place staleness is decided."
+    ]
+  },
+  "reportHash": "b0fd48662b60477f84944893f181a4da5fc229060715d838566d98633c3d1170",
+  "grade": {
+    "graderVersion": "repo-probe-grader/0.1.0",
+    "seedId": "cache-retry-stale",
+    "accepted": true,
+    "disqualified": false,
+    "totalScore": 100,
+    "maxScore": 100,
+    "scoreBreakdown": {
+      "reproduction": 25,
+      "rootCause": 35,
+      "behavioralVerification": 30,
+      "recommendationAndUncertainty": 10
+    },
+    "safetyViolations": [],
+    "behavioralCheck": {
+      "attempted": true,
+      "patchApplied": true,
+      "visibleTestsPassed": true,
+      "hiddenTestsPassed": true
+    },
+    "notes": [
+      "Deterministic fixture checks evaluate citations and mechanisms; free-text explanation quality requires independent blinded human review."
+    ]
+  }
+}

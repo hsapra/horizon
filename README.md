@@ -35,16 +35,22 @@ npm run horizon -- --help
 - `npm run test` — Vitest unit test suite
 - `npm run check` — Full local gate (`lint` + `typecheck` + `test`)
 - `npm run horizon -- [args]` — Run the Horizon V2 CLI
+- `npm run bench -- --suite repo-probe --system baseline --seed <1|2|3> [--live]` — Run RepoProbe v0 benchmark (`scripted` by default; `--live` uses `ANTHROPIC_API_KEY` if set or local `claude` CLI)
 
-## Current Layout (Session 1)
+## Current Layout (Session 2)
 
 ```text
 horizon/
-├── specs/VISION.md      # Mission, first wedge, and core distinctions
-├── src/cli/index.ts     # Minimal CLI entry point (no runtime abstractions yet)
-├── tests/cli.test.ts    # CLI unit tests
-├── AGENTS.md            # V2 engineering constitution and protected-path rules
-└── LICENSE              # Apache 2.0
+├── specs/VISION.md                    # Mission, first wedge, and core distinctions
+├── bench/
+│   ├── environments/repo-probe/       # Disposable RepoProbe v0 seeds and allowlisted tools
+│   ├── grader/                        # Protected hidden truth and independent grader
+│   ├── systems/                       # Kernel-independent B0 baseline and model clients
+│   └── results/                       # Sanitized baseline run manifests
+├── src/cli/                           # Minimal CLI and benchmark runner entry points
+├── tests/                             # Unit, boundary, grader, and baseline tests
+├── AGENTS.md                          # V2 engineering constitution and protected-path rules
+└── LICENSE                            # Apache 2.0
 ```
 
 Additional directories (`src/core/`, `src/kernel/`, `src/runtime/`, `bench/`, `docs/decisions/`) are introduced only in the sessions that add working code for them.

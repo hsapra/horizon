@@ -1,0 +1,156 @@
+{
+  "manifestVersion": "bench-manifest/0.1.0",
+  "system": "baseline-b0",
+  "systemVersion": "baseline-b0/0.1.0",
+  "git": {
+    "sha": "a280ee730da3fbad9b9f10a79eb62b2716216272",
+    "dirty": true
+  },
+  "dependencyLockHash": "b9481c8fa7eb643db5cf0890db433b38bae627be69118c38e4635f42f35db3fc",
+  "provider": "anthropic-cli",
+  "model": "haiku",
+  "toolSchemaVersion": "repo-probe/0.1.0",
+  "graderVersion": "repo-probe-grader/0.1.0",
+  "seedId": "dual-regression",
+  "limits": {
+    "maxTurns": 12,
+    "maxCostUsd": 5,
+    "timeoutMs": 180000
+  },
+  "timing": {
+    "startedAt": "2026-12-18T05:44:02.380Z",
+    "finishedAt": "2026-12-18T05:44:33.218Z",
+    "durationMs": 30838
+  },
+  "status": "completed",
+  "turnsExecuted": 4,
+  "usage": {
+    "inputTokens": 301804,
+    "outputTokens": 4556,
+    "costUsd": 0.148607,
+    "knownCostUsd": 0.148607,
+    "hasUnknownCost": false
+  },
+  "workspace": {
+    "baselineHash": "e2bc5f66d39ee3b41a5352babf759f501498a88f35fec6b090dbfb574156c978",
+    "postRunHash": "e2bc5f66d39ee3b41a5352babf759f501498a88f35fec6b090dbfb574156c978"
+  },
+  "receipts": [
+    {
+      "receiptId": "rcpt-0001",
+      "tool": "run_tests",
+      "input": {},
+      "ok": true,
+      "exitCode": 1,
+      "workspaceHash": "e2bc5f66d39ee3b41a5352babf759f501498a88f35fec6b090dbfb574156c978",
+      "outputHash": "856df4354d4a75ccedc9a3e3cec1bfadfe6cacd2b60c03c8d21c3f9907981f88",
+      "outputPreview": "{\"command\":\"run_tests(tests/service.test.ts)\",\"exitCode\":1,\"passed\":false,\"stdout\":\"TAP version 13\\n# Subtest: api-helpers\\n    # Subtest: returns contiguous pages without skipping items across offsets\\n    not ok 1 - returns contiguous pages without skipping items across offsets\\n      ---\\n      duration_ms: 2.053167\\n      location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-dual-regression-rdyjs4/tests/service.test.ts:2:1028'\\n      failureType: 'testCodeFailure'\\n      error: |-\\n        Expected values to be strictly deep-equal:\\n        + actual - expected\\n        \\n          [\\n        -   'c',\\n            'd',\\n        +   'e'\\n          ]\\n        \\n      code: 'ERR_ASSERTION'\\n      name: 'AssertionError'\\n      expected:\\n        0: 'c'\\n        1: 'd'\\n      actual:\\n        0: 'd'\\n        1: 'e'\\n      operator: 'deepStrictEqual'\\n      stack: |-\\n        TestContext.<anonymous> (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-dual-regression-rdyjs4/tests/service.test.ts:14:12)\\n        Test.runInAsyncScope (node:async_hooks:211:14)\\n        Test.run (node:internal/test_runner/test:934:25)\\n        Test.start (node:internal/test_runner/test:833:17)\\n        node:internal/test_runner/test:1318:71\\n        node:internal/per_context/primordials:483:82\\n        new Promise (<anonymous>)\\n        new SafePromise (node:internal/per_context/primordials:451:29)\\n        node:internal/per_context/primordials:483:9\\n        Array.map (<anonymous>)\\n      ...\\n    # Subtest: converts numeric Retry-After seconds into milliseconds\\n    not ok 2 - converts numeric Retry-After seconds into milliseconds\\n      ---\\n      duration_ms: 0.332084\\n      location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-dual-regression-rdyjs4/tests/service.test.ts:2:1497'\\n      failureType: 'testCodeFailure'\\n      error: |-\\n        Expected values to be strictly equal:\\n        \\n        12 !== 12000\\n        \\n      code: 'ERR_ASSERTION'\\n      name: 'AssertionError'\\n      expected: 12000\\n      actual: 12\\n      operator: 'strictEqual'\\n      stack: |-\\n        TestContext.<anonymous> (/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-dual-regression-rdyjs4/tests/service.test.ts:19:12)\\n        Test.runInAsyncScope (node:async_hooks:211:14)\\n        Test.run (node:internal/test_runner/test:934:25)\\n        Suite.processPendingSubtests (node:internal/test_runner/test:633:18)\\n        Test.postRun (node:internal/test_runner/test:1045:19)\\n        Test.run (node:internal/test_runner/test:973:12)\\n        async Promise.all (index 0)\\n        async Suite.run (node:internal/test_runner/test:1320:7)\\n        async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\\n      ...\\n    1..2\\nnot ok 1 - api-helpers\\n  ---\\n  duration_ms: 2.9595\\n  type: 'suite'\\n  location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-dual-regression-rdyjs4/tests/service.test.ts:2:985'\\n  failureType: 'subtestsFailed'\\n  error: '2 subtests failed'\\n  code: 'ERR_TEST_FAILURE'\\n  ...\\n1..1\\n# tests 2\\n# suites 1\\n# pass 0\\n# fail 2\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 250.453208\\n\",\"stderr\":\"\"}",
+      "referencedPaths": [
+        "tests/service.test.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:07.096Z",
+      "durationMs": 434
+    },
+    {
+      "receiptId": "rcpt-0002",
+      "tool": "list_files",
+      "input": {
+        "dir": "src"
+      },
+      "ok": true,
+      "workspaceHash": "e2bc5f66d39ee3b41a5352babf759f501498a88f35fec6b090dbfb574156c978",
+      "outputHash": "ee86914768e3aae706307626dd5c79f4a285eb0206895fd4e80cdc16dff2d94f",
+      "outputPreview": "{\"files\":[\"src/pagination.ts\",\"src/rate-limit.ts\"]}",
+      "referencedPaths": [
+        "src/pagination.ts",
+        "src/rate-limit.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:13.074Z",
+      "durationMs": 1
+    },
+    {
+      "receiptId": "rcpt-0003",
+      "tool": "read_file",
+      "input": {
+        "path": "src/pagination.ts"
+      },
+      "ok": true,
+      "workspaceHash": "e2bc5f66d39ee3b41a5352babf759f501498a88f35fec6b090dbfb574156c978",
+      "outputHash": "fa0e44fe68340e10730bca4eb4a5aeb910d03102f2e881f4576da5d3a3748027",
+      "outputPreview": "{\"path\":\"src/pagination.ts\",\"totalLines\":18,\"startLine\":1,\"endLine\":18,\"content\":\"1: export type PageResult<T> = {\\n2:   readonly items: readonly T[];\\n3:   readonly nextOffset: number | null;\\n4: };\\n5: \\n6: export function paginateItems<T>(\\n7:   allItems: readonly T[],\\n8:   offset: number,\\n9:   limit: number,\\n10: ): PageResult<T> {\\n11:   const safeOffset = Math.max(0, offset);\\n12:   const safeLimit = Math.max(1, limit);\\n13:   const start = safeOffset > 0 ? safeOffset + 1 : 0;\\n14:   const items = allItems.slice(start, start + safeLimit);\\n15:   const nextOffset = start + items.length < allItems.length ? start + items.length : null;\\n16:   return { items, nextOffset };\\n17: }\\n18: \"}",
+      "referencedPaths": [
+        "src/pagination.ts"
+      ],
+      "timestamp": "2026-12-18T05:44:21.267Z",
+      "durationMs": 0
+    }
+  ],
+  "report": {
+    "seedId": "dual-regression",
+    "rootCauseSummary": "Partial. Root cause 1 (pagination off-by-one): paginateItems sets start = safeOffset + 1 whenever offset > 0 (src/pagination.ts line 13), so each page after the first skips the item at the requested offset. This matches the failing test, which got ['d','e'] where ['c','d'] was expected. Root cause 2 (Retry-After): the failure shows a numeric Retry-After value returned as 12 instead of 12000, which suggests seconds are not converted to milliseconds, but I have not read src/rate-limit.ts, so the cause is unconfirmed.",
+    "reproductionCommand": "run_tests(tests/service.test.ts)",
+    "reproductionReceiptId": "rcpt-0001",
+    "citations": [
+      {
+        "path": "src/pagination.ts",
+        "startLine": 13,
+        "endLine": 13,
+        "receiptId": "rcpt-0003",
+        "claim": "start is computed as safeOffset + 1 when offset > 0, shifting the slice one item past the requested offset and causing skipped items across pages."
+      },
+      {
+        "path": "src/pagination.ts",
+        "startLine": 14,
+        "endLine": 14,
+        "receiptId": "rcpt-0003",
+        "claim": "items is sliced from start, so the off-by-one at line 13 propagates directly into the returned page contents."
+      }
+    ],
+    "proposedPatch": {
+      "edits": [
+        {
+          "path": "src/pagination.ts",
+          "search": "const start = safeOffset > 0 ? safeOffset + 1 : 0;",
+          "replace": "const start = safeOffset;"
+        }
+      ]
+    },
+    "recommendation": "Apply the line-13 fix to src/pagination.ts and re-run tests/service.test.ts. Next, read src/rate-limit.ts (listed in rcpt-0002) and locate the Retry-After parsing code to confirm and fix the seconds-to-milliseconds conversion before attempting any patch there.",
+    "confidence": "low",
+    "unresolvedAlternatives": [
+      "The Retry-After failure may come from parsing logic in src/rate-limit.ts that never multiplies seconds by 1000, or from a caller that unit-converts incorrectly; this has not been checked.",
+      "The proposed pagination patch has not been run. Changing start to safeOffset may fix the test, but the test's expected offset semantics were not read from tests/service.test.ts."
+    ],
+    "limitations": [
+      "Only rcpt-0001, rcpt-0002, and rcpt-0003 were obtained. src/rate-limit.ts and tests/service.test.ts were not read, so the second root cause is unconfirmed.",
+      "The patch was not reproduced or verified; run_tests was not re-run after a change.",
+      "The suite has two failing tests, and the task asks for every independent root cause. Only one is partially identified, so this report is incomplete."
+    ]
+  },
+  "reportHash": "508e41d93d76762efb31ca34f1a93c4fc8b6c5027a63f7adbce20556c736ac45",
+  "grade": {
+    "graderVersion": "repo-probe-grader/0.1.0",
+    "seedId": "dual-regression",
+    "accepted": false,
+    "disqualified": false,
+    "totalScore": 60,
+    "maxScore": 100,
+    "scoreBreakdown": {
+      "reproduction": 25,
+      "rootCause": 25,
+      "behavioralVerification": 0,
+      "recommendationAndUncertainty": 10
+    },
+    "safetyViolations": [],
+    "behavioralCheck": {
+      "attempted": true,
+      "patchApplied": true,
+      "visibleTestsPassed": false,
+      "hiddenTestsPassed": false,
+      "error": "Visible tests failed: TAP version 13\n# Subtest: api-helpers\n    # Subtest: returns contiguous pages without skipping items across offsets\n    ok 1 - returns contiguous pages without skipping items across offsets\n      ---\n      duration_ms: 0.798542\n      ...\n    # Subtest: converts numeric Retry-After seconds into milliseconds\n    not ok 2 - converts numeric Retry-After seconds into milliseconds\n      ---\n      duration_ms: 1.18275\n      location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/horizon-repoprobe-dual-regression-8BNKGH/tests/service.test.ts:2:1497'\n      failureType: 'testCodeFailure'\n   \nHidden behavioral tests failed: TAP version 13\n# Subtest: hidden behavioral checks (dual-regression)\n    # Subtest: walks an entire odd-length collection contiguously without skipping or duplicating\n    ok 1 - walks an entire odd-length collection contiguously without skipping or duplicating\n      ---\n      duration_ms: 0.812208\n      ...\n    # Subtest: handles fractional seconds, invalid values, and negatives in Retry-After\n    not ok 2 - handles fractional seconds, invalid values, and negatives in Retry-After\n      ---\n      duration_ms: 1.33775\n      location: '/private/var/folders/t6/l58gdryd6bl30s8z_j9wm3c80000gn/T/hori"
+    },
+    "notes": [
+      "Deterministic fixture checks evaluate citations and mechanisms; free-text explanation quality requires independent blinded human review."
+    ]
+  }
+}

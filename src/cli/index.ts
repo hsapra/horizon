@@ -14,6 +14,7 @@ const HELP_TEXT = [
   "",
   "Usage:",
   "  npm run horizon -- [--help | --version]",
+  "  npm run bench -- --suite repo-probe --system baseline --seed <1|2|3> [--live]",
   "",
   "Options:",
   "  -h, --help     Show this help message",

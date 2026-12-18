@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "npm run lint && npm run typecheck && npm run test",
-    "horizon": "tsx src/cli/index.ts"
+    "horizon": "tsx src/cli/index.ts",
+    "bench": "tsx src/cli/bench.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "1.9.4",

@@ -17,16 +17,6 @@ interface AccessEntry {
   readonly level: EntryLevel;
 }
 
-export function hasSharedAudience(
-  viewers: CrewAudience | undefined,
-  editors: CrewAudience | undefined,
-  ownerId?: string,
-): boolean {
-  return Boolean(
-    normalizeCrewAudience(viewers, ownerId) || normalizeCrewAudience(editors, ownerId),
-  );
-}
-
 const everyoneEntry = (level: EntryLevel): AccessEntry => ({
   key: "everyone",
   kind: "everyone",
@@ -111,6 +101,7 @@ export function CrewAccessPicker({
   teams,
   ownerId,
   disabled = false,
+  showScope = true,
   onChange,
 }: {
   readonly viewers: CrewAudience | undefined;
@@ -119,6 +110,7 @@ export function CrewAccessPicker({
   readonly teams: readonly string[];
   readonly ownerId?: string;
   readonly disabled?: boolean;
+  readonly showScope?: boolean;
   readonly onChange: (next: {
     readonly viewers: CrewAudience | undefined;
     readonly editors: CrewAudience | undefined;
@@ -157,9 +149,11 @@ export function CrewAccessPicker({
     <div className="space-y-2.5">
       <div className="flex items-center justify-between gap-2 text-[13px]">
         <span className="font-medium text-[var(--ink)]">Access</span>
-        <span className="text-[12.5px] text-[var(--muted)]">
-          {entries.length === 0 ? "Private" : "Shared"}
-        </span>
+        {showScope ? (
+          <span className="text-[12.5px] text-[var(--muted)]">
+            {entries.length === 0 ? "Private" : "Shared"}
+          </span>
+        ) : null}
       </div>
       <SelectField
         aria-label="Add people or teams"
@@ -201,9 +195,11 @@ export function CrewAccessPicker({
               key={entry.key}
               className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px]"
             >
-              <div className="min-w-0 flex-1">
+              <div className="flex min-w-[10rem] flex-1 flex-wrap items-baseline gap-x-1.5">
                 <span className="font-medium text-[var(--ink)]">{entry.label}</span>
-                <span className="ml-1.5 text-[12px] text-[var(--muted)]">{entry.detail}</span>
+                <span className="text-[12px] text-[var(--muted)] [overflow-wrap:break-word]">
+                  {entry.detail}
+                </span>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 <SelectField

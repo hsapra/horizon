@@ -3,8 +3,8 @@ import { createGitHubConnectorTools, readWorkflowRuns } from "@horizon/proxy";
 import { GoalConflict, type GoalTool } from "@horizon/runtime";
 import { evidenceReport } from "./evidence-report.js";
 import { type ExecutorToolContext, executorGoalTools } from "./executor-tools.js";
-import { roleFromLabel } from "./routes/org.js";
 import { invokeLiveTool, resolveScopedConnectorSecret } from "./runner-connectors.js";
+import { roleFromLabel } from "./sessions.js";
 
 type SourceContext = ExecutorToolContext;
 

@@ -5,7 +5,6 @@ export type CrewAccessLevel = "owner" | "steer" | "read" | "none";
 export interface CrewAccessPerson {
   readonly userId: string;
   readonly teams: readonly string[];
-  readonly role: string;
 }
 
 export type GoalAccessTarget = Pick<Goal, "owner" | "viewers" | "editors">;
@@ -19,7 +18,7 @@ export function teamSlug(team: string): string {
 }
 
 export function normalizeCrewAudience(
-  audience: CrewAudience | undefined,
+  audience: CrewAudience | null | undefined,
   ownerId?: string,
 ): CrewAudience | undefined {
   if (!audience) return undefined;
@@ -65,19 +64,9 @@ function matchesAudience(
   });
 }
 
-function hasOtherReader(audience: CrewAudience | undefined, ownerId: string): boolean {
-  if (!audience) return false;
-  if (audience.everyone === true) return true;
-  if (audience.teams.some((t) => teamSlug(t).length > 0)) return true;
-  return audience.memberIds.some((id) => {
-    const clean = id.trim();
-    return clean.length > 0 && clean !== ownerId;
-  });
-}
-
 export function isPrivateCrew(goal: GoalAccessTarget): boolean {
   const owner = goal.owner?.trim() ?? "";
-  return !hasOtherReader(goal.viewers, owner) && !hasOtherReader(goal.editors, owner);
+  return !normalizeCrewAudience(goal.viewers, owner) && !normalizeCrewAudience(goal.editors, owner);
 }
 
 export function crewAccessLevel(goal: GoalAccessTarget, person: CrewAccessPerson): CrewAccessLevel {

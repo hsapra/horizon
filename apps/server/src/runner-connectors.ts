@@ -29,7 +29,6 @@ export function resolveScopedConnectorSecret(
 }
 
 // The goal runtime authorizes the tool and fixes its source before this read.
-// Shared goals use company credentials only; private goals prefer personal then company.
 export async function invokeLiveTool(params: {
   readonly def: RpcToolDefinition;
   readonly runId: string;

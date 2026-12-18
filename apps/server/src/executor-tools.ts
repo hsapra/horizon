@@ -6,8 +6,8 @@ import {
 } from "@horizon/proxy";
 import { GoalConflict, type GoalTool } from "@horizon/runtime";
 import type { RouteContext } from "./routes/context.js";
-import { roleFromLabel } from "./routes/org.js";
 import { companyConnectorVaultKey, personalConnectorVaultKey } from "./runner-connectors.js";
+import { roleFromLabel } from "./sessions.js";
 import type { EncryptedHostVault } from "./vault.js";
 
 export type ExecutorToolContext = Pick<RouteContext, "getState" | "secretVault" | "fetchImpl"> &

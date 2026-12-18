@@ -16,8 +16,6 @@ import {
   sendJson,
 } from "./context.js";
 
-export { roleFromLabel };
-
 function roleLabelFor(role: SessionRole): string {
   return role === "admin" ? "Org Admin" : role === "builder" ? "Crew Builder" : "Team Member";
 }

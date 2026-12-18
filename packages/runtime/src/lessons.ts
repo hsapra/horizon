@@ -111,20 +111,19 @@ export function reviewLesson(
   task: Activation,
   seq: number,
   action: "share" | "withdraw",
-  actor?: string,
+  actor: string,
 ) {
   const goal = store.view(task);
   const item = lessons(store, goal).find((l) => l.seq === seq);
   if (!item || !goal.source || (action !== "share" && action !== "withdraw"))
     throw new GoalConflict("Unknown lesson.");
-  if (action === "withdraw")
-    return store.record(task, action, { lesson: seq, ...(actor ? { actor } : {}) });
+  if (action === "withdraw") return store.record(task, action, { lesson: seq, actor });
   if (item.shared || contradicted(item) || !["active", "paused"].includes(task.state))
     throw new GoalConflict("This lesson cannot be shared.");
   const { kind, text, forecast, reading, learnedAt } = item;
   store.record(task, action, {
     lesson: seq,
-    ...(actor ? { actor } : {}),
+    actor,
     source: digest(goal.source),
     hash: digest([goal.source, reading, { kind, text, forecast }, learnedAt]),
   });

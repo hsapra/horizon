@@ -16,7 +16,7 @@ import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LineChart } from "../../components/LineChart";
 import { INPUT, SelectField } from "../shared/Rows";
-import { CrewAccessPicker, hasSharedAudience } from "./CrewAccessPicker";
+import { CrewAccessPicker } from "./CrewAccessPicker";
 
 const states = {
   draft: "Draft",
@@ -56,7 +56,10 @@ function threshold(metric: Metric, value: number) {
   return `${metric.direction === "higher" ? "≥" : "≤"} ${value}${unitSuffix(metric)}`;
 }
 
-export type GoalViewer = CrewAccessPerson & { readonly name?: string };
+export type GoalViewer = CrewAccessPerson & {
+  readonly name?: string;
+  readonly role?: string;
+};
 
 export function GoalCard({
   goal,
@@ -89,13 +92,19 @@ export function GoalCard({
   const accessLevel = viewer ? crewAccessLevel(goal, viewer) : "owner";
   const isOwner = accessLevel === "owner";
   const canSteer = accessLevel === "owner" || accessLevel === "steer";
+  const canCreateGoal = !viewer?.role || viewer.role === "admin" || viewer.role === "builder";
   const isPrivate = isPrivateCrew(goal);
+  const canManageAccess = isOwner && (!isPrivate || canCreateGoal);
   const ownerName = goal.owner
     ? (members.find((m) => m.id === goal.owner)?.name ??
       (goal.owner === viewer?.userId ? viewer?.name : undefined))
     : undefined;
   const allTeams = [...new Set([...orgTeams, ...members.flatMap((m) => memberTeams(m))])];
-  const draftShared = hasSharedAudience(draftViewers, draftEditors, goal.owner);
+  const draftShared = !isPrivateCrew({
+    ...(goal.owner ? { owner: goal.owner } : {}),
+    ...(draftViewers ? { viewers: draftViewers } : {}),
+    ...(draftEditors ? { editors: draftEditors } : {}),
+  });
   const metric = proposal && source?.metrics[proposal.metric];
   const guard = proposal && source?.metrics[proposal.guard];
   const latest = readings.at(-1);
@@ -438,13 +447,15 @@ export function GoalCard({
           )}
           {isOwner && (
             <>
-              <Button
-                variant="ghost"
-                aria-expanded={accessOpen}
-                onClick={() => (accessOpen ? setAccessOpen(false) : openAccessEditor())}
-              >
-                Access
-              </Button>
+              {canManageAccess && (
+                <Button
+                  variant="ghost"
+                  aria-expanded={accessOpen}
+                  onClick={() => (accessOpen ? setAccessOpen(false) : openAccessEditor())}
+                >
+                  Access
+                </Button>
+              )}
               <Button variant="ghost" onClick={() => act("cancel")}>
                 Cancel goal
               </Button>
@@ -453,7 +464,7 @@ export function GoalCard({
           {pending && <output>Updating…</output>}
         </fieldset>
       )}
-      {isOwner && accessOpen && state !== "closed" && state !== "cancelling" && (
+      {canManageAccess && accessOpen && state !== "closed" && state !== "cancelling" && (
         <div className="space-y-3 border-t border-[var(--border)] pt-3">
           <CrewAccessPicker
             viewers={draftViewers}
@@ -461,6 +472,7 @@ export function GoalCard({
             members={members}
             teams={allTeams}
             disabled={savingAccess}
+            showScope={!isPrivate}
             {...(goal.owner ? { ownerId: goal.owner } : {})}
             onChange={(next) => {
               setAccessError("");

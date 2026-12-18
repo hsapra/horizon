@@ -27,7 +27,7 @@ import {
 } from "./routes/context.js";
 import { createGoalRoutes } from "./routes/goals.js";
 import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oauth.js";
-import { handleMutatingOrgRoutes, handlePublicOrgRoutes, roleFromLabel } from "./routes/org.js";
+import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import {
   SETUP_ADMIN_ID,
   buildCleanState,
@@ -39,8 +39,8 @@ import {
   createSessionStore,
   extractRequestToken,
   filterStateForCaller,
-  hydrateLiveSession,
   isBusEventVisibleToCaller,
+  roleFromLabel,
 } from "./sessions.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
 
@@ -226,6 +226,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     secretVault,
     adminToken,
     nowMs,
+    getMember: (userId) => state.orgMembers.find((m) => m.id === userId),
     getAdminSession: () => {
       const adminMember = getSetupAdmin();
       if (!adminMember && orgMeta.initialized) return null;
@@ -239,10 +240,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
       };
     },
   });
-  const resolveCaller: RouteContext["resolveCaller"] = (req, queryToken) => {
-    const raw = sessionStore.resolveRequest(req, queryToken);
-    return raw ? hydrateLiveSession(raw, state) : null;
-  };
+  const resolveCaller = sessionStore.resolveRequest;
   let server: Server | null = null;
   const DOCTOR_CACHE_TTL_MS = 60_000;
   let doctorCache: { readonly report: HostDoctorReport; readonly fetchedAtMs: number } | null =
@@ -297,8 +295,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      const rawSession = sessionStore.resolveToken(rawToken);
-      if (!rawSession) {
+      const liveSession = sessionStore.resolveToken(rawToken);
+      if (!liveSession) {
         // Session was revoked while SSE stream was open.
         try {
           res.end();
@@ -308,7 +306,6 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      const liveSession = hydrateLiveSession(rawSession, state);
       if (!isBusEventVisibleToCaller(evt, liveSession, goals.access)) {
         continue;
       }

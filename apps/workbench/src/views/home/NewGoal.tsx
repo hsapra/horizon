@@ -1,9 +1,9 @@
-import { type CrewAudience, type OrgMember, memberTeams } from "@horizon/core";
+import { type CrewAudience, type OrgMember, isPrivateCrew, memberTeams } from "@horizon/core";
 import { useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LiveSpinner } from "../../components/LiveSpinner";
-import { CrewAccessPicker, hasSharedAudience } from "./CrewAccessPicker";
+import { CrewAccessPicker } from "./CrewAccessPicker";
 
 export function NewGoal({
   api,
@@ -32,7 +32,11 @@ export function NewGoal({
     if (!objective.trim() || pending) return;
     setPending(true);
     setError("");
-    const shared = hasSharedAudience(viewers, editors, ownerId);
+    const shared = !isPrivateCrew({
+      ...(ownerId ? { owner: ownerId } : {}),
+      ...(viewers ? { viewers } : {}),
+      ...(editors ? { editors } : {}),
+    });
     const result = await api.createGoal(
       objective.trim(),
       shared

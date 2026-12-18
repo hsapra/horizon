@@ -26,9 +26,9 @@ import {
 } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
 import { companyConnectorVaultKey, personalConnectorVaultKey } from "../runner-connectors.js";
+import { roleFromLabel } from "../sessions.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
 import { type RouteContext, readJson, requireRole, sendJson, toStringMap } from "./context.js";
-import { roleFromLabel } from "./org.js";
 
 export const SETUP_ADMIN_ID = "usr_admin";
 

@@ -34,10 +34,7 @@ export type Activation = Pick<Goal, "id" | "objective" | "state" | "revision"> &
 export class GoalConflict extends Error {}
 export class GoalForbidden extends GoalConflict {}
 
-export function parseAudience(
-  raw: string | null | undefined,
-  owner: string,
-): CrewAudience | undefined {
+function parseAudience(raw: string | null | undefined, owner: string): CrewAudience | undefined {
   if (!raw) return undefined;
   return normalizeCrewAudience(JSON.parse(raw) as CrewAudience, owner);
 }

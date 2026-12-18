@@ -4,13 +4,12 @@ import type { BusEvent } from "@horizon/bus";
 import {
   type GoalAccessTarget,
   type HorizonWorkbenchState,
+  type OrgMember,
   crewAccessLevel,
   memberTeams,
   teamSlug,
 } from "@horizon/core";
 import type { EncryptedHostVault } from "./vault.js";
-
-export { teamSlug };
 
 const SESSIONS_VAULT_KEY = "control-plane:sessions";
 
@@ -28,6 +27,7 @@ export interface SessionStoreOptions {
   readonly secretVault: EncryptedHostVault;
   readonly adminToken: string;
   readonly getAdminSession: () => AuthenticatedSession | null;
+  readonly getMember?: (userId: string) => OrgMember | undefined;
   readonly nowMs?: () => number;
 }
 
@@ -40,25 +40,6 @@ export function roleFromLabel(label: string): SessionRole {
     return "builder";
   }
   return "member";
-}
-
-export function hydrateLiveSession(
-  session: AuthenticatedSession,
-  state: HorizonWorkbenchState,
-): AuthenticatedSession {
-  const member = state.orgMembers.find((m) => m.id === session.userId);
-  if (!member) {
-    return {
-      ...session,
-      teams: [],
-    };
-  }
-  return {
-    ...session,
-    name: member.name,
-    role: roleFromLabel(member.role),
-    teams: memberTeams(member),
-  };
 }
 
 export interface SessionStore {
@@ -160,7 +141,19 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     }
     for (const [tok, sess] of sessions.entries()) {
       if (constantTimeEquals(candidate, tok)) {
-        return sess;
+        if (!options.getMember) {
+          return sess;
+        }
+        const member = options.getMember(sess.userId);
+        if (!member) {
+          return { ...sess, teams: [] };
+        }
+        return {
+          ...sess,
+          name: member.name,
+          role: roleFromLabel(member.role),
+          teams: memberTeams(member),
+        };
       }
     }
     return null;

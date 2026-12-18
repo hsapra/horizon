@@ -49,7 +49,7 @@ export interface GoalAccessPatch {
 }
 
 function asPerson(actor: GoalActor): CrewAccessPerson {
-  return typeof actor === "string" ? { userId: actor, teams: [], role: "" } : actor;
+  return typeof actor === "string" ? { userId: actor, teams: [] } : actor;
 }
 
 interface Options {
@@ -66,7 +66,7 @@ interface Options {
     isPrivate: boolean,
   ) => { model: string; reasoningEffort?: string } | undefined;
   infer: (request: LlmChatRequest) => Promise<LlmChatResponse>;
-  changed: (owner: string, goalId: string) => void;
+  changed: (goalId: string) => void;
 }
 
 const chooseSource = `Which available source can independently measure the requested outcome?
@@ -140,11 +140,7 @@ export function openGoalRuntime(options: Options) {
     return isPrivateCrew(goalAccessOf(store.task(task.id)));
   }
 
-  function loadGoal(
-    actor: GoalActor,
-    id: string,
-    required: "read" | "steer" | "owner",
-  ): Activation {
+  function loadGoal(actor: GoalActor, id: string, required: "steer" | "owner"): Activation {
     const row = db.prepare("SELECT * FROM goals WHERE id=?").get(id) as Activation | undefined;
     if (!row) throw new GoalConflict("Goal not found");
     const level = crewAccessLevel(goalAccessOf(row), asPerson(actor));
@@ -386,7 +382,7 @@ export function openGoalRuntime(options: Options) {
                 options.tools?.(task.owner, source, isPrivate(task)) ?? [],
               ),
             ),
-          () => options.changed(task.owner, task.id),
+          () => options.changed(task.id),
         );
       }
     } catch (error) {
@@ -436,16 +432,12 @@ export function openGoalRuntime(options: Options) {
     return mailbox
       .enqueue(task.id, () => work(task))
       .finally(() => {
-        options.changed(task.owner, task.id);
+        options.changed(task.id);
         schedule();
       });
   }
 
-  function create(
-    owner: string,
-    objective: string,
-    access?: { readonly viewers?: CrewAudience; readonly editors?: CrewAudience },
-  ) {
+  function create(owner: string, objective: string, access?: GoalAccessPatch) {
     if (stopping) throw new RuntimeStopping("Runtime is shutting down");
     const id = randomUUID();
     const viewers = normalizeCrewAudience(access?.viewers, owner);
@@ -561,7 +553,7 @@ export function openGoalRuntime(options: Options) {
       return next;
     });
     if (!stop) return run(next);
-    options.changed(owner, next.id);
+    options.changed(next.id);
     schedule();
     return inspect(next);
   }
@@ -598,7 +590,7 @@ export function openGoalRuntime(options: Options) {
       if (action === "share" && !options.model(task.owner, store.source(task), isPrivate(task)))
         throw new GoalConflict("Source access is required.");
       store.atomic(() => reviewLesson(store, task, seq, action, actorId));
-      options.changed(task.owner, task.id);
+      options.changed(task.id);
       return inspect(task);
     },
     updateAccess(actor: GoalActor, id: string, patch: GoalAccessPatch): Goal {
@@ -608,15 +600,11 @@ export function openGoalRuntime(options: Options) {
       const viewers =
         patch.viewers === undefined
           ? current.viewers
-          : patch.viewers === null
-            ? undefined
-            : normalizeCrewAudience(patch.viewers, task.owner);
+          : normalizeCrewAudience(patch.viewers, task.owner);
       const editors =
         patch.editors === undefined
           ? current.editors
-          : patch.editors === null
-            ? undefined
-            : normalizeCrewAudience(patch.editors, task.owner);
+          : normalizeCrewAudience(patch.editors, task.owner);
       if (isPrivateCrew(current) && !isPrivateCrew({ owner: task.owner, viewers, editors }))
         throw new GoalConflict("Private goals cannot be shared in place. Use share a copy.");
       const next = store.atomic(() => {
@@ -634,22 +622,18 @@ export function openGoalRuntime(options: Options) {
         });
         return updated;
       });
-      options.changed(task.owner, task.id);
+      options.changed(task.id);
       return inspect(next);
     },
-    shareCopy(
-      actor: GoalActor,
-      id: string,
-      access: { readonly viewers?: CrewAudience; readonly editors?: CrewAudience },
-    ): Promise<Goal> {
+    shareCopy(actor: GoalActor, id: string, access: GoalAccessPatch): Promise<Goal> {
       const source = loadGoal(actor, id, "owner");
       const viewers = normalizeCrewAudience(access.viewers, source.owner);
       const editors = normalizeCrewAudience(access.editors, source.owner);
       if (isPrivateCrew({ owner: source.owner, viewers, editors }))
         throw new GoalConflict("Choose at least one reader or steerer to share a copy.");
       return create(source.owner, source.objective, {
-        ...(viewers ? { viewers } : {}),
-        ...(editors ? { editors } : {}),
+        viewers: viewers ?? null,
+        editors: editors ?? null,
       });
     },
     access(id: string): GoalAccessTarget | null {

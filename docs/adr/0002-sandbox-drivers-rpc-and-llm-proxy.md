@@ -1,7 +1,7 @@
 # ADR 0002: Polyglot Sandboxes (Apple Container + OCI), Capability RPC Proxy & LLM Proxy
 
 - **Status:** Accepted
-- **Scope:** `@horizon/sandbox`, `@horizon/policy`, `@horizon/runtime`
+- **Scope:** `@horizon/sandbox`, `@horizon/policy` (planned; not yet created), `@horizon/runtime`
 
 ## Context
 Horizon crews author and execute their own deterministic `scripts/` and `routines/` in **any language** (especially **Python**, TypeScript, and Bash). Running crew-authored code directly on the host Mac mini or giving sandboxes direct internet access and raw API keys would allow buggy or prompt-injected scripts to bypass Horizon's Action Firewall, pollute host dependencies, exceed spend budgets, or leak credentials.

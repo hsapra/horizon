@@ -111,6 +111,7 @@ it("requires explicit approval of the exact fresh baseline and rejects unrecogni
   expect(infer).toHaveBeenCalledTimes(3);
 });
 
+// The clock is virtual, but the 180 days of SQLite commits and restarts use real disk I/O.
 it("executes 180 virtual days with changing crew size, restarts and repeated guard breaches", async () => {
   const { clock, open, infer, read, path } = fixture();
   let runtime = open();
@@ -178,7 +179,7 @@ it("executes 180 virtual days with changing crew size, restarts and repeated gua
   } finally {
     db.close();
   }
-});
+}, 30_000);
 
 it("does not let a slow read start new work after pause or a competing process recover the live writer", async () => {
   const { open, read, infer, clock } = fixture();

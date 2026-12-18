@@ -96,7 +96,7 @@ describe("PR #32: Durable Runtime Dispatcher, Autonomous $0 FleetPrograms & Cros
             description: "Checks operational queue health on schedule",
             versionHash,
             pinnedAllowedTools: [],
-            triggers: [{ kind: "schedule", intervalSec: 60 }],
+            triggers: [{ kind: "schedule", every: 60 }],
           },
         ],
         agents: [],

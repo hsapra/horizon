@@ -158,9 +158,13 @@ export function App() {
           if (evt.topic === "wiki.page.updated") {
             setWikiRevision((n) => n + 1);
           } else if (
+            evt.topic === "crew.run.started" ||
             evt.topic === "crew.run.progress" ||
             evt.topic === "crew.kpi.updated" ||
-            evt.topic === "meta.loop.completed"
+            evt.topic === "meta.loop.completed" ||
+            evt.topic === "work_item.waiting" ||
+            evt.topic === "work_item.resumed" ||
+            evt.topic === "schedule.due"
           ) {
             setTraceRevision((n) => n + 1);
           }

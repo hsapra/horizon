@@ -1,7 +1,6 @@
 import type {
   Clock,
   FieldProvenanceEntry,
-  FleetTriggerKind,
   MockAnswer,
   MockResolutionTier,
   ReplayForkMetadata,
@@ -11,6 +10,8 @@ import type {
   ToolScope,
   ToolTransport,
   TraceEvent,
+  TriggerKind,
+  TriggerSource,
   WorldSchedulerDecision,
 } from "@horizon/core";
 import {
@@ -27,7 +28,8 @@ export interface ScheduledWorldEvent {
   readonly topic: string;
   readonly actor: string;
   readonly payload: Record<string, unknown>;
-  readonly triggerKind?: FleetTriggerKind;
+  readonly triggerKind?: TriggerKind;
+  readonly source?: TriggerSource;
 }
 
 export interface VirtualWrite {
@@ -233,6 +235,7 @@ export function createCounterfactualWorld(
         atMs: evt.atMs,
         kind: "inbound_trigger",
         triggerKind: evt.triggerKind ?? "event",
+        ...(evt.source ? { source: evt.source } : {}),
         actor: evt.actor,
         topic: evt.topic,
         payload: structuredClone(evt.payload),
@@ -601,6 +604,7 @@ export function createCounterfactualWorld(
         pendingEvents.push({
           atMs: evt.dueAtMs,
           triggerKind: evt.triggerKind,
+          ...(evt.source ? { source: evt.source } : {}),
           topic: evt.topic,
           actor: evt.actor,
           payload: evt.payload,

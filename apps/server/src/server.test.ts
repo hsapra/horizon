@@ -446,7 +446,7 @@ describe("@horizon/server live control plane integration", () => {
       await cp.close();
       rmSync(dir, { recursive: true, force: true });
     });
-    expect(cp.daemon.status().tickIntervalMs).toBe(120_000);
+    expect(cp.daemon.status().scheduledTimers).toBeGreaterThanOrEqual(0);
 
     // Save a secret to encrypted vault and verify it survives restart
     await fetch(`${baseUrl}/api/connectors/test`, {
@@ -496,7 +496,6 @@ describe("@horizon/server live control plane integration", () => {
       skipCliProbes: true,
       allowLiveCli: false,
       autoStartDaemon: true,
-      daemonTickIntervalMs: 40,
     });
     const baseUrl = await cp.listen(0);
     cleanups.push(async () => {

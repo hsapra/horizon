@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   CLOSED_WORK_ITEM_STATUSES,
   type EvidenceProvenance,
+  type FleetProgramTrigger,
   type LegacyWorkItemStatus,
   type WorkCompletionPolicy,
   type WorkDeliveryReceipt,
@@ -11,7 +12,9 @@ import {
   type WorkItemStatus,
   type WorkTransitionErrorCode,
   type WorkVerificationReceipt,
+  formatTriggerPlainEnglish,
   isValidWorkItemStatus,
+  normalizeTriggerList,
   normalizeWorkItemStatus,
   selectActionableWorkItems,
   validateWorkItemTransition,
@@ -33,6 +36,7 @@ export interface UpsertBacklogItemInput {
   readonly successCriteria?: readonly string[];
   readonly blocker?: string;
   readonly waitingOn?: string;
+  readonly waitTriggers?: readonly FleetProgramTrigger[];
   readonly nextAction?: string;
   readonly decision?: string;
   readonly decisionReason?: string;
@@ -369,6 +373,9 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
         ...(typeof r.waitingOn === "string" && r.waitingOn.trim()
           ? { waitingOn: r.waitingOn.trim() }
           : {}),
+        ...(Array.isArray(r.waitTriggers) && normalizeTriggerList(r.waitTriggers).length > 0
+          ? { waitTriggers: normalizeTriggerList(r.waitTriggers) }
+          : {}),
         ...(typeof r.nextAction === "string" && r.nextAction.trim()
           ? { nextAction: r.nextAction.trim() }
           : {}),
@@ -400,6 +407,9 @@ export function readBacklog(crewDir: string): readonly WorkItem[] {
           : {}),
         ...(typeof r.entityKey === "string" && r.entityKey.trim()
           ? { entityKey: r.entityKey.trim() }
+          : {}),
+        ...(typeof r.ownerRole === "string" && r.ownerRole.trim()
+          ? { ownerRole: r.ownerRole.trim() }
           : {}),
         ...(priority !== undefined ? { priority } : {}),
         updatedAt:
@@ -445,6 +455,11 @@ export function renderBacklogMarkdown(items: readonly WorkItem[]): string {
     }
     if (item.waitingOn) {
       lines.push(`- **Waiting on:** ${item.waitingOn}`);
+    }
+    if (item.waitTriggers && item.waitTriggers.length > 0) {
+      lines.push(
+        `- **Wake triggers:** ${item.waitTriggers.map((t) => formatTriggerPlainEnglish(t)).join(" | ")}`,
+      );
     }
     if (item.nextAction) {
       lines.push(`- **Next action:** ${item.nextAction}`);
@@ -599,6 +614,11 @@ export function upsertBacklogItem(
     input.blocker !== undefined ? input.blocker.trim() || undefined : existing?.blocker;
   const nextWaitingOn =
     input.waitingOn !== undefined ? input.waitingOn.trim() || undefined : existing?.waitingOn;
+  const nextWaitTriggers = CLOSED_WORK_ITEM_STATUSES.has(normalizedStatus)
+    ? undefined
+    : input.waitTriggers !== undefined
+      ? normalizeTriggerList(input.waitTriggers)
+      : existing?.waitTriggers;
   const nextAction =
     input.nextAction !== undefined ? input.nextAction.trim() || undefined : existing?.nextAction;
   const nextDecision = input.decision?.trim() || existing?.decision;
@@ -626,6 +646,7 @@ export function upsertBacklogItem(
     successCriteria: nextSuccessCriteria,
     ...(nextBlocker ? { blocker: nextBlocker.slice(0, 400) } : {}),
     ...(nextWaitingOn ? { waitingOn: nextWaitingOn.slice(0, 300) } : {}),
+    ...(nextWaitTriggers && nextWaitTriggers.length > 0 ? { waitTriggers: nextWaitTriggers } : {}),
     ...(nextAction ? { nextAction: nextAction.slice(0, 400) } : {}),
     verificationStatus: deriveVerificationStatus(mergedVerifications),
     verificationReceipts: mergedVerifications,

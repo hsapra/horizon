@@ -2,7 +2,6 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { GlobalEventBus } from "@horizon/bus";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
-import type { InboundCrewTrigger } from "./crew-runner.js";
 import type { CrewDaemon } from "./daemon.js";
 import type { EncryptedHostVault } from "./vault.js";
 
@@ -260,21 +259,6 @@ function discoverGitHubRepos(
   return [...repos].slice(0, 10);
 }
 
-function matchGitHubCrews(state: HorizonWorkbenchState): readonly Crew[] {
-  return state.crews.filter((crew) => {
-    if (crewStatus(crew) === "paused") {
-      return false;
-    }
-    const connectors = [...crew.access.serviceConnectors, ...crew.access.personalConnectors].map(
-      (s) => s.trim().toLowerCase(),
-    );
-    if (connectors.includes("github")) {
-      return true;
-    }
-    return crew.access.surfaces.some((s) => s.trim().toLowerCase() === "github");
-  });
-}
-
 /**
  * Local-first $0-LLM Connector Event Poller.
  * Uses HTTP If-None-Match ETags against GitHub repo events so localhost / desktop installs
@@ -396,7 +380,6 @@ export function createConnectorEventPoller(options: EventPollerOptions): Connect
 
         // Emit oldest -> newest so timeline order stays monotonic.
         fresh.reverse();
-        const matchedCrews = matchGitHubCrews(options.getState());
         for (const rawEvt of fresh) {
           const norm = normalizeGitHubEvent(repo, rawEvt);
           if (!norm) {
@@ -417,10 +400,10 @@ export function createConnectorEventPoller(options: EventPollerOptions): Connect
             },
           });
 
-          const trigger: InboundCrewTrigger = {
-            triggerKind: "webhook",
+          await options.daemon.dispatchEvent({
+            source: "github",
+            topic: norm.event,
             actor: norm.actor,
-            topic: `webhook.github.${norm.event}`,
             payload: {
               event: norm.event,
               repository: repo,
@@ -429,16 +412,8 @@ export function createConnectorEventPoller(options: EventPollerOptions): Connect
             },
             entityKey: norm.entityKey,
             ...(norm.feedbackText ? { feedbackText: norm.feedbackText } : {}),
-          };
-          if (options.allowLiveCli) {
-            for (const crew of matchedCrews) {
-              void options.daemon.tickCrew(crew.id, trigger);
-            }
-          } else {
-            await Promise.all(
-              matchedCrews.map((crew) => options.daemon.tickCrew(crew.id, trigger)),
-            );
-          }
+            awaitRun: !options.allowLiveCli,
+          });
         }
       }
 

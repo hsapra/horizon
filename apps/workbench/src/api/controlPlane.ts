@@ -14,10 +14,12 @@ import type {
   RefiningScenario,
   Responsibility,
   SandboxPool,
+  ScheduleTrigger,
   SessionRecord,
   SessionThread,
   ThreadMessage,
   ThreadScope,
+  WorkItem,
 } from "@horizon/core";
 import type { ProviderLogoId } from "../components/ProviderLogo";
 
@@ -49,6 +51,22 @@ export type ApiError =
 export type ApiResult<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: ApiError; readonly message?: string };
+
+export interface CrewTimerEntry {
+  readonly crewId: string;
+  readonly workItemId?: string;
+  readonly programId?: string;
+  readonly triggerId: string;
+  readonly trigger: ScheduleTrigger;
+  readonly dueAt: number;
+  readonly runCount?: number;
+  readonly label?: string;
+}
+
+export interface CrewTasksResponse {
+  readonly workItems: readonly WorkItem[];
+  readonly timers: readonly CrewTimerEntry[];
+}
 
 export interface Health {
   readonly status: string;
@@ -556,6 +574,7 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
     runMetaLoopNow: (crewId: string) => post<{ ok: true }>(crewPath(crewId, "meta-loop"), {}),
     listCrewSessions: (crewId: string) =>
       call<{ sessions: readonly SessionRecord[] }>(crewPath(crewId, "sessions")),
+    listCrewTasks: (crewId: string) => call<CrewTasksResponse>(crewPath(crewId, "tasks")),
     nudge: (crewId: string, text: string) =>
       post<{ ok: true; text: string; liveApplied?: boolean }>(crewPath(crewId, "nudge"), { text }),
     clearNudge: (crewId: string, text: string) =>
@@ -599,11 +618,19 @@ export function createControlPlane(baseUrl: string = API_BASE, fetchImpl: typeof
       readonly attachments?: readonly WorkspaceChatAttachment[];
     }) => post<WorkspaceChatResponse>("/api/chat", input),
     planCrew: (goal: string) =>
-      post<{ plan: CrewPlan; source: "llm" | "fallback" }>("/api/crews/plan", { goal }),
+      post<{ plan: CrewPlan; source: "llm" | "fallback" }>("/api/crews/plan", {
+        goal,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      }),
     refineCrewPlan: (plan: CrewPlan, message: string, slackChannels?: readonly string[]) =>
       post<{ plan: CrewPlan; reply: string; source: "llm" | "fallback" }>(
         "/api/crews/plan/refine",
-        { plan, message, ...(slackChannels ? { slackChannels } : {}) },
+        {
+          plan,
+          message,
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+          ...(slackChannels ? { slackChannels } : {}),
+        },
       ),
     createCrew: (
       crew: Crew,

@@ -14,6 +14,7 @@ import type {
 import {
   canonicalHarnessPath,
   evaluateVerificationFreshness,
+  normalizeTriggerList,
   parseAgentHarnessSpec,
   resolveStrictRosterHandoff,
 } from "@horizon/core";
@@ -1095,6 +1096,9 @@ export async function executeBuiltInTool(
         ...(strArr(args.successCriteria) ? { successCriteria: strArr(args.successCriteria) } : {}),
         ...(typeof args.blocker === "string" ? { blocker: args.blocker } : {}),
         ...(typeof args.waitingOn === "string" ? { waitingOn: args.waitingOn } : {}),
+        ...(Array.isArray(args.waitTriggers)
+          ? { waitTriggers: normalizeTriggerList(args.waitTriggers) }
+          : {}),
         ...(typeof args.nextAction === "string" ? { nextAction: args.nextAction } : {}),
         ...(typeof args.decision === "string" ? { decision: args.decision } : {}),
         ...(typeof args.decisionReason === "string" ? { decisionReason: args.decisionReason } : {}),

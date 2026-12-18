@@ -71,7 +71,7 @@ function makeToolCallEvent(params: {
 }
 
 describe("parseRunnerStep status preservation and toolBlockers parsing", () => {
-  it("preserves all four final status values and sets appropriate nextCheckSeconds defaults", () => {
+  it("preserves all four final status values and parses optional waits", () => {
     for (const status of ["progressed", "waiting", "blocked", "needs_human_input"] as const) {
       const parsed = parseRunnerStep(
         JSON.stringify({
@@ -85,7 +85,7 @@ describe("parseRunnerStep status preservation and toolBlockers parsing", () => {
       if (parsed.type === "final") {
         expect(parsed.status).toBe(status);
         expect(parsed.parseFailed).toBeUndefined();
-        expect(parsed.nextCheckSeconds).toBe(status === "progressed" ? 90 : 300);
+        expect(parsed.waits).toBeUndefined();
       }
     }
   });

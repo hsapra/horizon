@@ -1,6 +1,5 @@
 import type { GlobalEventBus } from "@horizon/bus";
-import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
-import type { InboundCrewTrigger } from "./crew-runner.js";
+import { type HorizonWorkbenchState, crewStatus } from "@horizon/core";
 import type { CrewDaemon } from "./daemon.js";
 import type { ConnectedConnectorAccountRef, OAuthManager } from "./oauth.js";
 import { teamSlug } from "./sessions.js";
@@ -43,22 +42,15 @@ export interface GmailEventPoller {
   status(): GmailPollerStatus;
 }
 
-function matchGmailCrews(state: HorizonWorkbenchState): readonly Crew[] {
-  return state.crews.filter((crew) => {
-    if (crewStatus(crew) === "paused") {
-      return false;
-    }
-    const connectors = [...crew.access.serviceConnectors, ...crew.access.personalConnectors].map(
-      (s) => s.trim().toLowerCase(),
-    );
-    if (connectors.some((c) => c === "gmail" || c === "email" || c === "google")) {
-      return true;
-    }
-    return crew.access.surfaces.some((s) => {
-      const lower = s.trim().toLowerCase();
-      return lower === "email" || lower === "gmail";
-    });
-  });
+function matchTeamCrewIds(state: HorizonWorkbenchState, teamId: string): readonly string[] {
+  const targetSlug = teamSlug(teamId);
+  return state.crews
+    .filter(
+      (crew) =>
+        crewStatus(crew) !== "paused" &&
+        crew.access.sharedTeams.some((t) => teamSlug(t) === targetSlug),
+    )
+    .map((c) => c.id);
 }
 
 function getHeader(
@@ -188,16 +180,12 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
       return { newMessages: 0, historyId: nextHid };
     }
 
-    // Shared org accounts wake matching org crews; team accounts wake matching crews in that team;
-    // personal accounts stay scoped to their owner.
-    const matchedCrews =
-      acct.scope === "service"
-        ? matchGmailCrews(options.getState())
-        : acct.scope === "team" && acct.teamId
-          ? matchGmailCrews(options.getState()).filter((c) =>
-              c.access.sharedTeams.some((t) => teamSlug(t) === teamSlug(acct.teamId ?? "")),
-            )
-          : [];
+    // Shared org accounts dispatch to any matching crew triggers; team accounts stay scoped to crews in that team;
+    // personal accounts stay scoped to their owner (never waking shared org crews).
+    const teamCrewIds =
+      acct.scope === "team" && acct.teamId
+        ? matchTeamCrewIds(options.getState(), acct.teamId)
+        : null;
     let emitted = 0;
 
     for (const msgId of addedIds) {
@@ -250,29 +238,39 @@ export function createGmailEventPoller(options: GmailPollerOptions): GmailEventP
         },
       });
 
-      if (matchedCrews.length > 0) {
-        const trigger: InboundCrewTrigger = {
-          triggerKind: "webhook",
+      const eventPayload = {
+        account: acct.email,
+        ...(acct.label ? { accountLabel: acct.label } : {}),
+        messageId: meta.id,
+        threadId: meta.threadId,
+        from,
+        subject,
+      };
+      if (acct.scope === "service") {
+        await options.daemon.dispatchEvent({
+          source: "gmail",
+          topic: "message_received",
           actor: from,
-          topic: "webhook.gmail.message_received",
-          payload: {
-            account: acct.email,
-            ...(acct.label ? { accountLabel: acct.label } : {}),
-            messageId: meta.id,
-            threadId: meta.threadId,
-            from,
-            subject,
-          },
+          payload: eventPayload,
           entityKey,
           feedbackText,
-        };
-        if (options.allowLiveCli) {
-          for (const crew of matchedCrews) {
-            void options.daemon.tickCrew(crew.id, trigger);
-          }
-        } else {
-          await Promise.all(matchedCrews.map((crew) => options.daemon.tickCrew(crew.id, trigger)));
-        }
+          awaitRun: !options.allowLiveCli,
+        });
+      } else if (teamCrewIds && teamCrewIds.length > 0) {
+        await Promise.all(
+          teamCrewIds.map((crewId) =>
+            options.daemon.dispatchEvent({
+              source: "gmail",
+              topic: "message_received",
+              actor: from,
+              crewId,
+              payload: eventPayload,
+              entityKey,
+              feedbackText,
+              awaitRun: !options.allowLiveCli,
+            }),
+          ),
+        );
       }
     }
 

@@ -4,11 +4,12 @@ import {
   type HorizonWorkbenchState,
   type SessionRecord,
   type SessionThread,
+  type WorkItem,
   crewMode,
   crewStatus,
 } from "@horizon/core";
-import { useState } from "react";
-import type { ControlPlane } from "../../api/controlPlane";
+import { useEffect, useState } from "react";
+import type { ControlPlane, CrewTimerEntry } from "../../api/controlPlane";
 import { CrewEmblem, MODE_LABEL } from "../../components/CrewEmblem";
 import { Tabs } from "../../components/Tabs";
 import { CREW_TAB_LABEL, type CrewTab } from "../../shell/route";
@@ -58,7 +59,28 @@ export function CrewView({
   traceRevision = 0,
 }: CrewViewProps) {
   const [focusSessionId, setFocusSessionId] = useState<string | null>(null);
+  const [workItems, setWorkItems] = useState<readonly WorkItem[]>([]);
+  const [timers, setTimers] = useState<readonly CrewTimerEntry[]>([]);
   const status = crewStatus(crew);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload live tasks & timers on crew switch or live SSE updates
+  useEffect(() => {
+    if (!api || offline) {
+      setWorkItems([]);
+      setTimers([]);
+      return;
+    }
+    let cancelled = false;
+    void api.listCrewTasks(crew.id).then((res) => {
+      if (!cancelled && res.ok) {
+        setWorkItems(res.data.workItems);
+        setTimers(res.data.timers);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, offline, crew.id, traceRevision]);
   const waiting = state.inbox.filter(
     (i) => i.crewId === crew.id && i.status === "open" && i.pausedBy,
   );
@@ -119,6 +141,8 @@ export function CrewView({
               waiting={waiting}
               running={state.workingNow.filter((w) => w.crewId === crew.id)}
               upcoming={state.upcoming.filter((u) => u.crewId === crew.id)}
+              workItems={workItems}
+              timers={timers}
               threads={threads}
               onNudge={actions.onNudge}
               onClearNudge={actions.onClearNudge}

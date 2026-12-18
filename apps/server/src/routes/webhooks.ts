@@ -3,7 +3,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { type Crew, type HorizonWorkbenchState, crewStatus } from "@horizon/core";
 import { attachFeedbackToMatchingBacklogItem, recordOutcomeEntry } from "../crew-backlog.js";
-import type { InboundCrewTrigger } from "../crew-runner.js";
 import { crewSlug } from "../daemon-helpers.js";
 import { type RouteContext, readJson, readRawBody, requireRole, sendJson } from "./context.js";
 import { resolveInboxItemServerSide } from "./org.js";
@@ -39,6 +38,16 @@ function extractGitHubEntityKey(
   if (typeof pr?.number === "number") {
     return `pr/${prefix}${pr.number}`;
   }
+  const checkContainer =
+    (payload.check_suite as Record<string, unknown> | undefined) ??
+    (payload.check_run as Record<string, unknown> | undefined);
+  const checkPrs = Array.isArray(checkContainer?.pull_requests)
+    ? (checkContainer.pull_requests as Record<string, unknown>[])
+    : [];
+  const firstCheckPr = checkPrs[0];
+  if (typeof firstCheckPr?.number === "number") {
+    return `pr/${prefix}${firstCheckPr.number}`;
+  }
   const issue = payload.issue as Record<string, unknown> | undefined;
   if (typeof issue?.number === "number") {
     return `issue/${prefix}${issue.number}`;
@@ -49,28 +58,21 @@ function extractGitHubEntityKey(
   return repo ? `repo/${repo}` : undefined;
 }
 
-function matchWebhookCrews(
-  state: HorizonWorkbenchState,
-  source: string,
-  explicitCrewId?: string,
-): readonly Crew[] {
-  const active = state.crews.filter((c) => crewStatus(c) !== "paused");
-  if (explicitCrewId) {
-    return active.filter((c) => c.id === explicitCrewId);
-  }
-  const norm = source.trim().toLowerCase();
-  return active.filter((crew) => {
+function matchGitHubConnectedCrews(state: HorizonWorkbenchState): readonly Crew[] {
+  return state.crews.filter((crew) => {
+    if (crewStatus(crew) === "paused") {
+      return false;
+    }
     const connectors = [...crew.access.serviceConnectors, ...crew.access.personalConnectors].map(
       (s) => s.trim().toLowerCase(),
     );
-    if (connectors.includes(norm)) {
-      return true;
-    }
-    if (crew.access.surfaces.some((s) => s.trim().toLowerCase() === norm)) {
-      return true;
-    }
-    const triggers = crew.fleet?.triggers ?? [];
-    return triggers.some((t) => t.kind === (norm === "slack" ? "slack" : "webhook"));
+    return (
+      connectors.some((c) => c.includes("github")) ||
+      crew.access.surfaces.some((s) => s.trim().toLowerCase() === "github") ||
+      (crew.fleet?.triggers ?? []).some(
+        (t) => t.kind === "event" && (t.source === "github" || t.source === "webhook"),
+      )
+    );
   });
 }
 
@@ -141,7 +143,7 @@ export async function handleWebhookRoutes(
       },
     });
 
-    const matched = matchWebhookCrews(ctx.getState(), "github");
+    const outcomeCrews = matchGitHubConnectedCrews(ctx.getState());
     const pr = payload.pull_request as Record<string, unknown> | undefined;
     const prUrl = typeof pr?.html_url === "string" ? pr.html_url : undefined;
     const prTitle = typeof pr?.title === "string" ? pr.title : "";
@@ -149,10 +151,16 @@ export async function handleWebhookRoutes(
     const prMerged = Boolean(pr?.merged);
     const review = payload.review as Record<string, unknown> | undefined;
     const reviewState = typeof review?.state === "string" ? review.state : undefined;
+    const checkObj =
+      (payload.check_suite as Record<string, unknown> | undefined) ??
+      (payload.check_run as Record<string, unknown> | undefined);
+    const checkStatus = typeof checkObj?.status === "string" ? checkObj.status : undefined;
+    const checkConclusion =
+      typeof checkObj?.conclusion === "string" ? checkObj.conclusion : undefined;
 
-    if (matched.length > 0) {
+    if (outcomeCrews.length > 0) {
       const now = ctx.nowMs();
-      for (const crew of matched) {
+      for (const crew of outcomeCrews) {
         const crewDir = join(ctx.dataDir, "crews", crewSlug(crew.id));
         const recentSessions = ctx.daemon.listSessions(crew.id);
         const matchingSession = [...recentSessions]
@@ -227,25 +235,28 @@ export async function handleWebhookRoutes(
       }
     }
 
-    const trigger: InboundCrewTrigger = {
-      triggerKind: "webhook",
+    const dispatch = await ctx.daemon.dispatchEvent({
+      source: "github",
+      topic: event,
       actor,
-      topic: `webhook.github.${event}`,
-      payload: { event, ...(repo ? { repository: repo } : {}), ...(action ? { action } : {}) },
+      payload: {
+        event,
+        ...(repo ? { repository: repo } : {}),
+        ...(action ? { action } : {}),
+        ...(prMerged ? { merged: true } : {}),
+        ...(reviewState ? { reviewState } : {}),
+        ...(checkStatus ? { status: checkStatus } : {}),
+        ...(checkConclusion ? { conclusion: checkConclusion } : {}),
+      },
       ...(entityKey ? { entityKey } : {}),
       ...(feedbackText ? { feedbackText } : {}),
-    };
-    if (ctx.allowLiveCli) {
-      for (const crew of matched) {
-        void ctx.daemon.tickCrew(crew.id, trigger);
-      }
-    } else {
-      await Promise.all(matched.map((crew) => ctx.daemon.tickCrew(crew.id, trigger)));
-    }
+      awaitRun: !ctx.allowLiveCli,
+    });
     sendJson(res, 200, {
       ok: true,
       event,
-      wokenCrews: matched.map((c) => c.id),
+      wokenCrews: dispatch.wokenCrews,
+      wokenWorkItems: dispatch.wokenWorkItems,
     });
     return true;
   }
@@ -464,27 +475,21 @@ export async function handleWebhookRoutes(
       },
     });
 
-    const matched = matchWebhookCrews(ctx.getState(), "slack");
-    const trigger: InboundCrewTrigger = {
-      triggerKind: "slack",
+    const dispatch = await ctx.daemon.dispatchEvent({
+      source: "slack",
+      topic: eventType,
       actor,
-      topic: `webhook.slack.${eventType}`,
       payload: { eventType, ...(channel ? { channel } : {}) },
       ...(entityKey ? { entityKey } : {}),
       ...(feedbackText ? { feedbackText } : {}),
-    };
-    if (ctx.allowLiveCli) {
-      for (const crew of matched) {
-        void ctx.daemon.tickCrew(crew.id, trigger);
-      }
-    } else {
-      await Promise.all(matched.map((crew) => ctx.daemon.tickCrew(crew.id, trigger)));
-    }
+      awaitRun: !ctx.allowLiveCli,
+    });
     sendJson(res, 200, {
       ok: true,
       eventType,
       ...(entityKey ? { entityKey } : {}),
-      wokenCrews: matched.map((c) => c.id),
+      wokenCrews: dispatch.wokenCrews,
+      wokenWorkItems: dispatch.wokenWorkItems,
     });
     return true;
   }
@@ -551,31 +556,26 @@ export async function handleWebhookRoutes(
       },
     });
 
-    const matched = matchWebhookCrews(ctx.getState(), source, crewId);
-    const trigger: InboundCrewTrigger = {
-      triggerKind: "webhook",
+    const dispatch = await ctx.daemon.dispatchEvent({
+      source,
+      topic: event,
       actor,
-      topic: `webhook.${source}.${event}`,
       payload:
         payload.payload && typeof payload.payload === "object" && !Array.isArray(payload.payload)
           ? (payload.payload as Record<string, unknown>)
           : { source, event },
       ...(entityKey ? { entityKey } : {}),
       ...(feedbackText ? { feedbackText } : {}),
-    };
-    if (ctx.allowLiveCli) {
-      for (const crew of matched) {
-        void ctx.daemon.tickCrew(crew.id, trigger);
-      }
-    } else {
-      await Promise.all(matched.map((crew) => ctx.daemon.tickCrew(crew.id, trigger)));
-    }
+      ...(crewId ? { crewId } : {}),
+      awaitRun: !ctx.allowLiveCli,
+    });
     sendJson(res, 200, {
       ok: true,
       source,
       event,
       ...(entityKey ? { entityKey } : {}),
-      wokenCrews: matched.map((c) => c.id),
+      wokenCrews: dispatch.wokenCrews,
+      wokenWorkItems: dispatch.wokenWorkItems,
     });
     return true;
   }

@@ -15,7 +15,7 @@ export function scriptedOpenAiReply(
       return Response.json({ choices: [{ message: { content } }], usage });
     }
     if (step.type === "tool_call" || step.type === "final") {
-      const { type, tool, ...input } = step;
+      const { type, tool, nextCheckSeconds: _deprecatedNextCheck, ...input } = step;
       const name = type === "final" ? "finish" : String(tool).replace(/[^a-zA-Z0-9_-]/g, "__");
       const call = {
         id: "call_fixture",

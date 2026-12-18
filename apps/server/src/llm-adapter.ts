@@ -265,6 +265,52 @@ const TOOL_BLOCKERS_SCHEMA: Readonly<Record<string, unknown>> = {
   },
 };
 
+const TRIGGER_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  required: ["kind"],
+  properties: {
+    kind: { type: "string", enum: ["event", "schedule"] },
+    id: { type: "string" },
+    label: { type: "string" },
+    source: { type: "string" },
+    topic: { type: "string" },
+    entityKey: { type: "string" },
+    filter: { type: "object" },
+    debounceSec: { type: "number" },
+    after: { type: "number" },
+    every: { type: "number" },
+    cron: { type: "string" },
+    tz: { type: "string" },
+    missedPolicy: { type: "string", enum: ["run_once", "skip"] },
+    until: { type: "string" },
+    maxRuns: { type: "integer" },
+    window: {
+      type: "object",
+      required: ["startHour", "endHour"],
+      properties: {
+        startHour: { type: "integer" },
+        endHour: { type: "integer" },
+        days: { type: "array", items: { type: "integer" } },
+        tz: { type: "string" },
+      },
+    },
+  },
+};
+
+const WORK_ITEM_WAITS_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "array",
+  items: {
+    type: "object",
+    required: ["triggers"],
+    properties: {
+      workItemId: { type: "string" },
+      entityKey: { type: "string" },
+      title: { type: "string" },
+      triggers: { type: "array", items: TRIGGER_SCHEMA },
+    },
+  },
+};
+
 /**
  * JSON Schema for Horizon Lead Orchestrator turns (`tool_call` or `final`).
  * Passed to providers supporting native schema enforcement (e.g. Claude CLI `--json-schema`).
@@ -284,7 +330,7 @@ export const LEAD_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
     nextMilestone: { type: "string" },
     planUpdate: { type: "string" },
     memoryUpdate: { type: "string" },
-    nextCheckSeconds: { type: "number" },
+    waits: WORK_ITEM_WAITS_SCHEMA,
     inboxQuestion: { type: "string" },
     kpiReadings: {
       type: "array",
@@ -318,6 +364,7 @@ export const WORKER_STEP_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
     output: { type: "string" },
     verdict: { type: "string", enum: ["pass", "fail"] },
     findings: { type: "array", items: { type: "string" } },
+    waits: WORK_ITEM_WAITS_SCHEMA,
     toolBlockers: TOOL_BLOCKERS_SCHEMA,
   },
 };

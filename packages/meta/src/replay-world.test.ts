@@ -129,7 +129,8 @@ describe("4-tier per-tool mock, separate WorldScheduler, privacy floor, case min
               {
                 id: "wevt_1",
                 dueAtMs: nowMs + 6 * HOUR_MS,
-                triggerKind: "webhook",
+                triggerKind: "event",
+                source: "webhook",
                 actor: "Finance",
                 topic: "po.approved",
                 payload: { approved: true },

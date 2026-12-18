@@ -324,7 +324,12 @@ export async function resolveInboxItemServerSide(
     },
   });
   if (item) {
-    ctx.daemon.wake(item.crewId);
+    await ctx.daemon.notifyInboxResolved(
+      item.crewId,
+      item.id,
+      input.actorName,
+      finalResolutionNote,
+    );
   }
 
   return {

@@ -1,12 +1,13 @@
-import type {
-  AgentTier,
-  Crew,
-  FleetProgram,
-  FleetProgramTrigger,
-  FleetStageRoute,
-  PersistentAgentMode,
-  PersistentAgentNode,
-  WorkItemStatus,
+import {
+  type AgentTier,
+  type Crew,
+  type FleetProgram,
+  type FleetProgramTrigger,
+  type FleetStageRoute,
+  type PersistentAgentMode,
+  type PersistentAgentNode,
+  type WorkItemStatus,
+  formatTriggerPlainEnglish,
 } from "@horizon/core";
 import { ChevronDown, Code2, Sparkles } from "lucide-react";
 import { useState } from "react";
@@ -75,16 +76,7 @@ export function formatRouteTrigger(route: FleetStageRoute): string {
 }
 
 export function formatProgramTrigger(trigger: FleetProgramTrigger): string {
-  if (trigger.kind === "schedule") {
-    return formatIntervalSeconds(trigger.intervalSec);
-  }
-  if (trigger.kind === "event") {
-    return `Event: ${trigger.topic}`;
-  }
-  if (trigger.kind === "work_item_stage") {
-    return `Stage: ${formatStageLabel(trigger.stage)}`;
-  }
-  return "Manual";
+  return formatTriggerPlainEnglish(trigger);
 }
 
 export interface PersistentAgentRow {
@@ -146,7 +138,9 @@ export function buildPersistentFleetViewModel(crew: Crew): PersistentFleetViewMo
     const isAutonomous =
       program.kind === "program" ||
       triggers.some(
-        (t) => t.kind === "schedule" || t.kind === "event" || t.kind === "work_item_stage",
+        (t) =>
+          t.kind === "schedule" ||
+          (t.kind === "event" && !(t.source === "operator" && t.topic === "manual")),
       );
     return {
       program,

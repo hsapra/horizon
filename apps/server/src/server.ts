@@ -72,7 +72,6 @@ export interface ControlPlaneOptions {
   readonly adminToken?: string;
   readonly skipCliProbes?: boolean;
   readonly autoStartDaemon?: boolean;
-  readonly daemonTickIntervalMs?: number;
   readonly metaLoopEveryNSessions?: number;
   readonly enableEventPoller?: boolean;
   readonly eventPollIntervalMs?: number;
@@ -245,9 +244,6 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     isOrgInitialized: () => orgMeta.initialized,
     fetchImpl,
     allowLiveCli: options.allowLiveCli ?? false,
-    ...(options.daemonTickIntervalMs !== undefined
-      ? { tickIntervalMs: options.daemonTickIntervalMs }
-      : {}),
     ...(options.metaLoopEveryNSessions !== undefined
       ? { metaLoopEveryNSessions: options.metaLoopEveryNSessions }
       : {}),

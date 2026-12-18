@@ -7,7 +7,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
-import type { CrewRunStatus, ToolBlockerClaim } from "@horizon/core";
+import {
+  type CrewRunStatus,
+  type ToolBlockerClaim,
+  type WorkItemWaitSpec,
+  normalizeWorkItemWaits,
+} from "@horizon/core";
 import { parseToolBlockerClaims } from "./tool-receipts.js";
 
 export const DEFAULT_CHECKPOINT_STEPS = 15;
@@ -48,7 +53,7 @@ export type RunnerStep =
       readonly nextMilestone?: string;
       readonly planUpdate?: string;
       readonly memoryUpdate?: string;
-      readonly nextCheckSeconds: number;
+      readonly waits?: readonly WorkItemWaitSpec[];
       readonly inboxQuestion?: string;
       readonly kpiReadings?: Readonly<Record<string, KpiReadingEntry>>;
       readonly toolBlockers?: readonly ToolBlockerClaim[];
@@ -516,7 +521,6 @@ export function parseRunnerStep(raw: string): RunnerStep {
           status: "progressed",
           action: "advance_goal",
           summary: "Completed crew cycle.",
-          nextCheckSeconds: 120,
           parseFailed: true,
         };
       }
@@ -527,12 +531,7 @@ export function parseRunnerStep(raw: string): RunnerStep {
         parsed.status === "progressed"
           ? parsed.status
           : "progressed";
-      const rawNext =
-        typeof parsed.nextCheckSeconds === "number" && Number.isFinite(parsed.nextCheckSeconds)
-          ? parsed.nextCheckSeconds
-          : status === "progressed"
-            ? 90
-            : 300;
+      const waits = normalizeWorkItemWaits(parsed.waits);
       const inboxQuestion =
         typeof parsed.inboxQuestion === "string" && parsed.inboxQuestion.trim()
           ? parsed.inboxQuestion.trim()
@@ -591,7 +590,7 @@ export function parseRunnerStep(raw: string): RunnerStep {
         ...(nextMilestone ? { nextMilestone } : {}),
         ...(planUpdate ? { planUpdate } : {}),
         ...(memoryUpdate ? { memoryUpdate } : {}),
-        nextCheckSeconds: Math.max(5, Math.min(600, Math.round(rawNext))),
+        ...(waits.length > 0 ? { waits } : {}),
         ...(inboxQuestion ? { inboxQuestion } : {}),
         ...(Object.keys(kpiReadings).length > 0 ? { kpiReadings } : {}),
         ...(toolBlockers ? { toolBlockers } : {}),
@@ -605,7 +604,6 @@ export function parseRunnerStep(raw: string): RunnerStep {
     status: "progressed",
     action: "advance_goal",
     summary: raw.trim().slice(0, 160) || "Completed crew cycle.",
-    nextCheckSeconds: 120,
     parseFailed: true,
   };
 }

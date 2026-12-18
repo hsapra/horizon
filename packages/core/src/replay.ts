@@ -1,11 +1,12 @@
 import type { RunOutcomeAxes, RunScoreBreakdown } from "./scoring.js";
 import type {
   ExecutionPlane,
-  FleetTriggerKind,
   GlobalBusEvent,
   HorizonWorkbenchState,
   InboxItem,
   MetaProposal,
+  TriggerKind,
+  TriggerSource,
 } from "./types.js";
 
 export type ClockMode = "live" | "simulated";
@@ -78,7 +79,8 @@ export type TraceEvent =
       readonly seq: number;
       readonly atMs: number;
       readonly kind: "inbound_trigger";
-      readonly triggerKind: FleetTriggerKind;
+      readonly triggerKind: TriggerKind;
+      readonly source?: TriggerSource;
       readonly actor: string;
       readonly topic: string;
       readonly payload: Record<string, unknown>;
@@ -195,7 +197,8 @@ export interface SessionRecord {
 export interface WorldEvent {
   readonly id: string;
   readonly dueAtMs: number;
-  readonly triggerKind: FleetTriggerKind;
+  readonly triggerKind: TriggerKind;
+  readonly source?: TriggerSource;
   readonly actor: string;
   readonly topic: string;
   readonly payload: Record<string, unknown>;

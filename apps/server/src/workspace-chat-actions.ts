@@ -615,7 +615,7 @@ async function handleCrewAction(
         void ctx.daemon.tickCrew(
           crew.id,
           {
-            triggerKind: "event",
+            trigger: { kind: "event", source: "operator", topic: "crew.run.triggered" },
             actor: `user/${caller.userId}`,
             topic: "crew.run.triggered",
             payload: { source: "workspace_chat", ...(reason ? { reason } : {}) },

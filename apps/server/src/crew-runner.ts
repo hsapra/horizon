@@ -6,8 +6,8 @@ import type {
   CrewRunStatus,
   CrewStatus,
   FleetProgram,
+  FleetProgramTrigger,
   FleetTopology,
-  FleetTriggerKind,
   HarnessArtifact,
   InboxItem,
   PersistentAgentNode,
@@ -15,6 +15,7 @@ import type {
   ToolBlockerVerdict,
   ToolTransport,
   TraceEvent,
+  WorkItemWaitSpec,
 } from "@horizon/core";
 import {
   computeRunOutcomeScore,
@@ -94,12 +95,13 @@ import type { EncryptedHostVault } from "./vault.js";
 import type { WikiLibrarian } from "./wiki-librarian.js";
 
 export interface InboundCrewTrigger {
-  readonly triggerKind: FleetTriggerKind;
+  readonly trigger: FleetProgramTrigger;
   readonly actor: string;
   readonly topic: string;
   readonly payload: Record<string, unknown>;
   readonly feedbackText?: string;
   readonly entityKey?: string;
+  readonly workItemId?: string;
 }
 
 export interface CrewTeamContext {
@@ -186,7 +188,8 @@ export interface CrewRunOutput {
   readonly overallProgress?: string;
   readonly status: CrewRunStatus;
   readonly costUsd: number;
-  readonly nextCheckSeconds: number;
+  readonly waits?: readonly WorkItemWaitSpec[];
+  readonly hitCheckpointLimit?: boolean;
   readonly authoredArtifacts: readonly HarnessArtifact[];
   readonly registeredPrograms?: readonly FleetProgram[];
   readonly createdInboxItems: readonly InboxItem[];
@@ -293,11 +296,12 @@ function buildSystemPrompt(params: {
           "Available tools:",
           ...params.legacyCatalog.map(formatToolLine),
           "",
-          `Reply with strictly ONE valid JSON object (up to ${params.maxSteps} tool steps before automatic checkpoint & 5s resume):`,
+          `Reply with strictly ONE valid JSON object (up to ${params.maxSteps} tool steps before automatic checkpoint):`,
           '1) {"type":"tool_call","tool":"<name>","args":{...},"reason":"short reason"}',
-          '2) {"type":"final","status":"progressed"|"waiting"|"blocked"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional updated PLAN.md","memoryUpdate":"optional updated MEMORY.md scratchpad","nextCheckSeconds":60,"inboxQuestion":"ONLY as a last resort when ALL remaining work is blocked on a human product/business decision","toolBlockers":[{"tool":"<name>","receiptSeq":7}],"kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
+          '2) {"type":"final","status":"progressed"|"waiting"|"blocked"|"needs_human_input","action":"short title","summary":"1 sentence describing what happened in this run","overallProgress":"1-2 crisp plain-English sentences summarizing OVERALL progress toward the goal so far","nextMilestone":"1 short plain-English phrase (< 90 chars) for the next meaningful outcome","planUpdate":"optional updated PLAN.md","memoryUpdate":"optional updated MEMORY.md scratchpad","waits":[{"workItemId":"wi_...","entityKey":"pr/owner/repo/12","triggers":[{"kind":"event","source":"github","topic":"check_suite","entityKey":"pr/owner/repo/12"},{"kind":"schedule","after":1800}]}],"inboxQuestion":"ONLY as a last resort when ALL remaining work is blocked on a human product/business decision","toolBlockers":[{"tool":"<name>","receiptSeq":7}],"kpiReadings":[{"label":"exact KPI label","value":0,"display":"optional short formatted value","evidence":"1 sentence citing what you observed via tools"}]}',
         ]
       : [`Up to ${params.maxSteps} steps before automatic checkpoint.`]),
+    "Crews are purely event-driven (no background polling loop). When a WorkItem must wait for an external event or timeout, include it in `waits` (or `work.upsert` `waitTriggers`) using relative seconds in `after` (never absolute timestamps).",
     'If you believe a tool blocked you, list it in toolBlockers with its exact receiptSeq (e.g. [{"tool":"sandbox.exec","receiptSeq":7}]); the host verifies every toolBlockers claim against its recorded receipts.',
     "Only include a kpiReadings entry when you directly observed or measured that KPI using your tools in this run; never guess or invent counts.",
     ...(params.harnessContext ? ["", "Active harness files:", params.harnessContext] : []),
@@ -356,7 +360,13 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     !input.routedAgent && fleetTopology
       ? resolveFleetRoute(fleetTopology, {
           ...(input.trigger
-            ? { trigger: { topic: input.trigger.topic, triggerKind: input.trigger.triggerKind } }
+            ? {
+                trigger: {
+                  topic: input.trigger.topic,
+                  kind: input.trigger.trigger.kind,
+                },
+                ...(input.trigger.workItemId ? { focusWorkItemId: input.trigger.workItemId } : {}),
+              }
             : {}),
           activeWorkItems: backlogItems,
         })
@@ -543,9 +553,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     seq: nextSeq(),
     atMs: startedAt,
     kind: "inbound_trigger",
-    triggerKind: input.trigger?.triggerKind ?? "schedule",
-    actor: input.trigger?.actor ?? "goal-reconciler",
-    topic: input.trigger?.topic ?? "crew.goal.tick",
+    triggerKind: input.trigger?.trigger.kind ?? "schedule",
+    ...(input.trigger?.trigger.kind === "event" ? { source: input.trigger.trigger.source } : {}),
+    actor: input.trigger?.actor ?? "runtime/timer",
+    topic: input.trigger?.topic ?? "schedule.due",
     payload: {
       goal: goalHeadline,
       mode,
@@ -880,7 +891,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
           role: "user",
           content: nativeTools
             ? nativeToolInstructions
-            : 'FORMAT ERROR: Do NOT emit XML <invoke> tags or prose. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","status":"progressed","action":"...","summary":"...","nextCheckSeconds":60}.',
+            : 'FORMAT ERROR: Do NOT emit XML <invoke> tags or prose. Reply with strictly ONE raw JSON object: {"type":"tool_call","tool":"<name>","args":{...},"reason":"short why"} OR {"type":"final","status":"progressed","action":"...","summary":"..."}.',
         });
         continue;
       }
@@ -1463,12 +1474,7 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
                 ? `Queued ${createdInboxItems.length} external write(s) for Inbox approval.`
                 : "Completed continuous crew cycle."));
   const status: CrewRunStatus = parsedFinal?.status ?? "progressed";
-  const nextCheckSeconds =
-    hitDailyBudgetMidRun || pausedMidRun
-      ? 300
-      : hitCheckpointLimit && status === "progressed" && createdInboxItems.length === 0
-        ? 5
-        : (finalStep?.nextCheckSeconds ?? (status === "progressed" ? 90 : 300));
+  const waits = validFinal?.waits;
   const llmTurns = events.filter((e) => e.kind === "llm_turn").length;
   const plane: "script" | "agent" = llmTurns === 0 ? "script" : "agent";
 
@@ -1599,7 +1605,10 @@ export async function executeCrewRun(input: CrewRunInput): Promise<CrewRunOutput
     ...(validFinal?.overallProgress ? { overallProgress: validFinal.overallProgress } : {}),
     status,
     costUsd: Number(totalCostUsd.toFixed(6)),
-    nextCheckSeconds,
+    ...(waits && waits.length > 0 ? { waits } : {}),
+    ...(hitCheckpointLimit && status === "progressed" && !hitDailyBudgetMidRun && !pausedMidRun
+      ? { hitCheckpointLimit: true }
+      : {}),
     authoredArtifacts,
     ...(registeredPrograms.length > 0 ? { registeredPrograms } : {}),
     createdInboxItems,

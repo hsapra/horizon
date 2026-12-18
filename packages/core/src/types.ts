@@ -6,7 +6,6 @@ import type {
   ReplayVerdict,
   SessionRecord,
 } from "./replay.js";
-import type { WorkItemStatus } from "./work-items.js";
 
 export type AutonomyTier = "shadow" | "propose" | "guarded" | "autonomous";
 
@@ -71,19 +70,89 @@ export type CrewStatus = "active" | "dry_run" | "paused";
 
 export type CrewMode = "dry_run" | "guarded" | "full_auto";
 
-export type FleetTriggerKind = "webhook" | "schedule" | "slack" | "event";
+export type TriggerKind = "event" | "schedule";
 
-export interface FleetTrigger {
-  readonly id: string;
-  readonly kind: FleetTriggerKind;
-  readonly label: string;
+export type TriggerSource =
+  | "github"
+  | "slack"
+  | "linear"
+  | "gmail"
+  | "inbox"
+  | "nudge"
+  | "agent"
+  | "backlog"
+  | "operator"
+  | "webhook"
+  | "peer_crew"
+  | (string & {});
+
+export type TriggerFilterValue = string | number | boolean | readonly (string | number | boolean)[];
+
+export interface ScheduleWindow {
+  /** Inclusive start hour (0..23) in the window timezone. */
+  readonly startHour: number;
+  /** Exclusive end hour (1..24) in the window timezone. */
+  readonly endHour: number;
+  /** Days of week 0 (Sun) .. 6 (Sat). Omit for all days. */
+  readonly days?: readonly number[];
+  /** IANA timezone for the window (defaults to schedule tz or "UTC"). */
+  readonly tz?: string;
 }
 
-export type FleetProgramTrigger =
-  | { readonly kind: "schedule"; readonly intervalSec: number }
-  | { readonly kind: "event"; readonly topic: string }
-  | { readonly kind: "work_item_stage"; readonly stage: WorkItemStatus }
-  | { readonly kind: "manual" };
+export type MissedRunPolicy = "run_once" | "skip";
+
+export interface EventTrigger {
+  readonly kind: "event";
+  readonly id?: string;
+  readonly label?: string;
+  readonly source: TriggerSource;
+  readonly topic: string;
+  readonly entityKey?: string;
+  /** Optional typed payload field filter (exact match or membership in array). */
+  readonly filter?: Readonly<Record<string, TriggerFilterValue>>;
+  /** Optional burst-coalescing window in seconds. */
+  readonly debounceSec?: number;
+}
+
+export interface ScheduleTriggerBase {
+  readonly kind: "schedule";
+  readonly id?: string;
+  readonly label?: string;
+  /** Active hours/days window; due runs outside window advance to next opening. */
+  readonly window?: ScheduleWindow;
+  /** Catch-up policy on server restart/downtime (default "run_once"). */
+  readonly missedPolicy?: MissedRunPolicy;
+  /** Optional ISO-8601 end timestamp; schedule stops firing after this instant. */
+  readonly until?: string;
+  /** Optional maximum number of fires before auto-disarming. */
+  readonly maxRuns?: number;
+}
+
+export type ScheduleTrigger =
+  | (ScheduleTriggerBase & {
+      /** One-off relative delay in seconds (deadlines, retries, follow-ups). */
+      readonly after: number;
+    })
+  | (ScheduleTriggerBase & {
+      /** Fixed recurring interval in seconds (e.g. every 3 days = 259200). */
+      readonly every: number;
+    })
+  | (ScheduleTriggerBase & {
+      /** Standard 5-field cron expression (e.g. "0 9 * * 1"). */
+      readonly cron: string;
+      /** IANA timezone (e.g. "America/Los_Angeles", "UTC"). */
+      readonly tz: string;
+    });
+
+/** Single unified trigger union across crews, WorkItems, FleetPrograms, and inbound events. */
+export type FleetProgramTrigger = EventTrigger | ScheduleTrigger;
+
+export interface WorkItemWaitSpec {
+  readonly workItemId?: string;
+  readonly entityKey?: string;
+  readonly title?: string;
+  readonly triggers: readonly FleetProgramTrigger[];
+}
 
 export interface FleetProgramHealth {
   readonly lastRunAtMs?: number;
@@ -130,7 +199,7 @@ export interface FleetAction {
 }
 
 export interface CrewFleet {
-  readonly triggers: readonly FleetTrigger[];
+  readonly triggers: readonly FleetProgramTrigger[];
   readonly scripts: readonly FleetScript[];
   readonly agents: readonly FleetAgent[];
   readonly actions: readonly FleetAction[];

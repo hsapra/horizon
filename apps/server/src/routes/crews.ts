@@ -26,7 +26,7 @@ import {
   updateCrewSettings,
 } from "@horizon/core";
 import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
-import { recordOutcomeEntry } from "../crew-backlog.js";
+import { readBacklog, recordOutcomeEntry } from "../crew-backlog.js";
 import { answerCrewChat } from "../crew-chat.js";
 import { planCrewWithModel, refineCrewPlanWithModel } from "../crew-planner.js";
 import { crewSlug, rollbackMaterializedHarnessPatch } from "../daemon-helpers.js";
@@ -136,7 +136,7 @@ async function applyLiveSteeringNudge(
     payload: { text: clean, liveApplied },
   });
   if (!liveApplied) {
-    ctx.daemon.wake(crewId);
+    await ctx.daemon.notifyNudge(crewId, clean, reason);
   }
   return { liveApplied };
 }
@@ -336,6 +336,17 @@ export async function handlePublicCrewRoutes(
     return true;
   }
 
+  const tasksMatch = /^\/api\/crews\/(.+)\/tasks$/.exec(path);
+  if (method === "GET" && tasksMatch?.[1]) {
+    const crewId = decodeURIComponent(tasksMatch[1]);
+    const crewDir = join(ctx.dataDir, "crews", crewSlug(crewId));
+    sendJson(res, 200, {
+      workItems: readBacklog(crewDir),
+      timers: ctx.daemon.listTimers(crewId),
+    });
+    return true;
+  }
+
   return false;
 }
 
@@ -375,6 +386,9 @@ export async function handleMutatingCrewRoutes(
         : undefined);
     const planned = await planCrewWithModel(goal, ctx.getOrgModel(), {
       orgName: ctx.getOrgMeta().orgName || ctx.getState().orgName,
+      ...(typeof body.timezone === "string" && body.timezone.trim()
+        ? { timezone: body.timezone.trim() }
+        : {}),
       connectedConnectors,
       ...(githubToken ? { githubToken } : {}),
       fetchImpl: ctx.fetchImpl,
@@ -417,6 +431,9 @@ export async function handleMutatingCrewRoutes(
       : undefined;
     const refined = await refineCrewPlanWithModel(plan, message, orgModel, {
       members: ctx.getState().orgMembers,
+      ...(typeof body.timezone === "string" && body.timezone.trim()
+        ? { timezone: body.timezone.trim() }
+        : {}),
       ...(slackChannels ? { slackChannels } : {}),
       ...(apiKey ? { apiKey } : {}),
       fetchImpl: ctx.fetchImpl,
@@ -521,8 +538,9 @@ export async function handleMutatingCrewRoutes(
       targetScope: crew.id,
       payload: { name: crew.name, status: crew.status ?? "active" },
     });
-    if (ctx.autoStartDaemon && ctx.getOrgMeta().initialized && crew.status !== "paused") {
-      void ctx.daemon.tickCrew(crew.id);
+    ctx.daemon.syncCrewTimers(crew.id);
+    if (!exists && crew.status !== "paused") {
+      ctx.daemon.seedInitialWake(crew.id);
     }
     sendJson(res, 201, { ok: true, crew });
     return true;
@@ -545,6 +563,7 @@ export async function handleMutatingCrewRoutes(
 
     if (body.archived === true) {
       revokeCrewRuns(ctx, crewId);
+      ctx.daemon.removeCrewTimers(crewId);
       state = archiveCrew(state, crewId);
       ctx.setState(state);
       ctx.persist();
@@ -682,6 +701,7 @@ export async function handleMutatingCrewRoutes(
     ctx.setState(state);
     ctx.persist();
     const updatedCrew = state.crews.find((c) => c.id === crewId);
+    ctx.daemon.syncCrewTimers(crewId);
     const switchedToActive = status === "active" && crewStatus(existing) !== "active";
     const isBudgetIncrease =
       budgetRaised && (dailyBudgetUsd === 0 || dailyBudgetUsd > prevDailyCap);
@@ -712,7 +732,16 @@ export async function handleMutatingCrewRoutes(
       return true;
     }
     const crewId = decodeURIComponent(tickMatch[1]);
-    const session = await ctx.daemon.tickCrew(crewId, undefined, { force: true });
+    const session = await ctx.daemon.tickCrew(
+      crewId,
+      {
+        trigger: { kind: "event", source: "operator", topic: "run_now", label: "Run now" },
+        actor: "operator",
+        topic: "operator.run_now",
+        payload: { forced: true },
+      },
+      { force: true },
+    );
     if (!session) {
       const current = ctx.getState().crews.find((c) => c.id === crewId);
       const dailyCap = current?.dailyBudgetUsd ?? 25;

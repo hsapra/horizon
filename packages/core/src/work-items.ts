@@ -1,3 +1,5 @@
+import type { FleetProgramTrigger } from "./types.js";
+
 export type WorkItemStatus =
   | "discovered"
   | "investigating"
@@ -111,6 +113,8 @@ export interface WorkItem {
   /** What is preventing progress? */
   readonly blocker?: string;
   readonly waitingOn?: string;
+  /** Typed triggers that wake this task's owner while waiting or blocked. */
+  readonly waitTriggers?: readonly FleetProgramTrigger[];
   /** What should happen next? */
   readonly nextAction?: string;
   /** Independent verification state (runtime-enforced, live receipts only). */

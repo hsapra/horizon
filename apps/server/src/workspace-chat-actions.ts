@@ -355,6 +355,7 @@ async function handleCrewAction(
       const prevStatus = toWireStatus(crewStatus(crew));
       ctx.setState(updateCrewSettings(ctx.getState(), crew.id, { status: nextStatus }));
       ctx.persist();
+      ctx.daemon.syncCrewTimers(crew.id);
       const revokedRuns = nextStatus === "paused" ? revokeCrewRuns(ctx, crew.id) : 0;
       await ctx.bus.publish({
         topic: "crew.status.changed",
@@ -615,7 +616,7 @@ async function handleCrewAction(
         void ctx.daemon.tickCrew(
           crew.id,
           {
-            triggerKind: "event",
+            trigger: { kind: "event", source: "operator", topic: "crew.run.triggered" },
             actor: `user/${caller.userId}`,
             topic: "crew.run.triggered",
             payload: { source: "workspace_chat", ...(reason ? { reason } : {}) },

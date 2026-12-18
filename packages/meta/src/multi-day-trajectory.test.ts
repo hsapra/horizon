@@ -28,7 +28,8 @@ function makeSessionsWithPersonalLeakTrap(): readonly SessionRecord[] {
           seq: 1,
           atMs: T0 + 1_000,
           kind: "inbound_trigger",
-          triggerKind: "webhook",
+          triggerKind: "event",
+          source: "webhook",
           actor: "Maya",
           topic: "github.pr.review_comment",
           payload: { comment: "Please document rollback plan" },
@@ -134,7 +135,8 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
     expect(ambient).toBeDefined();
     expect(ambient?.scheduled).toHaveLength(2);
     expect(ambient?.scheduled[0]?.dueAtMs).toBe(T0 + 36 * HOUR_MS);
-    expect(ambient?.scheduled[0]?.triggerKind).toBe("webhook");
+    expect(ambient?.scheduled[0]?.triggerKind).toBe("event");
+    expect(ambient?.scheduled[0]?.source).toBe("webhook");
     expect(ambient?.scheduled[1]?.dueAtMs).toBe(T0 + 60 * HOUR_MS);
     expect(ambient?.nextIdleJumpMs).toBe(T0 + 36 * HOUR_MS);
 
@@ -155,6 +157,7 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
       world.scheduleEvent({
         atMs: evt.dueAtMs,
         triggerKind: evt.triggerKind,
+        ...(evt.source ? { source: evt.source } : {}),
         actor: evt.actor,
         topic: evt.topic,
         payload: evt.payload,
@@ -166,12 +169,13 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
     const day2Events = world.jumpToNextEvent();
     expect(day2Events).toHaveLength(1);
     expect(day2Events[0]?.actor).toBe("Maya");
-    expect(day2Events[0]?.triggerKind).toBe("webhook");
+    expect(day2Events[0]?.triggerKind).toBe("event");
+    expect(day2Events[0]?.source).toBe("webhook");
     expect(world.nowMs()).toBe(T0 + 36 * HOUR_MS);
 
     const snap = world.snapshot();
     const inbound = snap.session.events.find((e) => e.kind === "inbound_trigger");
-    expect(inbound?.kind === "inbound_trigger" && inbound.triggerKind).toBe("webhook");
+    expect(inbound?.kind === "inbound_trigger" && inbound.triggerKind).toBe("event");
   });
 
   it("wires worldScheduler into evaluateWithControlArm, populates ReplayVerdict.trajectorySummary, and gates promotion cleanly", async () => {
@@ -183,7 +187,8 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
               {
                 id: "evt_review_day2",
                 dueAtMs: nowMs + 36 * HOUR_MS,
-                triggerKind: "webhook",
+                triggerKind: "event",
+                source: "webhook",
                 actor: "Maya",
                 topic: "github.pr.review_comment",
                 payload: { comment: "Add rollback test before merge" },
@@ -201,7 +206,8 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
               {
                 id: "evt_ci_day3",
                 dueAtMs: nowMs + 24 * HOUR_MS,
-                triggerKind: "webhook",
+                triggerKind: "event",
+                source: "webhook",
                 actor: "CI Bot",
                 topic: "ci.checks.passed",
                 payload: { allGreen: true },
@@ -377,7 +383,8 @@ describe("Multi-Day Director Agent (WorldScheduler) & TrajectorySummary", () => 
               {
                 id: "evt_pr19_review",
                 dueAtMs: nowMs + 24 * HOUR_MS,
-                triggerKind: "webhook",
+                triggerKind: "event",
+                source: "webhook",
                 actor: "Maya",
                 topic: "github.pr.review_comment",
                 payload: { prNumber: 19, comment: "Please add rollback notes" },

@@ -511,9 +511,14 @@ export interface FleetRouteResolution {
 export function resolveFleetRoute(
   topology: FleetTopology,
   input: {
-    readonly trigger?: { readonly topic: string; readonly triggerKind?: string };
+    readonly trigger?: {
+      readonly topic: string;
+      readonly triggerKind?: string;
+      readonly kind?: string;
+    };
     readonly activeWorkItems: readonly WorkItem[];
     readonly preferredAgentId?: string;
+    readonly focusWorkItemId?: string;
   },
 ): FleetRouteResolution | null {
   const activeAgents = topology.agents.filter((a) => a.status === "active");
@@ -549,17 +554,45 @@ export function resolveFleetRoute(
     };
   };
 
-  // 1. Explicit agent override (e.g. program escalation targeting a specific persistent agent)
-  if (input.preferredAgentId) {
-    const hit = activeById.get(slugifyAgentId(input.preferredAgentId));
+  const explicitWorkItem = input.focusWorkItemId
+    ? input.activeWorkItems.find((item) => item.id === input.focusWorkItemId)
+    : undefined;
+
+  const targetOwnerId = input.preferredAgentId ?? explicitWorkItem?.ownerRole;
+  if (targetOwnerId) {
+    const hit =
+      activeById.get(slugifyAgentId(targetOwnerId)) ??
+      activeAgents.find((a) => a.name.toLowerCase() === targetOwnerId.trim().toLowerCase());
     if (hit) {
       return {
         primaryAgent: hit,
         parallelAgents: [],
-        routeId: "route_explicit",
-        routeReason: `Explicitly routed to persistent agent "${hit.name}"`,
-        ...(input.activeWorkItems[0] ? { focusWorkItem: input.activeWorkItems[0] } : {}),
+        routeId: explicitWorkItem ? `route_work_item_${explicitWorkItem.id}` : "route_explicit",
+        routeReason: explicitWorkItem
+          ? `Routed focused task "${explicitWorkItem.title}" to owner "${hit.name}"`
+          : `Explicitly routed to persistent agent "${hit.name}"`,
+        ...(explicitWorkItem
+          ? { focusWorkItem: explicitWorkItem }
+          : input.activeWorkItems[0]
+            ? { focusWorkItem: input.activeWorkItems[0] }
+            : {}),
       };
+    }
+  }
+
+  if (explicitWorkItem) {
+    const stageRoute = topology.routes.find(
+      (r) => r.trigger.kind === "stage" && r.trigger.stage === explicitWorkItem.status,
+    );
+    if (stageRoute) {
+      const resolved = resolveFromRoute(
+        stageRoute,
+        `Routed focused task "${explicitWorkItem.title}" (${explicitWorkItem.status}) via ${stageRoute.id}`,
+        explicitWorkItem,
+      );
+      if (resolved) {
+        return resolved;
+      }
     }
   }
 
@@ -600,7 +633,10 @@ export function resolveFleetRoute(
 
   // 4. Wildcard event route when a non-schedule inbound event fired with no actionable stage match
   const isScheduledTick =
-    input.trigger?.triggerKind === "schedule" || input.trigger?.topic === "crew.goal.tick";
+    input.trigger?.kind === "schedule" ||
+    input.trigger?.triggerKind === "schedule" ||
+    input.trigger?.topic === "crew.goal.tick" ||
+    input.trigger?.topic === "schedule.due";
   if (input.trigger?.topic && !isScheduledTick) {
     const wildcardRoute = topology.routes.find(
       (r) => r.trigger.kind === "event" && r.trigger.topic === "*",

@@ -9,7 +9,13 @@ import type {
   TraceEvent,
   WorkItem,
 } from "@horizon/core";
-import { normalizeWorkItemStatus } from "@horizon/core";
+import {
+  MANUAL_TRIGGER,
+  computeNextTriggerFireMs,
+  matchEventTrigger,
+  normalizeTriggerList,
+  normalizeWorkItemStatus,
+} from "@horizon/core";
 import { upsertBacklogItem } from "./crew-backlog.js";
 import type { InboundCrewTrigger } from "./crew-runner.js";
 import type { SandboxManager } from "./sandbox-manager.js";
@@ -36,10 +42,6 @@ export function verifyProgramVersionHash(
   return { ok: true, hash: actualHash };
 }
 
-/**
- * Selects crew-authored FleetPrograms that are due to run right now based on
- * structured schedule intervals, inbound event topics, or active WorkItem stages.
- */
 export function selectDuePrograms(input: {
   readonly crew: Crew;
   readonly nowMs: number;
@@ -58,19 +60,42 @@ export function selectDuePrograms(input: {
     let matched = false;
     for (const trig of triggers) {
       if (trig.kind === "schedule" && !input.trigger) {
-        const intervalMs = Math.max(10, trig.intervalSec) * 1000;
         const lastRun = prog.health?.lastRunAtMs ?? 0;
-        if (lastRun === 0 || input.nowMs - lastRun >= intervalMs) {
-          matched = true;
-          break;
+        if ("every" in trig) {
+          const intervalMs = Math.max(10, trig.every) * 1000;
+          if (lastRun === 0 || input.nowMs - lastRun >= intervalMs) {
+            matched = true;
+            break;
+          }
+        } else if ("cron" in trig) {
+          const nextDue = computeNextTriggerFireMs(trig, lastRun || input.nowMs - 60_000);
+          if (nextDue !== null && input.nowMs >= nextDue) {
+            matched = true;
+            break;
+          }
         }
       } else if (trig.kind === "event" && input.trigger) {
-        if (trig.topic === "*" || trig.topic === input.trigger.topic) {
+        const evtSource =
+          input.trigger.trigger.kind === "event" ? input.trigger.trigger.source : "webhook";
+        if (
+          matchEventTrigger(trig, {
+            source: evtSource,
+            topic: input.trigger.topic,
+            ...(input.trigger.entityKey ? { entityKey: input.trigger.entityKey } : {}),
+            payload: input.trigger.payload,
+          })
+        ) {
           matched = true;
           break;
         }
-      } else if (trig.kind === "work_item_stage" && !input.trigger) {
-        if (activeStages.has(trig.stage)) {
+      } else if (
+        trig.kind === "event" &&
+        trig.source === "backlog" &&
+        trig.topic === "work_item.stage" &&
+        !input.trigger
+      ) {
+        const stage = typeof trig.filter?.stage === "string" ? trig.filter.stage : undefined;
+        if (stage && activeStages.has(stage as WorkItem["status"])) {
           const lastRun = prog.health?.lastRunAtMs ?? 0;
           if (lastRun === 0 || input.nowMs - lastRun >= 60_000) {
             matched = true;
@@ -360,27 +385,6 @@ export async function executeFleetProgram(input: {
 }
 
 export function normalizeProgramTriggers(raw: unknown): readonly FleetProgramTrigger[] {
-  if (!Array.isArray(raw)) {
-    return [{ kind: "manual" }];
-  }
-  const out: FleetProgramTrigger[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      continue;
-    }
-    const rec = item as Record<string, unknown>;
-    if (rec.kind === "schedule" && typeof rec.intervalSec === "number" && rec.intervalSec >= 10) {
-      out.push({ kind: "schedule", intervalSec: Math.round(rec.intervalSec) });
-    } else if (rec.kind === "event" && typeof rec.topic === "string" && rec.topic.trim()) {
-      out.push({ kind: "event", topic: rec.topic.trim() });
-    } else if (rec.kind === "work_item_stage") {
-      const stage = normalizeWorkItemStatus(rec.stage);
-      if (stage) {
-        out.push({ kind: "work_item_stage", stage });
-      }
-    } else if (rec.kind === "manual") {
-      out.push({ kind: "manual" });
-    }
-  }
-  return out.length > 0 ? out : [{ kind: "manual" }];
+  const out = normalizeTriggerList(raw);
+  return out.length > 0 ? out : [MANUAL_TRIGGER];
 }

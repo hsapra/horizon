@@ -2,12 +2,14 @@ import {
   type Crew,
   type CrewStatus,
   type HorizonWorkbenchState,
+  type SavedTimerEntry,
   type SessionRecord,
   type SessionThread,
+  type WorkItem,
   crewMode,
   crewStatus,
 } from "@horizon/core";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { CrewEmblem, MODE_LABEL } from "../../components/CrewEmblem";
 import { Tabs } from "../../components/Tabs";
@@ -58,7 +60,27 @@ export function CrewView({
   traceRevision = 0,
 }: CrewViewProps) {
   const [focusSessionId, setFocusSessionId] = useState<string | null>(null);
+  const [workItems, setWorkItems] = useState<readonly WorkItem[]>([]);
+  const [timers, setTimers] = useState<readonly SavedTimerEntry[]>([]);
   const status = crewStatus(crew);
+
+  useEffect(() => {
+    if (traceRevision < 0 || !api || offline) {
+      setWorkItems([]);
+      setTimers([]);
+      return;
+    }
+    let cancelled = false;
+    void api.listCrewTasks(crew.id).then((res) => {
+      if (!cancelled && res.ok) {
+        setWorkItems(res.data.workItems);
+        setTimers(res.data.timers);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, offline, crew.id, traceRevision]);
   const waiting = state.inbox.filter(
     (i) => i.crewId === crew.id && i.status === "open" && i.pausedBy,
   );
@@ -119,6 +141,8 @@ export function CrewView({
               waiting={waiting}
               running={state.workingNow.filter((w) => w.crewId === crew.id)}
               upcoming={state.upcoming.filter((u) => u.crewId === crew.id)}
+              workItems={workItems}
+              timers={timers}
               threads={threads}
               onNudge={actions.onNudge}
               onClearNudge={actions.onClearNudge}

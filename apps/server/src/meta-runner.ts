@@ -23,6 +23,7 @@ import {
   type ToolTransport,
   type TraceEvent,
   evaluatePromotionGate,
+  isManualTrigger,
   memberTeams,
   promoteMetaPatch,
   recordReplayVerdict,
@@ -215,7 +216,7 @@ export function extractReplayPersonas(
 
   const actorMeta = new Map<
     string,
-    { readonly name: string; readonly triggerKind: string; readonly topics: Set<string> }
+    { readonly name: string; readonly source: string; readonly topics: Set<string> }
   >();
   for (const session of sessions) {
     if (session.scope === "personal") {
@@ -236,7 +237,7 @@ export function extractReplayPersonas(
       } else {
         actorMeta.set(key, {
           name: actor,
-          triggerKind: evt.triggerKind,
+          source: evt.source ?? evt.triggerKind,
           topics: new Set([evt.topic]),
         });
       }
@@ -246,9 +247,9 @@ export function extractReplayPersonas(
   for (const [key, info] of actorMeta.entries()) {
     const slug = key.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "actor";
     const role =
-      info.triggerKind === "webhook"
+      info.source === "webhook" || info.source === "github" || info.source === "linear"
         ? "External webhook actor"
-        : info.triggerKind === "slack"
+        : info.source === "slack"
           ? "Slack collaborator"
           : "Recorded stakeholder";
     personas.push({
@@ -866,20 +867,21 @@ export async function runTraceReplayedMetaLoop(
   const isAutonomousPythonProgram =
     synth.targetKind === "script" &&
     synth.targetPath.endsWith(".py") &&
-    Boolean(
-      synth.programTriggers?.some(
-        (t) => t.kind === "schedule" || t.kind === "event" || t.kind === "work_item_stage",
-      ),
-    );
+    Boolean(synth.programTriggers?.some((t) => t.kind === "schedule" || !isManualTrigger(t)));
   const scheduleProgramTrigger = isAutonomousPythonProgram
     ? synth.programTriggers?.find((t) => t.kind === "schedule")
     : undefined;
   const scheduledProgramIntervalMs =
     scheduleProgramTrigger &&
     scheduleProgramTrigger.kind === "schedule" &&
-    scheduleProgramTrigger.intervalSec > 0
-      ? scheduleProgramTrigger.intervalSec * 1000
-      : 0;
+    "every" in scheduleProgramTrigger &&
+    scheduleProgramTrigger.every > 0
+      ? scheduleProgramTrigger.every * 1000
+      : scheduleProgramTrigger &&
+          scheduleProgramTrigger.kind === "schedule" &&
+          "cron" in scheduleProgramTrigger
+        ? 3_600_000
+        : 0;
 
   interface CachedAmbientEventSpec {
     readonly offsetMs: number;
@@ -1025,7 +1027,17 @@ export async function runTraceReplayedMetaLoop(
             harnessFiles: armFiles,
             maxSteps: synth.targetKind === "agent" ? 6 : 4,
             trigger: {
-              triggerKind: cycleIdx === 0 ? "event" : (primaryEvent?.triggerKind ?? "event"),
+              trigger:
+                cycleIdx > 0 && primaryEvent?.triggerKind === "schedule"
+                  ? { kind: "schedule", every: 3600 }
+                  : {
+                      kind: "event",
+                      source: primaryEvent?.source ?? "webhook",
+                      topic:
+                        cycleIdx === 0
+                          ? `replay.${task.source}`
+                          : (primaryEvent?.topic ?? "world.event"),
+                    },
               actor: cycleIdx === 0 ? "replay-harness" : (primaryEvent?.actor ?? "world-scheduler"),
               topic:
                 cycleIdx === 0 ? `replay.${task.source}` : (primaryEvent?.topic ?? "world.event"),

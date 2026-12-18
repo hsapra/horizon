@@ -1,12 +1,13 @@
-import type {
-  AgentTier,
-  Crew,
-  FleetProgram,
-  FleetProgramTrigger,
-  FleetStageRoute,
-  PersistentAgentMode,
-  PersistentAgentNode,
-  WorkItemStatus,
+import {
+  type AgentTier,
+  type Crew,
+  type FleetProgram,
+  type FleetStageRoute,
+  type PersistentAgentMode,
+  type PersistentAgentNode,
+  type WorkItemStatus,
+  formatTriggerPlainEnglish,
+  isManualTrigger,
 } from "@horizon/core";
 import { ChevronDown, Code2, Sparkles } from "lucide-react";
 import { useState } from "react";
@@ -52,18 +53,6 @@ export function formatStageLabel(stage: WorkItemStatus): string {
   return STAGE_LABELS[stage];
 }
 
-export function formatIntervalSeconds(intervalSec: number): string {
-  if (intervalSec < 60) {
-    return `Every ${intervalSec}s`;
-  }
-  if (intervalSec < 3600) {
-    const mins = Math.round(intervalSec / 60);
-    return `Every ${mins}m`;
-  }
-  const hrs = Number((intervalSec / 3600).toFixed(1));
-  return `Every ${hrs}h`;
-}
-
 export function formatRouteTrigger(route: FleetStageRoute): string {
   if (route.trigger.kind === "schedule") {
     return "Scheduled";
@@ -72,19 +61,6 @@ export function formatRouteTrigger(route: FleetStageRoute): string {
     return `Stage: ${formatStageLabel(route.trigger.stage)}`;
   }
   return `Event: ${route.trigger.topic}`;
-}
-
-export function formatProgramTrigger(trigger: FleetProgramTrigger): string {
-  if (trigger.kind === "schedule") {
-    return formatIntervalSeconds(trigger.intervalSec);
-  }
-  if (trigger.kind === "event") {
-    return `Event: ${trigger.topic}`;
-  }
-  if (trigger.kind === "work_item_stage") {
-    return `Stage: ${formatStageLabel(trigger.stage)}`;
-  }
-  return "Manual";
 }
 
 export interface PersistentAgentRow {
@@ -142,12 +118,12 @@ export function buildPersistentFleetViewModel(crew: Crew): PersistentFleetViewMo
   const programs: AutonomousProgramRow[] = (crew.fleet?.scripts ?? []).map((program) => {
     const triggers = program.triggers ?? [];
     const triggerLabels =
-      triggers.length > 0 ? triggers.map(formatProgramTrigger) : ["Called by agents"];
+      triggers.length > 0
+        ? triggers.map((t) => formatTriggerPlainEnglish(t))
+        : ["Called by agents"];
     const isAutonomous =
       program.kind === "program" ||
-      triggers.some(
-        (t) => t.kind === "schedule" || t.kind === "event" || t.kind === "work_item_stage",
-      );
+      triggers.some((t) => t.kind === "schedule" || !isManualTrigger(t));
     return {
       program,
       isAutonomous,

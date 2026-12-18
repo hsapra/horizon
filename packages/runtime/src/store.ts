@@ -1,5 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { SavedTimerEntry } from "@horizon/core";
+
+export type { SavedTimerEntry };
 
 export type OutboxStatus = "pending" | "sent" | "retryable" | "uncertain_reconcile";
 
@@ -31,6 +34,11 @@ export interface RuntimeStore {
   spentSince(crewId: string, sinceMs: number): number;
   /** Authoritative total spend across ALL crews and background work since `sinceMs`. */
   spentTotalSince(sinceMs: number): number;
+  listTimers(crewId?: string): readonly SavedTimerEntry[];
+  upsertTimer(entry: SavedTimerEntry): void;
+  removeTimer(crewId: string, triggerId: string, workItemId?: string): void;
+  removeTimersForCrew(crewId: string): void;
+  removeTimersForWorkItem(crewId: string, workItemId: string): void;
 }
 
 export function utcDayStartMs(nowMs: number): number {
@@ -47,6 +55,20 @@ interface PersistedState {
   steps: Record<string, unknown>;
   outbox: Record<string, OutboxRecord>;
   spend: SpendRecord[];
+  timers: SavedTimerEntry[];
+}
+
+function timerIdentityMatches(
+  entry: SavedTimerEntry,
+  crewId: string,
+  triggerId: string,
+  workItemId?: string,
+): boolean {
+  return (
+    entry.crewId === crewId &&
+    entry.triggerId === triggerId &&
+    (entry.workItemId ?? "") === (workItemId ?? "")
+  );
 }
 
 /**
@@ -64,6 +86,14 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
     const tmp = `${filePath}.tmp`;
     writeFileSync(tmp, JSON.stringify(state), "utf8");
     renameSync(tmp, filePath);
+  }
+
+  function pruneTimers(keep: (t: SavedTimerEntry) => boolean): void {
+    const before = state.timers.length;
+    state.timers = state.timers.filter(keep);
+    if (state.timers.length !== before) {
+      flush();
+    }
   }
 
   return {
@@ -115,12 +145,59 @@ export function createRuntimeStore(filePath?: string): RuntimeStore {
       }
       return Number(total.toFixed(6));
     },
+    listTimers(crewId) {
+      const items = crewId ? state.timers.filter((t) => t.crewId === crewId) : state.timers;
+      return [...items].sort((a, b) => a.dueAt - b.dueAt);
+    },
+    upsertTimer(entry) {
+      if (!Number.isFinite(entry.dueAt)) {
+        return;
+      }
+      const idx = state.timers.findIndex((t) =>
+        timerIdentityMatches(t, entry.crewId, entry.triggerId, entry.workItemId),
+      );
+      if (idx >= 0) {
+        state.timers[idx] = entry;
+      } else {
+        state.timers.push(entry);
+      }
+      flush();
+    },
+    removeTimer(crewId, triggerId, workItemId) {
+      pruneTimers((t) => !timerIdentityMatches(t, crewId, triggerId, workItemId));
+    },
+    removeTimersForCrew(crewId) {
+      pruneTimers((t) => t.crewId !== crewId);
+    },
+    removeTimersForWorkItem(crewId, workItemId) {
+      pruneTimers((t) => !(t.crewId === crewId && t.workItemId === workItemId));
+    },
   };
 }
 
 function loadInitial(filePath?: string): PersistedState {
   if (filePath && existsSync(filePath)) {
-    return JSON.parse(readFileSync(filePath, "utf8")) as PersistedState;
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<PersistedState>;
+    return {
+      steps: parsed.steps ?? {},
+      outbox: parsed.outbox ?? {},
+      spend: Array.isArray(parsed.spend) ? parsed.spend : [],
+      timers: Array.isArray(parsed.timers)
+        ? parsed.timers.filter((t): t is SavedTimerEntry =>
+            Boolean(
+              t &&
+                typeof t === "object" &&
+                typeof t.crewId === "string" &&
+                typeof t.triggerId === "string" &&
+                typeof t.dueAt === "number" &&
+                Number.isFinite(t.dueAt) &&
+                t.trigger &&
+                typeof t.trigger === "object" &&
+                t.trigger.kind === "schedule",
+            ),
+          )
+        : [],
+    };
   }
-  return { steps: {}, outbox: {}, spend: [] };
+  return { steps: {}, outbox: {}, spend: [], timers: [] };
 }

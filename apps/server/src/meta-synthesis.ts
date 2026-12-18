@@ -220,7 +220,7 @@ export async function synthesizePatch(
                 "",
                 "Reply with strictly ONE JSON object:",
                 '- Either {"skip": true, "reason": "why no harness patch should be proposed right now"}',
-                '- Or {"skip": false, "targetKind": "fleet_topology"|"agent"|"script"|"skill"|"routine"|"eval", "targetPath": "fleet.json | agents/<id>.md | scripts/<name>.py | software/<name>.py | skills/<name>.md | routines/<name>.md | evals/<name>.py", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content", "companionFiles": [{"path": "agents/<id>.md", "content": "..."}], "triggers": [{"kind": "schedule", "intervalSec": 300}], "pinnedAllowedTools": ["connector.readTool"]}',
+                '- Or {"skip": false, "targetKind": "fleet_topology"|"agent"|"script"|"skill"|"routine"|"eval", "targetPath": "fleet.json | agents/<id>.md | scripts/<name>.py | software/<name>.py | skills/<name>.md | routines/<name>.md | evals/<name>.py", "title": "short concrete title", "rationale": "2 crisp sentences grounded in the exact trace evidence above", "content": "complete file content", "companionFiles": [{"path": "agents/<id>.md", "content": "..."}], "triggers": [{"kind": "schedule", "every": 300}], "pinnedAllowedTools": ["connector.readTool"]}',
               ].join("\n"),
             },
           ],

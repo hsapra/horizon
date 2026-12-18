@@ -71,14 +71,10 @@ async function main(): Promise<void> {
     const candidateStatic = resolve(cliDir, "../../../apps/workbench/dist");
     const staticDir = existsSync(join(candidateStatic, "index.html")) ? candidateStatic : undefined;
 
-    const tickMs = Number(readFlag("--tick-ms") ?? process.env.HORIZON_TICK_MS ?? "120000");
-    const daemonTickIntervalMs = Number.isFinite(tickMs) && tickMs >= 1_000 ? tickMs : 120_000;
-
     const cp = createHorizonControlPlane({
       dataDir,
       requireAuth,
       autoStartDaemon: true,
-      daemonTickIntervalMs,
       allowLiveCli: true,
       ...(publicUrl ? { publicUrl } : {}),
       ...(allowedOrigins && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
@@ -87,7 +83,7 @@ async function main(): Promise<void> {
     const url = await cp.listen(Number.isFinite(port) ? port : 4310, host);
     process.stdout.write(`Horizon listening at ${url} (bind: ${host}, data: ${dataDir})\n`);
     process.stdout.write(
-      `Always-on CrewDaemon + background Meta-Loops + GitHub ETag poller active (${Math.round(daemonTickIntervalMs / 1000)}s cadence)\n`,
+      "Event-driven CrewDaemon + single timer scheduler + background Meta-Loops + GitHub ETag poller active\n",
     );
     if (publicUrl) {
       process.stdout.write(`Public webhook base URL: ${publicUrl.replace(/\/$/, "")}\n`);

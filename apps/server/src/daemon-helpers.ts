@@ -9,6 +9,7 @@ import {
   type FleetProgramTrigger,
   type HarnessArtifact,
   type HorizonWorkbenchState,
+  type InboxItem,
   type MetaProposal,
   type ModelRoute,
   type PatchTargetKind,
@@ -683,7 +684,7 @@ export function applyMaterializedHarnessPatch(options: {
         ? state.crews.map((c) =>
             c.id === proposal.crewId
               ? attachScriptToFleet(c, artifact, `${proposal.crewId}/s_meta_${suffix}`, {
-                  triggers: proposal.programTriggers ?? [{ kind: "schedule", intervalSec: 300 }],
+                  triggers: proposal.programTriggers ?? [{ kind: "schedule", every: 300 }],
                   ...(proposal.pinnedAllowedTools
                     ? { pinnedAllowedTools: proposal.pinnedAllowedTools }
                     : {}),
@@ -903,4 +904,89 @@ export function rollbackMaterializedHarnessPatch(options: {
     crews: nextCrews,
   };
   return { nextState, revertedPaths };
+}
+
+function uniqueNonEmptyStrings(values: readonly (string | undefined)[]): readonly string[] {
+  return [...new Set(values.map((v) => v?.trim()).filter((v): v is string => Boolean(v)))];
+}
+
+export function normalizeCrewNudges(nudges: readonly string[] | undefined): readonly string[] {
+  return uniqueNonEmptyStrings(nudges ?? []);
+}
+
+export function mergeInboxItemsForCrew(
+  existingInbox: readonly InboxItem[],
+  crewId: string,
+  candidates: readonly InboxItem[],
+): {
+  readonly mergedInbox: readonly InboxItem[];
+  readonly freshInboxItems: readonly InboxItem[];
+  readonly touchedOpenItemIds: readonly string[];
+  readonly reboundPendingWriteIds: readonly { readonly fromId: string; readonly toId: string }[];
+} {
+  let mergedInbox = [...existingInbox];
+  const freshInboxItems: InboxItem[] = [];
+  const touchedOpenItemIds: string[] = [];
+  const reboundPendingWriteIds: { readonly fromId: string; readonly toId: string }[] = [];
+
+  for (const candidate of candidates) {
+    const normEntity = candidate.contextEntity.trim().toLowerCase();
+    const normTitle = candidate.title.trim().toLowerCase();
+    const matchIdx = mergedInbox.findIndex((existing) => {
+      if (existing.crewId !== crewId || existing.status !== "open") {
+        return false;
+      }
+      if (existing.category !== candidate.category) {
+        return false;
+      }
+      const existingEntity = existing.contextEntity.trim().toLowerCase();
+      if (normEntity && existingEntity === normEntity) {
+        return true;
+      }
+      const existingTitle = existing.title.trim().toLowerCase();
+      if (normTitle && existingTitle === normTitle) {
+        return true;
+      }
+      return candidate.category === "known_unknown" && !normEntity && !existingEntity;
+    });
+
+    if (matchIdx >= 0) {
+      const existing = mergedInbox[matchIdx];
+      if (existing) {
+        mergedInbox = mergedInbox.map((item, idx) =>
+          idx === matchIdx
+            ? {
+                ...existing,
+                title: candidate.title,
+                summary: candidate.summary,
+                proposedAction: candidate.proposedAction,
+                createdAt: candidate.createdAt,
+                ...(candidate.pausedBy ? { pausedBy: candidate.pausedBy } : {}),
+                ...(candidate.sourceSessionId
+                  ? { sourceSessionId: candidate.sourceSessionId }
+                  : {}),
+                ...(candidate.sourceEventSeq !== undefined
+                  ? { sourceEventSeq: candidate.sourceEventSeq }
+                  : {}),
+                ...(candidate.previewDiff ? { previewDiff: candidate.previewDiff } : {}),
+              }
+            : item,
+        );
+        touchedOpenItemIds.push(existing.id);
+        reboundPendingWriteIds.push({ fromId: candidate.id, toId: existing.id });
+      }
+      continue;
+    }
+
+    freshInboxItems.push(candidate);
+    touchedOpenItemIds.push(candidate.id);
+    mergedInbox = [candidate, ...mergedInbox];
+  }
+
+  return {
+    mergedInbox,
+    freshInboxItems,
+    touchedOpenItemIds: uniqueNonEmptyStrings(touchedOpenItemIds),
+    reboundPendingWriteIds,
+  };
 }

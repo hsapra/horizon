@@ -1,10 +1,6 @@
-import { createInitialWorkbenchState } from "@horizon/core";
+import { createInitialWorkbenchState, formatTriggerPlainEnglish } from "@horizon/core";
 import { describe, expect, it } from "vitest";
-import {
-  buildPersistentFleetViewModel,
-  formatProgramTrigger,
-  formatRouteTrigger,
-} from "./PersistentFleetPanel";
+import { buildPersistentFleetViewModel, formatRouteTrigger } from "./PersistentFleetPanel";
 
 describe("PersistentFleetPanel view model", () => {
   it("projects arbitrary-sized persistent fleet topology without clamping agents and attaches routes", () => {
@@ -46,8 +42,8 @@ describe("PersistentFleetPanel view model", () => {
             kind: "program" as const,
             versionHash: "a1b2c3d4e5f600001111222233334444555566667777888899990000aaaabbbb",
             triggers: [
-              { kind: "schedule" as const, intervalSec: 300 },
-              { kind: "event" as const, topic: "webhook.github.pull_request" },
+              { kind: "schedule" as const, every: 300 },
+              { kind: "event" as const, source: "github" as const, topic: "pull_request" },
             ],
             pinnedAllowedTools: ["github.listPullRequests"],
             description: "Polls open PRs at $0 and escalates only when CI regresses.",
@@ -66,7 +62,14 @@ describe("PersistentFleetPanel view model", () => {
             runsLast7d: 2,
             avgMs: 120,
             kind: "program" as const,
-            triggers: [{ kind: "work_item_stage" as const, stage: "verifying" as const }],
+            triggers: [
+              {
+                kind: "event" as const,
+                source: "backlog" as const,
+                topic: "work_item.stage",
+                filter: { stage: "verifying" },
+              },
+            ],
             health: {
               lastRunAtMs: 1_760_000_050_000,
               lastStatus: "error" as const,
@@ -126,8 +129,8 @@ describe("PersistentFleetPanel view model", () => {
     expect(vm.totalAutonomousPrograms).toBe(2);
     expect(vm.programs[0]?.shortHash).toBe("a1b2c3d4");
     expect(vm.programs[0]?.triggerLabels).toEqual([
-      "Every 5m",
-      "Event: webhook.github.pull_request",
+      "Every 5 minutes",
+      "A GitHub pull request updates",
     ]);
     expect(vm.programs[0]?.escalations).toBe(3);
     expect(vm.programs[1]?.hasError).toBe(true);
@@ -143,8 +146,10 @@ describe("PersistentFleetPanel view model", () => {
         targetId: "a1",
       }),
     ).toBe("Stage: Measuring outcome");
-    expect(formatProgramTrigger({ kind: "schedule", intervalSec: 45 })).toBe("Every 45s");
-    expect(formatProgramTrigger({ kind: "schedule", intervalSec: 7200 })).toBe("Every 2h");
-    expect(formatProgramTrigger({ kind: "manual" })).toBe("Manual");
+    expect(formatTriggerPlainEnglish({ kind: "schedule", every: 45 })).toBe("Every 45 seconds");
+    expect(formatTriggerPlainEnglish({ kind: "schedule", every: 7200 })).toBe("Every 2 hours");
+    expect(formatTriggerPlainEnglish({ kind: "event", source: "operator", topic: "manual" })).toBe(
+      "Run manually",
+    );
   });
 });

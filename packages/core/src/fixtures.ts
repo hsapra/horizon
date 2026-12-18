@@ -48,9 +48,27 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
         codeShareHistory: [42, 45, 47, 51, 55, 58, 61, 64, 66, 69, 71, 74],
         fleet: {
           triggers: [
-            { id: "t-rev-1", kind: "webhook", label: "HubSpot form submitted" },
-            { id: "t-rev-2", kind: "schedule", label: "Every 4 hours" },
-            { id: "t-rev-3", kind: "slack", label: "@horizon in #enterprise-deals" },
+            {
+              id: "t-rev-1",
+              kind: "event",
+              source: "webhook",
+              topic: "*",
+              label: "HubSpot form submitted",
+            },
+            {
+              id: "t-rev-2",
+              kind: "schedule",
+              every: 14_400,
+              label: "Every 4 hours",
+            },
+            {
+              id: "t-rev-3",
+              kind: "event",
+              source: "slack",
+              topic: "app_mention",
+              filter: { channel: "#enterprise-deals" },
+              label: "@horizon in #enterprise-deals",
+            },
           ],
           scripts: [
             { id: "s-rev-1", path: "scripts/enrich-and-score.ts", runsLast7d: 1428 },
@@ -237,9 +255,27 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
         codeShareHistory: [30, 33, 37, 40, 44, 47, 52],
         fleet: {
           triggers: [
-            { id: "t-am-1", kind: "event", label: "Weekly usage drop over 25%" },
-            { id: "t-am-2", kind: "event", label: "Champion left the account" },
-            { id: "t-am-3", kind: "schedule", label: "Daily renewal sweep" },
+            {
+              id: "t-am-1",
+              kind: "event",
+              source: "telemetry",
+              topic: "usage_drop_25pct",
+              label: "Weekly usage drop over 25%",
+            },
+            {
+              id: "t-am-2",
+              kind: "event",
+              source: "webhook",
+              topic: "champion_departed",
+              label: "Champion left the account",
+            },
+            {
+              id: "t-am-3",
+              kind: "schedule",
+              cron: "0 18 * * *",
+              tz: "America/Los_Angeles",
+              label: "Daily at 6:00 PM PT",
+            },
           ],
           scripts: [
             { id: "s-am-1", path: "routines/renewal-health-watch.ts", runsLast7d: 89 },
@@ -368,9 +404,28 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
         codeShareHistory: [38, 44, 49, 53, 58, 61, 64],
         fleet: {
           triggers: [
-            { id: "t-rec-1", kind: "webhook", label: "Ashby stage changed" },
-            { id: "t-rec-2", kind: "slack", label: "@horizon in #hiring" },
-            { id: "t-rec-3", kind: "schedule", label: "Daily SLA sweep" },
+            {
+              id: "t-rec-1",
+              kind: "event",
+              source: "webhook",
+              topic: "ashby.stage_changed",
+              label: "Ashby stage changed",
+            },
+            {
+              id: "t-rec-2",
+              kind: "event",
+              source: "slack",
+              topic: "app_mention",
+              filter: { channel: "#hiring" },
+              label: "@horizon in #hiring",
+            },
+            {
+              id: "t-rec-3",
+              kind: "schedule",
+              cron: "0 9 * * 1-5",
+              tz: "America/Los_Angeles",
+              label: "Weekdays at 9:00 AM PT",
+            },
           ],
           scripts: [
             { id: "s-rec-1", path: "scripts/panel-scheduler.ts", runsLast7d: 311 },
@@ -473,8 +528,27 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
         codeShareHistory: [55, 61, 66, 70, 74, 78, 81],
         fleet: {
           triggers: [
-            { id: "t-proc-1", kind: "webhook", label: "Purchase request filed" },
-            { id: "t-proc-2", kind: "event", label: "Contract redline received" },
+            {
+              id: "t-proc-1",
+              kind: "event",
+              source: "webhook",
+              topic: "purchase_request.created",
+              label: "Purchase request filed",
+            },
+            {
+              id: "t-proc-2",
+              kind: "event",
+              source: "webhook",
+              topic: "contract.redline_received",
+              label: "Contract redline received",
+            },
+            {
+              id: "t-proc-3",
+              kind: "schedule",
+              cron: "0 9 * * 1",
+              tz: "America/Los_Angeles",
+              label: "Mondays at 9:00 AM PT",
+            },
           ],
           scripts: [
             { id: "s-proc-1", path: "scripts/three-quote-compare.ts", runsLast7d: 128 },
@@ -586,9 +660,28 @@ export function createInitialWorkbenchState(): HorizonWorkbenchState {
         codeShareHistory: [60, 66, 71, 76, 80, 84, 86],
         fleet: {
           triggers: [
-            { id: "t-risk-1", kind: "event", label: "Stripe Radar alert" },
-            { id: "t-risk-2", kind: "event", label: "Enterprise screen request" },
-            { id: "t-risk-3", kind: "schedule", label: "Nightly boundary audit" },
+            {
+              id: "t-risk-1",
+              kind: "event",
+              source: "stripe",
+              topic: "radar.alert",
+              label: "Stripe Radar alert",
+            },
+            {
+              id: "t-risk-2",
+              kind: "event",
+              source: "peer_crew",
+              topic: "enterprise.screen_request",
+              label: "Enterprise screen request",
+            },
+            {
+              id: "t-risk-3",
+              kind: "schedule",
+              cron: "0 2 * * *",
+              tz: "America/Los_Angeles",
+              missedPolicy: "skip",
+              label: "Daily at 2:00 AM PT",
+            },
           ],
           scripts: [
             { id: "s-risk-1", path: "scripts/ofac-screen.ts", runsLast7d: 540 },

@@ -1,16 +1,108 @@
 import {
+  CLOSED_WORK_ITEM_STATUSES,
   type Crew,
   type InboxItem,
+  type SavedTimerEntry,
   type SessionThread,
   type UpcomingRoutine,
+  type WorkItem,
+  type WorkItemStatus,
   type WorkingNowItem,
   crewStatus,
+  formatDueTimestamp,
+  formatTaskWakeSummary,
+  formatTriggerPlainEnglish,
+  isRecurringScheduleTrigger,
+  isScheduleTrigger,
 } from "@horizon/core";
 import { ArrowUp, CirclePause, MessageCircle, MessageSquare, Play, Plus, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ExpandableText } from "../../components/ExpandableText";
 import { LiveSpinner } from "../../components/LiveSpinner";
 import { GoalsPanel } from "./GoalsPanel";
+
+const TASK_STATUS_LABEL: Record<WorkItemStatus, string> = {
+  discovered: "Discovered",
+  investigating: "Investigating",
+  ready: "Ready",
+  executing: "In progress",
+  verifying: "Verifying",
+  delivered: "Delivered",
+  measuring: "Measuring",
+  completed: "Completed",
+  blocked: "Blocked",
+  waiting: "Waiting",
+  rejected: "Rejected",
+  already_covered: "Covered",
+};
+
+interface RoutineRow {
+  readonly id: string;
+  readonly label: string;
+  readonly schedule: string;
+}
+
+function buildUpcomingRoutines(
+  crew: Crew,
+  timers: readonly SavedTimerEntry[],
+  fallbackUpcoming: readonly UpcomingRoutine[],
+  nowMs: number,
+): readonly RoutineRow[] {
+  const rows: RoutineRow[] = [];
+  const seen = new Set<string>();
+  const addRow = (id: string, rawLabel: string | undefined, schedule: string, fallback: string) => {
+    const clean = rawLabel?.trim();
+    const label = clean && clean.toLowerCase() !== schedule.toLowerCase() ? clean : fallback;
+    const key = `${label.toLowerCase()}::${schedule.toLowerCase()}`;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    rows.push({ id, label, schedule });
+  };
+
+  for (let idx = 0; idx < (crew.fleet?.triggers ?? []).length; idx += 1) {
+    const trig = crew.fleet?.triggers[idx];
+    if (trig && isScheduleTrigger(trig) && isRecurringScheduleTrigger(trig)) {
+      addRow(
+        `trig_${trig.id ?? idx}`,
+        trig.label,
+        formatTriggerPlainEnglish(trig, { nowMs }),
+        "Scheduled check",
+      );
+    }
+  }
+
+  for (const prog of crew.fleet?.scripts ?? []) {
+    for (let idx = 0; idx < (prog.triggers ?? []).length; idx += 1) {
+      const trig = prog.triggers?.[idx];
+      if (trig && isScheduleTrigger(trig) && isRecurringScheduleTrigger(trig)) {
+        addRow(
+          `prog_${prog.id}_${idx}`,
+          prog.description?.trim() || prog.path,
+          formatTriggerPlainEnglish(trig, { nowMs }),
+          prog.path,
+        );
+      }
+    }
+  }
+
+  for (const t of timers) {
+    if (t.workItemId || t.programId || t.triggerId.startsWith("routine:")) {
+      continue;
+    }
+    const schedule = isRecurringScheduleTrigger(t.trigger)
+      ? formatTriggerPlainEnglish(t.trigger, { dueAtMs: t.dueAt, nowMs })
+      : formatDueTimestamp(t.dueAt, nowMs);
+    addRow(`timer_${t.triggerId}`, t.label, schedule, "Scheduled run");
+  }
+
+  for (const u of fallbackUpcoming) {
+    addRow(u.id, u.label, u.scheduledFor, u.label);
+  }
+
+  return rows;
+}
 
 function formatElapsed(seconds: number): string {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
@@ -33,6 +125,8 @@ interface LiveTabProps {
   readonly waiting: readonly InboxItem[];
   readonly running: readonly WorkingNowItem[];
   readonly upcoming: readonly UpcomingRoutine[];
+  readonly workItems?: readonly WorkItem[];
+  readonly timers?: readonly SavedTimerEntry[];
   readonly threads: readonly SessionThread[];
   readonly onNudge: (text: string) => void;
   readonly onClearNudge: (text: string) => void;
@@ -54,6 +148,14 @@ export function LiveTab(props: LiveTabProps) {
   const [askingChat, setAskingChat] = useState(false);
   const nudges = crew.nudges ?? [];
   const isLiveRunning = props.running.length > 0 && crewStatus(crew) !== "paused";
+  const openTasks = useMemo(
+    () => (props.workItems ?? []).filter((item) => !CLOSED_WORK_ITEM_STATUSES.has(item.status)),
+    [props.workItems],
+  );
+  const routines = useMemo(
+    () => buildUpcomingRoutines(crew, props.timers ?? [], props.upcoming, Date.now()),
+    [crew, props.timers, props.upcoming],
+  );
 
   function nudge(text: string) {
     if (text.trim()) {
@@ -165,6 +267,44 @@ export function LiveTab(props: LiveTabProps) {
               </ul>
             </section>
           ) : null}
+          {openTasks.length > 0 ? (
+            <section aria-labelledby="tasks-heading">
+              <div className="flex items-baseline justify-between gap-4">
+                <h2 id="tasks-heading" className="text-[13px] font-semibold">
+                  Tasks
+                  <span className="tabular-nums ml-1.5 font-normal text-[var(--muted)]">
+                    {openTasks.length}
+                  </span>
+                </h2>
+              </div>
+              <ul className="mt-2 divide-y divide-[var(--border)] border-y border-[var(--border)]">
+                {openTasks.map((item) => {
+                  const wakeLine = formatTaskWakeSummary(item, props.timers);
+                  return (
+                    <li key={item.id} className="py-2.5">
+                      <div className="flex items-baseline justify-between gap-3">
+                        <span className="min-w-0 flex-1 break-words text-[13px] font-medium leading-snug text-[var(--ink)]">
+                          {item.title}
+                        </span>
+                        <span className="shrink-0 text-[12px] text-[var(--muted)]">
+                          {TASK_STATUS_LABEL[item.status]}
+                        </span>
+                      </div>
+                      {wakeLine ? (
+                        <p className="tabular-nums mt-0.5 text-[12.5px] leading-snug text-[var(--ink-secondary)]">
+                          {wakeLine}
+                        </p>
+                      ) : item.nextAction ? (
+                        <p className="mt-0.5 text-[12.5px] leading-snug text-[var(--muted)]">
+                          {item.nextAction}
+                        </p>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ) : null}
           <GoalsPanel
             crew={crew}
             onTarget={props.onTarget}
@@ -178,19 +318,19 @@ export function LiveTab(props: LiveTabProps) {
             <h2 id="next-heading" className="text-[13px] font-semibold">
               Up next
             </h2>
-            <ul className="mt-2 space-y-1.5">
-              {props.upcoming.slice(0, 2).map((u) => (
-                <li key={u.id} className="flex items-start justify-between gap-3 text-[12.5px]">
+            <ul className="mt-2 space-y-2">
+              {routines.slice(0, 4).map((r) => (
+                <li key={r.id} className="flex items-start justify-between gap-3 text-[12.5px]">
                   <span className="min-w-0 flex-1 break-words leading-snug text-[var(--ink)]">
-                    {u.label}
+                    {r.label}
                   </span>
-                  <span className="tabular-nums shrink-0 text-[var(--muted)]">
-                    {u.scheduledFor}
+                  <span className="tabular-nums shrink-0 text-right text-[var(--muted)]">
+                    {r.schedule}
                   </span>
                 </li>
               ))}
-              {props.upcoming.length === 0 ? (
-                <li className="text-[12.5px] text-[var(--muted)]">Nothing scheduled.</li>
+              {routines.length === 0 ? (
+                <li className="text-[12.5px] text-[var(--muted)]">Event-driven only.</li>
               ) : null}
             </ul>
           </section>

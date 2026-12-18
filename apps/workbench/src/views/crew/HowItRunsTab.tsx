@@ -7,6 +7,7 @@ import {
   type ReplayVerdict,
   type SessionRecord,
   crewCodeShare,
+  formatTriggerPlainEnglish,
 } from "@horizon/core";
 import { ChevronDown, ChevronRight, Code2, Shield, Sparkles, Zap } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
@@ -242,7 +243,7 @@ export function HowItRunsTab({
           <Step
             icon={<Zap className="h-3.5 w-3.5" />}
             title="Triggers"
-            items={fleet?.triggers.map((t) => t.label) ?? []}
+            items={fleet?.triggers.map((t) => t.label ?? formatTriggerPlainEnglish(t)) ?? []}
           />
           <Step
             icon={<Code2 className="h-3.5 w-3.5" />}

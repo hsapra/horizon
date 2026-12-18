@@ -22,11 +22,12 @@ import {
   deriveCrewSharedTeams,
   normalizeChannelList,
   normalizeCollaboratorIds,
+  normalizeTriggerList,
   removeNudge,
   updateCrewSettings,
 } from "@horizon/core";
 import { safeWorkspacePath, sanitizeDevEnvironmentConfig } from "@horizon/sandbox";
-import { recordOutcomeEntry } from "../crew-backlog.js";
+import { readBacklog, recordOutcomeEntry } from "../crew-backlog.js";
 import { answerCrewChat } from "../crew-chat.js";
 import { planCrewWithModel, refineCrewPlanWithModel } from "../crew-planner.js";
 import { crewSlug, rollbackMaterializedHarnessPatch } from "../daemon-helpers.js";
@@ -136,7 +137,7 @@ async function applyLiveSteeringNudge(
     payload: { text: clean, liveApplied },
   });
   if (!liveApplied) {
-    ctx.daemon.wake(crewId);
+    await ctx.daemon.notifyNudge(crewId, clean, reason);
   }
   return { liveApplied };
 }
@@ -336,6 +337,27 @@ export async function handlePublicCrewRoutes(
     return true;
   }
 
+  const tasksMatch = /^\/api\/crews\/(.+)\/tasks$/.exec(path);
+  if (method === "GET" && tasksMatch?.[1]) {
+    const crewId = decodeURIComponent(tasksMatch[1]);
+    const crewDir = join(ctx.dataDir, "crews", crewSlug(crewId));
+    const timers = ctx.daemon
+      .listTimers(crewId)
+      .filter(
+        (t) =>
+          !t.exhausted &&
+          t.triggerId !== "initial_wake" &&
+          !t.triggerId.startsWith("continue:") &&
+          !t.triggerId.startsWith("debounce:") &&
+          !t.triggerId.startsWith("backoff:"),
+      );
+    sendJson(res, 200, {
+      workItems: readBacklog(crewDir),
+      timers,
+    });
+    return true;
+  }
+
   return false;
 }
 
@@ -375,6 +397,9 @@ export async function handleMutatingCrewRoutes(
         : undefined);
     const planned = await planCrewWithModel(goal, ctx.getOrgModel(), {
       orgName: ctx.getOrgMeta().orgName || ctx.getState().orgName,
+      ...(typeof body.timezone === "string" && body.timezone.trim()
+        ? { timezone: body.timezone.trim() }
+        : {}),
       connectedConnectors,
       ...(githubToken ? { githubToken } : {}),
       fetchImpl: ctx.fetchImpl,
@@ -417,6 +442,9 @@ export async function handleMutatingCrewRoutes(
       : undefined;
     const refined = await refineCrewPlanWithModel(plan, message, orgModel, {
       members: ctx.getState().orgMembers,
+      ...(typeof body.timezone === "string" && body.timezone.trim()
+        ? { timezone: body.timezone.trim() }
+        : {}),
       ...(slackChannels ? { slackChannels } : {}),
       ...(apiKey ? { apiKey } : {}),
       fetchImpl: ctx.fetchImpl,
@@ -467,6 +495,18 @@ export async function handleMutatingCrewRoutes(
         : rawCrew.access.surfaces;
     const baseCrew: Crew = {
       ...rawCrew,
+      ...(rawCrew.fleet
+        ? {
+            fleet: {
+              ...rawCrew.fleet,
+              triggers: normalizeTriggerList(rawCrew.fleet.triggers),
+              scripts: rawCrew.fleet.scripts.map((s) => ({
+                ...s,
+                triggers: normalizeTriggerList(s.triggers),
+              })),
+            },
+          }
+        : {}),
       sandboxPoolId: validPoolId,
       ...(ownerId !== undefined ? { ownerId } : {}),
       ...(collaboratorIds !== undefined ? { collaboratorIds } : {}),
@@ -521,8 +561,10 @@ export async function handleMutatingCrewRoutes(
       targetScope: crew.id,
       payload: { name: crew.name, status: crew.status ?? "active" },
     });
-    if (ctx.autoStartDaemon && ctx.getOrgMeta().initialized && crew.status !== "paused") {
-      void ctx.daemon.tickCrew(crew.id);
+    if (!exists && crew.status !== "paused") {
+      ctx.daemon.seedInitialWake(crew.id);
+    } else {
+      ctx.daemon.syncCrewTimers(crew.id);
     }
     sendJson(res, 201, { ok: true, crew });
     return true;
@@ -545,6 +587,7 @@ export async function handleMutatingCrewRoutes(
 
     if (body.archived === true) {
       revokeCrewRuns(ctx, crewId);
+      ctx.daemon.removeCrewTimers(crewId);
       state = archiveCrew(state, crewId);
       ctx.setState(state);
       ctx.persist();
@@ -682,6 +725,7 @@ export async function handleMutatingCrewRoutes(
     ctx.setState(state);
     ctx.persist();
     const updatedCrew = state.crews.find((c) => c.id === crewId);
+    ctx.daemon.syncCrewTimers(crewId);
     const switchedToActive = status === "active" && crewStatus(existing) !== "active";
     const isBudgetIncrease =
       budgetRaised && (dailyBudgetUsd === 0 || dailyBudgetUsd > prevDailyCap);
@@ -763,6 +807,7 @@ export async function handleMutatingCrewRoutes(
     }
     ctx.setState(updateCrewSettings(ctx.getState(), crewId, { status }));
     ctx.persist();
+    ctx.daemon.syncCrewTimers(crewId);
     const revokedCount = status === "paused" ? revokeCrewRuns(ctx, crewId) : 0;
     await ctx.bus.publish({
       topic: "crew.status.changed",

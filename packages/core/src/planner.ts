@@ -7,12 +7,13 @@ import {
 import { createCrew } from "./engine.js";
 import { type PersistentAgentMode, buildStarterFleetTopology } from "./fleet-topology.js";
 import type { AgentTier } from "./replay.js";
+import { formatTriggerPlainEnglish, withTriggerLabel } from "./triggers.js";
 import type {
   Crew,
   CrewDomain,
   CrewMode,
   CrewModelTier,
-  FleetTriggerKind,
+  FleetProgramTrigger,
   HorizonWorkbenchState,
   WorkingNowItem,
 } from "./types.js";
@@ -61,7 +62,8 @@ export interface CrewPlan {
   readonly goal: string;
   readonly kpis: readonly PlanKpi[];
   readonly sources: readonly string[];
-  readonly trigger: { readonly kind: FleetTriggerKind; readonly label: string };
+  readonly trigger: FleetProgramTrigger;
+  readonly triggers?: readonly FleetProgramTrigger[];
   readonly scripts: readonly PlanScript[];
   readonly agents: readonly PlanAgent[];
   readonly guardrails: readonly PlanGuardrail[];
@@ -131,7 +133,12 @@ export function draftCrewPlan(goalText: string): CrewPlan {
     ...(channels.length > 0 ? { channels } : {}),
     kpis: [{ label: "Goal completion rate", target: "≥ 95%" }],
     sources: ["connected workspace context", "recorded execution history", "org-wiki playbooks"],
-    trigger: { kind: "event", label: "Inbound event or scheduled goal check" },
+    trigger: {
+      kind: "event",
+      source: "webhook",
+      topic: "*",
+      label: "Inbound event or manual run",
+    },
     scripts: [
       {
         path: "scripts/precheck.py",
@@ -447,7 +454,13 @@ export function launchCrew(
       secondary: "warming up",
     },
     fleet: {
-      triggers: [{ id: `${crew.id}/t-1`, ...plan.trigger }],
+      triggers: (plan.triggers && plan.triggers.length > 0 ? plan.triggers : [plan.trigger]).map(
+        (trig, i) =>
+          withTriggerLabel({
+            ...trig,
+            id: trig.id ?? `${crew.id}/t-${i + 1}`,
+          }),
+      ),
       scripts: [],
       agents: plan.agents.map((a, i) => ({
         id: `${crew.id}/a-${i + 1}`,
@@ -480,7 +493,7 @@ export function launchCrew(
     crewId: crew.id,
     title: `${s.account} — ${s.action}`,
     customerContext: s.situation,
-    triggerSignal: plan.trigger.label,
+    triggerSignal: plan.trigger.label ?? formatTriggerPlainEnglish(plan.trigger),
     proposedActionType: "escalate_csm" as const,
     proposedExecution: s.copy,
     policyCheck: "Reviewed during crew setup.",

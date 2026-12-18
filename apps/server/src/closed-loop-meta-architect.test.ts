@@ -342,7 +342,7 @@ describe("Closed-Loop Meta-Loop Fleet Architect (PR #39)", () => {
     expect(graduated).toBeDefined();
     expect(graduated?.kind).toBe("program");
     expect(graduated?.versionHash).toMatch(/^[a-f0-9]{64}$/);
-    expect(graduated?.triggers).toEqual([{ kind: "schedule", intervalSec: 120 }]);
+    expect(graduated?.triggers).toEqual([{ kind: "schedule", every: 120 }]);
     expect(graduated?.pinnedAllowedTools).toEqual(["github.listPullRequests"]);
     expect(existsSync(join(dir, "crews", crewSlug(crew.id), "software/pr_monitor.py"))).toBe(true);
 

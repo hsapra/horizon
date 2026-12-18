@@ -2,7 +2,7 @@ import {
   type AgentTier,
   type CrewDomain,
   type CrewPlan,
-  type FleetTriggerKind,
+  type FleetProgramTrigger,
   type OrgMember,
   type PersistentAgentMode,
   type PlanAgent,
@@ -13,7 +13,10 @@ import {
   extractDailyBudgetUsd,
   normalizeChannelList,
   normalizeCollaboratorIds,
+  normalizeTrigger,
+  normalizeTriggerList,
   setPlanOwner,
+  withTriggerLabel,
 } from "@horizon/core";
 import { type OrgModelConfig, invokeOrgModel, resolveFleetModels } from "./llm-adapter.js";
 
@@ -25,7 +28,13 @@ const VALID_DOMAINS: readonly CrewDomain[] = [
   "risk",
 ];
 
-const VALID_TRIGGERS: readonly FleetTriggerKind[] = ["webhook", "schedule", "event", "slack"];
+function defaultHostTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
 
 export interface PlanCrewResult {
   readonly plan: CrewPlan;
@@ -210,14 +219,13 @@ function normalizePlan(
         .slice(0, 3)
     : [];
 
-  const rawTrigger =
-    raw.trigger && typeof raw.trigger === "object"
-      ? (raw.trigger as Record<string, unknown>)
-      : null;
-  const triggerKind = VALID_TRIGGERS.includes(rawTrigger?.kind as FleetTriggerKind)
-    ? (rawTrigger?.kind as FleetTriggerKind)
-    : fallback.trigger.kind;
-  const triggerLabel = asNonEmptyString(rawTrigger?.label) ?? fallback.trigger.label;
+  const normalizedTrigger = normalizeTrigger(raw.trigger);
+  const normalizedTriggers = normalizeTriggerList(raw.triggers);
+  const triggerWithLabel = withTriggerLabel(
+    normalizedTrigger ?? normalizedTriggers[0] ?? fallback.trigger,
+  );
+  const effectiveTriggers: readonly FleetProgramTrigger[] =
+    normalizedTriggers.length > 0 ? normalizedTriggers.map(withTriggerLabel) : [triggerWithLabel];
 
   const rawScripts = Array.isArray(raw.scripts) ? raw.scripts : [];
   const scripts = rawScripts.flatMap((s) => {
@@ -317,7 +325,8 @@ function normalizePlan(
     goal: goalSummary,
     kpis: kpis.length > 0 ? kpis : fallback.kpis,
     sources: effectiveSources,
-    trigger: { kind: triggerKind, label: triggerLabel },
+    trigger: triggerWithLabel,
+    ...(effectiveTriggers.length > 0 ? { triggers: effectiveTriggers } : {}),
     scripts: scripts.length > 0 ? scripts : fallback.scripts,
     agents: agents.length > 0 ? agents : fallback.agents,
     guardrails:
@@ -344,6 +353,7 @@ export async function planCrewWithModel(
   orgModel: OrgModelConfig,
   options?: {
     readonly orgName?: string;
+    readonly timezone?: string;
     readonly connectedConnectors?: readonly string[];
     readonly githubToken?: string;
     readonly fetchImpl?: typeof fetch;
@@ -389,6 +399,7 @@ export async function planCrewWithModel(
           role: "user",
           content: [
             `Organization: ${options?.orgName || "Horizon Org"}`,
+            `Default IANA timezone: ${options?.timezone || defaultHostTimezone()}`,
             `Connected integrations: ${connected.length > 0 ? connected.join(", ") : "None connected yet (workspace files + org-wiki only)"}`,
             `User goal brief: ${goal}`,
             ...(ghContext.summary
@@ -406,7 +417,11 @@ export async function planCrewWithModel(
             '- "domain": one of "revenue" | "account-management" | "recruiting" | "procurement" | "risk" (use "risk" for security/engineering/incident triage)',
             '- "kpis": array of 2-3 objects { "label": string, "target": string } matching the exact targets requested (e.g. "< 20m", "≥ 95%", "≥ 80%")',
             '- "sources": array of 1-3 real context sources actually connected or referenced above',
-            '- "trigger": { "kind": "webhook" | "schedule" | "event" | "slack", "label": string }',
+            '- "trigger": typed trigger object (ONE of two kinds):',
+            '  * Event: { "kind": "event", "source": "github"|"slack"|"linear"|"gmail"|"webhook"|..., "topic": string, "entityKey"?: string, "filter"?: object, "debounceSec"?: number, "label": "short plain-English trigger description" }',
+            '  * Schedule: { "kind": "schedule", "cron": "5-field cron e.g. 0 9 * * 1", "tz": "<IANA timezone>", "missedPolicy"?: "run_once"|"skip", "label": "plain English e.g. Mondays at 9:00 AM PT" } OR { "kind": "schedule", "every": seconds, "window"?: { "startHour": 9, "endHour": 17, "days": [1,2,3,4,5], "tz": "<IANA tz>" }, "label": "Every 4 hours" } OR { "kind": "schedule", "after": seconds, "label": "..." }',
+            '  Translate any natural-language cadence (like "every Monday morning" -> cron "0 9 * * 1" with the user\'s IANA timezone) into a typed schedule object. NEVER leave raw cron strings in `label`.',
+            '- "triggers": optional array of all typed triggers/routines if the crew has more than one (same schema as `trigger`)',
             '- "scripts": array of reusable deterministic software modules this crew will build & maintain under software/ ({ "path": "software/...", "does": "short 6-10 word description" }) — include as many or as few as the goal genuinely warrants',
             '- "agents": array of persistent fleet agents forming this crew\'s starting topology ({ "name": string, "role": "short 6-10 word description", "mode": "read_only" | "coder" | "verify" | "coordinator", "tier": "lead" | "specialist" | "fast", "prompt": "1-2 crisp sentences of operating focus" }) — design the exact persistent fleet this goal naturally requires (never pad with filler roles and never artificially shrink a complex multi-stream fleet; Meta-Loops evolve the fleet structure over time from live traces)',
             '- "guardrails": array of 2-3 short, plain-English guardrails honoring every constraint the user asked for',
@@ -471,6 +486,7 @@ export async function refineCrewPlanWithModel(
   options?: {
     readonly members?: readonly OrgMember[];
     readonly slackChannels?: readonly string[];
+    readonly timezone?: string;
     readonly apiKey?: string;
     readonly fetchImpl?: typeof fetch;
     readonly allowLiveCli?: boolean;
@@ -502,10 +518,11 @@ export async function refineCrewPlanWithModel(
             role: "system",
             content: [
               "You refine a Horizon Crew Charter from a teammate's natural-language edit request.",
-              "Understand the user's intent semantically (changing role/name, assigning/changing owner, adding/removing collaborators, adding/removing #channels, adding/editing/removing key results or guardrails, or adjusting daily budget).",
+              "Understand the user's intent semantically (changing role/name, assigning/changing owner, adding/removing collaborators, adding/removing #channels, changing schedule/triggers, adding/editing/removing key results or guardrails, or adjusting daily budget).",
               "Return strictly ONE JSON object (no prose outside JSON) with ONLY the fields that should change, plus a concise 1-sentence `reply`:",
-              '{ "name"?: string, "goal"?: string, "ownerId"?: string, "collaboratorIds"?: string[], "channels"?: string[], "kpis"?: [{"label": string, "target": string}], "guardrails"?: [{"text": string, "enabled": boolean}], "dailyBudgetUsd"?: number, "reply": string }',
+              '{ "name"?: string, "goal"?: string, "ownerId"?: string, "collaboratorIds"?: string[], "channels"?: string[], "trigger"?: { "kind": "event", "source": string, "topic": string, "entityKey"?: string, "filter"?: object, "label"?: string } | { "kind": "schedule", "cron": string, "tz": string, "label"?: string } | { "kind": "schedule", "every": number, "label"?: string }, "triggers"?: [...], "kpis"?: [{"label": string, "target": string}], "guardrails"?: [{"text": string, "enabled": boolean}], "dailyBudgetUsd"?: number, "reply": string }',
               "Rules:",
+              `- Default IANA timezone when converting natural-language schedules (e.g. "every Monday morning" -> cron "0 9 * * 1") is "${options?.timezone || defaultHostTimezone()}".`,
               "- Only use `ownerId` and `collaboratorIds` values from the provided Org Members list.",
               "- When modifying `collaboratorIds`, `channels`, `kpis`, or `guardrails`, return the complete updated array for that field (preserving existing untouched entries).",
               "- Never invent fake member IDs or disconnected channels not asked for by the user.",
@@ -522,6 +539,8 @@ export async function refineCrewPlanWithModel(
                   ownerId: plan.ownerId,
                   collaboratorIds: plan.collaboratorIds ?? [],
                   channels: plan.channels ?? [],
+                  trigger: plan.trigger,
+                  ...(plan.triggers ? { triggers: plan.triggers } : {}),
                   kpis: plan.kpis,
                   guardrails: plan.guardrails.map((g) => ({ text: g.text, enabled: g.enabled })),
                   dailyBudgetUsd: plan.dailyBudgetUsd,
@@ -628,6 +647,27 @@ export async function refineCrewPlanWithModel(
         .filter((g) => g.text.length > 0)
         .slice(0, 12);
       next = { ...next, guardrails: nextGuardrails };
+    }
+    if (parsed.trigger !== undefined) {
+      const nextTrig = normalizeTrigger(parsed.trigger);
+      if (nextTrig) {
+        const labeled = withTriggerLabel(nextTrig);
+        next = {
+          ...next,
+          trigger: labeled,
+          triggers: [labeled, ...(next.triggers?.slice(1) ?? [])],
+        };
+      }
+    }
+    if (Array.isArray(parsed.triggers)) {
+      const nextList = normalizeTriggerList(parsed.triggers).map(withTriggerLabel);
+      if (nextList.length > 0 && nextList[0]) {
+        next = {
+          ...next,
+          trigger: nextList[0],
+          triggers: nextList,
+        };
+      }
     }
     if (
       typeof parsed.dailyBudgetUsd === "number" &&

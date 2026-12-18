@@ -268,20 +268,20 @@ describe("P0 Correctness: MCP Approvals, Remote PR Integrity, Scheduler Coalesci
       }),
       fetchImpl: mockFetch,
       allowLiveCli: false,
-      tickIntervalMs: 40,
       metaLoopEveryNSessions: 99,
     });
 
     daemon.start();
+    daemon.seedInitialWake(crew.id);
     cleanups.push(() => daemon.stop());
 
     await firstRunEntered;
-    // Wait long enough for coordinatorTimer (40ms) to fire 6+ times while Run 1 is still active!
-    await new Promise((r) => setTimeout(r, 260));
+    for (let i = 0; i < 6; i += 1) {
+      daemon.wake(crew.id, { force: true });
+    }
+    await new Promise((r) => setTimeout(r, 120));
     deferred.allowFinish();
-    // Wait briefly after Run 1 finishes; with 300s nextCheckSeconds (clamped to 40ms in fast test),
-    // there MUST NOT be a burst of 6+ stacked runs executing back-to-back in 17ms!
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 40));
     daemon.stop();
     expect(runsStarted).toBeLessThanOrEqual(2);
   });

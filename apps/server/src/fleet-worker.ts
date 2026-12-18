@@ -2,8 +2,10 @@ import {
   type AgentHarnessSpec,
   type PersistentAgentNode,
   type TraceEvent,
+  type WorkItemWaitSpec,
   crewMode,
   evaluateVerificationFreshness,
+  normalizeWorkItemWaits,
 } from "@horizon/core";
 import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import { formatBacklogDigest, readBacklog, recordWorkVerification } from "./crew-backlog.js";
@@ -90,6 +92,7 @@ export interface DelegatedWorkerResult {
   readonly entityKey?: string;
   readonly verdict?: "pass" | "fail";
   readonly output: string;
+  readonly waits?: readonly WorkItemWaitSpec[];
   readonly toolBlockers?: readonly ToolBlockerClaim[];
   readonly toolBlockerVerdicts?: readonly ToolBlockerVerdict[];
   readonly unsupportedToolBlockers?: boolean;
@@ -205,6 +208,7 @@ type WorkerAction =
       readonly type: "final";
       readonly verdict?: "pass" | "fail";
       readonly output: string;
+      readonly waits?: readonly WorkItemWaitSpec[];
       readonly toolBlockers?: readonly ToolBlockerClaim[];
       readonly parseFailed?: boolean;
     };
@@ -493,11 +497,13 @@ export function parseWorkerAction(raw: string): WorkerAction {
       ? obj.findings.map((f) => (typeof f === "string" ? `- ${f}` : `- ${JSON.stringify(f)}`))
       : [];
     const toolBlockers = parseToolBlockerClaims(obj.toolBlockers);
+    const waits = normalizeWorkItemWaits(obj.waits);
     const output = findings.length > 0 ? `${summary}\n${findings.join("\n")}` : summary;
     return {
       type: "final",
       ...(verdict ? { verdict } : {}),
       output,
+      ...(waits.length > 0 ? { waits } : {}),
       ...(toolBlockers ? { toolBlockers } : {}),
     };
   } catch {
@@ -733,6 +739,7 @@ export async function runDelegatedWorker(
   let exitedMalformed = false;
   let workerBlockerValidation: ToolBlockerValidationResult | null = null;
   let workerBlockerSummary: string | null = null;
+  let finalWaits: readonly WorkItemWaitSpec[] | undefined;
   let finalToolBlockers: readonly ToolBlockerClaim[] | undefined;
   const workerEvents: TraceEvent[] = [];
   const workerCatalog = new Set(catalog.map(({ name }) => name));
@@ -867,6 +874,7 @@ export async function runDelegatedWorker(
       }
       workerBlockerSummary = null;
       finalToolBlockers = decision.validation ? action.toolBlockers : undefined;
+      finalWaits = action.waits;
       completedWithFinal = !action.parseFailed;
       exitedMalformed = Boolean(action.parseFailed);
       finalVerdict = action.parseFailed && spec.mode === "verify" ? "fail" : action.verdict;
@@ -1178,6 +1186,7 @@ export async function runDelegatedWorker(
     costUsd: Number(workerCostUsd.toFixed(4)),
     ...(spec.entityKey ? { entityKey: spec.entityKey } : {}),
     ...(finalVerdict ? { verdict: finalVerdict } : {}),
+    ...(finalWaits && finalWaits.length > 0 ? { waits: finalWaits } : {}),
     ...(finalToolBlockers ? { toolBlockers: finalToolBlockers } : {}),
     ...(workerBlockerValidation && workerBlockerValidation.verdicts.length > 0
       ? { toolBlockerVerdicts: workerBlockerValidation.verdicts }

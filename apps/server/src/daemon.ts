@@ -2,52 +2,58 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GlobalEventBus } from "@horizon/bus";
 import {
+  CLOSED_WORK_ITEM_STATUSES,
+  type Crew,
   type DecisionRecord,
   type FleetProgram,
+  type FleetProgramTrigger,
   type HorizonWorkbenchState,
   type ReplayCase,
+  type ScheduleTrigger,
   type SessionRecord,
   type TraceEvent,
+  type TriggerSource,
+  type WorkItem,
   checkRealityWatchdog,
+  computeNextTriggerFireMs,
   crewStatus,
+  isRecurringScheduleTrigger,
+  isScheduleTrigger,
+  matchEventTrigger,
   memberTeams,
   resolveFleetRoute,
+  sameScheduleTrigger,
   selectActionableWorkItems,
 } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import {
   EntityMailbox,
   type RuntimeStore,
+  type SavedTimerEntry,
+  type TimerScheduler,
   createGoalReconciler,
+  createTimerScheduler,
+  parseScheduleDuePayload,
   runDurable,
   utcDayStartMs,
   utcMonthStartMs,
 } from "@horizon/runtime";
 import type { OrgWiki } from "@horizon/wiki";
 import { maybeCompactCrewContext } from "./context-compactor.js";
-import { readBacklog, readOutcomeLog } from "./crew-backlog.js";
+import { readBacklog, readOutcomeLog, upsertBacklogItem } from "./crew-backlog.js";
 import { type InboundCrewTrigger, type PendingToolWrite, executeCrewRun } from "./crew-runner.js";
 import {
   applyEmpiricalCrewMetrics,
   attachScriptToFleet,
   crewSlug,
   loadCrewHarnessFiles,
+  mergeInboxItemsForCrew,
+  normalizeCrewNudges,
   recordModelRouteSpend,
   rollbackMaterializedHarnessPatch,
   syncAgentSpecToFleet,
   upsertCrewArtifact,
 } from "./daemon-helpers.js";
-import {
-  type CrewDispatchDecision,
-  type CrewParkState,
-  type CrewScheduleAction,
-  computeErrorParkTransition,
-  computePostRunParkTransition,
-  evaluateCrewDispatch,
-  mergeInboxItemsForCrew,
-  normalizeCrewNudges,
-  parseCrewParkState,
-} from "./daemon-parking.js";
 import { readFleetTopology, syncCrewFleetFromTopology } from "./fleet-topology-store.js";
 import {
   LiveModelUnavailableError,
@@ -64,7 +70,8 @@ import type { WikiLibrarian } from "./wiki-librarian.js";
 
 export interface CrewDaemonStatus {
   readonly running: boolean;
-  readonly tickIntervalMs: number;
+  readonly scheduledTimers: number;
+  readonly nextTimerDueAt: number | null;
   readonly activeCrews: number;
   readonly totalTicks: number;
   readonly totalSessionsRecorded: number;
@@ -105,6 +112,23 @@ export interface CrewDispatchOptions {
   readonly force?: boolean;
 }
 
+export interface InboundEventDispatchInput {
+  readonly source: TriggerSource;
+  readonly topic: string;
+  readonly actor: string;
+  readonly payload: Record<string, unknown>;
+  readonly entityKey?: string;
+  readonly feedbackText?: string;
+  readonly crewId?: string;
+  readonly awaitRun?: boolean;
+}
+
+export interface InboundEventDispatchResult {
+  readonly wokenCrews: readonly string[];
+  readonly wokenWorkItems: readonly string[];
+  readonly executedPrograms: readonly string[];
+}
+
 export interface CrewDaemon {
   start(): void;
   stop(): void;
@@ -115,11 +139,23 @@ export interface CrewDaemon {
     trigger?: InboundCrewTrigger,
     opts?: CrewDispatchOptions,
   ): Promise<SessionRecord | null>;
+  dispatchEvent(input: InboundEventDispatchInput): Promise<InboundEventDispatchResult>;
+  notifyInboxResolved(
+    crewId: string,
+    itemId: string,
+    actor: string,
+    resolutionNote?: string,
+  ): Promise<void>;
+  notifyNudge(crewId: string, text: string, actor?: string): Promise<boolean>;
+  syncCrewTimers(crewId: string): void;
+  seedInitialWake(crewId: string): void;
+  removeCrewTimers(crewId: string): void;
+  listTimers(crewId?: string): readonly SavedTimerEntry[];
+  flushDueTimers(): Promise<number>;
   runMetaLoop(crewId: string): Promise<MetaLoopCycleSummary | null>;
   waitForIdleMetaLoops(): Promise<void>;
   listSessions(crewId: string): readonly SessionRecord[];
   getLiveRunSnapshot(crewId: string): LiveRunSnapshot | null;
-  getParkState(crewId: string): CrewParkState | null;
 }
 
 export interface CrewDaemonOptions {
@@ -140,26 +176,27 @@ export interface CrewDaemonOptions {
   readonly fetchImpl?: typeof fetch;
   readonly executeCrewRunImpl?: typeof executeCrewRun;
   readonly allowLiveCli?: boolean;
-  /** Interval for continuous background ticks (default 120s). */
-  readonly tickIntervalMs?: number;
   /** Trigger an automatic replay Meta-Loop every N recorded sessions per crew (default 5). */
   readonly metaLoopEveryNSessions?: number;
 }
 
-/**
- * Always-on Goal/KPI & Replay Meta-Loop Daemon (ADR 0001 + ADR 0004).
- * Runs bounded multi-step tool-calling sessions inside per-crew mailboxes,
- * records append-only `SessionRecord` JSONL logs, computes empirical trace KPIs,
- * and triggers background trace-replayed Meta-Loops automatically.
- */
+const OPERATOR_RUN_NOW_TRIGGER: InboundCrewTrigger = {
+  trigger: { kind: "event", source: "operator", topic: "run_now", label: "Run now" },
+  actor: "operator",
+  topic: "operator.run_now",
+  payload: { forced: true },
+};
+
+function workItemTriggerId(workItemId: string, trigger: ScheduleTrigger, idx: number): string {
+  return trigger.id?.trim() || `wi_${workItemId}_${idx}`;
+}
+
 export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
   const sessionsDir = join(options.dataDir, "sessions");
   const mailbox = new EntityMailbox();
-  const tickIntervalMs = options.tickIntervalMs ?? 120_000;
   const metaEvery = Math.max(1, options.metaLoopEveryNSessions ?? 5);
   const fetchImpl = options.fetchImpl ?? fetch;
   const runCrewCycle = options.executeCrewRunImpl ?? executeCrewRun;
-  const MAX_TIMEOUT_MS = 2_147_483_647;
 
   let running = false;
   let totalTicks = 0;
@@ -167,17 +204,11 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
   let totalMetaCycles = 0;
   const activeMetaLoops = new Map<string, Promise<MetaLoopCycleSummary | null>>();
   const consecutiveModelFailures = new Map<string, number>();
-  const crewSpendDate = new Map<string, string>();
-  type TimerMode = "normal" | "parked_retry" | "wake" | "backoff";
-  const crewTimers = new Map<
-    string,
-    { readonly handle: ReturnType<typeof setTimeout>; readonly mode: TimerMode }
-  >();
-  /** Crews currently executing inside `tickCrew`; prevents overlapping background wake accumulation. */
   const activeRunningCrews = new Set<string>();
-  /** Coalesced immediate wake flag if `wake(crewId)` arrived while a crew was already running. */
-  const pendingWakeRequested = new Set<string>();
-  const pendingForceWake = new Set<string>();
+  const pendingWakeQueue = new Map<
+    string,
+    { readonly trigger?: InboundCrewTrigger; readonly force: boolean }[]
+  >();
   const liveSessions = new Map<
     string,
     {
@@ -201,155 +232,34 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       readonly workers: Map<string, LiveRunWorkerSnapshot>;
     }
   >();
-  let coordinatorTimer: ReturnType<typeof setInterval> | null = null;
+  let unsubScheduleDue: (() => void) | null = null;
 
-  function clampTimerDelayMs(delayMs: number): number {
-    if (!Number.isFinite(delayMs)) {
-      return Math.max(25, tickIntervalMs);
+  const timerScheduler: TimerScheduler = createTimerScheduler({
+    store: options.store,
+    bus: options.bus,
+    nowMs: options.nowMs,
+    canFire: () => !options.isOrgInitialized || options.isOrgInitialized(),
+    canFireEntry: (entry) => {
+      const crew = options.getState().crews.find((c) => c.id === entry.crewId);
+      return Boolean(crew && crewStatus(crew) !== "paused");
+    },
+  });
+
+  function readSeenNudges(crewId: string): readonly string[] {
+    const saved = options.store.getStep("crew-seen-nudges", crewId);
+    if (!saved.found || !Array.isArray(saved.value)) {
+      return [];
     }
-    return Math.max(25, Math.min(MAX_TIMEOUT_MS, Math.round(delayMs)));
+    return normalizeCrewNudges(saved.value.filter((v): v is string => typeof v === "string"));
   }
 
-  function normalNextDelayMs(nextCheckSeconds?: number): number {
-    if (tickIntervalMs < 5_000 || nextCheckSeconds === undefined) {
-      return tickIntervalMs;
-    }
-    return Math.min(tickIntervalMs, Math.max(5_000, nextCheckSeconds * 1000));
+  function writeSeenNudges(crewId: string, nudges: readonly string[]): void {
+    options.store.saveStep("crew-seen-nudges", crewId, normalizeCrewNudges(nudges));
   }
 
-  function readCrewParkState(crewId: string): CrewParkState | null {
-    const saved = options.store.getStep("crew-parking", crewId);
-    if (!saved.found) {
-      return null;
-    }
-    return parseCrewParkState(saved.value);
-  }
-
-  function writeCrewParkState(crewId: string, next: CrewParkState | null): void {
-    options.store.saveStep("crew-parking", crewId, next ? { crew: next.crew } : null);
-  }
-
-  function inspectCrewDispatch(
-    crewId: string,
-    state: HorizonWorkbenchState,
-    now: number,
-  ): CrewDispatchDecision {
-    const parkState = readCrewParkState(crewId);
-    if (!parkState) {
-      return { action: "run", resumingFromPark: false };
-    }
-    const crew = state.crews.find((c) => c.id === crewId);
-    if (!crew) {
-      return { action: "run", resumingFromPark: false };
-    }
-    const crewDir = join(options.dataDir, "crews", crewSlug(crewId));
-    return evaluateCrewDispatch({
-      parkState,
-      crew,
-      inbox: state.inbox,
-      backlogItems: readBacklog(crewDir),
-      hasTrigger: false,
-      nowMs: now,
-    });
-  }
-
-  function clearCrewTimer(crewId: string): void {
-    const existing = crewTimers.get(crewId);
-    if (existing) {
-      clearTimeout(existing.handle);
-      crewTimers.delete(crewId);
-    }
-  }
-
-  function scheduleCrewNext(crewId: string, delayMs: number, mode: TimerMode = "normal"): void {
-    if (!running) {
-      return;
-    }
-    clearCrewTimer(crewId);
-    // Maintain at most ONE outstanding scheduled wake per crew: never queue redundant
-    // background ticks behind an already-running crew (prevents 17-57ms burst stampedes).
-    if (activeRunningCrews.has(crewId)) {
-      return;
-    }
-    const next = setTimeout(() => {
-      crewTimers.delete(crewId);
-      if (!running || activeRunningCrews.has(crewId)) {
-        return;
-      }
-      if (options.isOrgInitialized && !options.isOrgInitialized()) {
-        scheduleCrewNext(crewId, Math.max(50, tickIntervalMs), "normal");
-        return;
-      }
-      void tickCrew(crewId).catch(() => {
-        scheduleCrewNext(crewId, tickIntervalMs, "normal");
-      });
-    }, clampTimerDelayMs(delayMs));
-    next.unref();
-    crewTimers.set(crewId, { handle: next, mode });
-  }
-
-  function applyCrewSchedule(
-    crewId: string,
-    schedule: CrewScheduleAction,
-    now: number,
-    nextCheckSeconds?: number,
-  ): void {
-    if (!running) {
-      return;
-    }
-    switch (schedule.mode) {
-      case "none":
-        clearCrewTimer(crewId);
-        return;
-      case "normal":
-        scheduleCrewNext(crewId, schedule.delayMs ?? normalNextDelayMs(nextCheckSeconds), "normal");
-        return;
-      case "parked_retry":
-        scheduleCrewNext(crewId, schedule.retryAtMs - now, "parked_retry");
-        return;
-      case "backoff":
-        scheduleCrewNext(crewId, schedule.delayMs, "backoff");
-        return;
-      case "wake":
-        scheduleCrewNext(crewId, schedule.delayMs ?? 50, "wake");
-        return;
-    }
-  }
-
-  function ensureCrewLoops(): void {
-    if (!running || (options.isOrgInitialized && !options.isOrgInitialized())) {
-      return;
-    }
-    const now = options.nowMs();
-    const state = options.getState();
-    const active = state.crews.filter((c) => crewStatus(c) !== "paused");
-    for (const c of active) {
-      if (activeRunningCrews.has(c.id)) {
-        continue;
-      }
-      const existing = crewTimers.get(c.id);
-      if (existing?.mode === "backoff") {
-        continue;
-      }
-      const dispatch = inspectCrewDispatch(c.id, state, now);
-      if (dispatch.action === "skip_parked") {
-        if (dispatch.retryAtMs === null) {
-          clearCrewTimer(c.id);
-        } else if (!existing || existing.mode !== "parked_retry") {
-          applyCrewSchedule(c.id, { mode: "parked_retry", retryAtMs: dispatch.retryAtMs }, now);
-        }
-        continue;
-      }
-      if (dispatch.resumingFromPark) {
-        if (!existing || existing.mode === "parked_retry") {
-          applyCrewSchedule(c.id, { mode: "wake", delayMs: 25 }, now);
-        }
-        continue;
-      }
-      if (!existing) {
-        applyCrewSchedule(c.id, { mode: "normal", delayMs: tickIntervalMs }, now);
-      }
-    }
+  function hasUnseenNudge(crew: Crew): boolean {
+    const seen = new Set(readSeenNudges(crew.id));
+    return normalizeCrewNudges(crew.nudges).some((n) => !seen.has(n));
   }
 
   function sessionFile(crewId: string): string {
@@ -398,7 +308,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           passed: true,
           primaryScore: 0,
           counterMetric: 0,
-          summary: `Running live (${live.events.length} trace events recorded so far)…`,
+          summary: `Running live (${live.events.length} trace events recorded so far)...`,
         },
       },
     ];
@@ -413,7 +323,6 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
       return 0;
     }
-    // If session logs were pruned/reset below the persisted cursor, reset cursor cleanly.
     return raw > currentSessionCount ? 0 : raw;
   }
 
@@ -421,6 +330,170 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     options.store.saveStep("meta-cadence", crewId, {
       lastEvaluatedSessionCount: sessionCount,
       updatedAtMs: options.nowMs(),
+    });
+  }
+
+  function syncWorkItemTimers(
+    crewId: string,
+    item: WorkItem,
+    fromMs: number,
+    preserveExisting = false,
+  ): void {
+    if (CLOSED_WORK_ITEM_STATUSES.has(item.status)) {
+      timerScheduler.removeForWorkItem(crewId, item.id);
+      return;
+    }
+    const existingForItem = new Map<string, SavedTimerEntry>(
+      timerScheduler
+        .list(crewId)
+        .filter((t) => t.workItemId === item.id)
+        .map((t) => [t.triggerId, t]),
+    );
+    const desiredIds = new Set<string>();
+    const waits = item.waitTriggers ?? [];
+    for (let idx = 0; idx < waits.length; idx += 1) {
+      const trig = waits[idx];
+      if (!trig || !isScheduleTrigger(trig)) {
+        continue;
+      }
+      const triggerId = workItemTriggerId(item.id, trig, idx);
+      desiredIds.add(triggerId);
+      const prev = existingForItem.get(triggerId);
+      if (preserveExisting && prev && sameScheduleTrigger(prev.trigger, trig)) {
+        continue;
+      }
+      const dueAt = computeNextTriggerFireMs(trig, fromMs);
+      if (dueAt !== null) {
+        timerScheduler.upsert({
+          crewId,
+          workItemId: item.id,
+          triggerId,
+          trigger: trig,
+          dueAt,
+          runCount: 0,
+          label: trig.label ?? item.title,
+        });
+      }
+    }
+    for (const prev of existingForItem.values()) {
+      const isSystem =
+        prev.triggerId.startsWith("backoff:") ||
+        prev.triggerId.startsWith("continue:") ||
+        prev.triggerId.startsWith("debounce:");
+      if (!isSystem && !desiredIds.has(prev.triggerId)) {
+        timerScheduler.remove(crewId, prev.triggerId, item.id);
+      }
+    }
+  }
+
+  function syncCrewTimers(crewId: string): void {
+    const state = options.getState();
+    const crew = state.crews.find((c) => c.id === crewId);
+    if (!crew) {
+      timerScheduler.removeForCrew(crewId);
+      return;
+    }
+    const now = options.nowMs();
+    const existingTimers = timerScheduler.list(crewId);
+    const existingByKey = new Map<string, SavedTimerEntry>(
+      existingTimers.map((t) => [`${t.workItemId ?? ""}::${t.triggerId}`, t]),
+    );
+    const desiredRoutineKeys = new Set<string>();
+
+    const syncRecurring = (
+      triggerId: string,
+      trig: ScheduleTrigger,
+      baseFrom: number,
+      extra: { readonly programId?: string; readonly label?: string },
+    ): void => {
+      const key = `::${triggerId}`;
+      desiredRoutineKeys.add(key);
+      const prev = existingByKey.get(key);
+      if (prev && sameScheduleTrigger(prev.trigger, trig)) {
+        return;
+      }
+      const dueAt = computeNextTriggerFireMs(trig, baseFrom);
+      if (dueAt !== null) {
+        timerScheduler.upsert({
+          crewId,
+          ...(extra.programId ? { programId: extra.programId } : {}),
+          triggerId,
+          trigger: trig,
+          dueAt,
+          runCount: 0,
+          ...(extra.label ? { label: extra.label } : {}),
+        });
+      }
+    };
+
+    for (let idx = 0; idx < (crew.fleet?.triggers ?? []).length; idx += 1) {
+      const trig = crew.fleet?.triggers[idx];
+      if (trig && isScheduleTrigger(trig) && isRecurringScheduleTrigger(trig)) {
+        syncRecurring(`routine:${trig.id ?? idx}`, trig, now, {
+          ...(trig.label ? { label: trig.label } : {}),
+        });
+      }
+    }
+
+    for (const prog of crew.fleet?.scripts ?? []) {
+      const triggers = prog.triggers ?? [];
+      for (let idx = 0; idx < triggers.length; idx += 1) {
+        const trig = triggers[idx];
+        if (trig && isScheduleTrigger(trig) && isRecurringScheduleTrigger(trig)) {
+          syncRecurring(
+            `program:${prog.id}:${trig.id ?? idx}`,
+            trig,
+            prog.health?.lastRunAtMs ?? now,
+            {
+              programId: prog.id,
+              label: prog.description ?? prog.path,
+            },
+          );
+        }
+      }
+    }
+
+    for (const prev of existingTimers) {
+      if (
+        !prev.workItemId &&
+        (prev.triggerId.startsWith("routine:") || prev.triggerId.startsWith("program:")) &&
+        !desiredRoutineKeys.has(`::${prev.triggerId}`)
+      ) {
+        timerScheduler.remove(crewId, prev.triggerId);
+      }
+    }
+
+    const crewDir = join(options.dataDir, "crews", crewSlug(crewId));
+    const backlog = readBacklog(crewDir);
+    const activeWorkIds = new Set<string>();
+    for (const item of backlog) {
+      if (!CLOSED_WORK_ITEM_STATUSES.has(item.status)) {
+        activeWorkIds.add(item.id);
+      }
+      syncWorkItemTimers(crewId, item, now, true);
+    }
+    for (const prev of existingTimers) {
+      if (prev.workItemId && !activeWorkIds.has(prev.workItemId)) {
+        timerScheduler.removeForWorkItem(crewId, prev.workItemId);
+      }
+    }
+    timerScheduler.arm();
+  }
+
+  function seedInitialWake(crewId: string): void {
+    const crew = options.getState().crews.find((c) => c.id === crewId);
+    if (!crew || crewStatus(crew) === "paused") {
+      return;
+    }
+    syncCrewTimers(crewId);
+    const now = options.nowMs();
+    timerScheduler.upsert({
+      crewId,
+      triggerId: "initial_wake",
+      trigger: { kind: "schedule", after: 10, label: "Initial run" },
+      dueAt: now,
+      runCount: 0,
+      label: "Initial crew start",
     });
   }
 
@@ -512,6 +585,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           ...result.nextState,
           workingNow: result.nextState.workingNow.filter((w) => w.id !== metaWorkId),
         });
+        syncCrewTimers(crewId);
 
         await options.bus.publish({
           topic:
@@ -580,13 +654,175 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     return scripts.map((s, i) => (i === idx ? merged : s));
   }
 
+  async function executeProgramsAndRecord(input: {
+    readonly crew: Crew;
+    readonly programs: readonly FleetProgram[];
+    readonly trigger?: InboundCrewTrigger;
+  }): Promise<{
+    readonly updatedCrew: Crew;
+    readonly escalationTrigger?: InboundCrewTrigger;
+    readonly zeroCostSession?: SessionRecord;
+  }> {
+    if (!options.sandboxManager || input.programs.length === 0) {
+      return { updatedCrew: input.crew };
+    }
+    const now = options.nowMs();
+    const todayKey = new Date(now).toISOString().slice(0, 10);
+    const crewId = input.crew.id;
+    const crewDir = join(options.dataDir, "crews", crewSlug(crewId));
+    const actionableItems = selectActionableWorkItems(readBacklog(crewDir), 8);
+    const programEvents: TraceEvent[] = [];
+    let progSeq = 0;
+    const escalations: {
+      readonly path: string;
+      readonly summary: string;
+      readonly workItemId?: string;
+    }[] = [];
+    let activeCrew = input.crew;
+    let updatedScripts = activeCrew.fleet?.scripts ?? [];
+
+    for (const prog of input.programs) {
+      progSeq += 1;
+      const outcome = await executeFleetProgram({
+        crew: activeCrew,
+        crewDir,
+        program: prog,
+        sandboxManager: options.sandboxManager,
+        nowMs: options.nowMs,
+        seq: progSeq,
+        ...(input.trigger ? { trigger: input.trigger } : {}),
+        activeWorkItems: actionableItems,
+      });
+      programEvents.push(outcome.traceEvent);
+      updatedScripts = mergeProgramIntoCrewScripts(updatedScripts, outcome.updatedProgram);
+      await options.bus.publish({
+        topic: "crew.program.executed",
+        sourcePrincipal: crewId,
+        targetScope: crewId,
+        payload: {
+          programId: outcome.programId,
+          path: outcome.path,
+          status: outcome.status,
+          escalateToAgent: outcome.escalateToAgent,
+          durationMs: outcome.durationMs,
+          ...(outcome.escalatedWorkItemId ? { workItemId: outcome.escalatedWorkItemId } : {}),
+        },
+      });
+      if (outcome.escalateToAgent) {
+        escalations.push({
+          path: outcome.path,
+          summary: outcome.summary,
+          ...(outcome.escalatedWorkItemId ? { workItemId: outcome.escalatedWorkItemId } : {}),
+        });
+      }
+    }
+
+    if (activeCrew.fleet) {
+      const cur = options.getState();
+      const updatedCrews = cur.crews.map((c) =>
+        c.id === crewId && c.fleet ? { ...c, fleet: { ...c.fleet, scripts: updatedScripts } } : c,
+      );
+      options.setState({ ...cur, crews: updatedCrews });
+      activeCrew = updatedCrews.find((c) => c.id === crewId) ?? {
+        ...activeCrew,
+        fleet: { ...activeCrew.fleet, scripts: updatedScripts },
+      };
+    }
+
+    if (escalations.length > 0) {
+      const firstEsc = escalations[0];
+      if (firstEsc?.workItemId) {
+        await options.bus.publish({
+          topic: "crew.program.escalated",
+          sourcePrincipal: crewId,
+          targetScope: crewId,
+          payload: { workItemId: firstEsc.workItemId, summary: firstEsc.summary },
+        });
+      }
+      const escalationTrigger: InboundCrewTrigger = {
+        trigger: {
+          kind: "event",
+          source: "agent",
+          topic: "program.needs_judgment",
+          ...(firstEsc?.workItemId ? { entityKey: firstEsc.workItemId } : {}),
+        },
+        actor: firstEsc?.path ?? "fleet-program",
+        topic: "program.needs_judgment",
+        payload: {
+          escalations,
+          ...(input.trigger ? { originalTrigger: input.trigger } : {}),
+        },
+        feedbackText: escalations
+          .map(
+            (e) =>
+              `Autonomous program ${e.path} requested judgment${e.workItemId ? ` (WorkItem ${e.workItemId})` : ""}: ${e.summary}`,
+          )
+          .join("\n"),
+        ...(firstEsc?.workItemId
+          ? { entityKey: firstEsc.workItemId, workItemId: firstEsc.workItemId }
+          : {}),
+      };
+      return { updatedCrew: activeCrew, escalationTrigger };
+    }
+
+    totalTicks += 1;
+    const progSessionId = `prog_${crewSlug(crewId)}_${now}_${totalTicks}`;
+    const finishedAt = options.nowMs();
+    const summary = `Executed ${input.programs.length} autonomous program${input.programs.length === 1 ? "" : "s"} ($0 LLM): ${input.programs.map((p) => p.path).join(", ")}`;
+    programEvents.push({
+      seq: progSeq + 1,
+      atMs: finishedAt,
+      kind: "decision",
+      plane: "script",
+      summary,
+      outcome: "completed_autonomous_program",
+    });
+    const progSession: SessionRecord = {
+      sessionId: progSessionId,
+      crewId,
+      configVersion: activeCrew.harnessVersion,
+      startedAtMs: now,
+      mode: "live",
+      scope: "service",
+      events: programEvents,
+      outcome: {
+        passed: true,
+        primaryScore: 0.9,
+        counterMetric: 0,
+        summary,
+      },
+    };
+    appendSession(crewId, progSession);
+    totalSessionsRecorded += 1;
+    const allSessions = listPersistedSessions(crewId);
+    const latestState = options.getState();
+    const nextCrews = latestState.crews.map((c) =>
+      c.id === crewId
+        ? applyEmpiricalCrewMetrics(
+            c.fleet ? { ...c, fleet: { ...c.fleet, scripts: updatedScripts } } : c,
+            allSessions,
+            0,
+            summary,
+            c.goal?.nextStep,
+            todayKey,
+          )
+        : c,
+    );
+    options.setState({ ...latestState, crews: nextCrews });
+    return {
+      updatedCrew: nextCrews.find((c) => c.id === crewId) ?? activeCrew,
+      zeroCostSession: progSession,
+    };
+  }
+
   async function tickCrew(
     crewId: string,
-    trigger?: InboundCrewTrigger,
+    rawTrigger?: InboundCrewTrigger,
     opts?: CrewDispatchOptions,
   ): Promise<SessionRecord | null> {
+    const trigger = rawTrigger ?? (opts?.force ? OPERATOR_RUN_NOW_TRIGGER : undefined);
     const dispatchRunId = `dispatch_${crewSlug(crewId)}_${options.nowMs()}_${totalTicks + 1}`;
-    clearCrewTimer(crewId);
+    timerScheduler.remove(crewId, "initial_wake");
     return runDurable(
       options.store,
       mailbox,
@@ -598,8 +834,6 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
       },
       async (durableCtx) => {
         activeRunningCrews.add(crewId);
-        let pendingSchedule: CrewScheduleAction = { mode: "none" };
-        let pendingNextCheckSeconds: number | undefined;
         try {
           const state = options.getState();
           const crew = state.crews.find((c) => c.id === crewId);
@@ -614,8 +848,6 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           const ledgerTodayUsd = options.store.spentSince(crewId, dayStart);
           const ledgerMonthUsd = options.store.spentTotalSince(monthStart);
 
-          // Authoritative spend derivation: RuntimeStore ledger is the source of truth for UTC today.
-          // Never carry over yesterday's saved `crew.spentTodayUsd` into a new UTC day.
           const isSameSavedDay = crew.spentDate === todayKey;
           const spentToday =
             ledgerTodayUsd > 0 ? ledgerTodayUsd : isSameSavedDay ? (crew.spentTodayUsd ?? 0) : 0;
@@ -635,11 +867,10 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
               crews: state.crews.map((c) => (c.id === crewId ? activeCrew : c)),
             });
           }
-          crewSpendDate.set(crewId, todayKey);
 
           const orgModelConfig = options.getOrgModel();
           if (orgModelConfig.monthlyCapUsd > 0 && ledgerMonthUsd >= orgModelConfig.monthlyCapUsd) {
-            const orgCapNote = `Paused — org reached $${orgModelConfig.monthlyCapUsd.toFixed(0)}/mo spend cap`;
+            const orgCapNote = `Paused - org reached $${orgModelConfig.monthlyCapUsd.toFixed(0)}/mo spend cap`;
             if (activeCrew.goal && activeCrew.goal.nextStep !== orgCapNote) {
               options.setState({
                 ...options.getState(),
@@ -666,7 +897,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
 
           const dailyCap = activeCrew.dailyBudgetUsd ?? 25;
           if (dailyCap > 0 && spentToday >= dailyCap) {
-            const capNote = `Paused for today — reached $${dailyCap.toFixed(0)}/day spend cap (resets tomorrow)`;
+            const capNote = `Paused for today - reached $${dailyCap.toFixed(0)}/day spend cap (resets tomorrow)`;
             if (activeCrew.goal && activeCrew.goal.nextStep !== capNote) {
               options.setState({
                 ...options.getState(),
@@ -692,50 +923,27 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           const isDryRun = crewStatus(activeCrew) === "dry_run";
           const backlogItems = readBacklog(crewDir);
           const actionableItems = selectActionableWorkItems(backlogItems, 8);
-          const persistedParkState = readCrewParkState(crewId);
-          let initialParkState = persistedParkState;
-          if (opts?.force && persistedParkState) {
-            writeCrewParkState(crewId, null);
-            initialParkState = null;
+          const waitingItems = backlogItems.filter(
+            (item) => item.status === "waiting" || item.status === "blocked",
+          );
+          const unseenNudge = hasUnseenNudge(activeCrew);
+
+          if (
+            !opts?.force &&
+            !trigger &&
+            waitingItems.length > 0 &&
+            actionableItems.length === 0 &&
+            !unseenNudge
+          ) {
             await options.bus.publish({
-              topic: "crew.park.resumed",
+              topic: "crew.dispatch.skipped_waiting",
               sourcePrincipal: crewId,
               targetScope: crewId,
               payload: {
-                reason: persistedParkState.crew.reason,
-                resumeReason: "operator_override",
+                waitingWorkItemIds: waitingItems.map((item) => item.id),
               },
             });
-          }
-
-          const dispatchDecision = evaluateCrewDispatch({
-            parkState: initialParkState,
-            crew: activeCrew,
-            inbox: options.getState().inbox,
-            backlogItems,
-            hasTrigger: Boolean(trigger),
-            ...(trigger?.entityKey ? { triggerEntityKey: trigger.entityKey } : {}),
-            nowMs: now,
-          });
-          if (dispatchDecision.action === "skip_parked") {
-            await options.bus.publish({
-              topic: "crew.dispatch.skipped_parked",
-              sourcePrincipal: crewId,
-              targetScope: crewId,
-              payload: dispatchDecision.busPayload,
-            });
-            if (crewStatus(activeCrew) !== "paused" && dispatchDecision.retryAtMs !== null) {
-              pendingSchedule = { mode: "parked_retry", retryAtMs: dispatchDecision.retryAtMs };
-            }
             return null;
-          }
-          if (dispatchDecision.resumedPayload) {
-            await options.bus.publish({
-              topic: "crew.park.resumed",
-              sourcePrincipal: crewId,
-              targetScope: crewId,
-              payload: dispatchDecision.resumedPayload,
-            });
           }
 
           // --- Hybrid Dispatcher Phase A: Run due $0-LLM autonomous FleetPrograms FIRST ---
@@ -748,158 +956,27 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
               activeWorkItems: actionableItems,
             });
             if (duePrograms.length > 0) {
-              const programEvents: TraceEvent[] = [];
-              let progSeq = 0;
-              const escalations: {
-                readonly path: string;
-                readonly summary: string;
-                readonly workItemId?: string;
-              }[] = [];
-              let updatedScripts = activeCrew.fleet?.scripts ?? [];
-
-              for (const prog of duePrograms) {
-                progSeq += 1;
-                const outcome = await executeFleetProgram({
-                  crew: activeCrew,
-                  crewDir,
-                  program: prog,
-                  sandboxManager: options.sandboxManager,
-                  nowMs: options.nowMs,
-                  seq: progSeq,
-                  ...(trigger ? { trigger } : {}),
-                  activeWorkItems: actionableItems,
-                });
-                programEvents.push(outcome.traceEvent);
-                updatedScripts = mergeProgramIntoCrewScripts(
-                  updatedScripts,
-                  outcome.updatedProgram,
-                );
-                await options.bus.publish({
-                  topic: "crew.program.executed",
-                  sourcePrincipal: crewId,
-                  targetScope: crewId,
-                  payload: {
-                    programId: outcome.programId,
-                    path: outcome.path,
-                    status: outcome.status,
-                    escalateToAgent: outcome.escalateToAgent,
-                    durationMs: outcome.durationMs,
-                    ...(outcome.escalatedWorkItemId
-                      ? { workItemId: outcome.escalatedWorkItemId }
-                      : {}),
-                  },
-                });
-                if (outcome.escalateToAgent) {
-                  escalations.push({
-                    path: outcome.path,
-                    summary: outcome.summary,
-                    ...(outcome.escalatedWorkItemId
-                      ? { workItemId: outcome.escalatedWorkItemId }
-                      : {}),
-                  });
-                }
-              }
-
-              if (activeCrew.fleet) {
-                activeCrew = {
-                  ...activeCrew,
-                  fleet: { ...activeCrew.fleet, scripts: updatedScripts },
-                };
-                const cur = options.getState();
-                options.setState({
-                  ...cur,
-                  crews: cur.crews.map((c) => (c.id === crewId ? activeCrew : c)),
-                });
-              }
-
-              if (escalations.length > 0) {
-                const firstEsc = escalations[0];
-                effectiveTrigger = {
-                  triggerKind: "event",
-                  actor: firstEsc?.path ?? "fleet-program",
-                  topic: "program.needs_judgment",
-                  payload: {
-                    escalations,
-                    ...(trigger ? { originalTrigger: trigger } : {}),
-                  },
-                  feedbackText: escalations
-                    .map(
-                      (e) =>
-                        `Autonomous program ${e.path} requested judgment${e.workItemId ? ` (WorkItem ${e.workItemId})` : ""}: ${e.summary}`,
-                    )
-                    .join("\n"),
-                  ...(firstEsc?.workItemId ? { entityKey: firstEsc.workItemId } : {}),
-                };
-                if (firstEsc?.workItemId) {
-                  await options.bus.publish({
-                    topic: "crew.program.escalated",
-                    sourcePrincipal: crewId,
-                    targetScope: crewId,
-                    payload: { workItemId: firstEsc.workItemId, summary: firstEsc.summary },
-                  });
-                }
+              const progOut = await executeProgramsAndRecord({
+                crew: activeCrew,
+                programs: duePrograms,
+                ...(trigger ? { trigger } : {}),
+              });
+              activeCrew = progOut.updatedCrew;
+              if (progOut.escalationTrigger) {
+                effectiveTrigger = progOut.escalationTrigger;
               } else if (
+                progOut.zeroCostSession &&
                 !trigger &&
                 actionableItems.length === 0 &&
-                (activeCrew.nudges ?? []).length === 0
+                !unseenNudge
               ) {
-                totalTicks += 1;
-                const progSessionId = `prog_${crewSlug(crewId)}_${now}_${totalTicks}`;
-                const finishedAt = options.nowMs();
-                const summary = `Executed ${duePrograms.length} autonomous program${duePrograms.length === 1 ? "" : "s"} ($0 LLM): ${duePrograms.map((p) => p.path).join(", ")}`;
-                programEvents.push({
-                  seq: progSeq + 1,
-                  atMs: finishedAt,
-                  kind: "decision",
-                  plane: "script",
-                  summary,
-                  outcome: "completed_autonomous_program",
-                });
-                const progSession: SessionRecord = {
-                  sessionId: progSessionId,
-                  crewId,
-                  configVersion: activeCrew.harnessVersion,
-                  startedAtMs: now,
-                  mode: "live",
-                  scope: "service",
-                  events: programEvents,
-                  outcome: {
-                    passed: true,
-                    primaryScore: 0.9,
-                    counterMetric: 0,
-                    summary,
-                  },
-                };
-                appendSession(crewId, progSession);
-                totalSessionsRecorded += 1;
-                const allSessions = listPersistedSessions(crewId);
-                const latestState = options.getState();
-                const nextCrews = latestState.crews.map((c) =>
-                  c.id === crewId
-                    ? applyEmpiricalCrewMetrics(
-                        activeCrew,
-                        allSessions,
-                        0,
-                        summary,
-                        c.goal?.nextStep,
-                        todayKey,
-                      )
-                    : c,
-                );
-                options.setState({ ...latestState, crews: nextCrews });
-                if (initialParkState) {
-                  writeCrewParkState(crewId, null);
-                }
-                if (crewStatus(activeCrew) !== "paused") {
-                  pendingSchedule = { mode: "normal" };
-                }
-                return progSession;
+                return progOut.zeroCostSession;
               }
             }
           }
 
           // --- Hybrid Dispatcher Phase B: Durable GoalReconciler idle-skip gate ($0 LLM when idle) ---
-          if (!effectiveTrigger) {
+          if (!effectiveTrigger && !opts?.force) {
             const refreshedActionable = selectActionableWorkItems(readBacklog(crewDir), 8);
             const hasPendingNudges = (activeCrew.nudges ?? []).some((n) => n.trim().length > 0);
             const reconciler = createGoalReconciler({
@@ -925,18 +1002,12 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             });
             const reconcileReport = await reconciler.tick();
             if (reconcileReport.status === "on_target") {
-              if (initialParkState) {
-                writeCrewParkState(crewId, null);
-              }
               await options.bus.publish({
                 topic: "crew.dispatch.skipped_idle",
                 sourcePrincipal: crewId,
                 targetScope: crewId,
                 payload: { reason: "goal_on_target_no_actionable_work" },
               });
-              if (crewStatus(activeCrew) !== "paused") {
-                pendingSchedule = { mode: "normal" };
-              }
               return null;
             }
           }
@@ -971,6 +1042,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
               sessionId: runId,
               dryRun: isDryRun,
               ...(effectiveTrigger ? { trigger: effectiveTrigger.topic } : {}),
+              ...(effectiveTrigger?.workItemId ? { workItemId: effectiveTrigger.workItemId } : {}),
             },
           });
 
@@ -1019,8 +1091,11 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                   ? {
                       trigger: {
                         topic: effectiveTrigger.topic,
-                        triggerKind: effectiveTrigger.triggerKind,
+                        kind: effectiveTrigger.trigger.kind,
                       },
+                      ...(effectiveTrigger.workItemId
+                        ? { focusWorkItemId: effectiveTrigger.workItemId }
+                        : {}),
                     }
                   : {}),
                 activeWorkItems: refreshedWorkItems,
@@ -1197,6 +1272,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             const failures = (consecutiveModelFailures.get(crewId) ?? 0) + 1;
             consecutiveModelFailures.set(crewId, failures);
             const backoffMs = Math.min(15 * 60_000, 120_000 * 2 ** Math.min(3, failures - 1));
+            const backoffSec = Math.round(backoffMs / 1000);
             options.setState({
               ...cur,
               workingNow: cur.workingNow.filter((w) => w.id !== workId),
@@ -1206,7 +1282,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                       ...c,
                       goal: {
                         ...c.goal,
-                        nextStep: `Waiting to retry — model temporarily unavailable (${Math.round(backoffMs / 60_000)}m backoff)`,
+                        nextStep: `Waiting to retry after error (${Math.round(backoffMs / 60_000)}m backoff)`,
                       },
                     }
                   : c,
@@ -1222,28 +1298,45 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                 retryInMs: backoffMs,
               },
             });
-            const errorTransition = computeErrorParkTransition({
-              initialParkState,
-              hasTrigger: Boolean(trigger),
-              ...(trigger?.entityKey ? { triggerEntityKey: trigger.entityKey } : {}),
-              backoffMs,
-            });
-            if (errorTransition.nextParkState !== initialParkState) {
-              writeCrewParkState(crewId, errorTransition.nextParkState);
-            }
             if (crewStatus(activeCrew) !== "paused") {
-              pendingSchedule = errorTransition.nextSchedule;
+              const backoffTriggerId = effectiveTrigger?.workItemId
+                ? `backoff:${effectiveTrigger.workItemId}`
+                : "backoff:crew";
+              timerScheduler.upsert({
+                crewId,
+                ...(effectiveTrigger?.workItemId
+                  ? { workItemId: effectiveTrigger.workItemId }
+                  : {}),
+                triggerId: backoffTriggerId,
+                trigger: {
+                  kind: "schedule",
+                  after: backoffSec,
+                  label: "Retry after transient error",
+                },
+                dueAt: options.nowMs() + backoffMs,
+                runCount: 0,
+                label: "Retry after transient error",
+              });
             }
             return null;
           }
           liveSessions.delete(crewId);
           activeRunSnapshots.delete(crewId);
           consecutiveModelFailures.delete(crewId);
+          timerScheduler.remove(crewId, "backoff:crew");
+          if (effectiveTrigger?.workItemId) {
+            timerScheduler.remove(
+              crewId,
+              `backoff:${effectiveTrigger.workItemId}`,
+              effectiveTrigger.workItemId,
+            );
+          }
 
           appendSession(crewId, runOut.session);
           totalSessionsRecorded += 1;
           const finishedAt = options.nowMs();
           options.store.recordSpend(crewId, runOut.costUsd, finishedAt, "crew_run");
+          writeSeenNudges(crewId, [...seenNudgesInRun]);
           const authoritativeTodaySpend = options.store.spentSince(
             crewId,
             utcDayStartMs(finishedAt),
@@ -1501,10 +1594,6 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
           }
           let latestCrew = nextCrews.find((c) => c.id === crewId) ?? activeCrew;
 
-          // Automatic Post-Promotion Live Reality Watchdog (ADR 0004):
-          // monitors >=3 live post-promotion runs on the active harnessVersion; if live primary
-          // KPI drops or failure/negative-outcome counter-metric spikes, automatically reverts
-          // both disk harness files and crew.harnessVersion and pins a golden rollback ReplayCase.
           if (!isDryRun) {
             const watchdogState = options.getState();
             const latestPromoted = watchdogState.metaProposals.find(
@@ -1611,8 +1700,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
               }
             }
           }
-          // Post-cycle automatic context compaction (runs cleanly outside the hot LLM turn loop;
-          // archives raw files before compacting and never blocks or fails the crew tick).
+
           if (!isDryRun) {
             const apiKeyForCompact =
               modelConfig.mode === "api_key"
@@ -1620,7 +1708,7 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
                 : undefined;
             await maybeCompactCrewContext({
               crew: latestCrew,
-              crewDir: join(options.dataDir, "crews", crewSlug(crewId)),
+              crewDir,
               learnedRules,
               orgModel: modelConfig,
               ...(apiKeyForCompact ? { apiKey: apiKeyForCompact } : {}),
@@ -1629,40 +1717,225 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
               nowMs: finishedAt,
             }).catch(() => undefined);
           }
-          const latestStatus = crewStatus(latestCrew);
-          const openQuestionIds = mergedInbox
-            .filter(
-              (item) =>
-                item.crewId === crewId &&
-                item.status === "open" &&
-                item.category === "known_unknown",
-            )
-            .map((item) => item.id);
-          const transition = computePostRunParkTransition({
-            initialParkState,
-            runStatus: runOut.status,
-            ...(runOut.toolBlockerVerdicts
-              ? { toolBlockerVerdicts: runOut.toolBlockerVerdicts }
-              : {}),
-            nextCheckSeconds: runOut.nextCheckSeconds,
-            summary: runOut.summary,
-            sessionId: runOut.session.sessionId,
-            ...(effectiveTrigger?.entityKey
-              ? { triggerEntityKey: effectiveTrigger.entityKey }
-              : {}),
-            ...(routeDecision?.focusWorkItem?.entityKey
-              ? { focusEntityKey: routeDecision.focusWorkItem.entityKey }
-              : {}),
-            waitingInboxItemIds: [...inboxMerge.touchedOpenItemIds, ...openQuestionIds],
-            backlogItems: readBacklog(crewDir),
-            seenNudges: [...seenNudgesInRun],
-            finishedAtMs: finishedAt,
-          });
-          if (
-            transition.shouldPauseSandbox ||
-            latestStatus === "paused" ||
-            runOut.nextCheckSeconds > 15
+
+          const hasUnsupportedBlockers = Boolean(
+            runOut.toolBlockerVerdicts?.some((verdict) => !verdict.supported),
+          );
+          const openPostBacklog = readBacklog(crewDir).filter(
+            (i) => !CLOSED_WORK_ITEM_STATUSES.has(i.status),
+          );
+          const touchedWaitWorkItemIds = new Set<string>();
+          const findTargetWorkItem = (spec?: {
+            readonly workItemId?: string;
+            readonly entityKey?: string;
+          }): WorkItem | undefined => {
+            if (spec?.workItemId) {
+              return openPostBacklog.find((i) => i.id === spec.workItemId);
+            }
+            if (spec?.entityKey) {
+              const norm = spec.entityKey.trim().toLowerCase();
+              return openPostBacklog.find((i) => i.entityKey?.trim().toLowerCase() === norm);
+            }
+            if (effectiveTrigger?.workItemId) {
+              const hit = openPostBacklog.find((i) => i.id === effectiveTrigger.workItemId);
+              if (hit) {
+                return hit;
+              }
+            }
+            if (effectiveTrigger?.entityKey) {
+              const norm = effectiveTrigger.entityKey.trim().toLowerCase();
+              const hit = openPostBacklog.find((i) => i.entityKey?.trim().toLowerCase() === norm);
+              if (hit) {
+                return hit;
+              }
+            }
+            if (routeDecision?.focusWorkItem) {
+              const hit = openPostBacklog.find((i) => i.id === routeDecision.focusWorkItem?.id);
+              if (hit) {
+                return hit;
+              }
+            }
+            return openPostBacklog.find((i) => i.status === "blocked" || i.status === "waiting");
+          };
+
+          const persistWorkItemWait = async (input: {
+            readonly target?: WorkItem;
+            readonly fallbackId?: string;
+            readonly title?: string;
+            readonly status: "waiting" | "blocked";
+            readonly entityKey?: string;
+            readonly waitingOn?: string;
+            readonly blocker?: string;
+            readonly triggers: readonly FleetProgramTrigger[];
+            readonly waitingInboxItemIds?: readonly string[];
+          }): Promise<void> => {
+            const upserted = upsertBacklogItem(
+              crewDir,
+              {
+                ...(input.target
+                  ? { id: input.target.id }
+                  : input.fallbackId
+                    ? { id: input.fallbackId }
+                    : {}),
+                title: input.target?.title ?? input.title ?? runOut.action,
+                status: input.status,
+                ...(input.waitingOn ? { waitingOn: input.waitingOn } : {}),
+                ...(input.blocker ? { blocker: input.blocker } : {}),
+                ...(input.entityKey
+                  ? { entityKey: input.entityKey }
+                  : input.target?.entityKey
+                    ? { entityKey: input.target.entityKey }
+                    : effectiveTrigger?.entityKey
+                      ? { entityKey: effectiveTrigger.entityKey }
+                      : {}),
+                ...(routeDecision?.primaryAgent.id && !input.target?.ownerRole
+                  ? { ownerRole: routeDecision.primaryAgent.id }
+                  : {}),
+                waitTriggers: input.triggers,
+              },
+              finishedAt,
+            );
+            if (!upserted.ok) {
+              return;
+            }
+            touchedWaitWorkItemIds.add(upserted.item.id);
+            syncWorkItemTimers(crewId, upserted.item, finishedAt);
+            await options.bus.publish({
+              topic: "work_item.waiting",
+              sourcePrincipal: crewId,
+              targetScope: crewId,
+              payload: {
+                workItemId: upserted.item.id,
+                status: upserted.item.status,
+                ...(input.waitingInboxItemIds
+                  ? { waitingInboxItemIds: input.waitingInboxItemIds }
+                  : {}),
+                waitTriggers: upserted.item.waitTriggers ?? [],
+              },
+            });
+          };
+
+          if (!hasUnsupportedBlockers && runOut.waits && runOut.waits.length > 0) {
+            for (const waitSpec of runOut.waits) {
+              const target = findTargetWorkItem(waitSpec);
+              await persistWorkItemWait({
+                ...(target ? { target } : {}),
+                ...(waitSpec.workItemId ? { fallbackId: waitSpec.workItemId } : {}),
+                ...(waitSpec.title ? { title: waitSpec.title } : {}),
+                status:
+                  target?.status === "blocked" || runOut.status === "blocked"
+                    ? "blocked"
+                    : "waiting",
+                ...(waitSpec.entityKey ? { entityKey: waitSpec.entityKey } : {}),
+                triggers: waitSpec.triggers,
+              });
+            }
+          }
+
+          if (!hasUnsupportedBlockers && runOut.status === "needs_human_input") {
+            const waitingInboxIds = [
+              ...new Set([
+                ...inboxMerge.touchedOpenItemIds,
+                ...mergedInbox
+                  .filter(
+                    (item) =>
+                      item.crewId === crewId &&
+                      item.status === "open" &&
+                      item.category === "known_unknown",
+                  )
+                  .map((item) => item.id),
+              ]),
+            ];
+            if (waitingInboxIds.length > 0) {
+              const target = findTargetWorkItem();
+              await persistWorkItemWait({
+                ...(target ? { target } : {}),
+                fallbackId: `wi_inbox_${crewSlug(crewId)}`,
+                status: "waiting",
+                waitingOn: "Human reply in Inbox",
+                triggers: waitingInboxIds.map((itemId) => ({
+                  kind: "event",
+                  id: `inbox_${itemId}`,
+                  source: "inbox",
+                  topic: "item.resolved",
+                  entityKey: itemId,
+                  label: "you reply in Inbox",
+                })),
+                waitingInboxItemIds: waitingInboxIds,
+              });
+            }
+          } else if (
+            !hasUnsupportedBlockers &&
+            (runOut.status === "blocked" || runOut.status === "waiting") &&
+            touchedWaitWorkItemIds.size === 0
           ) {
+            const target = findTargetWorkItem();
+            const existingTriggers = target?.waitTriggers ?? [];
+            await persistWorkItemWait({
+              ...(target ? { target } : {}),
+              fallbackId: `wi_wait_${crewSlug(crewId)}`,
+              status: runOut.status,
+              ...(runOut.status === "blocked" ? { blocker: runOut.summary.slice(0, 300) } : {}),
+              ...(runOut.status === "waiting" ? { waitingOn: runOut.summary.slice(0, 300) } : {}),
+              triggers:
+                existingTriggers.length > 0
+                  ? existingTriggers
+                  : [{ kind: "schedule", after: 300, label: "Retry check" }],
+            });
+          } else if (runOut.status === "progressed") {
+            const focusId = effectiveTrigger?.workItemId ?? routeDecision?.focusWorkItem?.id;
+            if (focusId && !touchedWaitWorkItemIds.has(focusId)) {
+              const refreshed = readBacklog(crewDir).find((i) => i.id === focusId);
+              if (refreshed && refreshed.status !== "waiting" && refreshed.status !== "blocked") {
+                timerScheduler.removeForWorkItem(crewId, focusId);
+              }
+            }
+          }
+
+          syncCrewTimers(crewId);
+
+          const latestStatus = crewStatus(latestCrew);
+          let scheduledContinuation = false;
+          if (latestStatus !== "paused") {
+            if (runOut.hitCheckpointLimit && freshInboxItems.length === 0) {
+              const focusId = effectiveTrigger?.workItemId ?? routeDecision?.focusWorkItem?.id;
+              timerScheduler.upsert({
+                crewId,
+                ...(focusId ? { workItemId: focusId } : {}),
+                triggerId: `continue:${focusId ?? "crew"}`,
+                trigger: { kind: "schedule", after: 10, label: "Resume after checkpoint" },
+                dueAt: finishedAt + 5_000,
+                runCount: 0,
+                label: "Resume after checkpoint",
+              });
+              scheduledContinuation = true;
+            } else if (
+              freshInboxItems.length === 0 &&
+              (touchedWaitWorkItemIds.size > 0 || runOut.status === "progressed")
+            ) {
+              const workedId = effectiveTrigger?.workItemId ?? routeDecision?.focusWorkItem?.id;
+              const remainingActionable = selectActionableWorkItems(readBacklog(crewDir), 8).filter(
+                (item) =>
+                  !touchedWaitWorkItemIds.has(item.id) &&
+                  (touchedWaitWorkItemIds.size > 0 || item.id !== workedId),
+              );
+              const nextTask = remainingActionable[0];
+              if (nextTask) {
+                timerScheduler.upsert({
+                  crewId,
+                  workItemId: nextTask.id,
+                  triggerId: `continue:${nextTask.id}`,
+                  trigger: { kind: "schedule", after: 10, label: `Continue ${nextTask.title}` },
+                  dueAt: finishedAt + 250,
+                  runCount: 0,
+                  label: nextTask.title,
+                });
+                scheduledContinuation = true;
+              }
+            }
+          }
+
+          if (latestStatus === "paused" || !scheduledContinuation) {
             await options.sandboxManager?.pauseIdle(crewId);
           }
 
@@ -1671,53 +1944,428 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
             allSessions.length - lastMetaSessionCount >= metaEvery &&
             !activeMetaLoops.has(crewId)
           ) {
-            // Launch Meta-Loop asynchronously outside the crew mailbox so normal crew ticks never stall.
             void launchMetaLoop(crewId).catch(() => undefined);
-          }
-
-          writeCrewParkState(crewId, transition.nextParkState);
-          if (transition.parkedPayload) {
-            await options.bus.publish({
-              topic: "crew.parked",
-              sourcePrincipal: crewId,
-              targetScope: crewId,
-              payload: transition.parkedPayload,
-            });
-          }
-          if (latestStatus !== "paused") {
-            pendingSchedule = transition.nextSchedule;
-            pendingNextCheckSeconds = runOut.nextCheckSeconds;
           }
 
           return runOut.session;
         } finally {
           activeRunningCrews.delete(crewId);
-          const nowAfter = options.nowMs();
-          const forceQueued = pendingForceWake.delete(crewId);
-          if (pendingWakeRequested.delete(crewId)) {
-            if (forceQueued) {
-              writeCrewParkState(crewId, null);
-              applyCrewSchedule(crewId, { mode: "wake" }, nowAfter);
-            } else {
-              const postRun = inspectCrewDispatch(crewId, options.getState(), nowAfter);
-              applyCrewSchedule(
-                crewId,
-                postRun.action === "skip_parked"
-                  ? postRun.retryAtMs !== null
-                    ? { mode: "parked_retry", retryAtMs: postRun.retryAtMs }
-                    : { mode: "none" }
-                  : { mode: "wake" },
-                nowAfter,
+          const queue = pendingWakeQueue.get(crewId);
+          const nextWake = queue?.shift();
+          if (queue && queue.length === 0) {
+            pendingWakeQueue.delete(crewId);
+          }
+          if (nextWake) {
+            const latestAfter = options.getState().crews.find((c) => c.id === crewId);
+            if (latestAfter && crewStatus(latestAfter) !== "paused") {
+              void tickCrew(crewId, nextWake.trigger, { force: nextWake.force }).catch(
+                () => undefined,
               );
-            }
-          } else {
-            const latestCrewAfter = options.getState().crews.find((c) => c.id === crewId);
-            if (latestCrewAfter && crewStatus(latestCrewAfter) !== "paused") {
-              applyCrewSchedule(crewId, pendingSchedule, nowAfter, pendingNextCheckSeconds);
             }
           }
         }
       },
+    );
+  }
+
+  function dispatchCrewRun(
+    crewId: string,
+    trigger: InboundCrewTrigger | undefined,
+    force: boolean,
+    awaitRun: boolean,
+  ): Promise<SessionRecord | null> {
+    if (activeRunningCrews.has(crewId)) {
+      const queue = pendingWakeQueue.get(crewId) ?? [];
+      const key = `${trigger?.workItemId ?? ""}::${trigger?.topic ?? ""}`;
+      const existingIdx = queue.findIndex(
+        (q) => `${q.trigger?.workItemId ?? ""}::${q.trigger?.topic ?? ""}` === key,
+      );
+      if (existingIdx >= 0) {
+        const prev = queue[existingIdx];
+        queue[existingIdx] = {
+          ...(trigger ? { trigger } : prev?.trigger ? { trigger: prev.trigger } : {}),
+          force: force || Boolean(prev?.force),
+        };
+      } else if (queue.length < 16) {
+        queue.push({ ...(trigger ? { trigger } : {}), force });
+      }
+      pendingWakeQueue.set(crewId, queue);
+      return Promise.resolve(null);
+    }
+    const p = tickCrew(crewId, trigger, { force });
+    if (awaitRun) {
+      return p;
+    }
+    void p.catch(() => undefined);
+    return Promise.resolve(null);
+  }
+
+  async function resumeWaitingWorkItem(
+    crewId: string,
+    crewDir: string,
+    item: WorkItem,
+    source: TriggerSource,
+    topic: string,
+    entityKey: string | undefined,
+    now: number,
+  ): Promise<void> {
+    timerScheduler.removeForWorkItem(crewId, item.id);
+    upsertBacklogItem(
+      crewDir,
+      {
+        id: item.id,
+        title: item.title,
+        status: item.status === "waiting" || item.status === "blocked" ? "ready" : item.status,
+        waitTriggers: [],
+      },
+      now,
+    );
+    await options.bus.publish({
+      topic: "work_item.resumed",
+      sourcePrincipal: crewId,
+      targetScope: crewId,
+      payload: {
+        workItemId: item.id,
+        source,
+        topic,
+        ...(entityKey ? { entityKey } : {}),
+      },
+    });
+  }
+
+  function scheduleDebouncedEvent(
+    crewId: string,
+    triggerId: string,
+    debounceSec: number,
+    inbound: InboundCrewTrigger,
+    label: string,
+    now: number,
+    workItemId?: string,
+  ): void {
+    timerScheduler.upsert({
+      crewId,
+      ...(workItemId ? { workItemId } : {}),
+      triggerId,
+      trigger: { kind: "schedule", after: debounceSec, label: "Debounced event" },
+      dueAt: now + debounceSec * 1000,
+      runCount: 0,
+      label,
+      payload: { inbound },
+    });
+  }
+
+  function consumeWorkItemScheduleTrigger(
+    crewDir: string,
+    item: WorkItem,
+    triggerId: string,
+    now: number,
+  ): void {
+    const remainingWaits = (item.waitTriggers ?? []).filter((t, idx) => {
+      if (!isScheduleTrigger(t)) {
+        return true;
+      }
+      return workItemTriggerId(item.id, t, idx) !== triggerId;
+    });
+    upsertBacklogItem(
+      crewDir,
+      {
+        id: item.id,
+        title: item.title,
+        status:
+          remainingWaits.length === 0 && (item.status === "waiting" || item.status === "blocked")
+            ? "ready"
+            : item.status,
+        waitTriggers: remainingWaits,
+      },
+      now,
+    );
+  }
+
+  async function dispatchEvent(
+    input: InboundEventDispatchInput,
+  ): Promise<InboundEventDispatchResult> {
+    const state = options.getState();
+    const candidateCrews = state.crews.filter(
+      (c) => crewStatus(c) !== "paused" && (!input.crewId || c.id === input.crewId),
+    );
+    const wokenCrews: string[] = [];
+    const wokenWorkItems: string[] = [];
+    const executedPrograms: string[] = [];
+    const pendingPromises: Promise<unknown>[] = [];
+    const now = options.nowMs();
+    const awaitRun = input.awaitRun ?? !options.allowLiveCli;
+    const matchInput = {
+      source: input.source,
+      topic: input.topic,
+      ...(input.entityKey ? { entityKey: input.entityKey } : {}),
+      payload: input.payload,
+    };
+
+    for (const crew of candidateCrews) {
+      const crewDir = join(options.dataDir, "crews", crewSlug(crew.id));
+      const backlog = readBacklog(crewDir);
+      let crewWoken = false;
+
+      for (const item of backlog) {
+        if (CLOSED_WORK_ITEM_STATUSES.has(item.status)) {
+          continue;
+        }
+        const matchedTrig = (item.waitTriggers ?? []).find(
+          (t) => t.kind === "event" && matchEventTrigger(t, matchInput),
+        );
+        if (!matchedTrig || matchedTrig.kind !== "event") {
+          continue;
+        }
+
+        const inbound: InboundCrewTrigger = {
+          trigger: matchedTrig,
+          actor: input.actor,
+          topic: input.topic,
+          payload: input.payload,
+          ...(item.entityKey
+            ? { entityKey: item.entityKey }
+            : input.entityKey
+              ? { entityKey: input.entityKey }
+              : {}),
+          workItemId: item.id,
+          ...(input.feedbackText ? { feedbackText: input.feedbackText } : {}),
+        };
+
+        crewWoken = true;
+        wokenWorkItems.push(item.id);
+        if (!wokenCrews.includes(crew.id)) {
+          wokenCrews.push(crew.id);
+        }
+
+        if (matchedTrig.debounceSec && matchedTrig.debounceSec > 0) {
+          scheduleDebouncedEvent(
+            crew.id,
+            `debounce:wi:${item.id}:${matchedTrig.id ?? matchedTrig.topic}`,
+            matchedTrig.debounceSec,
+            inbound,
+            item.title,
+            now,
+            item.id,
+          );
+          continue;
+        }
+
+        await resumeWaitingWorkItem(
+          crew.id,
+          crewDir,
+          item,
+          input.source,
+          input.topic,
+          input.entityKey,
+          now,
+        );
+        pendingPromises.push(dispatchCrewRun(crew.id, inbound, false, awaitRun));
+      }
+
+      if (!crewWoken && options.sandboxManager && crewStatus(crew) !== "dry_run") {
+        const matchedPrograms = (crew.fleet?.scripts ?? []).filter((prog) =>
+          (prog.triggers ?? []).some((t) => t.kind === "event" && matchEventTrigger(t, matchInput)),
+        );
+        if (matchedPrograms.length > 0) {
+          const progTrigger: InboundCrewTrigger = {
+            trigger: {
+              kind: "event",
+              source: input.source,
+              topic: input.topic,
+              ...(input.entityKey ? { entityKey: input.entityKey } : {}),
+            },
+            actor: input.actor,
+            topic: input.topic,
+            payload: input.payload,
+            ...(input.entityKey ? { entityKey: input.entityKey } : {}),
+            ...(input.feedbackText ? { feedbackText: input.feedbackText } : {}),
+          };
+          for (const p of matchedPrograms) {
+            executedPrograms.push(p.id);
+          }
+          const progWork = mailbox
+            .enqueue(crew.id, () =>
+              executeProgramsAndRecord({
+                crew: options.getState().crews.find((c) => c.id === crew.id) ?? crew,
+                programs: matchedPrograms,
+                trigger: progTrigger,
+              }),
+            )
+            .then(async (res) => {
+              if (res.escalationTrigger) {
+                await dispatchCrewRun(crew.id, res.escalationTrigger, false, awaitRun);
+              }
+            });
+          if (awaitRun) {
+            pendingPromises.push(progWork);
+          } else {
+            void progWork.catch(() => undefined);
+          }
+          wokenCrews.push(crew.id);
+          crewWoken = true;
+        }
+      }
+
+      if (!crewWoken) {
+        const matchedCrewTrig = (crew.fleet?.triggers ?? []).find(
+          (t) => t.kind === "event" && matchEventTrigger(t, matchInput),
+        );
+        const explicitTarget =
+          Boolean(input.crewId && input.crewId === crew.id) &&
+          (input.source === "operator" ||
+            input.source === "nudge" ||
+            input.source === "inbox" ||
+            input.source === "webhook");
+
+        if (matchedCrewTrig && matchedCrewTrig.kind === "event") {
+          const inbound: InboundCrewTrigger = {
+            trigger: matchedCrewTrig,
+            actor: input.actor,
+            topic: input.topic,
+            payload: input.payload,
+            ...(input.entityKey ? { entityKey: input.entityKey } : {}),
+            ...(input.feedbackText ? { feedbackText: input.feedbackText } : {}),
+          };
+          wokenCrews.push(crew.id);
+          if (matchedCrewTrig.debounceSec && matchedCrewTrig.debounceSec > 0) {
+            scheduleDebouncedEvent(
+              crew.id,
+              `debounce:crew:${matchedCrewTrig.id ?? matchedCrewTrig.topic}:${input.entityKey ?? "all"}`,
+              matchedCrewTrig.debounceSec,
+              inbound,
+              matchedCrewTrig.label ?? input.topic,
+              now,
+            );
+          } else {
+            pendingPromises.push(dispatchCrewRun(crew.id, inbound, false, awaitRun));
+          }
+        } else if (explicitTarget && input.crewId === crew.id) {
+          const inbound: InboundCrewTrigger = {
+            trigger: {
+              kind: "event",
+              source: input.source,
+              topic: input.topic,
+              ...(input.entityKey ? { entityKey: input.entityKey } : {}),
+            },
+            actor: input.actor,
+            topic: input.topic,
+            payload: input.payload,
+            ...(input.entityKey ? { entityKey: input.entityKey } : {}),
+            ...(input.feedbackText ? { feedbackText: input.feedbackText } : {}),
+          };
+          wokenCrews.push(crew.id);
+          pendingPromises.push(
+            dispatchCrewRun(crew.id, inbound, input.source === "operator", awaitRun),
+          );
+        }
+      }
+    }
+
+    if (pendingPromises.length > 0) {
+      await Promise.all(pendingPromises);
+    }
+
+    return { wokenCrews, wokenWorkItems, executedPrograms };
+  }
+
+  async function handleScheduleDueBusEvent(payload: Record<string, unknown>): Promise<void> {
+    if (!running || (options.isOrgInitialized && !options.isOrgInitialized())) {
+      return;
+    }
+    const parsed = parseScheduleDuePayload(payload);
+    if (!parsed?.trigger) {
+      return;
+    }
+    const { crewId, triggerId, workItemId, programId, trigger, dueAt, label } = parsed;
+    const crew = options.getState().crews.find((c) => c.id === crewId);
+    if (!crew || crewStatus(crew) === "paused") {
+      return;
+    }
+
+    if (triggerId.startsWith("debounce:")) {
+      const inbound = parsed.payload?.inbound as InboundCrewTrigger | undefined;
+      if (!inbound) {
+        return;
+      }
+      if (workItemId) {
+        const crewDir = join(options.dataDir, "crews", crewSlug(crewId));
+        const item = readBacklog(crewDir).find((i) => i.id === workItemId);
+        if (!item || CLOSED_WORK_ITEM_STATUSES.has(item.status)) {
+          return;
+        }
+        await resumeWaitingWorkItem(
+          crewId,
+          crewDir,
+          item,
+          inbound.trigger.kind === "event" ? inbound.trigger.source : "webhook",
+          inbound.topic,
+          inbound.entityKey,
+          options.nowMs(),
+        );
+      }
+      await dispatchCrewRun(crewId, inbound, false, !options.allowLiveCli);
+      return;
+    }
+
+    if (programId) {
+      const prog = crew.fleet?.scripts.find((s) => s.id === programId);
+      if (!prog || !options.sandboxManager || crewStatus(crew) === "dry_run") {
+        return;
+      }
+      const progTrigger: InboundCrewTrigger = {
+        trigger,
+        actor: "runtime/timer",
+        topic: "schedule.due",
+        payload: { triggerId, programId, dueAt, ...(label ? { label } : {}) },
+      };
+      const out = await mailbox.enqueue(crewId, () =>
+        executeProgramsAndRecord({
+          crew: options.getState().crews.find((c) => c.id === crewId) ?? crew,
+          programs: [prog],
+          trigger: progTrigger,
+        }),
+      );
+      if (out.escalationTrigger) {
+        await dispatchCrewRun(crewId, out.escalationTrigger, false, !options.allowLiveCli);
+      }
+      return;
+    }
+
+    if (workItemId) {
+      const crewDir = join(options.dataDir, "crews", crewSlug(crewId));
+      const item = readBacklog(crewDir).find((i) => i.id === workItemId);
+      if (!item || CLOSED_WORK_ITEM_STATUSES.has(item.status)) {
+        return;
+      }
+      const isSystemResume = triggerId.startsWith("backoff:") || triggerId.startsWith("continue:");
+      if (!isSystemResume && (!isRecurringScheduleTrigger(trigger) || parsed.exhausted)) {
+        consumeWorkItemScheduleTrigger(crewDir, item, triggerId, options.nowMs());
+      }
+      const inbound: InboundCrewTrigger = {
+        trigger,
+        actor: "runtime/timer",
+        topic: "schedule.due",
+        payload: { triggerId, workItemId, dueAt, ...(label ? { label } : {}) },
+        workItemId,
+        ...(item.entityKey ? { entityKey: item.entityKey } : {}),
+      };
+      await dispatchCrewRun(crewId, inbound, isSystemResume, !options.allowLiveCli);
+      return;
+    }
+
+    const inbound: InboundCrewTrigger = {
+      trigger,
+      actor: "runtime/timer",
+      topic: triggerId === "initial_wake" ? "crew.created" : "schedule.due",
+      payload: { triggerId, dueAt, ...(label ? { label } : {}) },
+    };
+    await dispatchCrewRun(
+      crewId,
+      inbound,
+      triggerId === "initial_wake" ||
+        triggerId.startsWith("backoff:") ||
+        triggerId.startsWith("continue:"),
+      !options.allowLiveCli,
     );
   }
 
@@ -1727,61 +2375,72 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
         return;
       }
       running = true;
-      ensureCrewLoops();
-      coordinatorTimer = setInterval(
-        ensureCrewLoops,
-        Math.min(15_000, Math.max(40, tickIntervalMs)),
-      );
-      coordinatorTimer.unref();
+      for (const crew of options.getState().crews) {
+        if (crewStatus(crew) !== "paused") {
+          syncCrewTimers(crew.id);
+        }
+      }
+      unsubScheduleDue = options.bus.subscribe("schedule.due", (evt) => {
+        void handleScheduleDueBusEvent(evt.payload).catch(() => undefined);
+      });
+      timerScheduler.start();
     },
 
     stop() {
       running = false;
-      if (coordinatorTimer) {
-        clearInterval(coordinatorTimer);
-        coordinatorTimer = null;
+      timerScheduler.stop();
+      if (unsubScheduleDue) {
+        unsubScheduleDue();
+        unsubScheduleDue = null;
       }
-      for (const entry of crewTimers.values()) {
-        clearTimeout(entry.handle);
-      }
-      crewTimers.clear();
     },
 
     wake(crewId?: string, opts?: CrewDispatchOptions) {
       const force = Boolean(opts?.force);
-      const now = options.nowMs();
       const state = options.getState();
       const wakeOne = (id: string): void => {
+        const crew = state.crews.find((c) => c.id === id);
+        if (!crew || crewStatus(crew) === "paused") {
+          return;
+        }
+        if (!running && !force) {
+          return;
+        }
+        if (options.isOrgInitialized && !options.isOrgInitialized()) {
+          return;
+        }
         if (force) {
-          const prevPark = readCrewParkState(id);
-          if (prevPark) {
-            writeCrewParkState(id, null);
-            void options.bus.publish({
-              topic: "crew.park.resumed",
-              sourcePrincipal: id,
-              targetScope: id,
-              payload: {
-                reason: prevPark.crew.reason,
-                resumeReason: "operator_override",
+          void dispatchCrewRun(id, OPERATOR_RUN_NOW_TRIGGER, true, false);
+          return;
+        }
+        const crewDir = join(options.dataDir, "crews", crewSlug(id));
+        const backlog = readBacklog(crewDir);
+        const hasActionable = selectActionableWorkItems(backlog, 1).length > 0;
+        const unseen = hasUnseenNudge(crew);
+        if (!hasActionable && !unseen) {
+          return;
+        }
+        const wakeTrigger: InboundCrewTrigger = unseen
+          ? {
+              trigger: { kind: "event", source: "nudge", topic: "created", label: "New nudge" },
+              actor: "user",
+              topic: "nudge.created",
+              payload: { nudges: crew.nudges ?? [] },
+            }
+          : {
+              trigger: {
+                kind: "event",
+                source: "backlog",
+                topic: "work_item.actionable",
+                label: "Actionable task",
               },
-            });
-          }
-        }
-        if (!running || (options.isOrgInitialized && !options.isOrgInitialized())) {
-          return;
-        }
-        if (!force && inspectCrewDispatch(id, state, now).action === "skip_parked") {
-          return;
-        }
-        if (activeRunningCrews.has(id)) {
-          pendingWakeRequested.add(id);
-          if (force) {
-            pendingForceWake.add(id);
-          }
-        } else {
-          applyCrewSchedule(id, { mode: "wake" }, now);
-        }
+              actor: "backlog",
+              topic: "work_item.actionable",
+              payload: {},
+            };
+        void dispatchCrewRun(id, wakeTrigger, false, false);
       };
+
       if (crewId) {
         wakeOne(crewId);
       } else {
@@ -1795,9 +2454,11 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
 
     status(): CrewDaemonStatus {
       const activeCrews = options.getState().crews.filter((c) => crewStatus(c) !== "paused").length;
+      const timers = timerScheduler.list().filter((t) => !t.exhausted);
       return {
         running,
-        tickIntervalMs,
+        scheduledTimers: timers.length,
+        nextTimerDueAt: timerScheduler.nextDueAt(),
         activeCrews,
         totalTicks,
         totalSessionsRecorded,
@@ -1806,6 +2467,72 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     },
 
     tickCrew,
+
+    dispatchEvent,
+
+    async notifyInboxResolved(
+      crewId: string,
+      itemId: string,
+      actor: string,
+      resolutionNote?: string,
+    ): Promise<void> {
+      if (!running || (options.isOrgInitialized && !options.isOrgInitialized())) {
+        return;
+      }
+      await dispatchEvent({
+        source: "inbox",
+        topic: "item.resolved",
+        actor,
+        entityKey: itemId,
+        crewId,
+        payload: {
+          itemId,
+          ...(resolutionNote ? { resolutionNote } : {}),
+        },
+        ...(resolutionNote ? { feedbackText: resolutionNote } : {}),
+        awaitRun: false,
+      });
+    },
+
+    async notifyNudge(crewId: string, text: string, actor = "user"): Promise<boolean> {
+      const clean = text.trim();
+      if (!clean) {
+        return false;
+      }
+      if (!running || (options.isOrgInitialized && !options.isOrgInitialized())) {
+        return false;
+      }
+      const seen = new Set(readSeenNudges(crewId));
+      if (seen.has(clean)) {
+        return false;
+      }
+      await dispatchEvent({
+        source: "nudge",
+        topic: "created",
+        actor,
+        crewId,
+        payload: { text: clean },
+        feedbackText: clean,
+        awaitRun: false,
+      });
+      return true;
+    },
+
+    syncCrewTimers,
+
+    seedInitialWake,
+
+    removeCrewTimers(crewId: string) {
+      timerScheduler.removeForCrew(crewId);
+    },
+
+    listTimers(crewId?: string) {
+      return timerScheduler.list(crewId);
+    },
+
+    flushDueTimers() {
+      return timerScheduler.flushDue();
+    },
 
     runMetaLoop(crewId) {
       return launchMetaLoop(crewId);
@@ -1818,10 +2545,6 @@ export function createCrewDaemon(options: CrewDaemonOptions): CrewDaemon {
     },
 
     listSessions,
-
-    getParkState(crewId: string): CrewParkState | null {
-      return readCrewParkState(crewId);
-    },
 
     getLiveRunSnapshot(crewId: string): LiveRunSnapshot | null {
       const snap = activeRunSnapshots.get(crewId);

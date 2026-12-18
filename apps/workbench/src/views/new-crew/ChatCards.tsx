@@ -1,4 +1,10 @@
-import type { CrewMode, CrewModelTier, CrewPlan, PlanScenario } from "@horizon/core";
+import {
+  type CrewMode,
+  type CrewModelTier,
+  type CrewPlan,
+  type PlanScenario,
+  formatTriggerPlainEnglish,
+} from "@horizon/core";
 import { ArrowRight, Check, FileCode2, Pencil, Plus, Shield, Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import { Button } from "../../components/Button";
@@ -23,8 +29,8 @@ export function PlanCard({ plan }: { readonly plan: CrewPlan }) {
       </ul>
 
       <p className="border-t border-[var(--border)] pt-3 text-[12px] text-[var(--muted)]">
-        Runs continuously · Wakes on {plan.trigger.label.toLowerCase()} · Context:{" "}
-        <span className="text-[var(--ink-secondary)]">{plan.sources.join(", ")}</span>
+        Wakes on {(plan.trigger.label ?? formatTriggerPlainEnglish(plan.trigger)).toLowerCase()} ·
+        Context: <span className="text-[var(--ink-secondary)]">{plan.sources.join(", ")}</span>
       </p>
 
       <details className="text-[12.5px]">
@@ -486,7 +492,7 @@ export function LaunchBar(props: LaunchBarProps) {
           <p className="min-w-0 flex-1 text-[12px] text-[var(--muted)]">
             {props.nameTaken
               ? "A crew with this name already exists."
-              : "Dry run drafts without sending. Active works continuously within your budget and guardrails."}
+              : "Dry run drafts without sending. Active runs automatically when triggered within your budget and guardrails."}
           </p>
         )}
         <div className="flex shrink-0 items-center gap-2">
@@ -501,7 +507,7 @@ export function LaunchBar(props: LaunchBarProps) {
           <p className="w-full text-[12px] text-[var(--muted)]">
             {props.nameTaken
               ? "A crew with this name already exists."
-              : "Dry run drafts without sending. Active works continuously toward the goal within your budget and guardrails."}
+              : "Dry run drafts without sending. Active runs automatically when triggered within your budget and guardrails."}
           </p>
         ) : null}
       </div>

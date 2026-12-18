@@ -4,6 +4,7 @@ import {
   type SessionRecord,
   type TraceEvent,
   crewStatus,
+  formatTriggerPlainEnglish,
 } from "@horizon/core";
 import { DEFAULT_CONNECTOR_REGISTRY } from "@horizon/proxy";
 import { utcDayStartMs, utcMonthStartMs } from "@horizon/runtime";
@@ -173,20 +174,7 @@ function formatProgramTrigger(triggers: readonly FleetProgramTrigger[] | undefin
   if (!triggers || triggers.length === 0) {
     return "manual";
   }
-  return triggers
-    .map((t) => {
-      if (t.kind === "schedule") {
-        return `every ${t.intervalSec}s`;
-      }
-      if (t.kind === "event") {
-        return `event:${t.topic}`;
-      }
-      if (t.kind === "work_item_stage") {
-        return `stage:${t.stage}`;
-      }
-      return "manual";
-    })
-    .join(", ");
+  return triggers.map((t) => formatTriggerPlainEnglish(t)).join(", ");
 }
 
 function buildLiveRunSection(live: LiveRunSnapshot | null, nowMs: number): SnapshotLiveRun | null {

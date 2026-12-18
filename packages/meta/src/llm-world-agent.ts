@@ -71,16 +71,18 @@ function parseScheduledWorldEvents(rawList: unknown, nowMs: number, prefix: stri
       }
       const rawDelay = Number(rec.delayHours ?? 24);
       const delayHours = Number.isFinite(rawDelay) ? Math.max(1, rawDelay) : 24;
-      const triggerKind =
-        rec.triggerKind === "webhook" ||
-        rec.triggerKind === "slack" ||
-        rec.triggerKind === "schedule"
-          ? rec.triggerKind
-          : "event";
+      const triggerKind = rec.triggerKind === "schedule" ? "schedule" : "event";
+      const source =
+        typeof rec.source === "string" && rec.source.trim()
+          ? rec.source.trim().toLowerCase()
+          : rec.triggerKind === "webhook" || rec.triggerKind === "slack"
+            ? rec.triggerKind
+            : undefined;
       return {
         id: `${prefix}_${nowMs}_${idx}`,
         dueAtMs: Math.round(nowMs + delayHours * HOUR_MS),
         triggerKind,
+        ...(source ? { source } : {}),
         actor,
         topic,
         payload: asRecord(rec.payload),
@@ -114,7 +116,7 @@ export function createLlmWorldScheduler(options: {
         `Recent recorded inbound behavior (grounding):\n${JSON.stringify(historicalTriggers)}`,
         `Current overlay JSON: ${JSON.stringify(overlay)}`,
         `Crew action just executed: ${JSON.stringify(lastEvent)}`,
-        'Return ONLY valid JSON: {"scheduled":[{"delayHours":24,"triggerKind":"event"|"webhook"|"slack","actor":"...","topic":"...","payload":{}}],"rationale":"1 sentence"}',
+        'Return ONLY valid JSON: {"scheduled":[{"delayHours":24,"triggerKind":"event","source":"github"|"slack"|"webhook","actor":"...","topic":"...","payload":{}}],"rationale":"1 sentence"}',
       ].join("\n\n");
 
       const parsed = parseJson(await options.callLlm(prompt));
@@ -151,7 +153,12 @@ export function createLlmWorldScheduler(options: {
                 e.kind === "inbound_trigger" && e.scope !== "personal",
             )
             .slice(-3)
-            .map((e) => ({ triggerKind: e.triggerKind, actor: e.actor, topic: e.topic })),
+            .map((e) => ({
+              triggerKind: e.triggerKind,
+              ...(e.source ? { source: e.source } : {}),
+              actor: e.actor,
+              topic: e.topic,
+            })),
           writes: s.events
             .filter(
               (e): e is Extract<typeof e, { kind: "tool_call" }> =>
@@ -169,7 +176,7 @@ export function createLlmWorldScheduler(options: {
         `Personas:\n${personaLines || "- General team member"}`,
         `Recorded session grounding:\n${JSON.stringify(sessionGrounding)}`,
         `Current overlay JSON: ${JSON.stringify(overlay)}`,
-        'Return ONLY valid JSON: {"scheduled":[{"delayHours":24,"triggerKind":"event"|"webhook"|"slack"|"schedule","actor":"...","topic":"...","payload":{}}],"rationale":"1 sentence"}',
+        'Return ONLY valid JSON: {"scheduled":[{"delayHours":24,"triggerKind":"event"|"schedule","source":"github"|"slack"|"webhook","actor":"...","topic":"...","payload":{}}],"rationale":"1 sentence"}',
       ].join("\n\n");
 
       const parsed = parseJson(await options.callLlm(prompt));

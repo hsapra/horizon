@@ -221,8 +221,18 @@ export async function handlePublicSetupRoutes(
           },
         }
       : buildCleanState(orgName, adminName, teams, cpUrl, localIsolation);
+    const prevCrews = ctx.getState().crews;
     ctx.setState(nextState);
     ctx.persist();
+    for (const oldCrew of prevCrews) {
+      if (!nextState.crews.some((c) => c.id === oldCrew.id)) {
+        ctx.daemon.removeCrewTimers(oldCrew.id);
+      }
+    }
+    for (const c of nextState.crews) {
+      ctx.daemon.syncCrewTimers(c.id);
+    }
+    void ctx.daemon.flushDueTimers().catch(() => undefined);
 
     const sessionToken = ctx.sessionStore.issue({
       userId: nextState.orgMembers[0]?.id ?? "usr_admin",

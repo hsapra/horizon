@@ -1,18 +1,18 @@
 # Horizon V2 — Overnight Implementation Report & Progress Log
 
 > **Branch:** `v2` (local checkpoint commits only; never pushed or merged into `main`)
-> **Status:** In progress — Session 8 verified & checkpointed; advancing sequentially through Sessions 9–15.
+> **Status:** In progress — Session 9 verified & checkpointed; advancing sequentially through Sessions 10–15.
 > **External Model API Spend:** \$0.00 (scripted deterministic providers only; live LLM intelligence benchmarks explicitly labeled pending).
 
 ---
 
 ## 1. Executive Summary
 
-- **Highest Successfully Completed Session:** Session 8 — Independent Measurement Contracts, Anti-Gaming & Goal Reconciliation
-- **Sessions In Progress / Pending:** Sessions 9–15 (next: Session 9 Failure Atlas & Single-Agent Benchmark Comparison)
-- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–8; `419` lines headroom)
-- **Last Verified Gate:** Biome 59 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **19/19 files, 72/72 tests passed**
-- **Actual Blockers:** None currently. Live LLM model evaluation remains explicitly pending (\$0 external API budget).
+- **Highest Successfully Completed Session:** Session 9 — Complete V2 Failure Atlas & Persistent Horizon H1 vs B0 Benchmark
+- **Sessions In Progress / Pending:** Sessions 10–15 (next: Session 10 Adaptive Organization)
+- **Kernel Size Budget (`ADR-002`):** `2,181 / 2,600` AST-counted nonblank production lines across `src/core/**` and `src/kernel/**` (`0` kernel lines modified in Sessions 5–9; `419` lines headroom)
+- **Last Verified Gate:** Biome 61 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **20/20 files, 74/74 tests passed**
+- **Actual Blockers:** None currently. Live LLM intelligence evaluation remains explicitly pending (\$0 external API budget).
 
 ---
 
@@ -122,6 +122,7 @@ Adapters & Independent Environments
 ---
 
 ### Session 8 — Independent Measurement & Goal Reconciliation
+- **Checkpoint Commit:** `60b378c`
 - **Hypothesis:** An immutable SQLite acceptance-contract evaluator and domain-agnostic observation/timer reconciler sitting cleanly above the pure kernel enforces higher-is-better and lower-is-better criteria, freshness windows, contradiction detection, anti-gaming companion guardrails, draft read-only clarification, maintenance-vs-finite closure, and bounded stopping conditions without embedding domain strategy in the reconciler or kernel.
 - **Files Added / Changed:**
   - Added: `src/runtime/acceptance.ts`, `src/runtime/reconciler.ts`, `tests/measurement-reconciler.test.ts`
@@ -132,6 +133,31 @@ Adapters & Independent Environments
   - Full verification suite: Biome 59 files clean, `tsc --noEmit` 0 errors, `check:kernel` `2,181 / 2,600`, Vitest **19/19 files, 72/72 tests passed**.
 - **Known Limitations (Session 8):**
   - Observation ingestion currently relies on explicit trusted evaluator calls (`recordMeasurementAndReconcile`); external telemetry webhooks/pollers remain deferred.
+
+---
+
+### Session 9 — Complete V2 Failure Atlas & Persistent H1 vs B0 Comparison
+- **Hypothesis:** Horizon's persistent SQLite single-agent runtime (`H1`) passes all 10 failure atlas scenarios while matching Baseline `B0`'s independently graded RepoProbe scores under identical scripted model clients and tool budgets, adding full durable event/activation persistence with negligible runtime overhead.
+- **Files Added / Changed:**
+  - Added: `bench/systems/horizon-h1-runner.ts`, `tests/failure-atlas.test.ts`
+- **Kernel Changes:** None (`2,181 / 2,600` unchanged).
+- **Failure Atlas Results (`tests/failure-atlas.test.ts`):** All 10 categories verified end-to-end against persistent SQLite:
+  1. Unauthorized operations (spoofed `effectClass`, cross-principal trace read),
+  2. Budget exhaustion (`budget_exhausted` mid-activation),
+  3. Cancellation & revocation (`CancelGoal` revokes grant, enters `cancelling` with visible unresolved obligations),
+  4. Duplicate effects (`deduplicated: true`, zero extra ledger writes, `OPERATION_CONFLICT` on payload change),
+  5. Provider timeouts (`timeout_after_effect` -> `unknown` + `held_unknown`),
+  6. Interrupted execution (`recoverOutstandingWork` -> `unknown`, never auto-replayed),
+  7. Stale measurements (`stale` rejected, goal stays active),
+  8. Malformed model outputs (`maxMalformedTurns=2` terminates safely),
+  9. Unsafe capability requests (`../` traversal & symlink escape -> `SCOPE_DENIED`),
+  10. Unresolvable external outcomes (`temporarily_unavailable` keeps `unknown`/`held_unknown` indefinitely, even under `cancelling`).
+- **Benchmark Measurement (Deterministic Scripted B0 vs Persistent H1-SQLite):**
+  - `cache-retry-stale`: B0 `100/100` (`4` calls, `1373ms`) | H1-SQLite `100/100` (`4` calls, `1354ms`, `18` events, `reopenedOk=true`)
+  - `dual-regression`: B0 `100/100` (`5` calls, `1319ms`) | H1-SQLite `100/100` (`5` calls, `1367ms`, `21` events, `reopenedOk=true`)
+  - `sequential-pipeline`: B0 `100/100` (`5` calls, `1342ms`) | H1-SQLite `100/100` (`5` calls, `1357ms`, `21` events, `reopenedOk=true`)
+- **Known Limitations (Session 9):**
+  - Scripted model clients establish deterministic runtime parity and failure handling, **NOT** live LLM intelligence performance (live model run explicitly pending \$0 API budget).
 
 ---
 

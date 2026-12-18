@@ -353,7 +353,7 @@ export async function handleMutatingOrgRoutes(
     }
 
     const state = ctx.getState();
-    let nextMembers = [...state.orgMembers];
+    const nextMembers = [...state.orgMembers];
     const incomingTeams: string[] = [];
     const imported: OrgMember[] = [];
 
@@ -374,32 +374,19 @@ export async function handleMutatingOrgRoutes(
         typeof rec.team === "string" && rec.team.trim()
           ? rec.team.trim()
           : (ctx.getOrgMeta().teams[0] ?? "general");
-      incomingTeams.push(rawTeam);
-
-      const matchIdx = nextMembers.findIndex(
-        (m) =>
-          (m.slackUserId && m.slackUserId === slackUserId) ||
-          (email && m.email && m.email.toLowerCase() === email.toLowerCase()) ||
-          m.name.trim().toLowerCase() === name.toLowerCase(),
+      const matchIdx = nextMembers.findIndex((m) =>
+        m.slackUserId
+          ? m.slackUserId === slackUserId
+          : Boolean(email && m.email?.toLowerCase() === email.toLowerCase()),
       );
-
-      if (matchIdx >= 0) {
-        const existing = nextMembers[matchIdx];
-        if (existing) {
-          const mergedTeams = deduplicateTeams([rawTeam, ...memberTeams(existing)]);
-          const updated: OrgMember = {
-            ...existing,
-            name,
-            role: roleLabelFor(role),
-            team: mergedTeams[0] ?? rawTeam,
-            teams: mergedTeams,
-            slackUserId,
-            ...(email ? { email } : existing.email ? { email: existing.email } : {}),
-          };
-          nextMembers = nextMembers.map((m, idx) => (idx === matchIdx ? updated : m));
-          imported.push(updated);
-        }
+      const existing = nextMembers[matchIdx];
+      if (existing) {
+        // Role and team changes go through PATCH, including its last-admin and session checks.
+        const updated = { ...existing, name, slackUserId, ...(email ? { email } : {}) };
+        nextMembers[matchIdx] = updated;
+        imported.push(updated);
       } else {
+        incomingTeams.push(rawTeam);
         const created: OrgMember = {
           id: `usr_${randomBytes(6).toString("hex")}`,
           name,

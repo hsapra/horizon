@@ -146,18 +146,12 @@ export async function fetchSlackUserGroups(
 }
 
 function deduplicateTeamNames(rawTeams: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
+  const bySlug = new Map<string, string>();
   for (const raw of rawTeams) {
-    const clean = raw.trim();
-    const key = teamSlug(clean);
-    if (!clean || !key || seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    out.push(clean);
+    const slug = teamSlug(raw);
+    if (slug && !bySlug.has(slug)) bySlug.set(slug, raw.trim());
   }
-  return out;
+  return [...bySlug.values()];
 }
 
 export function syncSlackUserGroupsToOrg(params: {
@@ -168,71 +162,77 @@ export function syncSlackUserGroupsToOrg(params: {
 }): {
   readonly nextMembers: readonly OrgMember[];
   readonly nextOrgMeta: PersistedOrgMeta;
-  readonly changedMemberIds: readonly string[];
-  readonly syncedGroups: readonly SlackManagedTeam[];
+  readonly changedMembers: readonly OrgMember[];
+  readonly skippedGroups: readonly Pick<SlackDirectoryUserGroup, "id" | "name">[];
 } {
   const prevTracked = params.orgMeta.slackTeams ?? [];
+  const prevById = new Map(prevTracked.map((t) => [t.id, t]));
+  const prevSlugs = new Set(prevTracked.map((t) => teamSlug(t.name)).filter(Boolean));
+  const liveById = new Map(params.liveGroups.map((g) => [g.id, g]));
   const requestedIds = (params.selectedGroupIds ?? []).map((id) => id.trim()).filter(Boolean);
-  const targetIds =
+  const orderedIds = new Set(
     requestedIds.length > 0
-      ? new Set([...prevTracked.map((t) => t.id), ...requestedIds])
+      ? [...prevById.keys(), ...requestedIds]
       : prevTracked.length > 0
-        ? new Set(prevTracked.map((t) => t.id))
-        : new Set(params.liveGroups.map((g) => g.id));
-
-  const activeLiveGroups = params.liveGroups.filter((g) => targetIds.has(g.id));
-  const nextSlackTeams: SlackManagedTeam[] = activeLiveGroups.map((g) => ({
-    id: g.id,
-    name: g.name,
-    ...(g.handle ? { handle: g.handle } : {}),
-  }));
-
-  // Replace only Slack-made teams so hand-made teams and member roles stay untouched.
-  const managedSlugs = new Set(
-    [
-      ...prevTracked.map((t) => teamSlug(t.name)),
-      ...nextSlackTeams.map((t) => teamSlug(t.name)),
-    ].filter(Boolean),
+        ? prevById.keys()
+        : liveById.keys(),
   );
 
-  const handMadeOrgTeams = params.orgMeta.teams.filter((t) => !managedSlugs.has(teamSlug(t)));
+  // Claim hand-made team slugs first so Slack groups can never take them over.
+  const claimedSlugs = new Set(
+    [...params.orgMeta.teams, ...params.members.flatMap((m) => memberTeams(m))]
+      .map(teamSlug)
+      .filter((s) => s && !prevSlugs.has(s)),
+  );
+
+  const nextSlackTeams: SlackManagedTeam[] = [];
+  const skippedGroups: Pick<SlackDirectoryUserGroup, "id" | "name">[] = [];
+  const teamsByUser = new Map<string, string[]>();
+  for (const id of orderedIds) {
+    const g = liveById.get(id);
+    if (!g) continue;
+    const name = (prevById.get(id)?.name ?? g.name).trim();
+    const slug = teamSlug(name);
+    if (!slug || claimedSlugs.has(slug)) {
+      skippedGroups.push({ id: g.id, name: g.name });
+      continue;
+    }
+    claimedSlugs.add(slug);
+    nextSlackTeams.push({ id: g.id, name, ...(g.handle ? { handle: g.handle } : {}) });
+    for (const uid of g.userIds) teamsByUser.set(uid, [...(teamsByUser.get(uid) ?? []), name]);
+  }
+
+  const keepHandMade = (teams: readonly string[]) =>
+    teams.filter((t) => !prevSlugs.has(teamSlug(t)));
   const nextOrgTeams = deduplicateTeamNames([
-    ...handMadeOrgTeams,
+    ...keepHandMade(params.orgMeta.teams),
     ...nextSlackTeams.map((t) => t.name),
   ]);
 
-  const changedMemberIds: string[] = [];
+  const changedMembers: OrgMember[] = [];
   const nextMembers = params.members.map((member) => {
-    const existingTeams = memberTeams(member);
-    const handMadeForMember = existingTeams.filter((t) => !managedSlugs.has(teamSlug(t)));
-    const slackUserId = member.slackUserId?.trim();
-    const slackForMember = slackUserId
-      ? activeLiveGroups.filter((g) => g.userIds.includes(slackUserId)).map((g) => g.name)
-      : [];
-    const nextTeams = deduplicateTeamNames([...handMadeForMember, ...slackForMember]);
+    const existing = memberTeams(member);
+    const uid = member.slackUserId?.trim();
+    const nextTeams = deduplicateTeamNames([
+      ...keepHandMade(existing),
+      ...(uid ? (teamsByUser.get(uid) ?? []) : []),
+    ]);
     const nextPrimary = nextTeams[0] ?? "";
-    const changed =
-      nextPrimary !== member.team || JSON.stringify(nextTeams) !== JSON.stringify(existingTeams);
-    if (!changed) {
-      return member;
-    }
-    changedMemberIds.push(member.id);
-    return {
-      ...member,
-      team: nextPrimary,
-      teams: nextTeams,
-    };
+    const unchanged =
+      nextPrimary === member.team &&
+      nextTeams.length === existing.length &&
+      nextTeams.every((t, i) => t === existing[i]);
+    if (unchanged) return member;
+    const updated: OrgMember = { ...member, team: nextPrimary, teams: nextTeams };
+    changedMembers.push(updated);
+    return updated;
   });
 
   return {
     nextMembers,
-    nextOrgMeta: {
-      ...params.orgMeta,
-      teams: nextOrgTeams,
-      slackTeams: nextSlackTeams,
-    },
-    changedMemberIds,
-    syncedGroups: nextSlackTeams,
+    nextOrgMeta: { ...params.orgMeta, teams: nextOrgTeams, slackTeams: nextSlackTeams },
+    changedMembers,
+    skippedGroups,
   };
 }
 

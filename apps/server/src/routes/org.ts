@@ -345,9 +345,7 @@ export async function handleMutatingOrgRoutes(
   }
 
   if (method === "POST" && path === "/api/org/teams/import-slack") {
-    if (!requireRole(ctx, req, res, ["admin"])) {
-      return true;
-    }
+    if (!requireRole(ctx, req, res, ["admin"])) return true;
     const botToken = ctx.secretVault.getNamed("slack");
     if (!botToken) {
       sendJson(res, 400, {
@@ -373,15 +371,12 @@ export async function handleMutatingOrgRoutes(
       members: state.orgMembers,
       orgMeta: ctx.getOrgMeta(),
       liveGroups: fetched.userGroups,
-      ...(selectedGroupIds && selectedGroupIds.length > 0 ? { selectedGroupIds } : {}),
+      ...(selectedGroupIds?.length ? { selectedGroupIds } : {}),
     });
     ctx.setOrgMeta(synced.nextOrgMeta);
     ctx.setState({ ...state, orgMembers: synced.nextMembers });
-    for (const memberId of synced.changedMemberIds) {
-      const updated = synced.nextMembers.find((m) => m.id === memberId);
-      if (updated) {
-        ctx.sessionStore.updateUser(memberId, { teams: memberTeams(updated) });
-      }
+    for (const member of synced.changedMembers) {
+      ctx.sessionStore.updateUser(member.id, { teams: memberTeams(member) });
     }
     ctx.persist();
     sendJson(res, 200, {
@@ -389,8 +384,7 @@ export async function handleMutatingOrgRoutes(
       teams: synced.nextOrgMeta.teams,
       slackTeams: synced.nextOrgMeta.slackTeams ?? [],
       members: synced.nextMembers,
-      syncedGroups: synced.syncedGroups,
-      changedMemberIds: synced.changedMemberIds,
+      skippedGroups: synced.skippedGroups,
     });
     return true;
   }

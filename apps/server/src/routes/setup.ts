@@ -1,7 +1,12 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname } from "node:os";
-import type { HorizonWorkbenchState, SandboxPool } from "@horizon/core";
+import {
+  type HorizonWorkbenchState,
+  type SandboxPool,
+  type ToolScope,
+  resolveTeamNames,
+} from "@horizon/core";
 import {
   type ConnectedMcpServer,
   DEFAULT_CONNECTOR_REGISTRY,
@@ -18,14 +23,61 @@ import {
   type ReasoningEffort,
 } from "../llm-adapter.js";
 import type { OrgConnectorId } from "../persistence.js";
+import { companyConnectorVaultKey, personalConnectorVaultKey } from "../runner-connectors.js";
+import { roleFromLabel } from "../sessions.js";
 import { fetchSlackDirectory } from "../slack-bridge.js";
-import { type RouteContext, readJson, requireRole, sendJson, toStringMap } from "./context.js";
-import { roleFromLabel } from "./org.js";
+import {
+  type RouteContext,
+  readJson,
+  requireRole,
+  resolveScopedCaller,
+  sendJson,
+  toStringMap,
+} from "./context.js";
 
 export const SETUP_ADMIN_ID = "usr_admin";
 
-function connectorVaultKey(connector: OrgConnectorId, userId: string): string {
-  return connector === "slack" ? "slack" : `personal:${userId}:${connector}`;
+function connectorVaultKey(connector: OrgConnectorId, scope: ToolScope, userId: string): string {
+  return scope === "service"
+    ? companyConnectorVaultKey(connector)
+    : personalConnectorVaultKey(userId, connector);
+}
+
+function resolveConnectorRequest(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: Record<string, unknown>,
+): {
+  readonly connector: OrgConnectorId;
+  readonly scope: ToolScope;
+  readonly userId: string;
+} | null {
+  const plugin =
+    typeof body.connector === "string" ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector) : undefined;
+  if (!plugin) {
+    if (requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      sendJson(res, 400, { error: "unsupported_connector" });
+    }
+    return null;
+  }
+  const connector: OrgConnectorId = plugin.id;
+  const companyOnly = connector === "slack";
+  const personalOnly = !companyOnly && connector !== "github";
+  if ((companyOnly && body.scope === "personal") || (personalOnly && body.scope === "service")) {
+    if (requireRole(ctx, req, res, ["admin", "builder", "member"])) {
+      sendJson(res, 400, { error: "invalid_scope" });
+    }
+    return null;
+  }
+  const resolved = resolveScopedCaller(
+    ctx,
+    req,
+    res,
+    body.scope,
+    companyOnly ? "service" : "personal",
+  );
+  return resolved ? { connector, ...resolved } : null;
 }
 
 function syncPersonalMemberConnector(
@@ -131,13 +183,14 @@ export function buildCleanState(
 function connectorStatusEntry(
   ctx: RouteContext,
   id: OrgConnectorId,
+  scope: ToolScope,
   userId: string,
 ): { readonly connected: boolean; readonly account?: string } {
-  const key = connectorVaultKey(id, userId);
+  const key = connectorVaultKey(id, scope, userId);
   const connected = Boolean(ctx.secretVault.getNamed(key));
   const account =
-    id === "slack"
-      ? ctx.getConnectorAccounts().slack
+    scope === "service"
+      ? ctx.getConnectorAccounts()[id]
       : ctx.getPersonalConnectorAccounts(userId)[id];
   return connected && account ? { connected, account } : { connected };
 }
@@ -167,11 +220,21 @@ export async function handlePublicSetupRoutes(
       sendJson(res, 400, { error: "org_and_admin_required" });
       return true;
     }
-    const rawTeams = Array.isArray(body.teams)
-      ? body.teams.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-      : [];
-    const teams =
-      rawTeams.length > 0 ? rawTeams : ["Engineering", "Product", "Sales", "Operations"];
+    let teams: readonly string[] = ["Engineering", "Product", "Sales", "Operations"];
+    if (body.teams !== undefined) {
+      if (!Array.isArray(body.teams) || body.teams.some((t) => typeof t !== "string")) {
+        sendJson(res, 400, { error: "invalid_team", message: "Teams must be a list of names." });
+        return true;
+      }
+      if (body.teams.length > 0) {
+        const resolved = resolveTeamNames(body.teams as string[], []);
+        if (!resolved.ok) {
+          sendJson(res, 400, { error: resolved.error, message: resolved.message });
+          return true;
+        }
+        teams = resolved.teams;
+      }
+    }
     ctx.setOrgMeta({ initialized: true, orgName, teams, adminName });
     const driver = ctx.skipCliProbes ? null : await detectLocalSandboxDriver();
     const localIsolation = driver
@@ -186,7 +249,7 @@ export async function handlePublicSetupRoutes(
       userId: SETUP_ADMIN_ID,
       name: adminName,
       role: "admin",
-      teams,
+      teams: [teams[0] ?? "Engineering"],
     });
     await ctx.bus.publish({
       topic: "org.initialized",
@@ -252,12 +315,13 @@ export async function handlePublicSetupRoutes(
     const connected = Object.fromEntries(
       DEFAULT_CONNECTOR_REGISTRY.ids().map((id) => [
         id,
-        connectorStatusEntry(ctx, id, caller.userId),
+        connectorStatusEntry(ctx, id, id === "slack" ? "service" : "personal", caller.userId),
       ]),
     );
     sendJson(res, 200, {
       userId: caller.userId,
       connected,
+      service: { github: connectorStatusEntry(ctx, "github", "service", caller.userId) },
     });
     return true;
   }
@@ -643,23 +707,10 @@ export async function handleMutatingSetupRoutes(
   }
 
   if (method === "POST" && path === "/api/connectors/test") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
-      return true;
-    }
     const body = await readJson(req);
-    const plugin =
-      typeof body.connector === "string"
-        ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
-        : undefined;
-    if (!plugin) {
-      sendJson(res, 400, { error: "unsupported_connector" });
-      return true;
-    }
-    const connector: OrgConnectorId = plugin.id;
-    if (connector === "slack" && !requireRole(ctx, req, res, ["admin"])) {
-      return true;
-    }
+    const resolved = resolveConnectorRequest(ctx, req, res, body);
+    if (!resolved) return true;
+    const { connector, scope, userId } = resolved;
     const hostLogin = connector === "github" && body.mode === "cli";
     const requireHostOwner = () => {
       const session = ctx.resolveCaller(req);
@@ -690,29 +741,28 @@ export async function handleMutatingSetupRoutes(
     const result = await testOrgConnector(connector, token, ctx.fetchImpl);
     if (result.healthy) {
       // The owner may have been removed or signed out during the provider check.
-      if (hostLogin && !requireHostOwner()) return true;
-      const vaultKey = connectorVaultKey(connector, caller.userId);
-      ctx.secretVault.setNamed(vaultKey, token);
-      if (connector === "slack") {
-        ctx.setConnectorAccount("slack", result.account);
-        const directory = await fetchSlackDirectory(token, ctx.fetchImpl);
-        if (directory.members.length > 0) {
-          const state = ctx.getState();
-          let linkedAny = false;
-          const nextMembers = state.orgMembers.map((m) => {
-            const email = m.email?.toLowerCase();
-            if (m.slackUserId || !email) {
-              return m;
-            }
-            const match = directory.members.find((sm) => sm.email?.toLowerCase() === email);
-            if (!match) {
-              return m;
-            }
-            linkedAny = true;
-            return { ...m, slackUserId: match.slackUserId };
-          });
-          if (linkedAny) {
-            ctx.setState({ ...state, orgMembers: nextMembers });
+      if (hostLogin) {
+        if (!requireHostOwner()) return true;
+      } else if (!resolveScopedCaller(ctx, req, res, scope, scope)) {
+        return true;
+      }
+      ctx.secretVault.setNamed(connectorVaultKey(connector, scope, userId), token);
+      if (scope === "service") {
+        ctx.setConnectorAccount(connector, result.account);
+        if (connector === "slack") {
+          const directory = await fetchSlackDirectory(token, ctx.fetchImpl);
+          if (directory.members.length > 0) {
+            const state = ctx.getState();
+            let linkedAny = false;
+            const nextMembers = state.orgMembers.map((m) => {
+              const email = m.email?.toLowerCase();
+              if (m.slackUserId || !email) return m;
+              const match = directory.members.find((sm) => sm.email?.toLowerCase() === email);
+              if (!match) return m;
+              linkedAny = true;
+              return { ...m, slackUserId: match.slackUserId };
+            });
+            if (linkedAny) ctx.setState({ ...state, orgMembers: nextMembers });
           }
         }
         ctx.persist();
@@ -722,64 +772,45 @@ export async function handleMutatingSetupRoutes(
           targetScope: "org",
           payload: {
             scope: "service",
-            connector: "slack",
+            connector,
             ...(result.account ? { account: result.account } : {}),
           },
         });
       } else {
-        ctx.setPersonalConnectorAccount(caller.userId, connector, result.account);
-        syncPersonalMemberConnector(ctx, caller.userId, connector, true);
+        ctx.setPersonalConnectorAccount(userId, connector, result.account);
+        syncPersonalMemberConnector(ctx, userId, connector, true);
         ctx.persist();
         await ctx.bus.publish({
           topic: "connector.connected",
-          sourcePrincipal: `user/${caller.userId}`,
-          targetScope: `personal/${caller.userId}`,
+          sourcePrincipal: `user/${userId}`,
+          targetScope: `personal/${userId}`,
           payload: {
             scope: "personal",
-            ownerUserId: caller.userId,
+            ownerUserId: userId,
             connector,
             ...(result.account ? { account: result.account } : {}),
           },
         });
       }
     }
-    sendJson(res, 200, result);
+    sendJson(res, 200, { ...result, scope });
     return true;
   }
 
   if (method === "POST" && path === "/api/connectors/disconnect") {
-    const caller = requireRole(ctx, req, res, ["admin", "builder", "member"]);
-    if (!caller) {
-      return true;
-    }
     const body = await readJson(req);
-    const plugin =
-      typeof body.connector === "string"
-        ? DEFAULT_CONNECTOR_REGISTRY.get(body.connector)
-        : undefined;
-    if (!plugin) {
-      sendJson(res, 400, { error: "unsupported_connector" });
-      return true;
-    }
-    const connector: OrgConnectorId = plugin.id;
-    if (connector === "slack" && !requireRole(ctx, req, res, ["admin"])) {
-      return true;
-    }
-    const vaultKey = connectorVaultKey(connector, caller.userId);
-    const removed = ctx.secretVault.deleteNamed(vaultKey);
-    if (connector === "slack") {
-      ctx.setConnectorAccount("slack", undefined);
+    const resolved = resolveConnectorRequest(ctx, req, res, body);
+    if (!resolved) return true;
+    const { connector, scope, userId } = resolved;
+    const removed = ctx.secretVault.deleteNamed(connectorVaultKey(connector, scope, userId));
+    if (scope === "service") {
+      ctx.setConnectorAccount(connector, undefined);
     } else {
-      ctx.setPersonalConnectorAccount(caller.userId, connector, undefined);
-      syncPersonalMemberConnector(ctx, caller.userId, connector, false);
+      ctx.setPersonalConnectorAccount(userId, connector, undefined);
+      syncPersonalMemberConnector(ctx, userId, connector, false);
     }
     ctx.persist();
-    sendJson(res, 200, {
-      ok: true,
-      disconnected: removed,
-      connector,
-      scope: connector === "slack" ? "service" : "personal",
-    });
+    sendJson(res, 200, { ok: true, disconnected: removed, connector, scope });
     return true;
   }
 

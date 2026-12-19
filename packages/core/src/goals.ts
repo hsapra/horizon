@@ -75,7 +75,16 @@ export interface GoalLesson {
   readonly shared: boolean;
 }
 
+export interface CrewAudience {
+  readonly memberIds: readonly string[];
+  readonly teams: readonly string[];
+  readonly everyone?: boolean;
+}
+
 export interface Goal {
+  readonly owner?: string;
+  readonly viewers?: CrewAudience;
+  readonly editors?: CrewAudience;
   readonly responsibilities?: readonly {
     readonly principal: string;
     readonly objective: string;

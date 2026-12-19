@@ -29,7 +29,7 @@ const TITLES: Record<SetupStep, readonly [string, string]> = {
   ],
   access: [
     "Connect your accounts and invite your team",
-    "Crews you own act as you. Everything here is optional.",
+    "Connect personal or company accounts. Everything here is optional.",
   ],
   crew: ["Set your first goal", "Review the proposal in your workspace."],
 };
@@ -125,7 +125,13 @@ export function SetupWizard(props: SetupWizardProps) {
       </div>
 
       {step === "crew" ? (
-        <NewGoal api={api} onCreated={props.onExit} onCancel={() => setIndex(index - 1)} />
+        <NewGoal
+          api={api}
+          ownerId={props.session?.userId}
+          orgTeams={org.teams}
+          onCreated={props.onExit}
+          onCancel={() => setIndex(index - 1)}
+        />
       ) : (
         <div className="mx-auto w-full max-w-[680px] px-6 pt-8 pb-16">
           {error && (

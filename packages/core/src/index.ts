@@ -9,4 +9,5 @@ export * from "./capabilities.js";
 export * from "./fleet-topology.js";
 export * from "./work-items.js";
 export * from "./goals.js";
+export * from "./access.js";
 export * from "./model-output.js";

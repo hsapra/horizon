@@ -82,7 +82,7 @@ describe("@horizon/server live control plane integration", () => {
     expect(join1.status).toBe(200);
     const joined = (await join1.json()) as { session: { role: string; team: string } };
     expect(joined.session.role).toBe("builder");
-    expect(joined.session.team).toBe("sales");
+    expect(joined.session.team).toBe("Sales");
 
     // Replaying the same invite token fails with 410 invite_used
     const join2 = await fetch(`${baseUrl}/api/auth/join`, {
@@ -110,14 +110,29 @@ describe("@horizon/server live control plane integration", () => {
       body: "Target gross margin floor is 78%.",
     });
 
+    const salesCreated = (await (
+      await fetch(`${baseUrl}/api/org/members`, {
+        method: "POST",
+        headers: authHeaders(cp.adminToken),
+        body: JSON.stringify({ name: "Sales Member", team: "sales", role: "member" }),
+      })
+    ).json()) as { member: { id: string } };
+    const financeCreated = (await (
+      await fetch(`${baseUrl}/api/org/members`, {
+        method: "POST",
+        headers: authHeaders(cp.adminToken),
+        body: JSON.stringify({ name: "Finance Member", team: "finance", role: "member" }),
+      })
+    ).json()) as { member: { id: string } };
+
     const salesToken = cp.sessionStore.issue({
-      userId: "usr_sales",
+      userId: salesCreated.member.id,
       name: "Sales Member",
       role: "member",
       teams: ["sales"],
     });
     const financeToken = cp.sessionStore.issue({
-      userId: "usr_finance",
+      userId: financeCreated.member.id,
       name: "Finance Member",
       role: "member",
       teams: ["finance"],

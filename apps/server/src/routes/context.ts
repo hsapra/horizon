@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { GlobalEventBus } from "@horizon/bus";
-import type { HorizonWorkbenchState, OrgMember } from "@horizon/core";
+import type { HorizonWorkbenchState, OrgMember, ToolScope } from "@horizon/core";
 import type { ConnectedMcpServer } from "@horizon/proxy";
 import type { SandboxProviderRegistry } from "@horizon/sandbox";
 import type { OrgWiki } from "@horizon/wiki";
@@ -169,6 +169,32 @@ export function requireRole(
     return null;
   }
   return session;
+}
+
+function parseConnectionScope(raw: unknown, defaultScope: ToolScope): ToolScope | null {
+  if (raw === undefined || raw === null || raw === "") return defaultScope;
+  return raw === "service" || raw === "personal" ? raw : null;
+}
+
+export function resolveScopedCaller(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  rawScope: unknown,
+  defaultScope: ToolScope,
+): { readonly scope: ToolScope; readonly userId: string } | null {
+  const scope = parseConnectionScope(rawScope, defaultScope);
+  if (!scope) {
+    sendJson(res, 400, { error: "invalid_scope" });
+    return null;
+  }
+  const caller = requireRole(
+    ctx,
+    req,
+    res,
+    scope === "service" ? ["admin"] : ["admin", "builder", "member"],
+  );
+  return caller ? { scope, userId: caller.userId } : null;
 }
 
 export function applyCorsHeaders(

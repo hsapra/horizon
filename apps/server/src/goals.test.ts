@@ -83,7 +83,6 @@ it("keeps approved measurements and GitHub authority with their owner across res
     const key = `personal:${session.userId}:github`;
     cp.secretVault.setNamed(key, "ghp_owner");
     cp.secretVault.setNamed("personal:usr_admin:github", "ghp_admin");
-    cp.secretVault.setNamed("github", "ghp_shared");
 
     const goals = "/api/goals";
     const create = {
@@ -112,7 +111,7 @@ it("keeps approved measurements and GitHub authority with their owner across res
     expect(await api(admin, goals)).toEqual([]);
     const budgetMicroUsd = 8_500_001;
     await api(admin, `${path}/approve`, { revision, owner: session.userId, budgetMicroUsd }, 409);
-    await api(member, `${path}/approve`, { revision }, 403);
+    await api(member, `${path}/approve`, { revision }, 409);
     for (const invalid of [null, "1000000", 999_999, 1_000_000.5, Number.MAX_SAFE_INTEGER + 1]) {
       await api(owner, `${path}/approve`, { revision, budgetMicroUsd: invalid }, 400);
     }
@@ -139,7 +138,7 @@ it("keeps approved measurements and GitHub authority with their owner across res
     const lesson = approved.lessons?.[0]?.seq;
     expect(lesson).toEqual(expect.any(Number));
     await api(admin, `${path}/share`, { revision, lesson }, 409);
-    await api(member, `${path}/share`, { revision, lesson }, 403);
+    await api(member, `${path}/share`, { revision, lesson }, 409);
     await api(owner, `${path}/share`, { revision, lesson, text: "replacement" }, 400);
     await api(owner, `${path}/share`, { revision, lesson: -1 }, 400);
     const shared = await api<Goal>(owner, `${path}/share`, { revision, lesson });

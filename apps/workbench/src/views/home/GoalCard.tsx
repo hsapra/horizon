@@ -1,15 +1,21 @@
 import {
+  type CrewAccessPerson,
+  type CrewAudience,
   type Goal,
   type GoalAction,
   type GoalSource,
+  type OrgMember,
   TURN_BUDGET_MICRO_USD,
+  crewAccessLevel,
+  isPrivateCrew,
   parseGoalBudgetUsd,
 } from "@horizon/core";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LineChart } from "../../components/LineChart";
 import { INPUT } from "../shared/Rows";
+import { CrewAccessPicker } from "./CrewAccessPicker";
 
 const states = {
   draft: "Draft",
@@ -49,13 +55,24 @@ function threshold(metric: Metric, value: number) {
   return `${metric.direction === "higher" ? "≥" : "≤"} ${value}${unitSuffix(metric)}`;
 }
 
+export type GoalViewer = CrewAccessPerson & {
+  readonly name?: string;
+  readonly role?: string;
+};
+
 export function GoalCard({
   goal,
   api,
+  viewer,
+  members = [],
+  orgTeams = [],
   onRefresh,
 }: {
   readonly goal: Goal;
   readonly api: ControlPlane;
+  readonly viewer?: GoalViewer;
+  readonly members?: readonly OrgMember[];
+  readonly orgTeams?: readonly string[];
   readonly onRefresh: () => void;
 }) {
   const [feedback, setFeedback] = useState("");
@@ -65,7 +82,28 @@ export function GoalCard({
   const invalidBudget = budgetMicroUsd === undefined || budgetMicroUsd < minimumBudget;
   const [pending, setPending] = useState<GoalAction | "share" | "withdraw" | null>(null);
   const [error, setError] = useState("");
+  const [accessOpen, setAccessOpen] = useState(false);
+  const [draftViewers, setDraftViewers] = useState<CrewAudience | undefined>(goal.viewers);
+  const [draftEditors, setDraftEditors] = useState<CrewAudience | undefined>(goal.editors);
+  const [savingAccess, setSavingAccess] = useState(false);
+  const [accessError, setAccessError] = useState("");
+  const accessTriggerRef = useRef<HTMLButtonElement>(null);
   const { state, source, proposal, readings, tasks = [] } = goal;
+  const accessLevel = viewer ? crewAccessLevel(goal, viewer) : "owner";
+  const isOwner = accessLevel === "owner";
+  const canSteer = accessLevel === "owner" || accessLevel === "steer";
+  const canCreateGoal = !viewer?.role || viewer.role === "admin" || viewer.role === "builder";
+  const isPrivate = isPrivateCrew(goal);
+  const canManageAccess = isOwner && (!isPrivate || canCreateGoal);
+  const ownerName = goal.owner
+    ? (members.find((m) => m.id === goal.owner)?.name ??
+      (goal.owner === viewer?.userId ? viewer?.name : undefined))
+    : undefined;
+  const draftShared = !isPrivateCrew({
+    owner: goal.owner,
+    viewers: draftViewers,
+    editors: draftEditors,
+  });
   const metric = proposal && source?.metrics[proposal.metric];
   const guard = proposal && source?.metrics[proposal.guard];
   const latest = readings.at(-1);
@@ -135,6 +173,39 @@ export function GoalCard({
     onRefresh();
   }
 
+  function openAccessEditor() {
+    setDraftViewers(isPrivate ? undefined : goal.viewers);
+    setDraftEditors(isPrivate ? undefined : goal.editors);
+    setAccessError("");
+    setAccessOpen(true);
+  }
+
+  function closeAccessEditor(restoreFocus = false) {
+    setAccessOpen(false);
+    if (restoreFocus) accessTriggerRef.current?.focus();
+  }
+
+  async function saveAccess() {
+    if (savingAccess || (isPrivate && !draftShared)) return;
+    setSavingAccess(true);
+    setAccessError("");
+    const result = isPrivate
+      ? await api.shareGoalCopy(goal.id, { viewers: draftViewers, editors: draftEditors })
+      : await api.updateGoalAccess(goal.id, {
+          viewers: draftViewers ?? null,
+          editors: draftEditors ?? null,
+        });
+    setSavingAccess(false);
+    if (result.ok) {
+      closeAccessEditor(true);
+    } else {
+      setAccessError(
+        result.message ?? (isPrivate ? "Couldn’t share a copy." : "Couldn’t update crew access."),
+      );
+    }
+    onRefresh();
+  }
+
   return (
     <article className="glass-panel min-w-0 space-y-3 rounded-[12px] border border-[var(--border-chrome)] p-5 text-[13px] [overflow-wrap:anywhere]">
       <header>
@@ -145,7 +216,11 @@ export function GoalCard({
             {state === "active" && ` · ${health[status]}`}
           </span>
         </div>
-        {source && <p className="mt-1 text-[var(--muted)]">{source.label}</p>}
+        <p className="mt-1 text-[var(--muted)]">
+          {[isPrivate ? "Private" : "Shared", ownerName ? `Owner: ${ownerName}` : "", source?.label]
+            .filter(Boolean)
+            .join(" · ")}
+        </p>
       </header>
       {proposal && metric && guard && (
         <>
@@ -205,7 +280,7 @@ export function GoalCard({
                         {checked ? `Measured ${measure(predicted, checked.actual)}` : "Unverified"}
                       </p>
                     )}
-                    {(state === "active" || state === "paused") && (
+                    {isOwner && (state === "active" || state === "paused") && (
                       <div className="flex flex-wrap gap-2">
                         {!shared && !contradicted && (
                           <Button disabled={!!pending} onClick={() => review(seq, "share")}>
@@ -301,7 +376,7 @@ export function GoalCard({
           {error}
         </p>
       )}
-      {state !== "closed" && state !== "cancelling" && (
+      {canSteer && state !== "closed" && state !== "cancelling" && (
         <fieldset
           disabled={pending === "cancel" || pending === "pause"}
           className="flex min-w-0 flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3"
@@ -371,11 +446,84 @@ export function GoalCard({
               Resume
             </Button>
           )}
-          <Button variant="ghost" onClick={() => act("cancel")}>
-            Cancel goal
-          </Button>
+          {isOwner && (
+            <>
+              {canManageAccess && (
+                <Button
+                  ref={accessTriggerRef}
+                  variant="ghost"
+                  disabled={savingAccess}
+                  aria-expanded={accessOpen}
+                  onClick={() => (accessOpen ? closeAccessEditor() : openAccessEditor())}
+                >
+                  Access
+                </Button>
+              )}
+              <Button variant="ghost" onClick={() => act("cancel")}>
+                Cancel goal
+              </Button>
+            </>
+          )}
           {pending && <output>Updating…</output>}
         </fieldset>
+      )}
+      {canManageAccess && accessOpen && state !== "closed" && state !== "cancelling" && (
+        <div
+          className="space-y-3 border-t border-[var(--border)] pt-3"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !savingAccess) {
+              e.stopPropagation();
+              closeAccessEditor(true);
+            }
+          }}
+        >
+          <CrewAccessPicker
+            viewers={draftViewers}
+            editors={draftEditors}
+            members={members}
+            teams={orgTeams}
+            disabled={savingAccess}
+            showScope={!isPrivate}
+            ownerId={goal.owner}
+            onChange={(next) => {
+              setAccessError("");
+              setDraftViewers(next.viewers);
+              setDraftEditors(next.editors);
+            }}
+          />
+          {isPrivate ? (
+            <p className="text-[12.5px] text-[var(--muted)]">
+              Makes a new shared crew with this goal. Nothing else is copied.
+            </p>
+          ) : !draftShared ? (
+            <p className="text-[12.5px] text-[var(--muted)]">
+              Saving with nobody listed makes this crew private.
+            </p>
+          ) : null}
+          {accessError && (
+            <p role="alert" className="text-[12.5px] text-[var(--danger)]">
+              {accessError}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              disabled={savingAccess || (isPrivate && !draftShared)}
+              onClick={() => void saveAccess()}
+            >
+              {savingAccess
+                ? isPrivate
+                  ? "Sharing…"
+                  : "Saving…"
+                : isPrivate
+                  ? "Share a copy"
+                  : "Save access"}
+            </Button>
+            <Button variant="ghost" disabled={savingAccess} onClick={() => closeAccessEditor(true)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
       )}
     </article>
   );

@@ -2,6 +2,7 @@ import { Check, Copy, ExternalLink } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
   ConnectorId,
+  ConnectorScope,
   ConnectorStatusEntry,
   ControlPlane,
   Doctor,
@@ -23,12 +24,19 @@ interface SurfaceItem {
 const SLACK_SURFACE: SurfaceItem = {
   id: "slack",
   name: "Slack",
-  detail: "Workspace directory",
+  detail: "Workspace directory and user groups",
   placeholder: "xoxb-…",
 };
 
+const GITHUB_SURFACE: SurfaceItem = {
+  id: "github",
+  name: "GitHub",
+  detail: "Repos and pull requests",
+  placeholder: "ghp_…",
+};
+
 const PERSONAL_SURFACES: readonly SurfaceItem[] = [
-  { id: "github", name: "GitHub", detail: "Repos and pull requests", placeholder: "ghp_…" },
+  GITHUB_SURFACE,
   {
     id: "teams",
     name: "Microsoft Teams",
@@ -186,6 +194,7 @@ function slackAppManifest(): string {
     "    bot:",
     "      - channels:read",
     "      - groups:read",
+    "      - usergroups:read",
     "      - users:read",
     "      - users:read.email",
     "settings:",
@@ -199,8 +208,8 @@ function slackCreateAppUrl(manifestYaml: string): string {
 }
 
 /**
- * Renders the signed-in user's own account connectors and MCP tools (crews you own act as you),
- * plus the workspace-level Slack bot when not hidden.
+ * Renders the signed-in user's own account connectors and MCP tools (used by private crews),
+ * plus the company Slack and GitHub connections (used by shared crews) when not hidden.
  */
 export function ConnectorsAndMcpPanel({
   api,
@@ -221,6 +230,7 @@ export function ConnectorsAndMcpPanel({
 }) {
   const isAdmin = activeUserRole === "admin";
   const [status, setStatus] = useState<Partial<Record<ConnectorId, ConnectorStatusEntry>>>({});
+  const [companyGitHub, setCompanyGitHub] = useState<ConnectorStatusEntry>();
   const [statusError, setStatusError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -235,8 +245,10 @@ export function ConnectorsAndMcpPanel({
       }
       if (result.ok) {
         setStatus(result.data.connected);
+        setCompanyGitHub(result.data.service?.github);
       } else {
         setStatus({});
+        setCompanyGitHub(undefined);
         setStatusError(result.message ?? null);
       }
     });
@@ -261,6 +273,13 @@ export function ConnectorsAndMcpPanel({
     onConnectorChanged?.(id, true);
   }
 
+  async function disconnectCompanyGitHub() {
+    setStatusError(null);
+    const res = await api.disconnectConnector("github", "service");
+    if (res.ok) setCompanyGitHub(undefined);
+    else setStatusError(res.message ?? "Could not disconnect.");
+  }
+
   const workspaceOffline = offline || !isAdmin;
 
   return (
@@ -274,7 +293,7 @@ export function ConnectorsAndMcpPanel({
             >
               Your accounts
             </h2>
-            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">Crews you own act as you.</p>
+            <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">Used by your private crews.</p>
           </div>
         ) : null}
 
@@ -357,10 +376,10 @@ export function ConnectorsAndMcpPanel({
               Workspace
             </h2>
             <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-              {isAdmin ? "Shared Slack bot." : "Managed by workspace admins."}
+              {isAdmin ? "Used by shared crews." : "Used by shared crews. Only admins can edit."}
             </p>
           </div>
-          <Band title="Slack">
+          <Band title="Company">
             <SurfaceRow
               surface={SLACK_SURFACE}
               api={api}
@@ -368,6 +387,17 @@ export function ConnectorsAndMcpPanel({
               entry={status.slack}
               onDisconnect={() => void handleDisconnect("slack")}
               onConnected={(account) => handleConnected("slack", account)}
+            />
+            <SurfaceRow
+              surface={GITHUB_SURFACE}
+              scope="service"
+              api={api}
+              offline={workspaceOffline}
+              entry={companyGitHub}
+              onDisconnect={() => void disconnectCompanyGitHub()}
+              onConnected={(account) =>
+                setCompanyGitHub(account ? { connected: true, account } : { connected: true })
+              }
             />
           </Band>
         </section>
@@ -378,6 +408,7 @@ export function ConnectorsAndMcpPanel({
 
 function SurfaceRow({
   surface,
+  scope,
   api,
   offline,
   ghCli,
@@ -386,6 +417,7 @@ function SurfaceRow({
   onDisconnect,
 }: {
   readonly surface: SurfaceItem;
+  readonly scope?: ConnectorScope;
   readonly api: ControlPlane;
   readonly offline: boolean;
   readonly ghCli?: Doctor["githubCli"];
@@ -397,7 +429,7 @@ function SurfaceRow({
   const [secret, setSecret] = useState("");
   const [copiedManifest, setCopiedManifest] = useState(false);
   const [check, runCheck] = useCheck(offline);
-  const connected = Boolean(entry?.connected) || check.kind === "ok";
+  const connected = Boolean(entry?.connected);
   const account = entry?.account;
   const ghLogin = ghCli?.login ? `@${ghCli.login.replace(/^@/, "")}` : undefined;
   const manifest = surface.id === "slack" ? slackAppManifest() : null;
@@ -448,7 +480,7 @@ function SurfaceRow({
           )
         }
       />
-      {!connected && (open || check.kind !== "idle") ? (
+      {!connected && (open || check.kind === "running" || check.kind === "failed") ? (
         <Panel>
           {open ? (
             <form
@@ -456,7 +488,7 @@ function SurfaceRow({
               onSubmit={(e) => {
                 e.preventDefault();
                 runCheck(async () => {
-                  const result = await api.testConnector(surface.id, secret);
+                  const result = await api.testConnector(surface.id, secret, scope);
                   if (result.ok && result.data.healthy) {
                     setSecret("");
                     setOpen(false);

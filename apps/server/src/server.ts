@@ -27,7 +27,7 @@ import {
 } from "./routes/context.js";
 import { createGoalRoutes } from "./routes/goals.js";
 import { handleMutatingOAuthRoutes, handlePublicOAuthRoutes } from "./routes/oauth.js";
-import { handleMutatingOrgRoutes, handlePublicOrgRoutes, roleFromLabel } from "./routes/org.js";
+import { handleMutatingOrgRoutes, handlePublicOrgRoutes } from "./routes/org.js";
 import {
   SETUP_ADMIN_ID,
   buildCleanState,
@@ -40,6 +40,7 @@ import {
   extractRequestToken,
   filterStateForCaller,
   isBusEventVisibleToCaller,
+  roleFromLabel,
 } from "./sessions.js";
 import { type EncryptedHostVault, createEncryptedHostVault } from "./vault.js";
 
@@ -172,6 +173,8 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
     secretVault,
     adminToken,
     nowMs,
+    getMember: (userId) => state.orgMembers.find((m) => m.id === userId),
+    isOrgInitialized: () => orgMeta.initialized,
     getAdminSession: () => {
       const adminMember = getSetupAdmin();
       if (!adminMember && orgMeta.initialized) return null;
@@ -180,7 +183,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         userId: setupAdminId,
         name: orgMeta.adminName ?? adminMember?.name ?? "Org Admin",
         role,
-        teams: adminMember && role !== "admin" ? memberTeams(adminMember) : orgMeta.teams,
+        teams: adminMember ? memberTeams(adminMember) : [],
         createdAtMs: 0,
       };
     },
@@ -251,7 +254,7 @@ export function createHorizonControlPlane(options: ControlPlaneOptions): Horizon
         sseClients.delete(res);
         continue;
       }
-      if (!isBusEventVisibleToCaller(evt, liveSession)) {
+      if (!isBusEventVisibleToCaller(evt, liveSession, goals.access)) {
         continue;
       }
       try {

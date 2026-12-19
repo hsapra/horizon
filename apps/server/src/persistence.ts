@@ -16,10 +16,17 @@ import type { OrgModelConfig } from "./llm-adapter.js";
 
 export type { OrgConnectorId };
 
+export interface SlackManagedTeam {
+  readonly id: string;
+  readonly name: string;
+  readonly handle?: string;
+}
+
 export interface PersistedOrgMeta {
   readonly initialized: boolean;
   readonly orgName: string;
   readonly teams: readonly string[];
+  readonly slackTeams?: readonly SlackManagedTeam[];
   readonly adminName?: string;
 }
 

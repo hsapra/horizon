@@ -1,30 +1,45 @@
+import type { CrewAudience, OrgMember } from "@horizon/core";
 import { useState } from "react";
 import type { ControlPlane } from "../../api/controlPlane";
 import { Button } from "../../components/Button";
 import { LiveSpinner } from "../../components/LiveSpinner";
+import { CrewAccessPicker } from "./CrewAccessPicker";
 
 export function NewGoal({
   api,
+  ownerId,
+  members = [],
+  orgTeams = [],
   onCreated,
   onCancel,
 }: {
   readonly api: ControlPlane;
+  readonly ownerId?: string;
+  readonly members?: readonly OrgMember[];
+  readonly orgTeams?: readonly string[];
   readonly onCreated: () => void;
   readonly onCancel: () => void;
 }) {
   const [objective, setObjective] = useState("");
+  const [viewers, setViewers] = useState<CrewAudience | undefined>(undefined);
+  const [editors, setEditors] = useState<CrewAudience | undefined>(undefined);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+
   async function submit() {
     if (!objective.trim() || pending) return;
     setPending(true);
     setError("");
-    const result = await api.createGoal(objective.trim());
+    const result = await api.createGoal(
+      objective.trim(),
+      viewers || editors ? { viewers, editors } : undefined,
+    );
     setPending(false);
     if (result.ok) onCreated();
     else
       setError(result.message ?? "Couldn’t create the goal. Check the connection and try again.");
   }
+
   return (
     <form
       className="mx-auto w-full max-w-[680px] space-y-4 px-6 py-8"
@@ -47,6 +62,20 @@ export function NewGoal({
         onChange={(e) => setObjective(e.target.value)}
         placeholder="Describe the outcome, where to look and what must stay protected."
       />
+      <div className="glass-panel rounded-[10px] border border-[var(--border-chrome)] p-4">
+        <CrewAccessPicker
+          viewers={viewers}
+          editors={editors}
+          members={members}
+          teams={orgTeams}
+          disabled={pending}
+          ownerId={ownerId}
+          onChange={(next) => {
+            setViewers(next.viewers);
+            setEditors(next.editors);
+          }}
+        />
+      </div>
       <p className="text-[13px] text-[var(--muted)]">
         Review the baseline, target, guard and budget before work starts.
       </p>

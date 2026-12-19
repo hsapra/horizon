@@ -55,7 +55,7 @@ export function JoinView({ token, orgName, api, onTokenReady, onJoined }: JoinVi
               Connect your accounts
             </h1>
             <p className="mt-1.5 text-[13.5px] text-[var(--muted)]">
-              Crews you own act as you. Everything here is optional.
+              Used by your private crews. Everything here is optional.
             </p>
           </div>
 

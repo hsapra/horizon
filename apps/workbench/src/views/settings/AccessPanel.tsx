@@ -14,7 +14,7 @@ import { Button } from "../../components/Button";
 import { ROLE_LABEL } from "../onboarding/setupFlow";
 import { InviteRow, OrgAccessRows } from "../shared/AccessRows";
 import { ConnectorsAndMcpPanel } from "../shared/ConnectorsAndMcpPanel";
-import { Band, INPUT, Row, RowButton } from "../shared/Rows";
+import { Band, ConfirmRemoveButton, Row, RowButton, SelectField } from "../shared/Rows";
 
 export function AccessPanel({
   members,
@@ -352,7 +352,7 @@ export function AccessPanel({
                               {[sm.title, sm.email].filter(Boolean).join(" · ") || sm.slackUserId}
                             </div>
                           </div>
-                          <select
+                          <SelectField
                             aria-label={`Team for ${sm.name}`}
                             value={assigned.team}
                             disabled={busy}
@@ -362,15 +362,15 @@ export function AccessPanel({
                                 [sm.slackUserId]: { ...assigned, team: e.target.value },
                               }))
                             }
-                            className={`${INPUT} h-7 py-0 text-[12px]`}
+                            className="h-7 py-0 text-[12px]"
                           >
                             {allTeams.map((t) => (
                               <option key={t} value={t}>
                                 {t}
                               </option>
                             ))}
-                          </select>
-                          <select
+                          </SelectField>
+                          <SelectField
                             aria-label={`Role for ${sm.name}`}
                             value={assigned.role}
                             disabled={busy}
@@ -383,14 +383,14 @@ export function AccessPanel({
                                 },
                               }))
                             }
-                            className={`${INPUT} h-7 py-0 text-[12px]`}
+                            className="h-7 py-0 text-[12px]"
                           >
                             {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
                               <option key={r} value={r}>
                                 {ROLE_LABEL[r]}
                               </option>
                             ))}
-                          </select>
+                          </SelectField>
                           <Button
                             variant="secondary"
                             disabled={busy}
@@ -530,13 +530,14 @@ export function AccessPanel({
                   </div>
                 </div>
                 {isAdmin && !offline ? (
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <select
+                  <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:shrink-0">
+                    <SelectField
                       aria-label={`Team for ${member.name}`}
                       value={member.team}
                       disabled={isBusy}
                       onChange={(e) => void handleUpdateMember(member.id, { team: e.target.value })}
-                      className={`${INPUT} h-7 py-0 text-[12px]`}
+                      wrapperClassName="min-w-0 flex-1 sm:flex-none"
+                      className="h-7 w-full py-0 text-[12px] sm:w-auto"
                     >
                       {!member.team ? <option value="">No team</option> : null}
                       {allTeams.map((t) => (
@@ -544,8 +545,8 @@ export function AccessPanel({
                           {t}
                         </option>
                       ))}
-                    </select>
-                    <select
+                    </SelectField>
+                    <SelectField
                       aria-label={`Role for ${member.name}`}
                       value={roleKey}
                       disabled={isBusy}
@@ -554,23 +555,21 @@ export function AccessPanel({
                           role: e.target.value as InviteRole,
                         })
                       }
-                      className={`${INPUT} h-7 py-0 text-[12px]`}
+                      wrapperClassName="min-w-0 flex-1 sm:flex-none"
+                      className="h-7 w-full py-0 text-[12px] sm:w-auto"
                     >
                       {(Object.keys(ROLE_LABEL) as InviteRole[]).map((r) => (
                         <option key={r} value={r}>
                           {ROLE_LABEL[r]}
                         </option>
                       ))}
-                    </select>
+                    </SelectField>
                     {!isSelf ? (
-                      <button
-                        type="button"
+                      <ConfirmRemoveButton
+                        label={`Remove ${member.name}`}
                         disabled={isBusy}
-                        onClick={() => void handleRemoveMember(member.id)}
-                        className="text-[12px] text-[var(--muted)] hover:text-[var(--danger)] hover:underline disabled:opacity-50"
-                      >
-                        Remove
-                      </button>
+                        onConfirm={() => void handleRemoveMember(member.id)}
+                      />
                     ) : null}
                   </div>
                 ) : (
